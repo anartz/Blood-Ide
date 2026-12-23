@@ -13,7 +13,7 @@ ventana. Para Linux, Windows y Mac.
 | Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
 | Windows 10 y 11 de 64 bits | PC de 2011 | Sin tarjeta gráfica moderna también funciona, dibujando con el procesador |
 | Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
-| Mac con Intel | 2012, con macOS 10.15 | Experimental. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
+| Mac con Intel | 2012, con macOS 10.15 | Experimental: Blood no lo admite oficialmente. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
 
 En un Mac de 2011 no puede funcionar con macOS: su tarjeta gráfica no tiene Metal, que es con lo que
 se dibuja la ventana. Con Linux instalado, sí.
