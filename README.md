@@ -107,8 +107,8 @@ Blood genera desde Linux el código para los otros sistemas y allí basta con cl
 | `empaquetar.sh` | Junta el IDE y el compilador |
 | `probar-ventana.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
 
-GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). `publicar.yml` añade los
-paquetes de una de esas ejecuciones a una versión. Las licencias de lo que llevan dentro están en `licencias/`.
+GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). `publicar.yml`, que se lanza a
+mano, publica esos paquetes como una versión. Las licencias de lo que llevan dentro están en `licencias/`.
 
 `pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
 
