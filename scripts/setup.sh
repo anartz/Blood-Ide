@@ -26,6 +26,13 @@ $SUDO apt-get install -y -qq curl ca-certificates unzip clang lld \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev 'libxcb-*-dev' libx11-xcb-dev \
   libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu fonts-jetbrains-mono
 
+# La biblioteca gráfica usa `#embed`, que clang entiende desde la versión 19.
+cc=clang
+if ! printf '#embed "/dev/null"\n' | clang -std=c23 -fsyntax-only -x c - 2>/dev/null; then
+  cc=clang-19
+  $SUDO apt-get install -y -qq clang-19 lld-19
+fi
+
 if [ -f /usr/local/lib/libwgpu_native.so ] && [ -f /usr/local/include/webgpu/webgpu.h ]; then
   say "wgpu-native ya está en /usr/local"
 else
@@ -50,4 +57,4 @@ else
   say "Añade Blood a tu PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
 fi
 
-say "Listo. Compila el IDE con:  blood build ide.main -o blood-ide"
+say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o blood-ide"

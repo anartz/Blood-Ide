@@ -15,7 +15,7 @@ git clone https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
 ./scripts/setup.sh                       # instala lo que falte; pide sudo
 export PATH="$HOME/.blood/bin:$PATH"
-blood build ide.main -o blood-ide
+BLOOD_CC=clang-19 blood build ide.main -o blood-ide   # la orden exacta la dice setup.sh al terminar
 ./blood-ide ruta/a/tu/proyecto
 ```
 
