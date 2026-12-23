@@ -45,10 +45,12 @@ case "$target" in
         if [ "$kind" = ventana ]; then
             libs+=(d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 uuid shell32 advapi32)
             link+=(-Wl,-SUBSYSTEM:WINDOWS -Wl,-ENTRY:mainCRTStartup)
-            (cd "$here/windows" && llvm-rc -FO "$dir/.obj/ide.res" ide.rc)
-            link+=(.obj/ide.res)
         fi
-        "$CC" "${link[@]}" -o "$out" @objects.rsp "${libs[@]/#/-l}"
+        (cd "$here/windows" && llvm-rc -FO "$dir/.obj/app.res" app.rc)
+        link+=(.obj/app.res)
+        # Sin AVX, las cuentas con números de 16 bits las hace la biblioteca de apoyo de clang.
+        rt=$("$CC" --target="$target" -rtlib=compiler-rt -print-libgcc-file-name)
+        "$CC" "${link[@]}" -o "$out" @objects.rsp "${libs[@]/#/-l}" "$rt"
         ;;
     *apple*)
         flag=$(tr ' ' '\n' <<< "$CFLAGS" | grep -e '^--target=' | tail -1)
