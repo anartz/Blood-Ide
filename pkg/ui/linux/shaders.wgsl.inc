@@ -80,8 +80,19 @@ struct ClipRect {
 @group(1) @binding(0) var image_tex: texture_2d<f32>;
 @group(1) @binding(1) var image_samp: sampler;
 
+// Decoded by hand: software Vulkan on a CPU without F16C (2011 and earlier) lacks the capability
+// `unpack2x16float` needs. Subnormals and zero scale by 2^-24; infinities and NaN never get here.
 fn f16x4(v: vec2<u32>) -> vec4<f32> {
-    return vec4<f32>(unpack2x16float(v.x), unpack2x16float(v.y));
+    let h = vec4<u32>(v.x & 0xffffu, v.x >> 16u, v.y & 0xffffu, v.y >> 16u);
+    let mag = h & vec4<u32>(0x7fffu);
+    let normal = bitcast<vec4<f32>>((mag << vec4<u32>(13u)) + vec4<u32>(0x38000000u));
+    let small = vec4<f32>(mag) * 5.9604644775390625e-8;
+    let abs_value = select(normal, small, mag < vec4<u32>(0x400u));
+    return select(abs_value, -abs_value, (h & vec4<u32>(0x8000u)) != vec4<u32>(0u));
+}
+
+fn f16x2(v: u32) -> vec2<f32> {
+    return f16x4(vec2<u32>(v, 0u)).xy;
 }
 
 fn to_ndc(pt: vec2<f32>) -> vec4<f32> {
@@ -443,13 +454,13 @@ fn glyph_vs(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) 
     let px0 = floor(g.pos);
     let frac = g.pos - px0;
     let grow = ceil(frac);
-    let sz = unpack2x16float(g.size);
-    let uvs = unpack2x16float(g.uv_size);
+    let sz = f16x2(g.size);
+    let uvs = f16x2(g.uv_size);
     var out: GlyphVOut;
     out.cell = o * sz + o * grow;
     out.pt = (px0 + out.cell) / max(u.scale, 1e-4);
     out.pos = to_ndc(out.pt);
-    out.uv = unpack2x16float(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
+    out.uv = f16x2(g.uv_pos) + o * uvs + o * grow * (uvs / max(sz, vec2<f32>(1.0)));
     out.color = f16x4(g.color);
     out.clip_ix = g.clip_ix;
     out.frac = frac;

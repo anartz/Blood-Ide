@@ -1,14 +1,26 @@
 # IDE de Blood
 
 Un entorno de desarrollo para [Blood](https://github.com/anomalyco/blood), escrito en Blood.
-Abre una carpeta, edita sus archivos y comprueba, prueba y ejecuta el proyecto con el compilador
-oficial, sin salir de la ventana. De momento, para Linux.
+Abre una carpeta, edita sus archivos y comprueba, prueba y ejecuta el proyecto sin salir de la
+ventana. Para Linux, Windows y Mac.
 
 ![El IDE con su propio código abierto y sus pruebas superadas](docs/captura.png)
 
-## Instalarlo
+## En qué equipos funciona
 
-Necesitas Ubuntu 24.04 o parecido, de 64 bits (x86-64), con sesión gráfica.
+| Sistema | Desde | Notas |
+|---|---|---|
+| Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
+| Windows 10 y 11 de 64 bits | PC de 2011 | Sin tarjeta gráfica moderna también funciona, dibujando con el procesador |
+| Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
+| Mac con Intel | 2012, con macOS 10.15 | Experimental. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
+
+En un Mac de 2011 no puede funcionar con macOS: su tarjeta gráfica no tiene Metal, que es con lo que
+se dibuja la ventana. Con Linux instalado, sí.
+
+Windows 7 y 8 tampoco sirven.
+
+## Compilarlo en Linux
 
 ```sh
 git clone https://github.com/anartz/Blood-Ide.git
@@ -20,7 +32,18 @@ BLOOD_CC=clang-19 blood build ide.main -o blood-ide   # la orden exacta la dice 
 ```
 
 `setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
-y Blood 0.0.19 en `~/.blood`.
+y Blood 0.0.19 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
+uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
+
+## Paquetes para cada sistema
+
+GitHub compila y prueba el IDE en Linux, Windows y Mac con cada cambio
+(`.github/workflows/build.yml`). Los paquetes quedan en la pestaña
+[Actions](https://github.com/anartz/Blood-Ide/actions), al final de cada ejecución, durante 14 días
+y con la sesión de GitHub iniciada. Llevan el IDE, un ejemplo y el compilador, salvo en Apple
+Silicon, donde se usa el oficial. Cada uno trae sus instrucciones en `LEEME.txt`.
+
+No están firmados, así que Windows y macOS avisan la primera vez que se abren.
 
 ## Usarlo
 
@@ -35,6 +58,8 @@ y Blood 0.0.19 en `~/.blood`.
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
 | Ctrl+Q | Salir |
+
+En un Mac, ⌘ en lugar de Ctrl. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
@@ -66,7 +91,21 @@ El código del IDE está en `ide/`:
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `main.blood` | Bucle principal y proceso en marcha |
+| `native.blood`, `native/` | Lo que cada sistema hace a su manera |
 
-`pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`). Están aquí porque esa
-versión no permite escribir tildes en Linux: `patches/dead-keys.patch` añade el arreglo que ya
-existe en la rama `dev` oficial. Cuando salga en una versión, se podrán quitar.
+Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
+
+| Guion | Qué hace |
+|---|---|
+| `generar.sh` | En Linux, genera el código del IDE para Windows y Mac |
+| `terminar.sh` | En Windows o Mac, lo convierte en programa |
+| `compilador.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
+| `empaquetar.sh` | Junta el IDE y el compilador |
+| `probar-ventana.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
+
+`pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
+
+- `patches/dead-keys.patch`: escribir tildes en Linux. Ya existe en la rama `dev` oficial.
+- `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
+
+`patches/mac-intel.patch` se aplica al compilador para los Mac con Intel.

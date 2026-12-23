@@ -1,14 +1,33 @@
 #!/usr/bin/env bash
-# Abre el IDE en un Mac, escribe en él como lo haría una persona y comprueba el resultado.
+# Abre el IDE en Linux o en un Mac, escribe en él como lo haría una persona y comprueba el resultado.
 # Uso: probar-ventana.sh PROGRAMA CARPETA_DE_FOTOS [con-compilador]
+# En Linux hacen falta xdotool, ImageMagick y una pantalla (`xvfb-run`).
 set -euo pipefail
 ide=$1
 fotos=$(mkdir -p "$2" && cd "$2" && pwd)
 proj=$(mktemp -d)/"ejemplo año"
 cp -R "$(dirname "$0")/ejemplo" "$proj"
 main="$proj/main.blood"
-foto() { screencapture -x "$fotos/$1.png"; }
-sys() { osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
+
+if [ "$(uname)" = Darwin ]; then
+    foto() { screencapture -x "$fotos/$1.png"; }
+    sys() { osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
+    delante() { sys "set frontmost of (first process whose unix id is $pid) to true"; }
+    escribe() { sys "keystroke \"$1\""; }
+    orden() { sys "keystroke \"$1\" using command down"; }
+    final() { sys 'key code 125 using command down'; }
+    intro() { sys 'key code 36'; }
+    ejecutar() { sys 'key code 96'; }
+else
+    foto() { import -window root "$fotos/$1.png"; }
+    tecla() { xdotool key "$1"; sleep 0.4; }
+    delante() { xdotool windowfocus "$(xdotool search --name 'IDE de Blood' | head -1)"; sleep 0.4; }
+    escribe() { xdotool type --delay 25 "$1"; sleep 0.4; }
+    orden() { tecla "ctrl+$1"; }
+    final() { tecla ctrl+End; }
+    intro() { tecla Return; }
+    ejecutar() { tecla F5; }
+fi
 falla() { foto fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
 
 "$ide" "$main" 2> "$fotos/errores.txt" &
@@ -17,25 +36,24 @@ trap 'kill $pid 2>/dev/null || true' EXIT
 sleep 4
 kill -0 $pid 2>/dev/null || falla "el IDE se cerró solo"
 foto 1-abierto
-sys "set frontmost of (first process whose unix id is $pid) to true"
-sys 'key code 125 using command down'
-sys 'keystroke "// hola desde Mac"'
-sys 'key code 36'
+delante
+final
+escribe "// hola desde $(uname)"
+intro
 foto 2-escrito
-sys 'keystroke "s" using command down'
+orden s
 sleep 1
-grep -q "hola desde Mac" "$main" || falla "lo escrito no llegó al archivo"
-sys 'keystroke "z" using command down'
-sys 'keystroke "s" using command down'
-sleep 1
+grep -q "hola desde" "$main" || falla "lo escrito no llegó al archivo"
+for _ in 1 2 3; do ! grep -q "hola desde" "$main" || { orden z; orden s; sleep 1; }; done
 ! grep -q "hola desde" "$main" || falla "deshacer no funcionó"
 if [ "${3:-}" = con-compilador ]; then
-    sys 'key code 96'
-    for _ in $(seq 60); do sleep 1; pgrep -P $pid > /dev/null || break; done
+    ejecutar
+    sleep 1
+    for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
 foto 3-final
-sys 'keystroke "q" using command down'
+orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
 echo "ventana: bien"

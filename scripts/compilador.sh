@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Compila Blood para los sistemas que no tienen descarga oficial: `windows` y `mac-intel`.
-#   En Linux, con Blood instalado:  scripts/compilador.sh generar SISTEMA CARPETA
+# Compila Blood para los equipos que no tienen descarga oficial: Windows, Mac con Intel y Linux en
+# procesadores anteriores a 2013. El resultado sirve desde 2011 en adelante.
+#   En Linux, con Blood instalado:  scripts/compilador.sh generar windows|mac-intel CARPETA
 #   En el sistema de destino:       scripts/compilador.sh terminar CARPETA SALIDA
-# El resultado sirve para procesadores de 2011 en adelante.
+#   Para el propio Linux:           scripts/compilador.sh linux SALIDA
 set -euo pipefail
 
 version=v0.0.19
@@ -10,7 +11,29 @@ commit=2d107f1
 root=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD_CPU=generic
 
+source_code() {
+    git clone -q --depth 1 --branch "$version" https://github.com/anomalyco/blood.git "$1"
+    case "$(git -C "$1" rev-parse HEAD)" in "$commit"*) ;; *) echo "La versión $version ha cambiado" >&2; exit 1 ;; esac
+}
+# Las licencias y la documentación que acompañan al compilador oficial.
+extras() {
+    local home
+    home=$(dirname "$(readlink -f "$(command -v blood)")")
+    cp -R "$home"/{share,LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$1/"
+}
+
 case "$1" in
+    linux)
+        out=$(mkdir -p "$2" && cd "$2" && pwd)
+        tmp=$(mktemp -d)
+        source_code "$tmp/fuente"
+        cd "$tmp/fuente"
+        blood --no-color build blood.drive.main -o "$out/blood"
+        "$out/blood" build --std-store "$out/std-store"
+        extras "$out"
+        rm -rf "$tmp"
+        "$out/blood" --version
+        ;;
     generar)
         system=$2
         out=$(mkdir -p "$3" && cd "$3" && pwd)
@@ -19,15 +42,12 @@ case "$1" in
             mac-intel) target=x86_64-apple-macosx ;;
             *) echo "No sé generar para $system" >&2; exit 1 ;;
         esac
-        git clone -q --depth 1 --branch "$version" https://github.com/anomalyco/blood.git "$out/fuente"
+        source_code "$out/fuente"
         cd "$out/fuente"
-        case "$(git rev-parse HEAD)" in "$commit"*) ;; *) echo "La versión $version ha cambiado" >&2; exit 1 ;; esac
         [ "$system" != mac-intel ] || git apply "$root/patches/mac-intel.patch"
         MACOSX_DEPLOYMENT_TARGET=10.15 blood --no-color build blood.drive.main --emit ir --target "$target" -o "$out/ir"
         [ "$system" != mac-intel ] || "$root/scripts/mac-intel.py" "$out/ir"
-        home=$(cd "$(dirname "$(readlink -f "$(command -v blood)")")" && pwd)
-        cp -R "$home/share" "$out/share"
-        cp "$home"/{LICENSE,THIRD-PARTY-NOTICES.md,UNICODE-LICENSE.txt} "$out/"
+        extras "$out"
         rm -rf "$out/fuente/.git" "$out/fuente/.blood"
         ;;
     terminar)
@@ -41,5 +61,5 @@ case "$1" in
         MACOSX_DEPLOYMENT_TARGET=10.15 "$out/$exe" build --std-store "$out/std-store"
         "$out/$exe" --version
         ;;
-    *) echo "Uso: $0 generar SISTEMA CARPETA | terminar CARPETA SALIDA" >&2; exit 1 ;;
+    *) echo "Uso: $0 generar SISTEMA CARPETA | terminar CARPETA SALIDA | linux SALIDA" >&2; exit 1 ;;
 esac
