@@ -13,4 +13,4 @@ version=$(clang -dumpversion)
 if [ "${version%%.*}" -lt 16 ]; then
   echo "Tu sistema trae clang $version y Blood pide el 16 o posterior: podrás editar, pero no ejecutar programas."
 fi
-echo "Listo. Abre el IDE con:  ./bloodletter ejemplo"
+echo "Listo. Abre el IDE con:  ./desangrador ejemplo"

@@ -1,6 +1,6 @@
-Bloodletter for Mac
+Desangrador for Mac
 
-1. Move "Bloodletter" to the Applications folder.
+1. Move "Desangrador" to the Applications folder.
 2. It is not signed by Apple, so macOS blocks it the first time: open it, close the warning, go to
    System Settings > Privacy & Security and click "Open Anyway".
 3. Running programs requires Apple's tools. In Terminal:  xcode-select --install

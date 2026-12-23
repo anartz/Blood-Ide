@@ -59,4 +59,4 @@ else
   say "Añade Blood a tu PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
 fi
 
-say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o bloodletter"
+say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o desangrador"

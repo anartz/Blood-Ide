@@ -1,4 +1,4 @@
-# Bloodletter
+# Desangrador
 
 [English](https://github.com/anartz/Blood-Ide/blob/main/README.md) · **Castellano**
 
@@ -6,9 +6,9 @@ Un entorno de desarrollo para el lenguaje [Blood](https://github.com/anomalyco/b
 Blood. Abre una carpeta, edita sus archivos y comprueba, prueba y ejecuta el proyecto sin salir de la
 ventana. Para Linux, Windows y Mac, en español y en inglés.
 
-Creado por [anartz](https://github.com/anartz). El nombre, *bloodletter*, es «desangrador» en inglés.
+Creado por [anartz](https://github.com/anartz).
 
-![Bloodletter con su propio código abierto y sus pruebas superadas](docs/captura.png)
+![Desangrador con su propio código abierto y sus pruebas superadas](docs/captura.png)
 
 ## En qué equipos funciona
 
@@ -28,10 +28,10 @@ Windows 7 y 8 tampoco sirven.
 
 | Sistema | Archivo |
 |---|---|
-| Windows 10 y 11 | [Bloodletter-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-windows.zip) |
-| Mac con Apple Silicon (M1 o posterior) | [Bloodletter-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-arm64.zip) |
-| Mac con Intel | [Bloodletter-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-intel.zip) |
-| Linux | [Bloodletter-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-linux.tar.gz) |
+| Windows 10 y 11 | [Desangrador-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Desangrador-windows.zip) |
+| Mac con Apple Silicon (M1 o posterior) | [Desangrador-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Desangrador-mac-arm64.zip) |
+| Mac con Intel | [Desangrador-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Desangrador-mac-intel.zip) |
+| Linux | [Desangrador-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Desangrador-linux.tar.gz) |
 
 Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple Silicon, donde se
 instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
@@ -44,8 +44,8 @@ git clone -b castellano https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
 ./scripts/setup.sh                       # instala lo que falte; pide sudo
 export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=clang-19 blood build ide.main -o bloodletter   # la orden exacta la dice setup.sh al terminar
-./bloodletter ruta/a/tu/proyecto
+BLOOD_CC=clang-19 blood build ide.main -o desangrador   # la orden exacta la dice setup.sh al terminar
+./desangrador ruta/a/tu/proyecto
 ```
 
 `setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
@@ -55,7 +55,7 @@ uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
 ## Usarlo
 
 La ventana sale en el idioma del sistema: español, también si está en catalán, euskera o gallego, e
-inglés en los demás casos. Para elegirlo tú, da a la variable `BLOODLETTER_LANG` el valor `es` o `en`.
+inglés en los demás casos. Para elegirlo tú, da a la variable `DESANGRADOR_LANG` el valor `es` o `en`.
 
 | Tecla | Qué hace |
 |---|---|
@@ -136,7 +136,7 @@ programa es el mismo en las dos.
 
 ## Licencia
 
-Copyright © 2026 anartz. Bloodletter es software libre con licencia
+Copyright © 2026 anartz. Desangrador es software libre con licencia
 [GPL 3.0 o posterior](LICENSE), con mención obligatoria al autor ([NOTICE](NOTICE)).
 
 Puedes usarlo, también para ganar dinero, copiarlo, cambiarlo y hacer tu propio fork. A cambio, si lo
