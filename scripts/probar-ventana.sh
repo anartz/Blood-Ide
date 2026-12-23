@@ -79,4 +79,21 @@ foto 3-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
+
+# Con doble clic no hay carpeta: el IDE la pregunta.
+if [ "$(uname)" = Darwin ]; then
+    otro=$(mktemp -d /tmp/ide.XXXX)/proyecto
+    cp -R "$(dirname "$0")/ejemplo" "$otro"
+    open "${ide%/Contents/*}"
+    sleep 6
+    pid=$(pgrep -nf "${ide##*/IDE de Blood/}") || falla "con doble clic no arranca"
+    foto 4-elegir
+    sys 'keystroke "/"'; sleep 1
+    sys 'key code 51'; escribe "$otro"; sleep 1
+    intro; sleep 1; intro; sleep 4
+    foto 5-elegida
+    titulo=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)") || true
+    [[ "$titulo" == proyecto* ]] || falla "no abrió la carpeta elegida: $titulo"
+    orden q
+fi
 echo "ventana: bien"

@@ -57,5 +57,21 @@ try {
     Foto '3-final'
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
-    "ventana: bien (código $($p.ExitCode))"
+    $codigo = $p.ExitCode
+
+    # Con doble clic no hay carpeta: el IDE la pregunta.
+    $otro = "$env:PUBLIC\proyecto"
+    Remove-Item -Recurse -Force $otro -ErrorAction SilentlyContinue
+    Copy-Item -Recurse "$PSScriptRoot\ejemplo" $otro
+    $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Fotos\errores.txt"
+    Start-Sleep 5
+    if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
+    Foto '4-elegir'
+    Teclas "$otro{ENTER}"
+    foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
+    Start-Sleep 2; Foto '5-elegida'
+    if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
+    [void]$p.CloseMainWindow()
+    if (-not $p.WaitForExit(5000)) { throw 'la segunda ventana no se cerró' }
+    "ventana: bien (código $codigo)"
 } finally { if (-not $p.HasExited) { $p.Kill() } }
