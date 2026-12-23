@@ -18,6 +18,24 @@ if [ "$(uname)" = Darwin ]; then
     final() { sys 'key code 125 using command down'; }
     intro() { sys 'key code 36'; }
     ejecutar() { sys 'key code 96'; }
+    raton=$(mktemp -d)/raton
+    clang -x c - -framework ApplicationServices -o "$raton" <<'C'
+#include <ApplicationServices/ApplicationServices.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    CGPoint at = CGPointMake(atof(v[1]), atof(v[2]));
+    CGEventType steps[] = { kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp };
+    for (int i = 0; i < 3; i++) {
+        CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(NULL, steps[i], at, kCGMouseButtonLeft));
+        usleep(150000);
+    }
+}
+C
+    guardar_con_raton() {
+        local en
+        en=$(osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)")
+        "$raton" $((${en%%,*} + 177)) $((${en##*, } + 51)); sleep 0.4
+    }
 else
     foto() { import -window root "$fotos/$1.png"; }
     tecla() { xdotool key "$1"; sleep 0.4; }
@@ -27,6 +45,9 @@ else
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
     ejecutar() { tecla F5; }
+    guardar_con_raton() {
+        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'IDE de Blood' | head -1)" 66 23 click 1; sleep 0.4
+    }
 fi
 visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'IDE de Blood' > /dev/null 2>&1; }
 falla() { foto fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
@@ -46,8 +67,8 @@ foto 2-escrito
 orden s
 sleep 1
 grep -q "hola desde" "$main" || falla "lo escrito no llegó al archivo"
-for _ in 1 2 3; do ! grep -q "hola desde" "$main" || { orden z; orden s; sleep 1; }; done
-! grep -q "hola desde" "$main" || falla "deshacer no funcionó"
+for _ in 1 2 3; do ! grep -q "hola desde" "$main" || { orden z; guardar_con_raton; sleep 1; }; done
+! grep -q "hola desde" "$main" || falla "no funcionó deshacer o el botón de guardar"
 if [ "${3:-}" = con-compilador ]; then
     ejecutar
     sleep 1
