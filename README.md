@@ -88,6 +88,7 @@ El código del IDE está en `ide/`:
 | `buffer.blood` | Texto, cursor, selección, deshacer |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
+| `paths.blood` | Rutas con las reglas de cada sistema |
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `main.blood` | Bucle principal y proceso en marcha |

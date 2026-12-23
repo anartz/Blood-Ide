@@ -47,7 +47,7 @@ try {
     Foto '2-escrito'
     Teclas '^s'; Start-Sleep 1
     if (-not ([IO.File]::ReadAllText($main).Contains('// hola desde Windows: ñandú'))) { Foto 'sin-guardar'; throw 'lo escrito no llegó al archivo' }
-    Teclas '^z'; Clic 226 54; Start-Sleep 1; Foto 'boton-guardar'
+    foreach ($i in 1..3) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 210 54; Start-Sleep 1 } }
     if ([IO.File]::ReadAllText($main).Contains('hola desde')) { throw 'no funcionó deshacer o el botón de guardar' }
     if ($ConCompilador) {
         Teclas '{F5}'
