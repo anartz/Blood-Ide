@@ -5,6 +5,9 @@
 
 uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
+        // Al arrancar todavía no hay ventana, y el panel saldría sin pasar a primer plano.
+        [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = NO;
         panel.canChooseDirectories = YES;

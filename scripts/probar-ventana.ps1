@@ -67,7 +67,7 @@ try {
     Start-Sleep 5
     if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
     Foto '4-elegir'
-    Teclas "$otro{ENTER}"
+    Teclas "$otro{ENTER}"; Start-Sleep 2; Teclas '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
     Start-Sleep 2; Foto '5-elegida'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
