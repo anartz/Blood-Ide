@@ -1,0 +1,115 @@
+namespace ide
+
+fn send(mut app: App, move msg: Msg) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut app, move msg, mut cmds)
+    let quit = false
+    while cmds.pop() is .Some(e) { if e is .Quit { quit = true } }
+    quit
+}
+
+const AREA: Area = Area {}
+
+test "guardar: escribe el archivo, y pregunta si otro programa lo ha cambiado" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.txt")?
+        std.sys.write_text(path, "uno\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Type { text: "¡", area: AREA })
+        let _ = send(mut app, .Save)
+        assert load(path)? == "¡uno\n"
+        assert !any_dirty(app)
+
+        let _ = send(mut app, .Type { text: "2", area: AREA })
+        std.sys.write_text(path, "de otro programa\n")?
+        let _ = send(mut app, .Save)
+        assert app.ask == .Overwrite(0)
+        assert load(path)? == "de otro programa\n"
+        // Con la pregunta en pantalla no se lanza nada.
+        let _ = send(mut app, .Start(.Run))
+        assert !app.running && app.ask == .Overwrite(0)
+        let _ = send(mut app, .Reply(.Cancel))
+        assert app.docs[0].buf.text() == "¡2uno\n"
+        let _ = send(mut app, .Save)
+        let _ = send(mut app, .Reply(.Discard))
+        assert app.docs[0].buf.text() == "de otro programa\n"
+        assert !any_dirty(app)
+    }
+}
+
+test "cerrar y salir: nunca se pierde un cambio sin preguntar" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        let b = t.join("b.txt")?
+        std.sys.write_text(a, "a")?
+        std.sys.write_text(b, "b")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Open(b.clone()))
+        let _ = send(mut app, .Type { text: "1", area: AREA })
+        let _ = send(mut app, .CloseActive)
+        assert app.ask == .Close(1) && app.docs.len() == 2
+        let _ = send(mut app, .Reply(.Cancel))
+        assert app.docs.len() == 2
+        // Un archivo sin cambios se cierra sin más, y la pestaña activa sigue siendo la misma.
+        let _ = send(mut app, .Close(0))
+        assert app.docs.len() == 1 && app.docs[app.active].path == b
+
+        assert !send(mut app, .Quit)
+        assert app.ask == .Quit
+        assert send(mut app, .Reply(.Discard))
+        assert load(b)? == "b"
+        assert !send(mut app, .Quit)
+        assert send(mut app, .Reply(.Save))
+        assert load(b)? == "1b"
+        assert send(mut app, .Quit)
+    }
+}
+
+test "cambios de fuera: se recogen si el archivo está limpio y se respetan si no" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "uno\ndos\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].buf.place(Pos { line: 1, col: 2 }, false)
+        std.sys.write_text(a, "uno\ndos y más\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.docs[0].buf.text() == "uno\ndos y más\n"
+        assert app.docs[0].buf.caret == Pos { line: 1, col: 2 }
+        let _ = send(mut app, .Type { text: "X", area: AREA })
+        std.sys.write_text(a, "otra vez\n")?
+        resync(mut app)
+        assert app.docs[0].buf.text() == "uno\ndoXs y más\n"
+        // Si lo borran, el texto abierto no se pierde y se puede volver a guardar.
+        std.sys.Fs.remove(a)?
+        resync(mut app)
+        let _ = send(mut app, .Save)
+        assert load(a)? == "uno\ndoXs y más\n"
+    }
+}
+
+test "salida: un error lleva a su línea" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.write_text(t.join("m.blood")?, "uno\ndos\ntres\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, cwd: t.path().clone() }
+        app.console.note(" --> m.blood:3:2")
+        app.console.note("nada que abrir")
+        let _ = send(mut app, .OutPick(1))
+        assert app.docs.len() == 0
+        let _ = send(mut app, .OutPick(0))
+        assert app.docs[0].buf.caret == Pos { line: 2, col: 1 }
+        let _ = send(mut app, .OutPick(99))
+        assert app.docs.len() == 1
+    }
+}

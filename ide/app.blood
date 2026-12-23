@@ -1,0 +1,490 @@
+/// El estado de la aplicación, lo que hace con cada mensaje y cómo se dibuja la ventana.
+namespace ide
+
+const BAR: f32 = 46.0
+const TABS: f32 = 34.0
+const STATUS: f32 = 26.0
+const OUT_HEAD: f32 = 34.0
+const OUT_BODY: f32 = 190.0
+const SIDE: f32 = 240.0
+const OUT_LINE: f32 = 18.0
+
+/// Una pregunta que espera respuesta y bloquea lo demás.
+@derive(Copy, Eq)
+pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64) }
+
+@derive(Copy, Eq)
+pub enum Answer { Cancel, Save, Discard }
+
+pub enum Msg {
+    Open(str)
+    Fold(str)
+    Pick(u64)
+    Close(u64)
+    CloseActive
+    Save
+    Start(Action)
+    Stop
+    Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
+    Drag { x: f32, y: f32, area: Area }
+    Release
+    Scroll { dx: f32, dy: f32, area: Area }
+    Do { cmd: Cmd, area: Area }
+    Type { text: str, area: Area }
+    Typing(bool)
+    OutScroll { top: u64, follow: bool }
+    OutPick(u64)
+    OutCopy
+    Window(bool)
+    Tick
+    Quit
+    Reply(Answer)
+}
+
+pub struct App {
+    tree: Tree
+    docs: Vec<Doc> = []
+    active: u64 = 0
+    console: Console = Console {}
+    out_top: u64 = 0
+    out_follow: bool = true
+    ask: Ask = .Nothing
+    /// Un problema que contar en la barra de estado.
+    notice: str = ""
+    /// Una orden pendiente de que el bucle principal la lance.
+    job: Option<Job> = .None
+    /// La carpeta de la última orden: sus rutas de error parten de ahí.
+    cwd: str = ""
+    running: bool = false
+    stop: bool = false
+    typing: bool = false
+    dragging: bool = false
+    focused: bool = true
+    /// La ventana, para el portapapeles.
+    host: u64 = 0
+}
+
+/// El aviso de foco no llega si el editor acaba de aparecer, así que se da por hecho al pedirlo.
+fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    app.typing = true
+    cmds.focus(ui.key("root").child("app").child("body").child("main").child("editor"))
+}
+
+fn find_doc(app: App, path: str) -> Option<u64> {
+    for i in 0..app.docs.len() { if app.docs[i].path == path { return .Some(i) } }
+    .None
+}
+
+pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+    if find_doc(app, path) is .Some(i) {
+        app.active = i
+        return true
+    }
+    // La marca se toma antes de leer: si el archivo cambia entre medias, se notará después.
+    let at = stamp(path)
+    let text = load(path) catch { Trouble { text } => { app.notice = move text; return false } }
+    app.docs.push(Doc.new(path, text, at))
+    app.active = app.docs.len() - 1
+    true
+}
+
+fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
+    let path = app.docs[i].path.clone()
+    let now = stamp(path)
+    if !force && now is .Some(_) && now != app.docs[i].stamp {
+        app.active = i
+        app.ask = .Overwrite(i)
+        return false
+    }
+    try { store(path, app.docs[i].buf.text())? } catch { Trouble { text } => { app.notice = move text; return false } }
+    app.docs[i].buf.mark_saved()
+    app.docs[i].stamp = stamp(path)
+    true
+}
+
+fn save_all(mut app: App) -> bool needs { std.sys.Fs } {
+    for i in 0..app.docs.len() {
+        if app.docs[i].buf.dirty() && !save_doc(mut app, i, false) { return false }
+    }
+    true
+}
+
+pub fn any_dirty(app: App) -> bool {
+    for d in app.docs { if d.buf.dirty() { return true } }
+    false
+}
+
+fn drop_doc(mut app: App, i: u64) {
+    let _ = app.docs.remove(i) catch { NotFound {} => return }
+    if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
+}
+
+/// Cierra un documento, o pregunta antes si tiene cambios sin guardar.
+fn close_doc(mut app: App, i: u64) {
+    if app.docs[i].buf.dirty() {
+        app.active = i
+        app.ask = .Close(i)
+    } else { drop_doc(mut app, i) }
+}
+
+/// Vuelve a leer un documento del disco, sin perder el sitio.
+fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
+    let path = app.docs[i].path.clone()
+    let at = stamp(path)
+    let text = load(path) catch { Trouble { text } => { app.notice = move text; return } }
+    let d = Doc.new(path, text, at)
+    d.buf.place(app.docs[i].buf.caret, false)
+    d.top = std.f32.min(app.docs[i].top, d.buf.lines.len().to_f32() * LINE - LINE)
+    d.left = app.docs[i].left
+    d.prime()
+    app.docs[i] = move d
+}
+
+/// Recoge lo que otros programas hayan cambiado. Un documento con cambios sin guardar no se toca.
+pub fn resync(mut app: App) needs { std.sys.Fs } {
+    app.tree.refresh()
+    for i in 0..app.docs.len() {
+        let now = stamp(app.docs[i].path)
+        if now is .Some(_) && now != app.docs[i].stamp && !app.docs[i].buf.dirty() { reload(mut app, i) }
+    }
+}
+
+fn start(mut app: App, action: Action) needs { std.sys.Fs } {
+    if app.running || !save_all(mut app) { return }
+    // Lo que se ve al lanzar la orden es lo que se compila.
+    resync(mut app)
+    let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
+    let job = job_for(action, target) catch { Trouble { text } => { app.notice = move text; return } }
+    app.console = Console {}
+    app.console.note("$ blood ${std.text.join(job.args, " ")}")
+    app.out_follow = true
+    app.cwd = job.cwd.clone()
+    app.job = .Some(move job)
+    app.running = true
+    app.stop = false
+}
+
+pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
+    if app.ask != .Nothing && msg is .Save | .Start(_) | .Close(_) | .CloseActive { return }
+    let open = app.docs.len() > 0
+    let now = app.active
+    match move msg {
+        .Open(path) => {
+            app.notice = ""
+            if open_file(mut app, path) { focus_editor(mut app, mut cmds) }
+        }
+        .Fold(path) => app.tree.toggle(path)
+        .Pick(i) => {
+            app.active = i
+            focus_editor(mut app, mut cmds)
+        }
+        .Close(i) => close_doc(mut app, i)
+        .CloseActive => { if open { close_doc(mut app, now) } }
+        .Save => {
+            app.notice = ""
+            if open { let _ = save_doc(mut app, now, false) }
+        }
+        .Start(action) => {
+            app.notice = ""
+            start(mut app, action)
+        }
+        .Stop => { app.stop = app.running }
+        .Press { x, y, clicks, extend, area } => {
+            if !open { return }
+            let p = app.docs[now].hit(x, y, area)
+            app.typing = true
+            app.dragging = clicks < 2u32
+            if clicks == 2u32 { app.docs[now].buf.select_word(p) }
+                else if clicks > 2u32 { app.docs[now].buf.select_line(p.line) }
+                else { app.docs[now].buf.place(p, extend) }
+        }
+        .Drag { x, y, area } => {
+            if !open { return }
+            let p = app.docs[now].hit(x, y, area)
+            app.docs[now].buf.place(p, true)
+            app.docs[now].reveal(area)
+        }
+        .Release => { app.dragging = false }
+        .Scroll { dx, dy, area } => { if open { app.docs[now].scroll(dx, dy, area) } }
+        .Do { cmd, area } => {
+            if !open { return }
+            app.docs[now].run(cmd, app.host)
+            if !(cmd is .Copy | .All) { app.docs[now].reveal(area) }
+        }
+        .Type { text, area } => {
+            if !open { return }
+            app.notice = ""
+            app.docs[now].buf.type_text(text)
+            app.docs[now].reveal(area)
+        }
+        .Typing(on) => {
+            app.typing = on
+            if !on { app.dragging = false }
+        }
+        .OutScroll { top, follow } => {
+            app.out_top = top
+            app.out_follow = follow
+        }
+        .OutPick(line) => {
+            if line >= app.console.lines.len() { return }
+            let .Some(at) = spot(app.console.lines[line]) else { return }
+            let path = if std.path.is_abs(at.path) { at.path.clone() } else { std.path.join(app.cwd, at.path) }
+            if open_file(mut app, std.path.normalize(path)) {
+                app.docs[app.active].jump(at.line - 1, at.col - 1)
+                focus_editor(mut app, mut cmds)
+            }
+        }
+        .OutCopy => { let _ = ui.engine.host_clipboard_write(app.host, std.text.join(app.console.lines, "\n")) }
+        .Window(focused) => {
+            if focused && !app.focused { resync(mut app) }
+            app.focused = focused
+        }
+        .Tick => ()
+        .Quit => { if any_dirty(app) { app.ask = .Quit } else { cmds.quit() } }
+        .Reply(answer) => {
+            let ask = app.ask
+            app.ask = .Nothing
+            match ask {
+                .Nothing => ()
+                .Close(i) => match answer {
+                    .Cancel => ()
+                    .Save => { if save_doc(mut app, i, false) { drop_doc(mut app, i) } }
+                    .Discard => drop_doc(mut app, i)
+                }
+                .Quit => match answer {
+                    .Cancel => ()
+                    .Save => { if save_all(mut app) { cmds.quit() } }
+                    .Discard => cmds.quit()
+                }
+                .Overwrite(i) => match answer {
+                    .Cancel => ()
+                    .Save => { let _ = save_doc(mut app, i, true) }
+                    .Discard => reload(mut app, i)
+                }
+            }
+            if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
+        }
+    }
+    if app.docs.len() > 0 { app.docs[app.active].prime() }
+}
+
+pub fn draw(app: App, mut v: ui.View<Msg>) {
+    let cell = v.measure_text("0000000000", code_font()) / 10.0
+    let w = v.width()
+    let edit_h = std.f32.max(v.height() - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0, LINE * 2.0)
+    let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
+    let ctrl = ui.Mods { cmd: true }
+    v.stack("root", ui.Box.fill()) { mut v =>
+        let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
+        v.col("app", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
+            v.key(.Char { ch: 115u32 }, ctrl, .Save)
+            v.key(.Char { ch: 119u32 }, ctrl, .CloseActive)
+            v.key(.F { n: 5u8 }, ui.Mods {}, .Start(.Run))
+            v.key(.F { n: 5u8 }, ui.Mods { shift: true }, .Stop)
+            v.key(.F { n: 7u8 }, ui.Mods {}, .Start(.Check))
+            v.key(.F { n: 8u8 }, ui.Mods {}, .Start(.Test))
+            draw_bar(app, mut v)
+            ui.kit.divider_h(mut v, "d1", .Dark)
+            v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                draw_tree(app, mut v)
+                ui.kit.divider_v(mut v, "d2", .Dark)
+                v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    draw_tabs(app, mut v)
+                    ui.kit.divider_h(mut v, "d3", .Dark)
+                    if app.docs.len() > 0 {
+                        draw_doc(mut v, app.docs[app.active], main_w, edit_h, cell, Mode {
+                            typing: app.typing && app.focused
+                            dragging: app.dragging
+                            blocked: app.ask != .Nothing
+                        })
+                    } else { draw_empty(mut v, edit_h) }
+                    ui.kit.divider_h(mut v, "d4", .Dark)
+                    draw_console(app, mut v, main_w, cell)
+                }
+            }
+            ui.kit.divider_h(mut v, "d5", .Dark)
+            draw_status(app, mut v)
+        }
+        draw_ask(app, mut v)
+    }
+}
+
+fn label_style(mut v: ui.View<Msg>, color: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+}
+
+fn draw_bar(app: App, mut v: ui.View<Msg>) {
+    let idle = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.running }
+    let dirty = app.docs.len() > 0 && app.docs[app.active].buf.dirty()
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        ui.kit.button(mut v, "save", "Guardar  Ctrl+S", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, .Dark, .Save)
+        v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
+        ui.kit.button(mut v, "check", "Comprobar  F7", idle, .Dark, .Start(.Check))
+        ui.kit.button(mut v, "test", "Probar  F8", idle, .Dark, .Start(.Test))
+        ui.kit.button(mut v, "run", "Ejecutar  F5", ui.kit.ButtonStyle { kind: .Primary, ..idle }, .Dark, .Start(.Run))
+        ui.kit.button(mut v, "stop", "Detener  Mayús+F5", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !app.running }, .Dark, .Stop)
+        v.space()
+    }
+}
+
+fn draw_tree(app: App, mut v: ui.View<Msg>) {
+    let here = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
+        let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
+        v.text_box("name", std.path.file_name(app.tree.root) ?? app.tree.root.clone(), .Fill, .Fixed { pt: TABS }, head)
+        ui.kit.divider_h(mut v, "d", .Dark)
+        v.scroll("tree", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            for r in app.tree.rows {
+                let current = !r.dir && r.path == here
+                let st = v.style(ui.Style {
+                    pad: ui.Insets { left: 12.0 + r.depth.to_f32() * 14.0, top: 3.0, right: 8.0, bottom: 3.0 }
+                    bg: .Some(if current { rgb(0x2f4870u32) } else { ui.Color.clear() })
+                    hover_bg: .Some(rgb(if current { 0x365280u32 } else { 0x27272au32 }))
+                    color: .Some(rgb(if r.dir { 0xf4f4f5u32 } else { 0xc8c8ceu32 }))
+                    font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                    text_align: .Some(.Left)
+                })
+                let mark = if !r.dir { "    " } else if r.open { "▾  " } else { "▸  " }
+                v.button_box(r.path, "${mark}${r.name}", .Fill, .Fixed { pt: 24.0 }, st, if r.dir { .Fold(r.path.clone()) } else { .Open(r.path.clone()) })
+            }
+        }
+    }
+}
+
+/// El nombre de una pestaña, con su carpeta si hay otra que se llama igual.
+fn tab_name(app: App, i: u64) -> str {
+    let d = app.docs[i]
+    for j in 0..app.docs.len() {
+        if j != i && app.docs[j].name == d.name {
+            let up = std.path.parent(d.path) ?? ""
+            return "${std.path.file_name(up) ?? up}/${d.name}"
+        }
+    }
+    d.name.clone()
+}
+
+fn draw_tabs(app: App, mut v: ui.View<Msg>) {
+    v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0..app.docs.len() {
+            let current = i == app.active
+            let st = v.style(ui.Style { bg: .Some(if current { rgb(0x111113u32) } else { ui.Color.clear() }) })
+            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+                let name = v.style(ui.Style {
+                    pad: ui.Insets { left: 14.0, top: 8.0, right: 6.0, bottom: 8.0 }
+                    bg: .Some(ui.Color.clear())
+                    color: .Some(rgb(if current { 0xf4f4f5u32 } else { 0xa1a1aau32 }))
+                    font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                })
+                let dot = if app.docs[i].buf.dirty() { "● " } else { "" }
+                v.button_styled("pick", "${dot}${tab_name(app, i)}", name, .Pick(i))
+                let close = v.style(ui.Style {
+                    pad: ui.Insets.xy(7.0, 3.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x3f3f46u32))
+                    color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+                })
+                v.button_styled("close", "×", close, .Close(i))
+                v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+            }
+        }
+    }
+}
+
+fn draw_empty(mut v: ui.View<Msg>, h: f32) {
+    v.col("empty", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
+        let title = label_style(mut v, 0xd4d4d8u32, 15.0)
+        let text = label_style(mut v, 0x8b8b95u32, 13.0)
+        v.text("a", "No hay ningún archivo abierto", title)
+        v.text("b", "Elige uno en la lista de la izquierda.", text)
+    }
+}
+
+fn line_color(line: str) -> u32 {
+    if line.starts_with("$ ") { 0x8b8b95u32 }
+    else if line.contains("rejected") || line.starts_with("error") || line.starts_with("refused") || line.starts_with("blood failure") || line.contains("FAIL") { 0xf47067u32 }
+    else if line.starts_with("ok") || line.starts_with("✓") { 0x9ecb8bu32 }
+    else if spot(line) is .Some(_) { 0x6cb6ffu32 }
+    else { 0xd4d4d8u32 }
+}
+
+fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, cell: f32) {
+    v.row("out-bar", ui.Box { w: .Fill, h: .Fixed { pt: OUT_HEAD }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+        v.text("t", if app.running { "Salida — en marcha…" } else { "Salida" }, head)
+        v.space()
+        ui.kit.button(mut v, "copy", "Copiar", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OutCopy)
+    }
+    let rows = wrap(app.console.lines, (std.f32.max(w - PAD * 2.0, cell * 8.0) / cell).to_u64())
+    // La última línea está vacía mientras no se escriba en ella.
+    let last = rows[rows.len() - 1]
+    let count = if last.from == last.to { rows.len() - 1 } else { rows.len() }
+    let fit = ((OUT_BODY - 6.0) / OUT_LINE).to_u64()
+    let max = count.saturating_sub(fit)
+    let top = if app.out_follow { max } else { std.num.min<u64>(app.out_top, max) }
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+    v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: OUT_BODY } }) { mut v =>
+        v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            for i in top..std.num.min<u64>(top + fit + 1, count) {
+                let p = rows[i]
+                let line = app.console.lines[p.line]
+                let s = Slot { y: 0.0, left: 0.0, first: 0, last: 100000, cell }
+                let _ = paint_row(mut v, line, p, (i - top).to_f32() * OUT_LINE + 4.0, s, rgb(line_color(line)))
+            }
+        }
+    }
+    let blocked = app.ask != .Nothing
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        match e.kind {
+            .Wheel { dy, .. } => {
+                let step = std.num.max<u64>((std.f32.abs(dy) * 2.5 / OUT_LINE).to_u64(), 1)
+                let to = if dy < 0.0 { top.saturating_sub(step) } else { std.num.min<u64>(top + step, max) }
+                .Send(.OutScroll { top: to, follow: to == max })
+            }
+            .Down { button: .Left, .. } => {
+                let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
+                if i < count { .Send(.OutPick(rows[i].line)) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+fn paint_row(mut v: ui.View<Msg>, line: str, p: Piece, y: f32, s: Slot, color: ui.Color) -> u64 {
+    paint_span(mut v, line, p.from, p.to, 0, Slot { y: y - (LINE - OUT_LINE) / 2.0, ..s }, color)
+}
+
+fn draw_status(app: App, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: STATUS }, align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+        let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+        let loud = label_style(mut v, 0xf47067u32, 11.5)
+        if app.docs.len() > 0 {
+            let d = app.docs[app.active]
+            let col = std.text.char_count(d.buf.lines[d.buf.caret.line][0..d.buf.caret.col]) + 1
+            v.text("path", std.path.relative(app.tree.root, d.path), quiet)
+            v.text("pos", "Lín. ${d.buf.caret.line + 1}, col. ${col}", quiet)
+            if d.buf.dirty() { v.text("dirty", "Sin guardar", quiet) }
+        }
+        v.space()
+        if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+    }
+}
+
+fn draw_ask(app: App, mut v: ui.View<Msg>) {
+    let (title, text, yes, no) = match app.ask {
+        .Nothing => return
+        .Close(i) => ("¿Guardar los cambios de ${app.docs[i].name}?", "Si no los guardas, se perderán.", "Guardar y cerrar", "Cerrar sin guardar")
+        .Quit => ("¿Guardar los cambios antes de salir?", "Hay archivos con cambios sin guardar.", "Guardar todo y salir", "Salir sin guardar")
+        .Overwrite(i) => ("${app.docs[i].name} ha cambiado en el disco", "Otro programa lo ha modificado desde que lo abriste.", "Guardar mi versión", "Usar la del disco")
+    }
+    ui.kit.dialog(mut v, "ask", true, title, .Dark, .Reply(.Cancel)) { mut v => draw_choices(mut v, text, yes, no) }
+}
+
+fn draw_choices(mut v: ui.View<Msg>, text: str, yes: str, no: str) {
+    let st = label_style(mut v, 0xc8c8ceu32, 13.0)
+    v.text("text", text, st)
+    v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Reply(.Save))
+        ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Reply(.Discard))
+        ui.kit.button(mut v, "cancel", "Cancelar", ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Reply(.Cancel))
+    }
+}

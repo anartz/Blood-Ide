@@ -1,0 +1,302 @@
+/// Un documento abierto en la ventana: desplazamiento, teclado, colores y dibujo.
+namespace ide
+
+pub const LINE: f32 = 20.0
+pub const PAD: f32 = 10.0
+/// Lo que baja la letra dentro de su línea para quedar centrada.
+const DROP: f32 = 2.0
+/// Cada cuántas líneas se guarda el estado del coloreado, para no releer el archivo desde el principio.
+const STRIDE: u64 = 64
+
+pub fn code_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MONO) }
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+/// La zona visible del código y el ancho de una letra, en puntos.
+@derive(Copy)
+pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0 }
+
+pub struct Doc {
+    path: str
+    name: str
+    buf: Buffer
+    /// La versión del archivo en disco de la que sale este texto.
+    stamp: Option<Stamp> = .None
+    top: f32 = 0.0
+    left: f32 = 0.0
+    marks: Vec<syntax.Lexer>
+}
+
+pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
+    let name = std.path.file_name(path) ?? path.clone()
+    let d = Doc { path: path.clone(), name: move name, buf: Buffer.new(text), stamp, marks: [syntax.start(std.path.extension(path) ?? "")] }
+    d.prime()
+    d
+}
+
+/// Prepara el coloreado hasta la primera línea visible.
+pub fn Doc.prime(mut d: Doc) {
+    let keep = d.buf.touched / STRIDE + 1
+    if d.marks.len() > keep { d.marks.truncate(keep) }
+    d.buf.touched = std.u64.MAX
+    let first = (d.top / LINE).to_u64()
+    let spans: Vec<syntax.Span> = []
+    while d.marks.len() * STRIDE <= first && d.marks.len() * STRIDE < d.buf.lines.len() {
+        let from = (d.marks.len() - 1) * STRIDE
+        let lexer = d.marks[d.marks.len() - 1]
+        for i in from..from + STRIDE {
+            spans.clear()
+            syntax.lex_line(mut lexer, d.buf.lines[i], mut spans)
+        }
+        d.marks.push(lexer)
+    }
+}
+
+fn Doc.bottom(d: Doc, area: Area) -> f32 {
+    std.f32.max(d.buf.lines.len().to_f32() * LINE + PAD - area.h, 0.0)
+}
+
+pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
+    d.top = std.f32.clamp(d.top + dy, 0.0, d.bottom(area))
+    d.left = std.f32.max(d.left + dx, 0.0)
+}
+
+/// Mueve la vista lo justo para que se vea el cursor.
+pub fn Doc.reveal(mut d: Doc, area: Area) {
+    let y = d.buf.caret.line.to_f32() * LINE
+    if y + LINE > d.top + area.h { d.top = y + LINE - area.h }
+    if y < d.top { d.top = y }
+    d.top = std.f32.clamp(d.top, 0.0, d.bottom(area))
+    let x = visual(d.buf.lines[d.buf.caret.line], d.buf.caret.col).to_f32() * area.cell
+    let room = area.w - PAD * 3.0
+    if x > d.left + room { d.left = x - room + area.cell * 8.0 }
+    if x < d.left { d.left = std.f32.max(x - area.cell * 8.0, 0.0) }
+}
+
+/// Va a una línea y la deja a la vista con algo de contexto por encima.
+pub fn Doc.jump(mut d: Doc, line: u64, col: u64) {
+    d.buf.place(Pos { line, col }, false)
+    d.top = std.f32.max(d.buf.caret.line.to_f32() * LINE - LINE * 5.0, 0.0)
+    d.left = 0.0
+}
+
+/// La posición del texto bajo un punto de la zona de código.
+pub fn Doc.hit(d: Doc, x: f32, y: f32, area: Area) -> Pos {
+    let line = std.num.min<u64>((std.f32.max(y + d.top, 0.0) / LINE).to_u64(), d.buf.lines.len() - 1)
+    let cell = std.f32.round(std.f32.max(x - PAD + d.left, 0.0) / area.cell).to_u64()
+    Pos { line, col: col_at(d.buf.lines[line], cell) }
+}
+
+/// Lo que puede pedir el teclado dentro del editor.
+@derive(Copy, Eq)
+pub enum Cmd { Go { to: Move, extend: bool }, Back { word: bool }, Delete { word: bool }, Enter, Tab, Untab, Space, All, Copy, Cut, Paste, Undo, Redo }
+
+/// En Linux la tecla Ctrl llega como `cmd`.
+pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64) -> Option<Cmd> {
+    if mods.opt || mods.ctrl { return .None }
+    let ctrl = mods.cmd
+    let extend = mods.shift
+    let to: Move = match key {
+        .Left => if ctrl { .WordLeft } else { .Left }
+        .Right => if ctrl { .WordRight } else { .Right }
+        .Home => if ctrl { .DocStart } else { .Home }
+        .End => if ctrl { .DocEnd } else { .End }
+        .Up => { if ctrl { return .None }; .Up }
+        .Down => { if ctrl { return .None }; .Down }
+        .PageUp => { if ctrl { return .None }; .PageUp(page) }
+        .PageDown => { if ctrl { return .None }; .PageDown(page) }
+        .Backspace => return .Some(.Back { word: ctrl })
+        .Delete => return .Some(.Delete { word: ctrl })
+        .Enter => return if ctrl { .None } else { .Some(.Enter) }
+        .Space => return if ctrl { .None } else { .Some(.Space) }
+        .Tab => return if ctrl { .None } else { .Some(if extend { .Untab } else { .Tab }) }
+        .Char { ch } => {
+            if !ctrl { return .None }
+            return match ch {
+                97u32 => .Some(.All)
+                99u32 => .Some(.Copy)
+                120u32 => .Some(.Cut)
+                118u32 => .Some(.Paste)
+                121u32 => .Some(.Redo)
+                122u32 => .Some(if extend { .Redo } else { .Undo })
+                _ => .None
+            }
+        }
+        _ => return .None
+    }
+    .Some(.Go { to, extend })
+}
+
+/// Ejecuta una orden sobre el texto. Copiar, cortar y pegar usan el portapapeles de la ventana `host`.
+pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) needs { ui.WindowHost } {
+    match cmd {
+        .Go { to, extend } => d.buf.go(to, extend)
+        .Back { word } => d.buf.backspace(word)
+        .Delete { word } => d.buf.delete(word)
+        .Enter => d.buf.newline()
+        .Tab => d.buf.indent()
+        .Untab => d.buf.dedent()
+        .Space => d.buf.type_text(" ")
+        .All => d.buf.select_all()
+        .Undo => { let _ = d.buf.undo() }
+        .Redo => { let _ = d.buf.redo() }
+        .Copy => { if d.buf.has_selection() { let _ = ui.engine.host_clipboard_write(host, d.buf.selected()) } }
+        // Solo se borra lo cortado si de verdad ha llegado al portapapeles.
+        .Cut => { if d.buf.has_selection() && ui.engine.host_clipboard_write(host, d.buf.selected()) { d.buf.insert("") } }
+        .Paste => {
+            if ui.engine.host_clipboard_read(host) is .Some(text) {
+                d.buf.insert(text.replace("\r\n", "\n").replace("\r", "\n"))
+            }
+        }
+    }
+}
+
+fn ink(tone: syntax.Tone) -> ui.Color {
+    rgb(match tone {
+        .Keyword => 0xff7b72u32
+        .StringLit | .Addition => 0x9ecb8bu32
+        .Comment => 0x7d8590u32
+        .Number | .Constant => 0xe3b36bu32
+        .Type => 0x6cb6ffu32
+        .Function => 0xd2a8ffu32
+        .Property | .Parameter => 0xb8c7e0u32
+        .Operator | .Punctuation => 0xa1a1aau32
+        .Deletion => 0xf47067u32
+        .Info => 0x6cb6ffu32
+        .Plain | .Space | .Variable => 0xe4e4e7u32
+    })
+}
+
+/// Qué parte de una línea se ve: el desplazamiento y las celdas primera y última.
+@derive(Copy)
+struct Slot { y: f32, left: f32, first: u64, last: u64, cell: f32 }
+
+fn paint_text(mut v: ui.View<Msg>, text: str, at: u64, cells: u64, s: Slot, color: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(PAD + at.to_f32() * s.cell - s.left, s.y + DROP, (cells + 2).to_f32() * s.cell, LINE)
+        color
+        font: code_font()
+    })
+}
+
+/// Dibuja `line[from..to]` desde la celda `at` y devuelve la celda siguiente.
+/// Lo que no es ASCII va letra a letra, para que cada una caiga en su celda.
+fn paint_span(mut v: ui.View<Msg>, line: str, from: u64, to: u64, at: u64, s: Slot, color: ui.Color) -> u64 {
+    let cell = at
+    let i = from
+    while i < to && cell <= s.last {
+        let j = i
+        while j < to && line.byte(j) >= 32u8 && line.byte(j) < 127u8 { j += 1 }
+        if j > i {
+            let a = std.num.min<u64>(i + s.first.saturating_sub(cell), j)
+            let z = std.num.min<u64>(i + s.last + 1 - cell, j)
+            if a < z { paint_text(mut v, line[a..z], cell + a - i, z - a, s, color) }
+            cell += j - i
+            i = j
+        } else {
+            let next = std.num.min<u64>(ui.doc.boundary(line, i + 1, .After), to)
+            let after = visual_from(line, i, next, cell)
+            if line.byte(i) >= 128u8 && after > s.first { paint_text(mut v, line[i..next], cell, after - cell, s, color) }
+            cell = after
+            i = next
+        }
+    }
+    cell
+}
+
+pub fn gutter_width(lines: u64, cell: f32) -> f32 {
+    let digits: u64 = 1
+    let n = lines
+    while n >= 10 {
+        n /= 10
+        digits += 1
+    }
+    (std.num.max<u64>(digits, 3) + 2).to_f32() * cell
+}
+
+/// En qué está el editor: si recibe el teclado, si se está arrastrando el ratón y si espera una respuesta.
+@derive(Copy)
+pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false }
+
+pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mode) {
+    let count = d.buf.lines.len()
+    let gutter = gutter_width(count, cell)
+    let first = std.num.min<u64>((d.top / LINE).to_u64(), count - 1)
+    let end = std.num.min<u64>(first + (h / LINE).to_u64() + 2, count)
+    let caret = d.buf.caret
+    v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
+        let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+        v.stack("gutter", ui.Box { w: .Fixed { pt: gutter }, h: .Fill, style: clip }) { mut v =>
+            for i in first..end {
+                let n = "${i + 1}"
+                let _ = v.paint_text(n, ui.PaintText {
+                    at: ui.Rect.new(gutter - (n.len() + 1).to_f32() * cell, i.to_f32() * LINE - d.top + DROP, gutter, LINE)
+                    color: rgb(if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
+                    font: code_font()
+                })
+            }
+        }
+        v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            let (from, to) = d.buf.selection()
+            let y = caret.line.to_f32() * LINE - d.top
+            if from == to {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, LINE), fill: rgb(0x1a1a1eu32) })
+            } else {
+                for i in std.num.max<u64>(from.line, first)..std.num.min<u64>(to.line + 1, end) {
+                    let line = d.buf.lines[i]
+                    let a = if i == from.line { visual(line, from.col) } else { 0 }
+                    // El salto de línea elegido se ve como una celda más.
+                    let z = if i == to.line { visual(line, to.col) } else { visual(line, line.len()) + 1 }
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - d.left, i.to_f32() * LINE - d.top, (z - a).to_f32() * cell, LINE)
+                        fill: rgb(0x2f4870u32)
+                    })
+                }
+            }
+            let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - d.left
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, LINE - 4.0), fill: rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
+
+            let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
+            let lexer = d.marks[mark]
+            let spans: Vec<syntax.Span> = []
+            for i in mark * STRIDE..end {
+                let line = d.buf.lines[i]
+                spans.clear()
+                syntax.lex_line(mut lexer, line, mut spans)
+                if i < first { continue }
+                let s = Slot { y: i.to_f32() * LINE - d.top, left: d.left, first: (d.left / cell).to_u64(), last: ((d.left + w) / cell).to_u64() + 1, cell }
+                let at: u64 = 0
+                for p in spans {
+                    if at > s.last { break }
+                    at = paint_span(mut v, line, p.start, p.end, at, s, ink(p.tone))
+                }
+            }
+        }
+    }
+    v.on_input { move e => if mode.blocked { .Pass } else { on_editor(move e, cell, gutter, mode.dragging) } }
+}
+
+fn on_editor(move e: ui.InputEvent, cell: f32, gutter: f32, dragging: bool) -> ui.Reply<Msg> {
+    let area = Area { w: e.rect.w - gutter, h: e.rect.h, cell }
+    let x = e.x - gutter
+    let y = e.y
+    let mods = e.mods
+    match move e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(.Press { x, y, clicks, extend: mods.shift, area }) } else { .Pass }
+        .Move => if dragging { .Send(.Drag { x, y, area }) } else { .Pass }
+        .Up { .. } | .Cancel => if dragging { .Send(.Release) } else { .Pass }
+        .Wheel { dx, dy, precise } => {
+            // Un paso de una rueda corriente llega como 24 puntos: que avance tres líneas.
+            let k: f32 = if precise { 1.0 } else { 2.5 }
+            .Send(.Scroll { dx: dx * k, dy: dy * k, area })
+        }
+        .Key { key, .. } => {
+            let page = std.num.max<u64>((area.h / LINE).to_u64(), 2) - 1
+            if command(key, mods, page) is .Some(cmd) { .Send(.Do { cmd, area }) } else { .Pass }
+        }
+        .Text { text } => .Send(.Type { text: move text, area })
+        .Focus => .Send(.Typing(true))
+        .Blur => .Send(.Typing(false))
+        _ => .Pass
+    }
+}

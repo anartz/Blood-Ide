@@ -1,2 +1,114 @@
+/// Punto de entrada: abre la carpeta indicada y atiende la ventana y el proceso en marcha.
 namespace ide
-pub fn main() -> u8 { 0u8 }
+
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    app.host = r.window_handle(ui.app.MAIN)
+    r.next(
+        mut app,
+        { s, mut sh => {
+            sh.window_with(ui.app.MAIN, "${std.path.file_name(s.tree.root) ?? s.tree.root.clone()} — IDE de Blood", ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 1180.0, h: 760.0 }, min: .Some(ui.app.Size { w: 760.0, h: 520.0 }) }
+            })
+            sh.on_close(.Quit)
+            sh.on_change { info => .Window(info.focused) }
+            // Mientras hay un proceso, el bucle despierta a menudo para recoger lo que escribe.
+            if s.running { sh.every("salida", std.time.millis(40), .Tick) }
+        } },
+        { _w, s, mut v => draw(s, mut v) },
+        { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
+    )
+}
+
+/// Lanza una orden y la acompaña hasta que acaba. Devuelve falso si hay que salir del programa.
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -> bool needs { ui.WindowHost, std.sys.Fs, pty.PtySys, std.os.Libc } {
+    let begun = ui.WindowHost.now_ns()
+    let options = pty.SpawnOptions { cwd: job.cwd, env: .Overlay([("NO_COLOR", "1")]), size: pty.WinSize.new(24u16, 200u16) }
+    let p = pty.Pty.spawn("blood", job.args, options) catch {
+        std.sys.IoError { kind, .. } => {
+            app.console.note(if kind is .NotFound { "No encuentro el programa `blood`. Instálalo y comprueba que está en el PATH." } else { "No se ha podido lanzar blood: ${io_text(kind)}." })
+            app.running = false
+            r.invalidate(ui.app.MAIN)
+            return true
+        }
+    }
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        if !turn(mut r, mut app) {
+            let _ = pty.Pty.kill_and_close(move p)
+            return false
+        }
+        if app.stop {
+            let _ = pty.Pty.kill_and_close(move p)
+            app.console.note("Detenido.")
+            break
+        }
+        // El estado se mira antes de leer: así, cuando el proceso ha acabado, esta lectura recoge el final.
+        let done = p.try_wait()
+        // Como mucho 32 lecturas seguidas, para que la ventana siga respondiendo.
+        let quiet = for _ in 0..32 {
+            bytes.clear()
+            let n = p.read_within(mut bytes, std.time.millis(0)) catch { std.sys.IoError { .. } => 0 }
+            if n == 0 { break true }
+            app.console.feed(bytes.view_of())
+            r.invalidate(ui.app.MAIN)
+        } else { false }
+        if done is .Some(status) && quiet {
+            let _ = pty.Pty.close(move p)
+            let tenths = (ui.WindowHost.now_ns() - begun) / 100000000
+            app.console.note(ended(status, tenths))
+            break
+        }
+    }
+    app.running = false
+    app.stop = false
+    resync(mut app)
+    r.invalidate(ui.app.MAIN)
+    true
+}
+
+fn ended(status: pty.ExitStatus, tenths: u64) -> str {
+    let time = "${tenths / 10},${tenths % 10} s"
+    if status.is_success() { return "✓ Terminado en ${time}." }
+    if status.code() is .Some(code) { return "Terminado con el código ${code} en ${time}." }
+    if status.signal() is .Some(n) { return "Interrumpido por la señal ${n} a los ${time}." }
+    "Terminado en ${time}."
+}
+
+fn start_app(arg: Option<str>) -> App needs { std.sys.Fs, std.sys.FsSys } fails { Trouble } {
+    let here = std.sys.cwd() catch { std.sys.IoError { .. } => fail Trouble { text: "No se puede leer la carpeta actual." } }
+    let path = std.path.normalize(std.path.join(here, arg ?? "."))
+    if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { fail Trouble { text: "No existe ${path}" } }
+    if is_dir(path) {
+        let app = App { tree: Tree { root: move path } }
+        app.tree.refresh()
+        return app
+    }
+    let app = App { tree: Tree { root: std.path.parent(path) ?? "/" } }
+    app.tree.refresh()
+    let _ = open_file(mut app, path)
+    app
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+        let args = std.os.args()
+        let app = start_app(if args.len() > 0 { .Some(args[0].clone()) } else { .None }) catch {
+            Trouble { text } => {
+                std.sys.Stdio.eprintln("ide: ${text}")
+                return 2u8
+            }
+        }
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        while turn(mut r, mut app) && r.open_error_count() == 0 {
+            if std.mem.take(mut app.job) is .Some(job) {
+                if !attend(mut r, mut app, move job) { break }
+            }
+        }
+        if r.open_error_count() > 0 {
+            std.sys.Stdio.eprintln("ide: no se puede abrir la ventana (¿hay una sesión gráfica con Vulkan?)")
+            return 1u8
+        }
+        0u8
+    }
+}
