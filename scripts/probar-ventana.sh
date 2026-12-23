@@ -21,18 +21,20 @@ if [ "$(uname)" = Darwin ]; then
 else
     foto() { import -window root "$fotos/$1.png"; }
     tecla() { xdotool key "$1"; sleep 0.4; }
-    delante() { xdotool windowfocus "$(xdotool search --name 'IDE de Blood' | head -1)"; sleep 0.4; }
+    delante() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'IDE de Blood' | head -1)"; sleep 0.4; }
     escribe() { xdotool type --delay 25 "$1"; sleep 0.4; }
     orden() { tecla "ctrl+$1"; }
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
     ejecutar() { tecla F5; }
 fi
+visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'IDE de Blood' > /dev/null 2>&1; }
 falla() { foto fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
 
 "$ide" "$main" 2> "$fotos/errores.txt" &
 pid=$!
 trap 'kill $pid 2>/dev/null || true' EXIT
+for _ in $(seq 60); do sleep 0.5; ! visible || break; kill -0 $pid 2>/dev/null || break; done
 sleep 4
 kill -0 $pid 2>/dev/null || falla "el IDE se cerró solo"
 foto 1-abierto

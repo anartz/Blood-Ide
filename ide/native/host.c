@@ -2,6 +2,9 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 
 static uint64_t put(const char *text, size_t len, uint8_t *out, uint64_t cap) {
     if (len == 0 || len > cap) return 0;
@@ -9,11 +12,19 @@ static uint64_t put(const char *text, size_t len, uint8_t *out, uint64_t cap) {
     return len;
 }
 
-/// Uno si el procesador es anterior a AVX2 (los de Intel de 2012 y antes, por ejemplo).
+/// Uno si al procesador le falta algo de lo que Blood da por hecho: AVX2, BMI2 y FMA, de 2013.
 uint32_t ide_old_cpu(void) {
 #if defined(__x86_64__)
-    __builtin_cpu_init();
-    return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("fma") ? 0u : 1u;
+    // A mano, y no con __builtin_cpu_supports, que en Windows pide una biblioteca aparte.
+    uint32_t a, b, c, d, saved_low, saved_high;
+    if (!__get_cpuid(1, &a, &b, &c, &d)) return 1u;
+    const uint32_t fma = 1u << 12, osxsave = 1u << 27, avx = 1u << 28;
+    if ((c & (fma | osxsave | avx)) != (fma | osxsave | avx)) return 1u;
+    // El sistema tiene que guardar los registros de AVX al cambiar de programa.
+    __asm__("xgetbv" : "=a"(saved_low), "=d"(saved_high) : "c"(0));
+    if ((saved_low & 6u) != 6u) return 1u;
+    const uint32_t avx2 = 1u << 5, bmi2 = 1u << 8;
+    return __get_cpuid_count(7, 0, &a, &b, &c, &d) && (b & (avx2 | bmi2)) == (avx2 | bmi2) ? 0u : 1u;
 #else
     return 0u;
 #endif
