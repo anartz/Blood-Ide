@@ -39,12 +39,12 @@ printf '".obj/%s"\n' $(ls .obj) > objects.rsp
 
 case "$target" in
     *windows*)
-        link=(--target="$target" -fms-runtime-lib=dll -fuse-ld=lld -Wl,/Brepro -Wl,/NODEFAULTLIB:libcmt
-            -Wl,/STACK:8388608 -Wl,/OPT:REF -Wl,/OPT:SAFEICF -Wl,/DEBUG:NONE)
+        link=(--target="$target" -fms-runtime-lib=dll -fuse-ld=lld -Wl,-Brepro -Wl,-NODEFAULTLIB:libcmt
+            -Wl,-STACK:8388608 -Wl,-OPT:REF -Wl,-OPT:SAFEICF -Wl,-DEBUG:NONE)
         libs=(kernel32 synchronization bcrypt ws2_32 legacy_stdio_definitions msvcrt ucrt vcruntime)
         if [ "$kind" = ventana ]; then
             libs+=(d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 uuid shell32 advapi32)
-            link+=(-Wl,/SUBSYSTEM:WINDOWS -Wl,/ENTRY:mainCRTStartup)
+            link+=(-Wl,-SUBSYSTEM:WINDOWS -Wl,-ENTRY:mainCRTStartup)
             (cd "$here/windows" && llvm-rc -FO "$dir/.obj/ide.res" ide.rc)
             link+=(.obj/ide.res)
         fi

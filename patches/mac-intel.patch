@@ -1,0 +1,113 @@
+diff --git a/compiler/llvm/llvm_unit.blood b/compiler/llvm/llvm_unit.blood
+index 017a165..b91750b 100644
+--- a/compiler/llvm/llvm_unit.blood
++++ b/compiler/llvm/llvm_unit.blood
+@@ -699,19 +699,19 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
+     }
+     if !(unit_locate_mode(input) is LocateMode.Strip) {
+         let self_blame = memo_blame_symbol(m, e.memo, input.function.def)?
+-        rows.push(external_global_row(self_blame, "$self_blame = external hidden constant i8"))
++        rows.push(blame_decl_row(self_blame, target))
+         let extra_blame = parts.leaf_defs.len() + parts.refs.cb_targets.len()
+         if extra_blame > 0u64 {
+             if extra_blame < DEDUP_SET_THRESHOLD {
+                 let declared_blame: Vec<str> = Vec.with_capacity(1u64 + extra_blame)
+                 declared_blame.push(move self_blame)
+-                if parts.leaf_defs.len() > 0 { push_blame_decl_rows_small(mut rows, m, e.memo, mut declared_blame, parts.leaf_defs)? }
+-                if parts.refs.cb_targets.len() > 0 { push_blame_decl_rows_small(mut rows, m, e.memo, mut declared_blame, parts.refs.cb_targets)? }
++                if parts.leaf_defs.len() > 0 { push_blame_decl_rows_small(mut rows, m, e.memo, mut declared_blame, parts.leaf_defs, target)? }
++                if parts.refs.cb_targets.len() > 0 { push_blame_decl_rows_small(mut rows, m, e.memo, mut declared_blame, parts.refs.cb_targets, target)? }
+             } else {
+                 let declared_blame: Set<str> = Set.with_capacity(1u64 + extra_blame)
+                 let _ = declared_blame.insert(move self_blame)
+-                if parts.leaf_defs.len() > 0 { push_blame_decl_rows(mut rows, m, e.memo, mut declared_blame, parts.leaf_defs)? }
+-                if parts.refs.cb_targets.len() > 0 { push_blame_decl_rows(mut rows, m, e.memo, mut declared_blame, parts.refs.cb_targets)? }
++                if parts.leaf_defs.len() > 0 { push_blame_decl_rows(mut rows, m, e.memo, mut declared_blame, parts.leaf_defs, target)? }
++                if parts.refs.cb_targets.len() > 0 { push_blame_decl_rows(mut rows, m, e.memo, mut declared_blame, parts.refs.cb_targets, target)? }
+             }
+         }
+     }
+diff --git a/compiler/llvm/llvm_unit/decls.blood b/compiler/llvm/llvm_unit/decls.blood
+index e48d2a9..3c46659 100644
+--- a/compiler/llvm/llvm_unit/decls.blood
++++ b/compiler/llvm/llvm_unit/decls.blood
+@@ -521,21 +521,30 @@ priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut mem
+     }
+ }
+ 
+-priv fn push_blame_decl_rows_small(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Vec<str>, defs: Vec<u32>) fails { BodyGap } {
++/// Declares a blame string another unit owns. LLVM's x86_64 Mach-O writer refuses a distance to an
++/// undefined symbol, so there it is a discardable one-byte definition the owner's strong one replaces.
++pub fn blame_decl_row(sym: str, target: LlvmTarget) -> EmitRow {
++    if target is LlvmTarget.X86_64MacOs {
++        return external_global_row(sym, "$sym = linkonce hidden constant i8 0")
++    }
++    external_global_row(sym, "$sym = external hidden constant i8")
++}
++
++priv fn push_blame_decl_rows_small(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Vec<str>, defs: Vec<u32>, target: LlvmTarget) fails { BodyGap } {
+     for d in defs {
+         let b = memo_blame_symbol(m, memo, d)?
+         if !declared.contains(b) {
+-            rows.push(external_global_row(b, "$b = external hidden constant i8"))
++            rows.push(blame_decl_row(b, target))
+             declared.push(move b)
+         }
+     }
+ }
+ 
+-priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Set<str>, defs: Vec<u32>) fails { BodyGap } {
++priv fn push_blame_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, memo: EmitMemo, mut declared: Set<str>, defs: Vec<u32>, target: LlvmTarget) fails { BodyGap } {
+     for d in defs {
+         let b = memo_blame_symbol(m, memo, d)?
+         if !declared.contains_str(b) {
+-            rows.push(external_global_row(b, "$b = external hidden constant i8"))
++            rows.push(blame_decl_row(b, target))
+             let _ = declared.insert(move b)
+         }
+     }
+diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
+index 5baebad..49adec7 100644
+--- a/compiler/llvm/runtime/libc.blood
++++ b/compiler/llvm/runtime/libc.blood
+@@ -42,6 +42,11 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
+     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
+         return Option.Some("__errno")
+     }
++    // On x86_64 macOS the bare names still fill the legacy 32-bit-inode `struct stat`.
++    if t is LlvmTarget.X86_64MacOs
++        && (symbol == "stat" || symbol == "fstat" || symbol == "lstat" || symbol == "fstatat") {
++        return Option.Some("${symbol}\u{24}INODE64")
++    }
+     Option.None
+ }
+ 
+diff --git a/std/rt/term_exit/state.blood b/std/rt/term_exit/state.blood
+index c934b14..b2bcfd1 100644
+--- a/std/rt/term_exit/state.blood
++++ b/std/rt/term_exit/state.blood
+@@ -578,22 +578,13 @@ priv fn te_has_peer_tty_ops(st: u64, me: u64) -> bool {
+ // ---- fd_stat_id capture & seqlock-protected owned fd identities (normal context only) ----
+ 
+ /// Decodes `(dev, ino, rdev, fmt)` from the raw 18-word buffer populated by bare `fstat(2)` for
+-/// `(target_os, arch)`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
+-/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (`st_dev` i32 @ 0, `st_ino` u32 @ 4, `st_mode` u16 @ 8,
+-/// `st_rdev` i32 @ 20); `aarch64-apple-darwin` writes the 144-byte 64-bit-inode `struct stat`
++/// `(target_os, arch)`. Both Darwin CPUs write the 144-byte 64-bit-inode `struct stat`
+ /// (`st_dev` i32 @ 0, `st_mode` u16 @ 4, `st_ino` u64 @ 8, `st_rdev` i32 @ 24).
+ @overflow(wrap)
+ priv fn te_decode_stat_id(target_os: u8, arch: u32, words: [i64; 18]) -> TeFdStatId {
+     let w0: u64 = words[0].to_u64()
+     if target_os == 1u8 {
+-        if arch == TE_ARCH_X86_64 {
+-            let dev: u64 = w0 & 0xffff_ffffu64
+-            let ino: u64 = (w0 >> 32u64) & 0xffff_ffffu64
+-            let mode: u16 = (words[1].to_u64() & 0xffffu64).to_u16()
+-            let rdev: u64 = (words[2].to_u64() >> 32u64) & 0xffff_ffffu64
+-            return TeFdStatId { dev, ino, rdev, fmt: (mode & TE_S_IFMT).to_u64(), ptyno: 0u32, has_ptyno: 0u32, ok: 1u32 }
+-        }
+-        if arch == TE_ARCH_AARCH64 {
++        if arch == TE_ARCH_AARCH64 || arch == TE_ARCH_X86_64 {
+             let dev: u64 = w0 & 0xffff_ffffu64
+             let mode: u16 = ((w0 >> 32u64) & 0xffffu64).to_u16()
+             let ino: u64 = words[1].to_u64()

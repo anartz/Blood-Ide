@@ -11,4 +11,4 @@ emit() { MACOSX_DEPLOYMENT_TARGET=${3:-} blood --no-color build ide.main --emit 
 emit windows x86_64-pc-windows-msvc
 emit mac-arm64 arm64-apple-macosx 11.0
 emit mac-intel x86_64-apple-macosx 10.15
-scripts/inode64.py "$out/mac-intel"
+scripts/mac-intel.py "$out/mac-intel"
