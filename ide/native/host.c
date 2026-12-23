@@ -33,9 +33,9 @@ uint32_t ide_old_cpu(void) {
 #endif
 }
 
-/// One if `BLOODLETTER_LANG` asks for Spanish, zero if it asks for another language, -1 if it is not set.
+/// One if `DESANGRADOR_LANG` asks for Spanish, zero if it asks for another language, -1 if it is not set.
 static int asked_spanish(void) {
-    const char *asked = getenv("BLOODLETTER_LANG");
+    const char *asked = getenv("DESANGRADOR_LANG");
     return asked && *asked ? strncmp(asked, "es", 2) == 0 : -1;
 }
 
@@ -92,12 +92,12 @@ void ide_alert(const uint8_t *text, uint64_t len) {
     wchar_t wide[1024];
     int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, wide, 1023);
     wide[n > 0 ? n : 0] = 0;
-    fprintf(stderr, "bloodletter: %.*s\n", (int)len, (const char *)text);
+    fprintf(stderr, "desangrador: %.*s\n", (int)len, (const char *)text);
     wchar_t quiet[4];
-    if (GetEnvironmentVariableW(L"BLOODLETTER_QUIET", quiet, 4) == 0) MessageBoxW(NULL, wide, L"Bloodletter", MB_OK | MB_ICONERROR);
+    if (GetEnvironmentVariableW(L"DESANGRADOR_QUIET", quiet, 4) == 0) MessageBoxW(NULL, wide, L"Desangrador", MB_OK | MB_ICONERROR);
 }
 #else
-void ide_alert(const uint8_t *text, uint64_t len) { fprintf(stderr, "bloodletter: %.*s\n", (int)len, (const char *)text); }
+void ide_alert(const uint8_t *text, uint64_t len) { fprintf(stderr, "desangrador: %.*s\n", (int)len, (const char *)text); }
 
 /// One if the window is in Spanish: also when the system is in Catalan, Basque or Galician.
 static uint32_t is_spanish(const char *lang) {

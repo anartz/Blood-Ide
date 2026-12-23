@@ -16,4 +16,4 @@ if [ "${version%%.*}" -lt 16 ]; then
   say "Your system has clang $version and Blood needs 16 or later: you can edit, but not run programs." \
     "Tu sistema trae clang $version y Blood pide el 16 o posterior: podrás editar, pero no ejecutar programas."
 fi
-say "Done. Open the IDE with:  ./bloodletter example" "Listo. Abre el IDE con:  ./bloodletter example"
+say "Done. Open the IDE with:  ./desangrador example" "Listo. Abre el IDE con:  ./desangrador example"

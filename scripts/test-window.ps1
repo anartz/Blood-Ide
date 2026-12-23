@@ -35,7 +35,7 @@ $proj = Join-Path ([IO.Path]::GetTempPath()) 'example año'
 Remove-Item -Recurse -Force $proj -ErrorAction SilentlyContinue
 Copy-Item -Recurse "$PSScriptRoot\example" $proj
 $main = Join-Path $proj 'main.blood'
-$env:BLOODLETTER_QUIET = '1'
+$env:DESANGRADOR_QUIET = '1'
 $p = Start-Process -FilePath $Ide -ArgumentList "`"$main`"" -PassThru -RedirectStandardError "$Photos\errors.txt"
 try {
     foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }

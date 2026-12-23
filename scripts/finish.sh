@@ -50,7 +50,7 @@ case "$target" in
         fi
         # The name and author belong to the IDE: the Blood compiler, which has no window, does not get them.
         resource=manifest.rc
-        [ "$kind" != window ] || resource=bloodletter.rc
+        [ "$kind" != window ] || resource=desangrador.rc
         (cd "$here/windows" && llvm-rc -FO "$dir/.obj/app.res" "$resource")
         link+=(.obj/app.res)
         # Without AVX, 16-bit floating point maths is done by clang's support library.

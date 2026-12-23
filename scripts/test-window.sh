@@ -41,17 +41,17 @@ C
 else
     photo() { import -window root "$photos/$1.png"; }
     key() { xdotool key "$1"; sleep 0.4; }
-    front() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)"; sleep 0.4; }
+    front() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Desangrador' | head -1)"; sleep 0.4; }
     write() { xdotool type --delay 25 "$1"; sleep 0.4; }
     shortcut() { key "ctrl+$1"; }
     go_end() { key ctrl+End; }
     enter() { key Return; }
     run() { key F5; }
     save_with_mouse() {
-        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)" 66 23 click 1; sleep 0.4
+        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Desangrador' | head -1)" 66 23 click 1; sleep 0.4
     }
 fi
-visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Bloodletter' > /dev/null 2>&1; }
+visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Desangrador' > /dev/null 2>&1; }
 fail() { photo failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
 
 "$ide" "$main" 2> "$photos/errors.txt" &
@@ -88,7 +88,7 @@ if [ "$(uname)" = Darwin ]; then
     cp -R "$(dirname "$0")/example" "$other"
     open "${ide%/Contents/*}"
     sleep 10
-    pid=$(pgrep -nf "${ide##*/Bloodletter/}") || fail "it does not start with a double click"
+    pid=$(pgrep -nf "${ide##*/Desangrador/}") || fail "it does not start with a double click"
     photo 4-choose
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; write "$other"; sleep 1

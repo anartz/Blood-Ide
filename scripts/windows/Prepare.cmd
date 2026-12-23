@@ -19,6 +19,6 @@ pause
 winget install --exact --id LLVM.LLVM
 winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 echo.
-echo Done. You can now open bloodletter.exe
-echo Terminado. Ya puedes abrir bloodletter.exe
+echo Done. You can now open desangrador.exe
+echo Terminado. Ya puedes abrir desangrador.exe
 pause

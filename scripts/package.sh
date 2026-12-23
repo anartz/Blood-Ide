@@ -11,14 +11,14 @@ blood=${3:-}
 rm -rf package
 
 if [ "$system" = windows ]; then
-    dir="package/Bloodletter"
+    dir="package/Desangrador"
     mkdir -p "$dir"
     cp "$program" "$here/windows/"{README.txt,LEEME.txt,Prepare.cmd} "$dir/"
     cp -R "$here/example" "$dir/example"
     sed -i 's/$/\r/' "$dir/"{README.txt,LEEME.txt,Prepare.cmd}
     [ -z "$blood" ] || cp -R "$blood" "$dir/blood"
 elif [ "$system" = linux ]; then
-    dir="package/Bloodletter"
+    dir="package/Desangrador"
     mkdir -p "$dir/lib"
     cp "$program" "$here/linux/"{README.txt,LEEME.txt,prepare.sh} "$dir/"
     cp /usr/local/lib/libwgpu_native.so "$dir/lib/"
@@ -28,11 +28,11 @@ elif [ "$system" = linux ]; then
 else
     minimum=10.15
     [ "$system" = mac-intel ] || minimum=11.0
-    dir="package/Bloodletter"
-    app="$dir/Bloodletter.app"
+    dir="package/Desangrador"
+    app="$dir/Desangrador.app"
     mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
     sed "s/MINIMO/$minimum/" "$here/mac/Info.plist" > "$app/Contents/Info.plist"
-    cp "$program" "$app/Contents/MacOS/bloodletter"
+    cp "$program" "$app/Contents/MacOS/desangrador"
     [ -z "$blood" ] || cp -R "$blood" "$app/Contents/Resources/blood"
     codesign --force --deep --sign - "$app"
     cp "$here/mac/"{README.txt,LEEME.txt} "$dir/"

@@ -1,13 +1,13 @@
-**Bloodletter, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
+**Desangrador, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
-First release of Bloodletter, an IDE for the [Blood](https://github.com/anomalyco/blood) language written in Blood: open a project folder, edit its files, and check, test and run it without leaving the window. The interface is in English or Spanish, following your system.
+First release of Desangrador, an IDE for the [Blood](https://github.com/anomalyco/blood) language written in Blood: open a project folder, edit its files, and check, test and run it without leaving the window. The interface is in English or Spanish, following your system.
 
 | Your computer | File |
 |---|---|
-| 64-bit Windows 10 or 11 | `Bloodletter-windows.zip` |
-| Mac with Apple Silicon (M1 or later) | `Bloodletter-mac-arm64.zip` |
-| Intel Mac, macOS 10.15 or later | `Bloodletter-mac-intel.zip` |
-| Linux: Ubuntu 24.04, Linux Mint 22, Debian 13 or later | `Bloodletter-linux.tar.gz` |
+| 64-bit Windows 10 or 11 | `Desangrador-windows.zip` |
+| Mac with Apple Silicon (M1 or later) | `Desangrador-mac-arm64.zip` |
+| Intel Mac, macOS 10.15 or later | `Desangrador-mac-intel.zip` |
+| Linux: Ubuntu 24.04, Linux Mint 22, Debian 13 or later | `Desangrador-linux.tar.gz` |
 
 Extract it and start with `README.txt`. The programs have no digital signature, so Windows and macOS warn you the first time; the file explains what to do.
 
@@ -24,14 +24,14 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 
 ## Español
 
-Primera versión de Bloodletter, un IDE para el lenguaje [Blood](https://github.com/anomalyco/blood) escrito en Blood: abre la carpeta de un proyecto, edita sus archivos y compruébalo, pruébalo y ejecútalo sin salir de la ventana. La interfaz sale en español o en inglés, según tu sistema.
+Primera versión de Desangrador, un IDE para el lenguaje [Blood](https://github.com/anomalyco/blood) escrito en Blood: abre la carpeta de un proyecto, edita sus archivos y compruébalo, pruébalo y ejecútalo sin salir de la ventana. La interfaz sale en español o en inglés, según tu sistema.
 
 | Tu equipo | Archivo |
 |---|---|
-| Windows 10 u 11, de 64 bits | `Bloodletter-windows.zip` |
-| Mac con Apple Silicon (M1 o posterior) | `Bloodletter-mac-arm64.zip` |
-| Mac con Intel, con macOS 10.15 o posterior | `Bloodletter-mac-intel.zip` |
-| Linux: Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores | `Bloodletter-linux.tar.gz` |
+| Windows 10 u 11, de 64 bits | `Desangrador-windows.zip` |
+| Mac con Apple Silicon (M1 o posterior) | `Desangrador-mac-arm64.zip` |
+| Mac con Intel, con macOS 10.15 o posterior | `Desangrador-mac-intel.zip` |
+| Linux: Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores | `Desangrador-linux.tar.gz` |
 
 Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital, así que Windows y macOS avisan la primera vez; ahí se explica cómo seguir.
 
