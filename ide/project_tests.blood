@@ -1,0 +1,82 @@
+namespace ide
+
+fn names(t: Tree) -> str {
+    let out = ""
+    for r in t.rows {
+        out.push(std.text.repeat("-", r.depth))
+        out.push(r.name)
+        out.push(if r.dir { "/ " } else { " " })
+    }
+    out
+}
+
+fn temp() -> std.r#test.TempDir needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    errdefer std.r#test.TempDir.close_quiet(move t)
+    std.sys.Fs.make_dir_all(t.join("app/sub")?)?
+    std.sys.write_text(t.join("app/package.blood")?, "Package {\n    name: \"app\"\n    entry: \"app.main\"\n}\n")?
+    std.sys.write_text(t.join("app/main.blood")?, "namespace app\n")?
+    std.sys.write_text(t.join("app/sub/x.blood")?, "x")?
+    std.sys.write_text(t.join(".oculto")?, "")?
+    std.sys.write_text(t.join("a.txt")?, "hola\n")?
+    t
+}
+
+test "árbol: carpetas primero, sin ocultos, se despliega y se actualiza" {
+    provide { std.sys.Host } {
+        let t = temp()?
+        defer std.r#test.TempDir.close(move t)?
+        let tree = Tree { root: t.path().clone() }
+        tree.refresh()
+        assert names(tree) == "app/ a.txt "
+        tree.toggle(t.join("app")?)
+        assert names(tree) == "app/ -sub/ -main.blood -package.blood a.txt "
+        std.sys.write_text(t.join("app/nuevo.blood")?, "")?
+        tree.refresh()
+        assert names(tree) == "app/ -sub/ -main.blood -nuevo.blood -package.blood a.txt "
+        tree.toggle(t.join("app")?)
+        assert names(tree) == "app/ a.txt "
+    }
+}
+
+test "guardar conserva enlaces y permisos, y avisa de los fallos" {
+    provide { std.sys.Host } {
+        let t = temp()?
+        defer std.r#test.TempDir.close(move t)?
+        let file = t.join("a.txt")?
+        let link = t.join("enlace.txt")?
+        std.sys.Fs.symlink("a.txt", link)?
+        std.sys.Fs.remove(file)?
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(file), .CreateNew, 0o640u32)?)
+        let before = stamp(link)
+        store(link, "año\n")?
+        assert load(file)? == "año\n"
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert std.sys.Fs.lstat(file)?.mode % 512u16 == 0o640u16
+        assert before != stamp(link) && stamp(link) == stamp(file)
+        assert stamp(t.join("nada")?) is .None
+
+        let said = try { store(t.join("no/existe.txt")?, "")?; "" } catch { Trouble { text } => text.clone(), _ => ? }
+        assert said == "No se ha guardado existe.txt: no existe."
+        std.sys.Fs.write(file, [255u8, 254u8])?
+        let bad = try { load(file)? } catch { Trouble { text } => text.clone() }
+        assert bad == "a.txt no es texto UTF-8."
+    }
+}
+
+test "órdenes según el paquete y el espacio de trabajo" {
+    provide { std.sys.Host } {
+        let t = temp()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = t.join("app")?
+        let file = t.join("app/sub/x.blood")?
+        let j = job_for(.Check, file)?
+        assert j.cwd == app && std.text.join(j.args, " ") == "--no-color check ."
+        assert std.text.join(job_for(.Run, app)?.args, " ") == "--no-color run app.main"
+        std.sys.write_text(t.join("workspace.blood")?, "Workspace { members: [\"app\"] }\n")?
+        let w = job_for(.Test, file)?
+        assert w.cwd == t.path() && std.text.join(w.args, " ") == "--no-color test app"
+        let no = try { let _ = job_for(.Run, t.join("a.txt")?)?; "" } catch { Trouble { text } => text.clone(), _ => ? }
+        assert no.contains("falta package.blood")
+    }
+}

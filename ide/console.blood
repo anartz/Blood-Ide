@@ -1,0 +1,150 @@
+/// La salida de un proceso como líneas de texto limpio, a partir de los bytes de su terminal.
+namespace ide
+
+const MAX_LINES: u64 = 5000
+const MAX_LINE: u64 = 4096
+
+@derive(Copy, Eq)
+enum Esc { Text, Start, Csi, Osc, OscEnd }
+
+pub struct Console {
+    lines: Vec<str> = [""]
+    priv cur: Vec<u8> = []
+    priv esc: Esc = .Text
+    /// Llegó un `\r`: lo siguiente reescribe la línea, salvo que sea un salto.
+    priv rewind: bool = false
+}
+
+pub fn Console.feed(mut c: Console, bytes: [u8]) {
+    for i in 0..bytes.len() { put(mut c, bytes[i]) }
+    show(mut c)
+    if c.lines.len() > MAX_LINES + MAX_LINES / 5 {
+        let cut = c.lines.len() - MAX_LINES
+        let old = std.mem.take(mut c.lines)
+        let i: u64 = 0
+        for line in move old {
+            if i >= cut { c.lines.push(move line) }
+            i += 1
+        }
+    }
+}
+
+/// Una línea propia del programa, separada de lo que escriba el proceso.
+pub fn Console.note(mut c: Console, text: str) {
+    if c.cur.len() > 0 { c.feed("\n") }
+    c.feed(text)
+    c.feed("\n")
+}
+
+fn show(mut c: Console) {
+    // Una letra a medias al final espera a sus últimos bytes.
+    let n = c.cur.len()
+    let k: u64 = 0
+    while k < 3 && k < n && c.cur[n - 1 - k] >= 128u8 && c.cur[n - 1 - k] < 192u8 { k += 1 }
+    let whole = if k < n && c.cur[n - 1 - k] >= 192u8 && k < need(c.cur[n - 1 - k]) { n - 1 - k } else { n }
+    let last = c.lines.len() - 1
+    c.lines[last] = std.text.from_utf8_lossy(c.cur[0..whole])
+}
+
+/// Cuántos bytes siguen a este primer byte de una letra UTF-8.
+fn need(lead: u8) -> u64 { if lead >= 240u8 { 3 } else if lead >= 224u8 { 2 } else { 1 } }
+
+fn end_line(mut c: Console) {
+    let last = c.lines.len() - 1
+    c.lines[last] = std.text.from_utf8_lossy(c.cur)
+    c.lines.push("")
+    c.cur.clear()
+    c.rewind = false
+}
+
+fn put(mut c: Console, b: u8) {
+    match c.esc {
+        .Start => { c.esc = if b == '[' { .Csi } else if b == ']' || b == 'P' { .Osc } else { .Text }; return }
+        .Csi => { if b >= 64u8 && b <= 126u8 { c.esc = .Text }; return }
+        .Osc => { if b == 7u8 { c.esc = .Text } else if b == 27u8 { c.esc = .OscEnd }; return }
+        .OscEnd => { c.esc = .Text; return }
+        .Text => ()
+    }
+    if b == 27u8 {
+        c.esc = .Start
+    } else if b == '\n' {
+        end_line(mut c)
+    } else if b == '\r' {
+        c.rewind = true
+    } else if b == 8u8 {
+        if c.cur.len() > 0 { let _ = c.cur.pop() ?? 0u8 }
+    } else if b >= 32u8 && b != 127u8 || b == '\t' {
+        if c.rewind {
+            c.cur.clear()
+            c.rewind = false
+        }
+        if c.cur.len() >= MAX_LINE && (b < 128u8 || b >= 192u8) { end_line(mut c) }
+        c.cur.push(b)
+    }
+}
+
+/// Un trozo visible de una línea: `from..to` en bytes.
+@derive(Copy)
+pub struct Piece { line: u64, from: u64, to: u64 }
+
+/// Reparte las líneas en filas de como mucho `cols` celdas.
+pub fn wrap(lines: Vec<str>, cols: u64) -> Vec<Piece> {
+    let out: Vec<Piece> = Vec.with_capacity(lines.len())
+    let width = std.num.max<u64>(cols, 8)
+    for i in 0..lines.len() {
+        let line = lines[i]
+        let from: u64 = 0
+        while line.len() - from > width {
+            let to = std.num.max<u64>(col_from(line, from, width), ui.doc.boundary(line, from + 1, .After))
+            if to >= line.len() { break }
+            out.push(Piece { line: i, from, to })
+            from = to
+        }
+        out.push(Piece { line: i, from, to: line.len() })
+    }
+    out
+}
+
+/// El último byte que cabe en `width` celdas contando desde `from`.
+fn col_from(line: str, from: u64, width: u64) -> u64 {
+    let cell: u64 = 0
+    let i = from
+    while i < line.len() {
+        let d = std.text.decode_char(line, i)
+        cell = advance(cell, d.c)
+        if cell > width { return ui.doc.boundary(line, i, .Before) }
+        i += d.len
+    }
+    i
+}
+
+pub struct Spot { path: str, line: u64, col: u64 }
+
+/// El primer `archivo.blood:línea:columna` de una línea de salida, con ambas desde uno.
+pub fn spot(line: str) -> Option<Spot> {
+    let mark = ".blood:"
+    let at = std.text.find(line, mark) catch { NotFound {} => return .None }
+    let from = at
+    while from > 0 && !is_break(line.byte(from - 1)) { from -= 1 }
+    let i = at + mark.len()
+    let (row, next) = number(line, i)
+    if next == i || row == 0 { return .None }
+    let col: u64 = 1
+    if next < line.len() && line.byte(next) == ':' {
+        let (c, end) = number(line, next + 1)
+        if end > next + 1 && c > 0 { col = c }
+    }
+    .Some(Spot { path: line[from..at + mark.len() - 1].clone(), line: row, col })
+}
+
+fn is_break(c: u8) -> bool { c == ' ' || c == '(' || c == '"' || c == '\'' || c == '`' || c == '\t' || c == '[' }
+
+fn number(line: str, from: u64) -> (u64, u64) {
+    let n: u64 = 0
+    let i = from
+    while i < line.len() && std.text.is_ascii_digit(line.byte(i)) && n < 100000000 {
+        n = n * 10 + (line.byte(i) - '0').to_u64()
+        i += 1
+    }
+    (n, i)
+}

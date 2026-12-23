@@ -1,0 +1,491 @@
+/// Texto editable por líneas: cursor, selección, deshacer y rehacer. Sin interfaz ni disco.
+namespace ide
+
+pub const TAB: u64 = 4
+
+/// Posición en el texto: línea y columna en bytes, ambas desde cero.
+@derive(Copy, Eq, Show)
+pub struct Pos { line: u64 = 0, col: u64 = 0 }
+
+pub fn Pos.before(a: Pos, b: Pos) -> bool {
+    a.line < b.line || (a.line == b.line && a.col < b.col)
+}
+
+/// Cómo se agrupan las ediciones seguidas en un solo paso de deshacer.
+@derive(Copy, Eq)
+pub enum Group { Typing, Erasing, Single }
+
+struct Change {
+    id: u64
+    at: Pos
+    removed: str
+    inserted: str
+    caret: Pos
+    anchor: Pos
+    group: Group
+}
+
+@derive(Copy, Eq)
+pub enum Move { Left, Right, Up, Down, WordLeft, WordRight, Home, End, DocStart, DocEnd, PageUp(u64), PageDown(u64) }
+
+pub struct Buffer {
+    lines: Vec<str>
+    caret: Pos = Pos {}
+    anchor: Pos = Pos {}
+    /// Columna visual que recuerdan las flechas arriba y abajo.
+    goal: Option<u64> = .None
+    /// Sube con cada cambio del texto.
+    rev: u64 = 0
+    /// Primera línea tocada desde la última vez que se coloreó el texto.
+    touched: u64 = 0
+    crlf: bool = false
+    priv undo: Vec<Change> = []
+    priv redo: Vec<Change> = []
+    priv next_id: u64 = 1
+    priv saved: u64 = 0
+    priv sealed: bool = true
+}
+
+/// Todo el archivo usa CRLF (si hay mezcla, los `\r` se conservan como texto).
+fn uses_crlf(text: str) -> bool {
+    let lf: u64 = 0
+    let crlf: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            lf += 1
+            if i > 0 && text.byte(i - 1) == '\r' { crlf += 1 }
+        }
+    }
+    lf > 0 && lf == crlf
+}
+
+pub fn Buffer.new(text: str) -> Buffer {
+    let crlf = uses_crlf(text)
+    let lines = if crlf { text.replace("\r\n", "\n").split("\n") } else { text.split("\n") }
+    Buffer { lines: move lines, crlf }
+}
+
+/// El texto completo, con los finales de línea originales.
+pub fn Buffer.text(b: Buffer) -> str {
+    let eol = if b.crlf { "\r\n" } else { "\n" }
+    std.text.join(b.lines, eol)
+}
+
+fn top_id(b: Buffer) -> u64 {
+    let n = b.undo.len()
+    if n == 0 { 0 } else { b.undo[n - 1].id }
+}
+
+pub fn Buffer.dirty(b: Buffer) -> bool { top_id(b) != b.saved }
+
+pub fn Buffer.mark_saved(mut b: Buffer) {
+    b.saved = top_id(b)
+    b.sealed = true
+}
+
+pub fn Buffer.has_selection(b: Buffer) -> bool { b.caret != b.anchor }
+
+/// La selección ordenada, de principio a fin.
+pub fn Buffer.selection(b: Buffer) -> (Pos, Pos) {
+    if b.caret.before(b.anchor) { (b.caret, b.anchor) } else { (b.anchor, b.caret) }
+}
+
+pub fn Buffer.slice(b: Buffer, from: Pos, to: Pos) -> str {
+    if from.line == to.line { return b.lines[from.line][from.col..to.col].clone() }
+    let first = b.lines[from.line]
+    let out = first[from.col..first.len()].clone()
+    for i in from.line + 1..to.line {
+        out.push("\n")
+        out.push(b.lines[i])
+    }
+    out.push("\n")
+    let tail: str = b.lines[to.line][0..to.col]
+    out.push(tail)
+    out
+}
+
+pub fn Buffer.selected(b: Buffer) -> str {
+    let (from, to) = b.selection()
+    b.slice(from, to)
+}
+
+/// Ajusta una posición cualquiera a un sitio válido entre dos letras.
+pub fn Buffer.clamp(b: Buffer, p: Pos) -> Pos {
+    let line = std.num.min<u64>(p.line, b.lines.len() - 1)
+    Pos { line, col: ui.doc.boundary(b.lines[line], p.col, .Before) }
+}
+
+/// Donde acaba `text` si empieza en `at`.
+fn end_of(at: Pos, text: str) -> Pos {
+    let line = at.line
+    let start: u64 = 0
+    let one = true
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' {
+            line += 1
+            start = i + 1
+            one = false
+        }
+    }
+    Pos { line, col: if one { at.col + text.len() } else { text.len() - start } }
+}
+
+/// Cambia `from..to` por `text` sin tocar el historial.
+fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) {
+    let head = b.lines[from.line][0..from.col].clone()
+    let last = b.lines[to.line]
+    let tail = last[to.col..last.len()].clone()
+    let parts = text.split("\n")
+    head.push(parts[0])
+    let n = parts.len()
+    if n == 1 && from.line == to.line {
+        head.push(tail)
+        b.lines[from.line] = move head
+    } else {
+        let old = std.mem.take(mut b.lines)
+        let next: Vec<str> = Vec.with_capacity(old.len() + n)
+        let i: u64 = 0
+        for line in move old {
+            if i == from.line {
+                if n == 1 { head.push(tail) }
+                next.push(std.mem.take(mut head))
+                for k in 1..n {
+                    let part = parts[k].clone()
+                    if k == n - 1 { part.push(tail) }
+                    next.push(move part)
+                }
+            }
+            if i < from.line || i > to.line { next.push(move line) }
+            i += 1
+        }
+        b.lines = move next
+    }
+    b.rev += 1
+    b.touched = std.num.min<u64>(b.touched, from.line)
+    b.goal = .None
+}
+
+/// Edición con historial: cambia `from..to` por `text` y deja el cursor al final.
+pub fn Buffer.edit(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group) {
+    if from == to && text.is_empty() { return }
+    let removed = b.slice(from, to)
+    let caret = b.caret
+    let anchor = b.anchor
+    splice(mut b, from, to, text)
+    let end = end_of(from, text)
+    b.caret = end
+    b.anchor = end
+    b.redo.clear()
+    let id = b.next_id
+    b.next_id += 1
+    let n = b.undo.len()
+    if n > 0 && !b.sealed && b.undo[n - 1].group == group {
+        let at = b.undo[n - 1].at
+        if group is .Typing && from == to && end_of(at, b.undo[n - 1].inserted) == from {
+            b.undo[n - 1].inserted.push(text)
+            b.undo[n - 1].id = id
+            return
+        }
+        if group is .Erasing && to == at && text.is_empty() {
+            let joined = move removed
+            joined.push(b.undo[n - 1].removed)
+            b.undo[n - 1].removed = move joined
+            b.undo[n - 1].at = from
+            b.undo[n - 1].id = id
+            return
+        }
+    }
+    b.sealed = group is .Single
+    b.undo.push(Change { id, at: from, removed: move removed, inserted: text.clone(), caret, anchor, group })
+}
+
+pub fn Buffer.undo(mut b: Buffer) -> bool {
+    let c = b.undo.pop() catch { NotFound {} => return false }
+    splice(mut b, c.at, end_of(c.at, c.inserted), c.removed)
+    b.caret = c.caret
+    b.anchor = c.anchor
+    b.sealed = true
+    b.redo.push(move c)
+    true
+}
+
+pub fn Buffer.redo(mut b: Buffer) -> bool {
+    let c = b.redo.pop() catch { NotFound {} => return false }
+    splice(mut b, c.at, end_of(c.at, c.removed), c.inserted)
+    b.caret = end_of(c.at, c.inserted)
+    b.anchor = b.caret
+    b.sealed = true
+    b.undo.push(move c)
+    true
+}
+
+/// Sustituye la selección (o inserta en el cursor).
+pub fn Buffer.insert(mut b: Buffer, text: str) {
+    let (from, to) = b.selection()
+    b.edit(from, to, text, .Single)
+}
+
+/// Texto tecleado: agrupa letras seguidas y empieza otro paso tras un espacio.
+pub fn Buffer.type_text(mut b: Buffer, text: str) {
+    let (from, to) = b.selection()
+    if text == "}" && from == to && is_blank(b.lines[from.line], from.col) && from.col >= TAB {
+        // Una llave de cierre sola en la línea vuelve un nivel atrás.
+        b.edit(Pos { line: from.line, col: from.col - TAB }, to, text, .Single)
+        return
+    }
+    if text == " " { b.sealed = true }
+    b.edit(from, to, text, if from == to { .Typing } else { .Single })
+}
+
+/// Los primeros `n` bytes de `line` son todos espacios.
+fn is_blank(line: str, n: u64) -> bool {
+    for i in 0..n { if line.byte(i) != ' ' { return false } }
+    true
+}
+
+fn indent_of(line: str) -> u64 {
+    let n: u64 = 0
+    while n < line.len() && (line.byte(n) == ' ' || line.byte(n) == '\t') { n += 1 }
+    n
+}
+
+/// Intro: conserva la sangría y la aumenta después de `{`, `(` o `[`.
+pub fn Buffer.newline(mut b: Buffer) {
+    let (from, to) = b.selection()
+    let line = b.lines[from.line]
+    let indent: str = line[0..std.num.min<u64>(indent_of(line), from.col)]
+    let opens = from.col > 0 && is_open(line.byte(from.col - 1))
+    let after = b.lines[to.line]
+    let closes = to.col < after.len() && is_close(after.byte(to.col))
+    let text = "\n${indent}"
+    if opens { text.push(std.text.repeat(" ", TAB)) }
+    let rest = if opens && closes { "\n${indent}" } else { "" }
+    b.edit(from, to, "${text}${rest}", .Single)
+    if !rest.is_empty() {
+        b.caret = end_of(from, text)
+        b.anchor = b.caret
+    }
+}
+
+fn is_open(c: u8) -> bool { c == '{' || c == '(' || c == '[' }
+fn is_close(c: u8) -> bool { c == '}' || c == ')' || c == ']' }
+
+/// Tabulador: avanza al siguiente múltiplo de cuatro, o sangra las líneas elegidas.
+pub fn Buffer.indent(mut b: Buffer) {
+    if b.caret.line != b.anchor.line {
+        shift_lines(mut b, true)
+        return
+    }
+    let (from, _) = b.selection()
+    let at = visual(b.lines[from.line], from.col)
+    b.insert(std.text.repeat(" ", TAB - at % TAB))
+}
+
+pub fn Buffer.dedent(mut b: Buffer) { shift_lines(mut b, false) }
+
+/// Sangra o quita sangría a las líneas de la selección en un solo paso.
+fn shift_lines(mut b: Buffer, right: bool) {
+    let (from, to) = b.selection()
+    // Una selección que acaba al principio de una línea no incluye esa línea.
+    let last = if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line }
+    let caret = b.caret
+    let anchor = b.anchor
+    let out = ""
+    for i in from.line..last + 1 {
+        let line = b.lines[i]
+        let old = line.len()
+        if i > from.line { out.push("\n") }
+        let cut: u64 = 0
+        if right {
+            if old > 0 { out.push(std.text.repeat(" ", TAB)) }
+        } else if old > 0 && line.byte(0) == '\t' {
+            cut = 1
+        } else {
+            while cut < TAB && cut < old && line.byte(cut) == ' ' { cut += 1 }
+        }
+        let kept: str = line[cut..old]
+        out.push(kept)
+        let add = if right && old > 0 { TAB } else { 0 }
+        if caret.line == i { caret.col = shifted(caret.col, add, cut) }
+        if anchor.line == i { anchor.col = shifted(anchor.col, add, cut) }
+    }
+    let start = Pos { line: from.line }
+    let end = Pos { line: last, col: b.lines[last].len() }
+    if b.slice(start, end) == out { return }
+    b.edit(start, end, out, .Single)
+    b.caret = caret
+    b.anchor = anchor
+}
+
+fn shifted(col: u64, add: u64, cut: u64) -> u64 {
+    if col == 0 { 0 } else if col > cut { col + add - cut } else { add }
+}
+
+pub fn Buffer.backspace(mut b: Buffer, word: bool) {
+    if b.has_selection() { b.insert(""); return }
+    let to = b.caret
+    let line = b.lines[to.line]
+    let from = if word { step(b, to, .WordLeft) }
+        else if to.col >= TAB && to.col % TAB == 0 && is_blank(line, to.col) { Pos { line: to.line, col: to.col - TAB } }
+        else { step(b, to, .Left) }
+    b.edit(from, to, "", if word { .Single } else { .Erasing })
+}
+
+pub fn Buffer.delete(mut b: Buffer, word: bool) {
+    if b.has_selection() { b.insert(""); return }
+    let from = b.caret
+    let to = step(b, from, if word { .WordRight } else { .Right })
+    b.edit(from, to, "", .Single)
+}
+
+fn is_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 128u8 }
+
+/// La posición a la que lleva `m` desde `p`, sin recordar columna.
+fn step(b: Buffer, p: Pos, m: Move) -> Pos {
+    let line = b.lines[p.line]
+    match m {
+        .Left => if p.col > 0 { Pos { line: p.line, col: ui.doc.boundary(line, p.col - 1, .Before) } }
+            else if p.line > 0 { Pos { line: p.line - 1, col: b.lines[p.line - 1].len() } }
+            else { p }
+        .Right => if p.col < line.len() { Pos { line: p.line, col: ui.doc.boundary(line, p.col + 1, .After) } }
+            else if p.line + 1 < b.lines.len() { Pos { line: p.line + 1 } }
+            else { p }
+        .WordLeft => {
+            if p.col == 0 { return step(b, p, .Left) }
+            let c = p.col
+            while c > 0 && line.byte(c - 1) == ' ' { c -= 1 }
+            if c == 0 { return Pos { line: p.line } }
+            if is_word(line.byte(c - 1)) {
+                while c > 0 && is_word(line.byte(c - 1)) { c -= 1 }
+            } else {
+                while c > 0 && !is_word(line.byte(c - 1)) && line.byte(c - 1) != ' ' { c -= 1 }
+            }
+            Pos { line: p.line, col: c }
+        }
+        .WordRight => {
+            let n = line.len()
+            if p.col == n { return step(b, p, .Right) }
+            let c = p.col
+            if is_word(line.byte(c)) {
+                while c < n && is_word(line.byte(c)) { c += 1 }
+            } else {
+                while c < n && !is_word(line.byte(c)) && line.byte(c) != ' ' { c += 1 }
+            }
+            while c < n && line.byte(c) == ' ' { c += 1 }
+            Pos { line: p.line, col: c }
+        }
+        // Inicio alterna entre la primera letra y el margen.
+        .Home => {
+            let first = indent_of(line)
+            Pos { line: p.line, col: if p.col == first { 0 } else { first } }
+        }
+        .End => Pos { line: p.line, col: line.len() }
+        .DocStart => Pos {}
+        .DocEnd => { let n = b.lines.len() - 1; Pos { line: n, col: b.lines[n].len() } }
+        .Up | .Down | .PageUp(_) | .PageDown(_) => p
+    }
+}
+
+pub fn Buffer.go(mut b: Buffer, m: Move, extend: bool) {
+    let p = b.caret
+    let last = b.lines.len() - 1
+    let target: Option<u64> = match m {
+        .Up => .Some(if p.line == 0 { 0 } else { p.line - 1 })
+        .Down => .Some(std.num.min<u64>(p.line + 1, last))
+        .PageUp(n) => .Some(p.line - std.num.min<u64>(n, p.line))
+        .PageDown(n) => .Some(std.num.min<u64>(p.line + n, last))
+        _ => .None
+    }
+    b.sealed = true
+    if target is .Some(line) {
+        let goal = b.goal ?? visual(b.lines[p.line], p.col)
+        b.caret = if line == p.line {
+            // Arriba en la primera línea va al principio; abajo en la última, al final.
+            step(b, p, if m is .Up | .PageUp(_) { .DocStart } else { .DocEnd })
+        } else { Pos { line, col: col_at(b.lines[line], goal) } }
+        b.goal = .Some(goal)
+    } else {
+        let (from, to) = b.selection()
+        b.caret = if !extend && b.has_selection() && m is .Left { from }
+            else if !extend && b.has_selection() && m is .Right { to }
+            else { step(b, p, m) }
+        b.goal = .None
+    }
+    if !extend { b.anchor = b.caret }
+}
+
+pub fn Buffer.place(mut b: Buffer, p: Pos, extend: bool) {
+    b.caret = b.clamp(p)
+    if !extend { b.anchor = b.caret }
+    b.goal = .None
+    b.sealed = true
+}
+
+pub fn Buffer.select_all(mut b: Buffer) {
+    b.anchor = Pos {}
+    b.caret = step(b, b.caret, .DocEnd)
+    b.sealed = true
+}
+
+pub fn Buffer.select_word(mut b: Buffer, p: Pos) {
+    let at = b.clamp(p)
+    let line = b.lines[at.line]
+    let a = at.col
+    let z = at.col
+    while a > 0 && is_word(line.byte(a - 1)) { a -= 1 }
+    while z < line.len() && is_word(line.byte(z)) { z += 1 }
+    if a == z && z < line.len() { z = ui.doc.boundary(line, z + 1, .After) }
+    b.anchor = Pos { line: at.line, col: a }
+    b.caret = Pos { line: at.line, col: z }
+    b.goal = .None
+    b.sealed = true
+}
+
+pub fn Buffer.select_line(mut b: Buffer, line: u64) {
+    let l = std.num.min<u64>(line, b.lines.len() - 1)
+    b.anchor = Pos { line: l }
+    b.caret = if l + 1 < b.lines.len() { Pos { line: l + 1 } } else { Pos { line: l, col: b.lines[l].len() } }
+    b.goal = .None
+    b.sealed = true
+}
+
+fn advance(cell: u64, c: u32) -> u64 {
+    if c == 9u32 { cell + TAB - cell % TAB } else { cell + ui.tokens.scalar_width(c) }
+}
+
+/// Columna de la rejilla (en celdas) del byte `col`.
+pub fn visual(line: str, col: u64) -> u64 {
+    let cell: u64 = 0
+    let i: u64 = 0
+    while i < col && i < line.len() {
+        let d = std.text.decode_char(line, i)
+        cell = advance(cell, d.c)
+        i += d.len
+    }
+    cell
+}
+
+/// El byte más cercano a la celda `goal`, siempre entre dos letras.
+pub fn col_at(line: str, goal: u64) -> u64 {
+    let cell: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let next = ui.doc.boundary(line, i + 1, .After)
+        let after = visual_from(line, i, next, cell)
+        if after > goal { return if goal - cell < after - goal { i } else { next } }
+        cell = after
+        i = next
+    }
+    line.len()
+}
+
+fn visual_from(line: str, from: u64, to: u64, cell: u64) -> u64 {
+    let c = cell
+    let i = from
+    while i < to {
+        let d = std.text.decode_char(line, i)
+        c = advance(c, d.c)
+        i += d.len
+    }
+    c
+}
