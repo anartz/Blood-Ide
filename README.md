@@ -1,89 +1,90 @@
 # Bloodletter
 
-[English](https://github.com/anartz/Blood-Ide/blob/main/README.md) · **Castellano**
+**English** · [Castellano](README.es.md)
 
-Un entorno de desarrollo para el lenguaje [Blood](https://github.com/anomalyco/blood), escrito en
-Blood. Abre una carpeta, edita sus archivos y comprueba, prueba y ejecuta el proyecto sin salir de la
-ventana. Para Linux, Windows y Mac, en español y en inglés.
+A development environment for the [Blood](https://github.com/anomalyco/blood) language, written in
+Blood. Open a folder, edit its files, and check, test and run the project without leaving the window.
+For Linux, Windows and Mac, in English and Spanish.
 
-Creado por [anartz](https://github.com/anartz). El nombre, *bloodletter*, es «desangrador» en inglés.
+Created by [anartz](https://github.com/anartz).
 
-![Bloodletter con su propio código abierto y sus pruebas superadas](docs/captura.png)
+![Bloodletter with its own code open and its tests passing](docs/screenshot.png)
 
-## En qué equipos funciona
+## Where it works
 
-| Sistema | Desde | Notas |
+| System | From | Notes |
 |---|---|---|
-| Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
-| Windows 10 y 11 de 64 bits | PC de 2011 | Sin tarjeta gráfica moderna también funciona, dibujando con el procesador |
-| Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
-| Mac con Intel | 2012, con macOS 10.15 | Experimental: Blood no lo admite oficialmente. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
+| 64-bit Linux | 2011 PCs | Ubuntu 24.04, Linux Mint 22, Debian 13 or later |
+| 64-bit Windows 10 and 11 | 2011 PCs | It also works without a modern graphics card, drawing with the processor |
+| Mac with Apple Silicon | 2020 | To run programs, Blood requires macOS 15 |
+| Intel Mac | 2012, with macOS 10.15 | Experimental: Blood does not officially support it. Running programs needs clang 16, which arrives with macOS 13.5 |
 
-En un Mac de 2011 no puede funcionar con macOS: su tarjeta gráfica no tiene Metal, que es con lo que
-se dibuja la ventana. Con Linux instalado, sí.
+It cannot work on a 2011 Mac with macOS: its graphics card lacks Metal, which is what draws the
+window. With Linux installed, it can.
 
-Windows 7 y 8 tampoco sirven.
+Windows 7 and 8 do not work either.
 
-## Descargarlo
+## Download
 
-| Sistema | Archivo |
+| System | File |
 |---|---|
-| Windows 10 y 11 | [Bloodletter-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-windows.zip) |
-| Mac con Apple Silicon (M1 o posterior) | [Bloodletter-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-arm64.zip) |
-| Mac con Intel | [Bloodletter-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-intel.zip) |
+| Windows 10 and 11 | [Bloodletter-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-windows.zip) |
+| Mac with Apple Silicon (M1 or later) | [Bloodletter-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-arm64.zip) |
+| Intel Mac | [Bloodletter-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-mac-intel.zip) |
 | Linux | [Bloodletter-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Bloodletter-linux.tar.gz) |
 
-Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple Silicon, donde se
-instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
-macOS avisan la primera vez que se abren.
+Each package has the IDE, an example and the Blood compiler, except on Apple Silicon, where the
+official one is installed separately. Start with its `README.txt`. They have no digital signature, so
+Windows and macOS warn you the first time you open them.
 
-## Compilarlo en Linux
+## Building it on Linux
 
 ```sh
-git clone -b castellano https://github.com/anartz/Blood-Ide.git
+git clone https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
-./scripts/setup.sh                       # instala lo que falte; pide sudo
+./scripts/setup.sh                       # installs whatever is missing; asks for sudo
 export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=clang-19 blood build ide.main -o bloodletter   # la orden exacta la dice setup.sh al terminar
-./bloodletter ruta/a/tu/proyecto
+BLOOD_CC=clang-19 blood build ide.main -o bloodletter   # setup.sh prints the exact command at the end
+./bloodletter path/to/your/project
 ```
 
-`setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
-y Blood 0.0.19 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
-uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
+`setup.sh` installs system packages with `apt`, the wgpu-native graphics library in `/usr/local` and
+Blood 0.0.19 in `~/.blood`. That official compiler needs a processor from 2013 or later; for an older
+one, use the ready-made package, which has its own.
 
-## Usarlo
+## Using it
 
-La ventana sale en el idioma del sistema: español, también si está en catalán, euskera o gallego, e
-inglés en los demás casos. Para elegirlo tú, da a la variable `BLOODLETTER_LANG` el valor `es` o `en`.
+The window follows the system language: Spanish, also when it is in Catalan, Basque or Galician, and
+English otherwise. To choose it yourself, set the variable `BLOODLETTER_LANG` to `en` or `es`.
 
-| Tecla | Qué hace |
+| Key | What it does |
 |---|---|
-| Ctrl+S | Guardar |
-| Ctrl+W | Cerrar la pestaña |
-| F7 | Comprobar (`blood check`) |
-| F8 | Probar (`blood test`) |
-| F5 | Ejecutar (`blood run`) |
-| Mayús+F5 | Detener lo que esté en marcha |
-| Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
-| Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
-| Ctrl+Q | Salir |
+| Ctrl+S | Save |
+| Ctrl+W | Close the tab |
+| F7 | Check (`blood check`) |
+| F8 | Test (`blood test`) |
+| F5 | Run (`blood run`) |
+| Shift+F5 | Stop whatever is running |
+| Ctrl+Z, Ctrl+Y | Undo, redo |
+| Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| Ctrl+Q | Quit |
 
-En un Mac, ⌘ en lugar de Ctrl. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
+On a Mac, ⌘ instead of Ctrl. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
-- Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
-- Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
-- Haz clic en un error de la salida para ir a su línea.
-- Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
+- Checking, testing and running save every modified file first.
+- The package (`package.blood`) used is that of the file you are looking at.
+- Click an error in the output to go to its line.
+- If another program changes a file, the IDE reloads it when you have not touched it, and asks before
+  overwriting it otherwise.
 
-## Lo que aún no hace
+## What it does not do yet
 
-- Crear, renombrar o borrar archivos.
-- Buscar y reemplazar, autocompletar o marcar los errores sobre el código.
-- Enviar texto a un programa en marcha.
-- Cambiar el tamaño de la letra.
+- Create, rename or delete files.
+- Find and replace, autocomplete, or mark errors on the code.
+- Send text to a running program.
+- Change the font size.
 
-## Desarrollo
+## Development
 
 ```sh
 blood check ide
@@ -91,59 +92,59 @@ blood test ide
 blood lint ide
 ```
 
-El código del IDE está en `ide/`:
+The IDE's code is in `ide/`:
 
-| Archivo | Contenido |
+| File | Contents |
 |---|---|
-| `buffer.blood` | Texto, cursor, selección, deshacer |
-| `editor.blood` | Teclado, ratón, colores y dibujo del código |
-| `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
-| `paths.blood` | Rutas con las reglas de cada sistema |
-| `console.blood` | Texto de la salida y enlaces a los errores |
-| `app.blood` | Estado de la ventana y su aspecto |
-| `lang.blood` | Español o inglés |
-| `main.blood` | Bucle principal y proceso en marcha |
-| `native.blood`, `native/` | Lo que cada sistema hace a su manera |
+| `buffer.blood` | Text, cursor, selection, undo |
+| `editor.blood` | Keyboard, mouse, colours and drawing of the code |
+| `project.blood` | Folders, reading and saving, which command to start |
+| `paths.blood` | Paths with each system's rules |
+| `console.blood` | Output text and links to errors |
+| `app.blood` | Window state and appearance |
+| `lang.blood` | English or Spanish |
+| `main.blood` | Main loop and running process |
+| `native.blood`, `native/` | What each system does its own way |
 
-Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
+Blood generates the code for the other systems from Linux, and there clang is enough to finish it:
 
-| Guion | Qué hace |
+| Script | What it does |
 |---|---|
-| `generar.sh` | En Linux, genera el código del IDE para Windows y Mac |
-| `terminar.sh` | En Windows o Mac, lo convierte en programa |
-| `compilador.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
-| `empaquetar.sh` | Junta el IDE y el compilador |
-| `probar-ventana.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
+| `generate.sh` | On Linux, generates the IDE's code for Windows and Mac |
+| `finish.sh` | On Windows or a Mac, turns it into a program |
+| `compiler.sh` | The same with the Blood compiler itself, for computers with no official download |
+| `package.sh` | Puts the IDE and the compiler together |
+| `test-window.sh`, `.ps1` | Opens the IDE, types in it and checks the result |
 
-GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al publicar una
-versión en GitHub, `publicar.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
-en `licencias/`.
+GitHub does all this with every change (`.github/workflows/build.yml`). When a release is published on
+GitHub, `publish.yml` adds those packages to it. The licences of what they have inside are in
+`licenses/`.
 
-`pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
+`pkg/` holds copies of packages from Blood 0.0.19 (MIT licence, `pkg/LICENSE`), with these fixes:
 
-- `patches/dead-keys.patch`: escribir tildes en Linux. Ya existe en la rama `dev` oficial.
-- `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
-- `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
-- `patches/win-close.patch`: en Windows 10, la ventana se colgaba a veces al acabar un programa.
+- `patches/dead-keys.patch`: typing accents on Linux. Already in the official `dev` branch.
+- `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
+- `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
+- `patches/win-close.patch`: on Windows 10, the window sometimes hung when a program ended.
 
-`patches/mac-intel.patch` se aplica al compilador para los Mac con Intel.
+`patches/mac-intel.patch` is applied to the compiler for Intel Macs.
 
-## Las dos versiones del código
+## The two editions of the code
 
-La rama [`main`](https://github.com/anartz/Blood-Ide/tree/main) tiene el código explicado en inglés y
-la rama [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano), en castellano. El
-programa es el mismo en las dos.
+The [`main`](https://github.com/anartz/Blood-Ide/tree/main) branch has the code explained in English,
+and the [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano) branch, in Spanish. The
+program is the same in both.
 
-## Licencia
+## Licence
 
-Copyright © 2026 anartz. Bloodletter es software libre con licencia
-[GPL 3.0 o posterior](LICENSE), con mención obligatoria al autor ([NOTICE](NOTICE)).
+Copyright © 2026 anartz. Bloodletter is free software under the
+[GPL 3.0 or later](LICENSE), and the author must be credited ([NOTICE](NOTICE)).
 
-Puedes usarlo, también para ganar dinero, copiarlo, cambiarlo y hacer tu propio fork. A cambio, si lo
-distribuyes, con cambios o sin ellos:
+You can use it, also to make money, copy it, change it and make your own fork. In return, if you
+distribute it, with or without changes:
 
-- mantén la mención a anartz y el enlace a este repositorio;
-- comparte tu versión con esta misma licencia y con su código;
-- indica que la has modificado, si es el caso.
+- keep the credit to anartz and the link to this repository;
+- share your version under this same licence, with its source code;
+- say that you have modified it, if you have.
 
-`pkg/` y `patches/` son de Blood y siguen con su licencia MIT.
+`pkg/` and `patches/` belong to Blood and keep their MIT licence.

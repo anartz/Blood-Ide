@@ -7,6 +7,6 @@ Bloodletter for Mac
 4. On a Mac with Apple Silicon, install Blood too, following https://github.com/anomalyco/blood
    (it requires macOS 15). The Intel version already has it inside.
 
-There is a project to try in "ejemplo".
+There is a project to try in "example".
 
 Created by anartz. Source code and licence: https://github.com/anartz/Blood-Ide

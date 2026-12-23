@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
+# Opens the IDE on Windows, types in it as a person would and checks the result.
+param([string]$Ide, [string]$Photos, [switch]$WithCompiler)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class W {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public struct R { public int L, T, Ri, B; }
+}
+'@
+[void][W]::SetProcessDPIAware()
+New-Item -ItemType Directory -Force $Photos | Out-Null
+$Photos = (Resolve-Path $Photos).Path
+function Photo($name) {
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $img.Save("$Photos\$name.png"); $img.Dispose()
+}
+function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
+function Click($x, $y) {
+    $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+    [void][W]::SetCursorPos($r.L + $x, $r.T + $y); Start-Sleep -Milliseconds 100
+    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+}
+
+$proj = Join-Path ([IO.Path]::GetTempPath()) 'example año'
+Remove-Item -Recurse -Force $proj -ErrorAction SilentlyContinue
+Copy-Item -Recurse "$PSScriptRoot\example" $proj
+$main = Join-Path $proj 'main.blood'
+$env:BLOODLETTER_QUIET = '1'
+$p = Start-Process -FilePath $Ide -ArgumentList "`"$main`"" -PassThru -RedirectStandardError "$Photos\errors.txt"
+try {
+    foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }
+    if ($p.HasExited) { throw "the IDE closed by itself with code $($p.ExitCode): $(Get-Content -Raw "$Photos\errors.txt")" }
+    if ($p.MainWindowHandle -eq 0) { Photo 'no-window'; throw 'the window did not appear' }
+    [void][W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 2
+    Photo '1-open'
+    Click 600 300
+    Keys '^{END}'
+    Keys '// hello from Windows: ñandú{ENTER}'
+    Photo '2-typed'
+    Keys '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($main).Contains('// hello from Windows: ñandú'))) { Photo 'not-saved'; throw 'what was typed did not reach the file' }
+    foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hello from')) { Keys '^z'; Click 200 54; Start-Sleep 1 } }
+    if ([IO.File]::ReadAllText($main).Contains('hello from')) { Photo 'not-undone'; throw 'undo or the Save button did not work' }
+    if ($WithCompiler) {
+        Keys '{F5}'
+        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
+        Start-Sleep 1
+    }
+    Photo '3-final'
+    [void]$p.CloseMainWindow()
+    if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
+    $code = $p.ExitCode
+
+    # With a double click there is no folder: the IDE asks for it.
+    $other = "$env:PUBLIC\project"
+    Remove-Item -Recurse -Force $other -ErrorAction SilentlyContinue
+    Copy-Item -Recurse "$PSScriptRoot\example" $other
+    $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Photos\errors.txt"
+    Start-Sleep 5
+    if ($p.HasExited) { throw "it does not start with a double click: $(Get-Content -Raw "$Photos\errors.txt")" }
+    Photo '4-choose'
+    Keys "$other{ENTER}"; Start-Sleep 2; Keys '{ENTER}'
+    foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'project*') { break } }
+    Start-Sleep 2; Photo '5-chosen'
+    if ($p.HasExited -or $p.MainWindowTitle -notlike 'project*') { throw "it did not open the chosen folder: $($p.MainWindowTitle)" }
+    [void]$p.CloseMainWindow()
+    if (-not $p.WaitForExit(5000)) { throw 'the second window did not close' }
+    "window: ok (code $code)"
+} finally { if (-not $p.HasExited) { $p.Kill() } }

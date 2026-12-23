@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 anartz
-"""Corrige el código generado para Mac con Intel, en la carpeta que se le da.
+"""Fixes the code generated for Intel Macs, in the folder it is given.
 
-- `stat` y sus hermanas rellenan ahí todavía la estructura antigua; la que Blood espera es la de los
-  símbolos acabados en `$INODE64`.
-- LLVM no sabe calcular ahí la distancia a un dato de otro archivo. Los nombres de función que usan
-  los avisos de error se declaran como definición débil: el enlazador se queda con la de verdad.
+- `stat` and its siblings still fill in the old structure there; the one Blood expects belongs to the
+  symbols ending in `$INODE64`.
+- LLVM cannot compute the distance to data in another file there. The function names used by error
+  messages are declared as weak definitions: the linker keeps the real one.
 
-`patches/mac-intel.patch` hace lo mismo dentro del compilador de Blood.
+`patches/mac-intel.patch` does the same inside the Blood compiler.
 """
 import pathlib
 import re
@@ -22,11 +22,11 @@ for path in sorted(pathlib.Path(sys.argv[1]).glob("*.ll")):
     names += n
     lines = text.splitlines(keepends=True)
     for i, line in enumerate(lines):
-        # Las líneas que empiezan por @ son datos: el propio compilador lleva estos nombres en textos.
+        # Lines starting with @ are data: the compiler itself has these names in its texts.
         if not line.startswith("@"):
             lines[i], k = STAT.subn(r"@\1$INODE64", line)
             stats += k
     path.write_text("".join(lines))
-print(f"mac-intel: {stats} llamadas a stat y {names} nombres")
+print(f"mac-intel: {stats} calls to stat and {names} names")
 if stats == 0 or names == 0:
-    sys.exit("mac-intel: no había nada que corregir; ¿ha cambiado el código generado?")
+    sys.exit("mac-intel: there was nothing to fix; has the generated code changed?")

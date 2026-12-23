@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 anartz
-# Genera desde Linux el código del IDE para Windows y Mac, en CARPETA/<sistema>.
-# `scripts/terminar.sh` lo convierte en programa en cada sistema.
+# Generates the IDE's code for Windows and Mac from Linux, in FOLDER/<system>.
+# `scripts/finish.sh` turns it into a program on each system.
 set -euo pipefail
 
 out=$(mkdir -p "$1" && cd "$1" && pwd)
 cd "$(dirname "$0")/.."
-# Sin instrucciones de procesadores posteriores a 2011, y desde macOS 10.15 (11 en Apple Silicon).
+# No instructions from processors later than 2011, and from macOS 10.15 (11 on Apple Silicon).
 export BLOOD_CPU=generic
 emit() { MACOSX_DEPLOYMENT_TARGET=${3:-} blood --no-color build ide.main --emit ir --target "$2" -o "$out/$1"; }
 emit windows x86_64-pc-windows-msvc

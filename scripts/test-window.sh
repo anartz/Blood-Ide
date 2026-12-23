@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
+# Opens the IDE on Linux or a Mac, types in it as a person would and checks the result.
+# Usage: test-window.sh PROGRAM PHOTO_FOLDER [with-compiler]
+# On Linux it needs xdotool, ImageMagick and a screen (`xvfb-run`).
+set -euo pipefail
+ide=$1
+photos=$(mkdir -p "$2" && cd "$2" && pwd)
+proj=$(mktemp -d)/"example año"
+cp -R "$(dirname "$0")/example" "$proj"
+main="$proj/main.blood"
+
+if [ "$(uname)" = Darwin ]; then
+    photo() { screencapture -x "$photos/$1.png"; }
+    sys() { osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
+    front() { sys "set frontmost of (first process whose unix id is $pid) to true"; }
+    write() { sys "keystroke \"$1\""; }
+    shortcut() { sys "keystroke \"$1\" using command down"; }
+    go_end() { sys 'key code 125 using command down'; }
+    enter() { sys 'key code 36'; }
+    run() { sys 'key code 96'; }
+    mouse=$(mktemp -d)/mouse
+    clang -x c - -framework ApplicationServices -o "$mouse" <<'C'
+#include <ApplicationServices/ApplicationServices.h>
+#include <unistd.h>
+int main(int n, char **v) {
+    CGPoint at = CGPointMake(atof(v[1]), atof(v[2]));
+    CGEventType steps[] = { kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp };
+    for (int i = 0; i < 3; i++) {
+        CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(NULL, steps[i], at, kCGMouseButtonLeft));
+        usleep(150000);
+    }
+}
+C
+    save_with_mouse() {
+        local at
+        at=$(osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)")
+        "$mouse" $((${at%%,*} + 160)) $((${at##*, } + 51)); sleep 0.4
+    }
+else
+    photo() { import -window root "$photos/$1.png"; }
+    key() { xdotool key "$1"; sleep 0.4; }
+    front() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)"; sleep 0.4; }
+    write() { xdotool type --delay 25 "$1"; sleep 0.4; }
+    shortcut() { key "ctrl+$1"; }
+    go_end() { key ctrl+End; }
+    enter() { key Return; }
+    run() { key F5; }
+    save_with_mouse() {
+        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)" 66 23 click 1; sleep 0.4
+    }
+fi
+visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Bloodletter' > /dev/null 2>&1; }
+fail() { photo failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
+
+"$ide" "$main" 2> "$photos/errors.txt" &
+pid=$!
+trap 'kill $pid 2>/dev/null || true' EXIT
+for _ in $(seq 60); do sleep 0.5; ! visible || break; kill -0 $pid 2>/dev/null || break; done
+sleep 4
+kill -0 $pid 2>/dev/null || fail "the IDE closed by itself"
+photo 1-open
+front
+go_end
+write "// hello from $(uname)"
+enter
+photo 2-typed
+shortcut s
+sleep 1
+grep -q "hello from" "$main" || fail "what was typed did not reach the file"
+for _ in 1 2 3; do ! grep -q "hello from" "$main" || { shortcut z; save_with_mouse; sleep 1; }; done
+! grep -q "hello from" "$main" || fail "undo or the Save button did not work"
+if [ "${3:-}" = with-compiler ]; then
+    run
+    sleep 1
+    for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
+    sleep 1
+fi
+photo 3-final
+shortcut q
+for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
+! kill -0 $pid 2>/dev/null || fail "the window did not close"
+
+# With a double click there is no folder: the IDE asks for it.
+if [ "$(uname)" = Darwin ]; then
+    other=$(mktemp -d /tmp/ide.XXXX)/project
+    cp -R "$(dirname "$0")/example" "$other"
+    open "${ide%/Contents/*}"
+    sleep 10
+    pid=$(pgrep -nf "${ide##*/Bloodletter/}") || fail "it does not start with a double click"
+    photo 4-choose
+    sys 'keystroke "/"'; sleep 1
+    sys 'key code 51'; write "$other"; sleep 1
+    enter; sleep 1; enter
+    for _ in $(seq 40); do
+        sleep 0.5
+        title=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
+        [[ "$title" != project* ]] || break
+    done
+    photo 5-chosen
+    [[ "$title" == project* ]] || fail "it did not open the chosen folder: $title"
+    shortcut q
+fi
+echo "window: ok"

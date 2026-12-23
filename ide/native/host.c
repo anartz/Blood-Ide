@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-// Lo poco que el IDE pide al sistema y que Blood no ofrece. Los textos van y vienen en UTF-8.
+// The few things the IDE asks of the system that Blood does not offer. Text comes and goes in UTF-8.
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,15 +15,15 @@ static uint64_t put(const char *text, size_t len, uint8_t *out, uint64_t cap) {
     return len;
 }
 
-/// Uno si al procesador le falta algo de lo que Blood da por hecho: AVX2, BMI2 y FMA, de 2013.
+/// One if the processor lacks something Blood takes for granted: AVX2, BMI2 and FMA, from 2013.
 uint32_t ide_old_cpu(void) {
 #if defined(__x86_64__)
-    // A mano, y no con __builtin_cpu_supports, que en Windows pide una biblioteca aparte.
+    // By hand, and not with __builtin_cpu_supports, which needs a separate library on Windows.
     uint32_t a, b, c, d, saved_low, saved_high;
     if (!__get_cpuid(1, &a, &b, &c, &d)) return 1u;
     const uint32_t fma = 1u << 12, osxsave = 1u << 27, avx = 1u << 28;
     if ((c & (fma | osxsave | avx)) != (fma | osxsave | avx)) return 1u;
-    // El sistema tiene que guardar los registros de AVX al cambiar de programa.
+    // The system has to save the AVX registers when switching programs.
     __asm__("xgetbv" : "=a"(saved_low), "=d"(saved_high) : "c"(0));
     if ((saved_low & 6u) != 6u) return 1u;
     const uint32_t avx2 = 1u << 5, bmi2 = 1u << 8;
@@ -33,7 +33,7 @@ uint32_t ide_old_cpu(void) {
 #endif
 }
 
-/// Uno si se pide español con `BLOODLETTER_LANG`, cero si se pide otro idioma, y -1 si no se pide ninguno.
+/// One if `BLOODLETTER_LANG` asks for Spanish, zero if it asks for another language, -1 if it is not set.
 static int asked_spanish(void) {
     const char *asked = getenv("BLOODLETTER_LANG");
     return asked && *asked ? strncmp(asked, "es", 2) == 0 : -1;
@@ -43,7 +43,7 @@ static int asked_spanish(void) {
 #include <windows.h>
 #include <shobjidl.h>
 
-/// Uno si la ventana va en español: también con Windows en catalán, euskera o gallego.
+/// One if the window is in Spanish: also when Windows is in Catalan, Basque or Galician.
 uint32_t ide_spanish(void) {
     int asked = asked_spanish();
     if (asked >= 0) return (uint32_t)asked;
@@ -87,7 +87,7 @@ uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
     return len;
 }
 
-// El programa no tiene consola: un error de arranque se vería como «no pasa nada».
+// The program has no console: an error at startup would look as if nothing had happened.
 void ide_alert(const uint8_t *text, uint64_t len) {
     wchar_t wide[1024];
     int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, wide, 1023);
@@ -99,7 +99,7 @@ void ide_alert(const uint8_t *text, uint64_t len) {
 #else
 void ide_alert(const uint8_t *text, uint64_t len) { fprintf(stderr, "bloodletter: %.*s\n", (int)len, (const char *)text); }
 
-/// Uno si la ventana va en español: también con el sistema en catalán, euskera o gallego.
+/// One if the window is in Spanish: also when the system is in Catalan, Basque or Galician.
 static uint32_t is_spanish(const char *lang) {
     return strncmp(lang, "es", 2) == 0 || strncmp(lang, "ca", 2) == 0 || strncmp(lang, "eu", 2) == 0 || strncmp(lang, "gl", 2) == 0;
 }
@@ -108,7 +108,7 @@ static uint32_t is_spanish(const char *lang) {
 #include <mach-o/dyld.h>
 #include <limits.h>
 
-/// En `host_mac.m`: el primer idioma de los Ajustes del Sistema, como `es-ES`.
+/// In `host_mac.m`: the first language in System Settings, such as `es-ES`.
 const char *ide_mac_lang(void);
 
 uint32_t ide_spanish(void) {

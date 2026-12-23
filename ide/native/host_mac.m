@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-// El panel de macOS para elegir una carpeta.
+// The macOS panel to choose a folder, and the system language.
 #import <AppKit/AppKit.h>
 #include <stdint.h>
 #include <string.h>
@@ -17,7 +17,7 @@ const char *ide_mac_lang(void) {
 
 uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
-        // Al arrancar todavía no hay ventana, y el panel saldría sin pasar a primer plano.
+        // At startup there is no window yet, and the panel would open without coming to the front.
         [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyRegular];
         [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
