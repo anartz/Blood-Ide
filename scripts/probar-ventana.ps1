@@ -1,0 +1,61 @@
+# Abre el IDE en Windows, escribe en él como lo haría una persona y comprueba el resultado.
+param([string]$Ide, [string]$Fotos, [switch]$ConCompilador)
+$ErrorActionPreference = 'Stop'
+Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class W {
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+  public struct R { public int L, T, Ri, B; }
+}
+'@
+[void][W]::SetProcessDPIAware()
+New-Item -ItemType Directory -Force $Fotos | Out-Null
+$Fotos = (Resolve-Path $Fotos).Path
+function Foto($name) {
+    $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+    $img = New-Object System.Drawing.Bitmap $b.Width, $b.Height
+    [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+    $img.Save("$Fotos\$name.png"); $img.Dispose()
+}
+function Teclas($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
+function Clic($x, $y) {
+    $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+    [void][W]::SetCursorPos($r.L + $x, $r.T + $y); Start-Sleep -Milliseconds 100
+    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+}
+
+$proj = Join-Path ([IO.Path]::GetTempPath()) 'ejemplo año'
+Remove-Item -Recurse -Force $proj -ErrorAction SilentlyContinue
+Copy-Item -Recurse "$PSScriptRoot\ejemplo" $proj
+$main = Join-Path $proj 'main.blood'
+$env:BLOOD_IDE_QUIET = '1'
+$p = Start-Process -FilePath $Ide -ArgumentList "`"$main`"" -PassThru -RedirectStandardError "$Fotos\errores.txt"
+try {
+    foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }
+    if ($p.HasExited) { throw "el IDE se cerró solo con código $($p.ExitCode): $(Get-Content -Raw "$Fotos\errores.txt")" }
+    if ($p.MainWindowHandle -eq 0) { Foto 'sin-ventana'; throw 'no apareció la ventana' }
+    [void][W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 2
+    Foto '1-abierto'
+    Clic 600 300
+    Teclas '^{END}'
+    Teclas '// hola desde Windows: ñandú{ENTER}'
+    Foto '2-escrito'
+    Teclas '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($main).Contains('// hola desde Windows: ñandú'))) { Foto 'sin-guardar'; throw 'lo escrito no llegó al archivo' }
+    Teclas '^z'; Teclas '^s'; Start-Sleep 1
+    if ([IO.File]::ReadAllText($main).Contains('hola desde')) { throw 'deshacer no funcionó' }
+    if ($ConCompilador) {
+        Teclas '{F5}'
+        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
+        Start-Sleep 1
+    }
+    Foto '3-final'
+    [void]$p.CloseMainWindow()
+    if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
+    "ventana: bien (código $($p.ExitCode))"
+} finally { if (-not $p.HasExited) { $p.Kill() } }

@@ -1,6 +1,10 @@
 /// Punto de entrada: abre la carpeta indicada y atiende la ventana y el proceso en marcha.
 namespace ide
 
+const NO_WINDOW: str = if std.os.windows() { "No se puede abrir la ventana. Hace falta Windows 10 u 11 de 64 bits." }
+    else if std.os.macos() { "No se puede abrir la ventana. Hace falta un Mac con Metal." }
+    else { "No se puede abrir la ventana. Hace falta una sesión gráfica con Vulkan." }
+
 fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui.WindowHost, std.sys.Fs } {
     app.host = r.window_handle(ui.app.MAIN)
     r.next(
@@ -19,11 +23,21 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui
     )
 }
 
+fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let env: Vec<(str, str)> = [("NO_COLOR", "1")]
+    // Blood compila para procesadores de 2013 en adelante si no se le dice otra cosa.
+    if Native.old_cpu() == 1u32 && std.sys.Env.var("BLOOD_CPU") is .None { env.push(("BLOOD_CPU", "generic")) }
+    let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay(move env), size: pty.WinSize.new(24u16, 200u16) }
+    for program in compilers() {
+        return pty.Pty.spawn(program, job.args, options) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
+    }
+    fail std.sys.IoError { kind: .NotFound, path: "blood" }
+}
+
 /// Lanza una orden y la acompaña hasta que acaba. Devuelve falso si hay que salir del programa.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -> bool needs { ui.WindowHost, std.sys.Fs, pty.PtySys, std.os.Libc } {
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
     let begun = ui.WindowHost.now_ns()
-    let options = pty.SpawnOptions { cwd: job.cwd, env: .Overlay([("NO_COLOR", "1")]), size: pty.WinSize.new(24u16, 200u16) }
-    let p = pty.Pty.spawn("blood", job.args, options) catch {
+    let p = launch(job) catch {
         std.sys.IoError { kind, .. } => {
             app.console.note(if kind is .NotFound { "No encuentro el programa `blood`. Instálalo y comprueba que está en el PATH." } else { "No se ha podido lanzar blood: ${io_text(kind)}." })
             app.running = false
@@ -74,9 +88,18 @@ fn ended(status: pty.ExitStatus, tenths: u64) -> str {
     "Terminado en ${time}."
 }
 
-fn start_app(arg: Option<str>) -> App needs { std.sys.Fs, std.sys.FsSys } fails { Trouble } {
+/// Sin argumento se abre la carpeta actual, salvo con un doble clic: ahí la carpeta actual es la del
+/// sistema o la del propio programa, y se pregunta.
+fn start_path(arg: Option<str>) -> str needs { Native, std.sys.FsSys, std.sys.Env } fails { Trouble } {
     let here = std.sys.cwd() catch { std.sys.IoError { .. } => fail Trouble { text: "No se puede leer la carpeta actual." } }
-    let path = std.path.normalize(std.path.join(here, arg ?? "."))
+    if arg is .None && PICKER && (here == "/" || (exe_dir() ?? "") == here) {
+        return pick_folder() ?? std.sys.home_dir() ?? here.clone()
+    }
+    std.path.normalize(std.path.join(here, arg ?? "."))
+}
+
+fn start_app(arg: Option<str>) -> App needs { Native, std.sys.Fs, std.sys.FsSys, std.sys.Env } fails { Trouble } {
+    let path = start_path(arg)?
     if !(std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }) { fail Trouble { text: "No existe ${path}" } }
     if is_dir(path) {
         let app = App { tree: Tree { root: move path } }
@@ -90,23 +113,28 @@ fn start_app(arg: Option<str>) -> App needs { std.sys.Fs, std.sys.FsSys } fails 
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, Native } {
         let args = std.os.args()
         let app = start_app(if args.len() > 0 { .Some(args[0].clone()) } else { .None }) catch {
             Trouble { text } => {
-                std.sys.Stdio.eprintln("ide: ${text}")
+                Native.alert(text)
                 return 2u8
             }
         }
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
         while turn(mut r, mut app) && r.open_error_count() == 0 {
+            if app.picking {
+                app.picking = false
+                if pick_folder() is .Some(path) { open_folder(mut app, path) }
+                r.invalidate(ui.app.MAIN)
+            }
             if std.mem.take(mut app.job) is .Some(job) {
                 if !attend(mut r, mut app, move job) { break }
             }
         }
         if r.open_error_count() > 0 {
-            std.sys.Stdio.eprintln("ide: no se puede abrir la ventana (¿hay una sesión gráfica con Vulkan?)")
+            Native.alert(NO_WINDOW)
             return 1u8
         }
         0u8
