@@ -20,6 +20,19 @@ se dibuja la ventana. Con Linux instalado, sí.
 
 Windows 7 y 8 tampoco sirven.
 
+## Descargarlo
+
+| Sistema | Archivo |
+|---|---|
+| Windows 10 y 11 | [IDE-de-Blood-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/IDE-de-Blood-windows.zip) |
+| Mac con Apple Silicon (M1 o posterior) | [IDE-de-Blood-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/IDE-de-Blood-mac-arm64.zip) |
+| Mac con Intel | [IDE-de-Blood-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/IDE-de-Blood-mac-intel.zip) |
+| Linux | [IDE-de-Blood-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/IDE-de-Blood-linux.tar.gz) |
+
+Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple Silicon, donde se
+instala aparte el oficial. Empieza por su `LEEME.txt`. No están firmados, así que Windows y macOS
+avisan la primera vez que se abren.
+
 ## Compilarlo en Linux
 
 ```sh
@@ -34,16 +47,6 @@ BLOOD_CC=clang-19 blood build ide.main -o blood-ide   # la orden exacta la dice 
 `setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
 y Blood 0.0.19 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
 uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
-
-## Paquetes para cada sistema
-
-GitHub compila y prueba el IDE en Linux, Windows y Mac con cada cambio
-(`.github/workflows/build.yml`). Los paquetes quedan en la pestaña
-[Actions](https://github.com/anartz/Blood-Ide/actions), al final de cada ejecución, durante 14 días
-y con la sesión de GitHub iniciada. Llevan el IDE, un ejemplo y el compilador, salvo en Apple
-Silicon, donde se usa el oficial. Cada uno trae sus instrucciones en `LEEME.txt`.
-
-No están firmados, así que Windows y macOS avisan la primera vez que se abren.
 
 ## Usarlo
 
@@ -103,6 +106,9 @@ Blood genera desde Linux el código para los otros sistemas y allí basta con cl
 | `compilador.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
 | `empaquetar.sh` | Junta el IDE y el compilador |
 | `probar-ventana.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
+
+GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). `publicar.yml` añade los
+paquetes de una de esas ejecuciones a una versión. Las licencias de lo que llevan dentro están en `licencias/`.
 
 `pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
 
