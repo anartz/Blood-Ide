@@ -1,0 +1,147 @@
+diff --git a/pkg/pty/package.blood b/pkg/pty/package.blood
+index f5d19a6..c2aefcc 100644
+--- a/pkg/pty/package.blood
++++ b/pkg/pty/package.blood
+@@ -4,7 +4,7 @@
+ /// `pty.blood` owns the linear `Pty` handle, typed options/status/signal API, validation, and
+ /// blocking/timed I/O over `std.os.Libc`. On Windows, `win_conpty.blood` drives ConPTY
+ /// (`CreatePseudoConsole` / `ResizePseudoConsole` / `ClosePseudoConsole`) and Job Objects directly
+-/// through `kernel32` in pure Blood (no C source compiled). Wasm fails with `ENOSYS`.
++/// through `kernel32`, and `win_close.c` closes the pseudoconsole off the calling thread. Wasm fails with `ENOSYS`.
+ Package {
+     name: "pty"
+     src: "."
+@@ -26,7 +26,6 @@ Package {
+             "SetHandleInformation",
+             "CreatePseudoConsole",
+             "ResizePseudoConsole",
+-            "ClosePseudoConsole",
+             "InitializeProcThreadAttributeList",
+             "UpdateProcThreadAttribute",
+             "DeleteProcThreadAttributeList",
+@@ -63,6 +62,10 @@ Package {
+             c_sources: ["pty.c"]
+             c_flags: ["-std=c11", "-Wall", "-Wextra"]
+         }
++        windows: Link {
++            c_sources: ["win_close.c"]
++            c_flags: ["-std=c11", "-Wall", "-Wextra"]
++        }
+     }
+     batches: [
+         Batch { name: "pty", include: ["pkg/pty/*.blood"], exclude: ["pkg/pty/*_tests.blood"] }
+diff --git a/pkg/pty/pty.blood b/pkg/pty/pty.blood
+index f06648f..2d9d606 100644
+--- a/pkg/pty/pty.blood
++++ b/pkg/pty/pty.blood
+@@ -268,7 +268,7 @@ pub shareable extern service PtySys {
+     @target(os = "windows")
+     priv fn win_resize_pseudo_console(h_pc: u64, size: u32) -> i32 = "ResizePseudoConsole";
+     @target(os = "windows")
+-    priv fn win_close_pseudo_console(h_pc: u64) = "ClosePseudoConsole";
++    priv fn win_close_pseudo_console(h_pc: u64, h_out_r: u64) = "blood_pty_close_console";
+     @target(os = "windows")
+     priv fn win_init_attr_list(list_ptr: Option<WinPtr>, count: u32, flags: u32, mut size: u64) -> i32 = "InitializeProcThreadAttributeList";
+     @target(os = "windows")
+diff --git a/pkg/pty/win_close.c b/pkg/pty/win_close.c
+new file mode 100644
+index 0000000..c454c54
+--- /dev/null
++++ b/pkg/pty/win_close.c
+@@ -0,0 +1,48 @@
++/* Closes a Windows pseudoconsole without blocking the caller.
++ * Before Windows 11 24H2, `ClosePseudoConsole` waits without limit for its console host to exit, and
++ * the host can deadlock when its output pipe breaks while it shuts down. One thread closes the
++ * console while another keeps reading its output, as Microsoft documents, and then closes the pipe. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdlib.h>
++
++#define DRAIN_LIMIT_MS 10000u
++#define SMALL_STACK 65536u
++
++typedef struct { HPCON console; HANDLE output; } Closing;
++
++static DWORD WINAPI close_console(void *console) {
++    ClosePseudoConsole((HPCON)console);
++    return 0;
++}
++
++static DWORD WINAPI close_and_drain(void *arg) {
++    Closing c = *(Closing *)arg;
++    free(arg);
++    HANDLE closer = CreateThread(NULL, SMALL_STACK, close_console, c.console, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
++    ULONGLONG limit = GetTickCount64() + DRAIN_LIMIT_MS;
++    while (closer && WaitForSingleObject(closer, 5) == WAIT_TIMEOUT && GetTickCount64() < limit) {
++        uint8_t scrap[4096];
++        DWORD ready = 0, got = 0;
++        while (PeekNamedPipe(c.output, NULL, 0, NULL, &ready, NULL) && ready > 0 &&
++               ReadFile(c.output, scrap, ready < sizeof scrap ? ready : (DWORD)sizeof scrap, &got, NULL) && got > 0) {}
++    }
++    if (c.output) CloseHandle(c.output);
++    if (closer) CloseHandle(closer); else ClosePseudoConsole(c.console);
++    return 0;
++}
++
++/* Takes ownership of both handles. `output` may be 0. */
++void blood_pty_close_console(uint64_t console, uint64_t output) {
++    HANDLE out = (HANDLE)(uintptr_t)output;
++    if (out == INVALID_HANDLE_VALUE) out = NULL;
++    Closing *c = malloc(sizeof *c);
++    if (c) {
++        *c = (Closing){ (HPCON)(uintptr_t)console, out };
++        HANDLE t = CreateThread(NULL, SMALL_STACK, close_and_drain, c, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
++        if (t) { CloseHandle(t); return; }
++        free(c);
++    }
++    if (out) CloseHandle(out);
++    ClosePseudoConsole((HPCON)(uintptr_t)console);
++}
+diff --git a/pkg/pty/win_conpty.blood b/pkg/pty/win_conpty.blood
+index fad8aaa..30a9243 100644
+--- a/pkg/pty/win_conpty.blood
++++ b/pkg/pty/win_conpty.blood
+@@ -21,8 +21,8 @@
+ /// - `ResizePseudoConsole` / non-blocking `WaitForSingleObject(0)` + `GetExitCodeProcess`
+ ///   (distinguishing recorded `Signal` values `1`/`2`/`3`/`15`/`9`).
+ /// - Deadlock-free `close` (including pre-Win11 24H2): drains output during the graceful wait,
+-///   terminates the Job Object with a bounded wait before `ClosePseudoConsole`, and always closes
+-///   the output pipe immediately before `ClosePseudoConsole`.
++///   terminates the Job Object with a bounded wait before `ClosePseudoConsole`, and leaves
++///   `ClosePseudoConsole` to `win_close.c`, which drains the output pipe on another thread.
+ namespace pty
+ 
+ /// Non-null Win32 pointer/handle crossing `PtySys` as LLVM `ptr`, matching `std.rt.WinPtr` and
+@@ -719,12 +719,12 @@ priv fn win_spawn(program: str, args: [str], opts: SpawnOptions) -> WinPty needs
+         if attr_addr != 0u64 && h_heap != 0u64 {
+             let _ = PtySys.win_heap_free(h_heap, 0u32, win_opt_ptr(attr_addr))
+         }
+-        // Close host pipes before ClosePseudoConsole so teardown never blocks on a full pipe.
+         win_close_handle_quiet(h_in_w)
+-        win_close_handle_quiet(h_out_r)
+         win_close_handle_quiet(h_write_ev)
+         if win_handle_valid(h_pc) {
+-            PtySys.win_close_pseudo_console(h_pc)
++            PtySys.win_close_pseudo_console(h_pc, h_out_r)
++        } else {
++            win_close_handle_quiet(h_out_r)
+         }
+         win_close_handle_quiet(h_in_r)
+         win_close_handle_quiet(h_out_w)
+@@ -1411,12 +1411,12 @@ priv fn win_read_exit_after_wait(st: WinPty, wait_res: u32) -> ExitStatus needs
+ 
+ priv fn win_close_pseudo_and_pipes(h_in_w: u64, h_out_r: u64, h_pc: u64) needs { PtySys } {
+     if std.os.target_os() != 2u8 { return }
+-    // Always close `h_out_r` immediately before `ClosePseudoConsole` so `conhost` gets
+-    // `ERROR_BROKEN_PIPE` instead of blocking on unread output.
++    // `win_close.c` keeps draining `h_out_r` while `ClosePseudoConsole` runs on another thread.
+     win_close_handle_quiet(h_in_w)
+-    win_close_handle_quiet(h_out_r)
+     if win_handle_valid(h_pc) {
+-        PtySys.win_close_pseudo_console(h_pc)
++        PtySys.win_close_pseudo_console(h_pc, h_out_r)
++    } else {
++        win_close_handle_quiet(h_out_r)
+     }
+ }
+ 

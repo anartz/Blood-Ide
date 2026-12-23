@@ -90,9 +90,13 @@ if [ "$(uname)" = Darwin ]; then
     foto 4-elegir
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; escribe "$otro"; sleep 1
-    intro; sleep 1; intro; sleep 4
+    intro; sleep 1; intro
+    for _ in $(seq 40); do
+        sleep 0.5
+        titulo=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
+        [[ "$titulo" != proyecto* ]] || break
+    done
     foto 5-elegida
-    titulo=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)") || true
     [[ "$titulo" == proyecto* ]] || falla "no abrió la carpeta elegida: $titulo"
     orden q
 fi
