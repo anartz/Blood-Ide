@@ -47,8 +47,8 @@ try {
     Foto '2-escrito'
     Teclas '^s'; Start-Sleep 1
     if (-not ([IO.File]::ReadAllText($main).Contains('// hola desde Windows: ñandú'))) { Foto 'sin-guardar'; throw 'lo escrito no llegó al archivo' }
-    foreach ($i in 1..3) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 210 54; Start-Sleep 1 } }
-    if ([IO.File]::ReadAllText($main).Contains('hola desde')) { throw 'no funcionó deshacer o el botón de guardar' }
+    foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 210 54; Start-Sleep 1 } }
+    if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Foto 'sin-deshacer'; throw 'no funcionó deshacer o el botón de guardar' }
     if ($ConCompilador) {
         Teclas '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
