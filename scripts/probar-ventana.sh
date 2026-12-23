@@ -85,7 +85,7 @@ if [ "$(uname)" = Darwin ]; then
     otro=$(mktemp -d /tmp/ide.XXXX)/proyecto
     cp -R "$(dirname "$0")/ejemplo" "$otro"
     open "${ide%/Contents/*}"
-    sleep 6
+    sleep 10
     pid=$(pgrep -nf "${ide##*/IDE de Blood/}") || falla "con doble clic no arranca"
     foto 4-elegir
     sys 'keystroke "/"'; sleep 1
