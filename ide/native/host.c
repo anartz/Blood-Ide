@@ -1,6 +1,9 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
 // Lo poco que el IDE pide al sistema y que Blood no ofrece. Los textos van y vienen en UTF-8.
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__x86_64__)
 #include <cpuid.h>
@@ -30,9 +33,23 @@ uint32_t ide_old_cpu(void) {
 #endif
 }
 
+/// Uno si se pide español con `BLOODLETTER_LANG`, cero si se pide otro idioma, y -1 si no se pide ninguno.
+static int asked_spanish(void) {
+    const char *asked = getenv("BLOODLETTER_LANG");
+    return asked && *asked ? strncmp(asked, "es", 2) == 0 : -1;
+}
+
 #if defined(_WIN32)
 #include <windows.h>
 #include <shobjidl.h>
+
+/// Uno si la ventana va en español: también con Windows en catalán, euskera o gallego.
+uint32_t ide_spanish(void) {
+    int asked = asked_spanish();
+    if (asked >= 0) return (uint32_t)asked;
+    WORD lang = PRIMARYLANGID(GetUserDefaultUILanguage());
+    return lang == LANG_SPANISH || lang == LANG_CATALAN || lang == LANG_BASQUE || lang == LANG_GALICIAN;
+}
 
 static uint64_t put_wide(const wchar_t *text, uint8_t *out, uint64_t cap) {
     char buf[4096];
@@ -54,7 +71,7 @@ uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
         DWORD options = 0;
         dialog->lpVtbl->GetOptions(dialog, &options);
         dialog->lpVtbl->SetOptions(dialog, options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
-        dialog->lpVtbl->SetTitle(dialog, L"Elige la carpeta del proyecto");
+        dialog->lpVtbl->SetTitle(dialog, ide_spanish() ? L"Elige la carpeta del proyecto" : L"Choose the project folder");
         IShellItem *item = NULL;
         if (SUCCEEDED(dialog->lpVtbl->Show(dialog, GetActiveWindow())) && SUCCEEDED(dialog->lpVtbl->GetResult(dialog, &item))) {
             wchar_t *path = NULL;
@@ -75,17 +92,29 @@ void ide_alert(const uint8_t *text, uint64_t len) {
     wchar_t wide[1024];
     int n = MultiByteToWideChar(CP_UTF8, 0, (const char *)text, (int)len, wide, 1023);
     wide[n > 0 ? n : 0] = 0;
-    fprintf(stderr, "ide: %.*s\n", (int)len, (const char *)text);
+    fprintf(stderr, "bloodletter: %.*s\n", (int)len, (const char *)text);
     wchar_t quiet[4];
-    if (GetEnvironmentVariableW(L"BLOOD_IDE_QUIET", quiet, 4) == 0) MessageBoxW(NULL, wide, L"IDE de Blood", MB_OK | MB_ICONERROR);
+    if (GetEnvironmentVariableW(L"BLOODLETTER_QUIET", quiet, 4) == 0) MessageBoxW(NULL, wide, L"Bloodletter", MB_OK | MB_ICONERROR);
 }
 #else
-void ide_alert(const uint8_t *text, uint64_t len) { fprintf(stderr, "ide: %.*s\n", (int)len, (const char *)text); }
+void ide_alert(const uint8_t *text, uint64_t len) { fprintf(stderr, "bloodletter: %.*s\n", (int)len, (const char *)text); }
+
+/// Uno si la ventana va en español: también con el sistema en catalán, euskera o gallego.
+static uint32_t is_spanish(const char *lang) {
+    return strncmp(lang, "es", 2) == 0 || strncmp(lang, "ca", 2) == 0 || strncmp(lang, "eu", 2) == 0 || strncmp(lang, "gl", 2) == 0;
+}
 
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
 #include <limits.h>
-#include <stdlib.h>
+
+/// En `host_mac.m`: el primer idioma de los Ajustes del Sistema, como `es-ES`.
+const char *ide_mac_lang(void);
+
+uint32_t ide_spanish(void) {
+    int asked = asked_spanish();
+    return asked >= 0 ? (uint32_t)asked : is_spanish(ide_mac_lang());
+}
 
 uint64_t ide_exe_path(uint8_t *out, uint64_t cap) {
     char raw[PATH_MAX], path[PATH_MAX];
@@ -95,6 +124,17 @@ uint64_t ide_exe_path(uint8_t *out, uint64_t cap) {
 }
 #else
 #include <unistd.h>
+
+uint32_t ide_spanish(void) {
+    int asked = asked_spanish();
+    if (asked >= 0) return (uint32_t)asked;
+    const char *names[] = { "LC_ALL", "LC_MESSAGES", "LANG" };
+    for (int i = 0; i < 3; i++) {
+        const char *lang = getenv(names[i]);
+        if (lang && *lang) return is_spanish(lang);
+    }
+    return 0;
+}
 
 uint64_t ide_exe_path(uint8_t *out, uint64_t cap) {
     char path[4096];

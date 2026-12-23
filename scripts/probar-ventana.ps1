@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Abre el IDE en Windows, escribe en él como lo haría una persona y comprueba el resultado.
 param([string]$Ide, [string]$Fotos, [switch]$ConCompilador)
 $ErrorActionPreference = 'Stop'
@@ -33,7 +35,7 @@ $proj = Join-Path ([IO.Path]::GetTempPath()) 'ejemplo año'
 Remove-Item -Recurse -Force $proj -ErrorAction SilentlyContinue
 Copy-Item -Recurse "$PSScriptRoot\ejemplo" $proj
 $main = Join-Path $proj 'main.blood'
-$env:BLOOD_IDE_QUIET = '1'
+$env:BLOODLETTER_QUIET = '1'
 $p = Start-Process -FilePath $Ide -ArgumentList "`"$main`"" -PassThru -RedirectStandardError "$Fotos\errores.txt"
 try {
     foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }
@@ -47,7 +49,7 @@ try {
     Foto '2-escrito'
     Teclas '^s'; Start-Sleep 1
     if (-not ([IO.File]::ReadAllText($main).Contains('// hola desde Windows: ñandú'))) { Foto 'sin-guardar'; throw 'lo escrito no llegó al archivo' }
-    foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 210 54; Start-Sleep 1 } }
+    foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 200 54; Start-Sleep 1 } }
     if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Foto 'sin-deshacer'; throw 'no funcionó deshacer o el botón de guardar' }
     if ($ConCompilador) {
         Teclas '{F5}'

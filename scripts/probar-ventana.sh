@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Abre el IDE en Linux o en un Mac, escribe en él como lo haría una persona y comprueba el resultado.
 # Uso: probar-ventana.sh PROGRAMA CARPETA_DE_FOTOS [con-compilador]
 # En Linux hacen falta xdotool, ImageMagick y una pantalla (`xvfb-run`).
@@ -34,22 +36,22 @@ C
     guardar_con_raton() {
         local en
         en=$(osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)")
-        "$raton" $((${en%%,*} + 177)) $((${en##*, } + 51)); sleep 0.4
+        "$raton" $((${en%%,*} + 160)) $((${en##*, } + 51)); sleep 0.4
     }
 else
     foto() { import -window root "$fotos/$1.png"; }
     tecla() { xdotool key "$1"; sleep 0.4; }
-    delante() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'IDE de Blood' | head -1)"; sleep 0.4; }
+    delante() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)"; sleep 0.4; }
     escribe() { xdotool type --delay 25 "$1"; sleep 0.4; }
     orden() { tecla "ctrl+$1"; }
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
     ejecutar() { tecla F5; }
     guardar_con_raton() {
-        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'IDE de Blood' | head -1)" 66 23 click 1; sleep 0.4
+        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Bloodletter' | head -1)" 66 23 click 1; sleep 0.4
     }
 fi
-visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'IDE de Blood' > /dev/null 2>&1; }
+visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Bloodletter' > /dev/null 2>&1; }
 falla() { foto fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
 
 "$ide" "$main" 2> "$fotos/errores.txt" &
@@ -86,7 +88,7 @@ if [ "$(uname)" = Darwin ]; then
     cp -R "$(dirname "$0")/ejemplo" "$otro"
     open "${ide%/Contents/*}"
     sleep 10
-    pid=$(pgrep -nf "${ide##*/IDE de Blood/}") || falla "con doble clic no arranca"
+    pid=$(pgrep -nf "${ide##*/Bloodletter/}") || falla "con doble clic no arranca"
     foto 4-elegir
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; escribe "$otro"; sleep 1

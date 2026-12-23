@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Genera desde Linux el código del IDE para Windows y Mac, en CARPETA/<sistema>.
 # `scripts/terminar.sh` lo convierte en programa en cada sistema.
 set -euo pipefail

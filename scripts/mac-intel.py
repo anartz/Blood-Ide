@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 """Corrige el código generado para Mac con Intel, en la carpeta que se le da.
 
 - `stat` y sus hermanas rellenan ahí todavía la estructura antigua; la que Blood espera es la de los

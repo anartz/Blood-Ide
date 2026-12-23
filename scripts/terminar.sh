@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Termina en Windows o en un Mac un programa de Blood generado con `blood build --emit ir`.
 # Solo hace falta clang: `scripts/terminar.sh CARPETA_GENERADA PROGRAMA [ventana]`.
 set -euo pipefail
@@ -46,7 +48,10 @@ case "$target" in
             libs+=(d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 uuid shell32 advapi32)
             link+=(-Wl,-SUBSYSTEM:WINDOWS -Wl,-ENTRY:mainCRTStartup)
         fi
-        (cd "$here/windows" && llvm-rc -FO "$dir/.obj/app.res" app.rc)
+        # El nombre y el autor son del IDE: el compilador de Blood, que no tiene ventana, no los lleva.
+        resource=manifest.rc
+        [ "$kind" != ventana ] || resource=bloodletter.rc
+        (cd "$here/windows" && llvm-rc -FO "$dir/.obj/app.res" "$resource")
         link+=(.obj/app.res)
         # Sin AVX, las cuentas con números de 16 bits las hace la biblioteca de apoyo de clang.
         rt=$("$CC" --target="$target" -rtlib=compiler-rt -print-libgcc-file-name)

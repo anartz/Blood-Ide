@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Instala lo que el IDE necesita del sistema en Ubuntu, Linux Mint o Debian. Pide sudo.
 set -eu
 SUDO=
@@ -11,4 +13,4 @@ version=$(clang -dumpversion)
 if [ "${version%%.*}" -lt 16 ]; then
   echo "Tu sistema trae clang $version y Blood pide el 16 o posterior: podrás editar, pero no ejecutar programas."
 fi
-echo "Listo. Abre el IDE con:  ./blood-ide ejemplo"
+echo "Listo. Abre el IDE con:  ./bloodletter ejemplo"

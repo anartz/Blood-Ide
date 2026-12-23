@@ -1,4 +1,6 @@
 #!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Compila Blood para los equipos que no tienen descarga oficial: Windows, Mac con Intel y Linux en
 # procesadores anteriores a 2013. El resultado sirve desde 2011 en adelante.
 #   En Linux, con Blood instalado:  scripts/compilador.sh generar windows|mac-intel CARPETA

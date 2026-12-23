@@ -1,4 +1,6 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 anartz
 # Prepara un Ubuntu o Debian de 64 bits (x86-64) para compilar y usar el IDE.
 # Se puede repetir: solo instala lo que falta. Pide permisos de administrador (sudo) para los
 # paquetes del sistema y para dejar la biblioteca gráfica wgpu-native en /usr/local.
@@ -57,4 +59,4 @@ else
   say "Añade Blood a tu PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
 fi
 
-say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o blood-ide"
+say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o bloodletter"
