@@ -30,7 +30,8 @@ function Alive {
     if ($p.HasExited) { Photo 'closed'; throw "the IDE closed by itself with code $($p.ExitCode): $(Get-Content -Raw "$Photos\errors.txt")" }
 }
 function Keys($k) { Alive; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
-function Click($x, $y) {
+# Without its type, a number below zero arrives as text.
+function Click([int]$x, [int]$y) {
     Alive
     $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     # Below zero, from the right and the bottom: the size of the window depends on the screen.
