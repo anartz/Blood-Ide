@@ -1,0 +1,93 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace ide
+
+fn looked(text: str, what: str, exact: bool) -> str {
+    let s = Search.new("/", what, exact)
+    s.look("/a", text)
+    let out = ""
+    for h in s.hits { out.push("${h.line}:${h.col}@${h.at} ${h.text}|") }
+    out
+}
+
+/// Busca en una carpeta hasta el final, de `budget` en `budget`.
+fn searched(root: str, docs: Vec<Doc>, what: str, exact: bool, budget: u64) -> Search needs { std.sys.Fs } {
+    let s = Search.new(root, what, exact)
+    while !s.done() { s.advance(docs, budget) }
+    s
+}
+
+test "búsqueda: el sitio de cada resultado y la línea en que se enseña" {
+    assert looked("one two\n    One\r\n\r\nbone one", "one", false) == "0:0@0 one two|1:4@0 One|3:1@1 bone one|3:5@5 bone one|"
+    assert looked("one two\n    One\r\n\r\nbone one", "one", true) == "0:0@0 one two|3:1@1 bone one|3:5@5 bone one|"
+    assert looked("ÑANDÚ\nx ñandú", "ñandú", false) == "0:0@0 ÑANDÚ|1:2@2 x ñandú|"
+    assert looked("aaaa", "aa", false) == "0:0@0 aaaa|0:2@2 aaaa|"
+    assert looked("a\nb", "zz", false) == "" && looked("", "a", false) == ""
+    // Lo que se busca pueden ser solo los blancos antes del texto.
+    assert looked("    x", "  ", false) == "0:0@0     x|0:2@0   x|"
+}
+
+test "búsqueda: una línea muy larga se corta alrededor del resultado, entre letras" {
+    let line = "${std.text.repeat("ñ", 500)}needle${std.text.repeat("€", 500)}"
+    let s = Search.new("/", "needle", false)
+    s.look("/a", line)
+    let h = s.hits[0]
+    assert h.col == 1000 && h.text.len() <= 210 && h.text[h.at..h.at + 6] == "needle" && h.text.starts_with("ñ") && h.text.ends_with("€")
+}
+
+test "búsqueda: todos los archivos de la carpeta, salvo lo oculto, lo enlazado y lo que no es texto" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all(t.join("src/deep")?)?
+        std.sys.Fs.make_dir_all(t.join(".git")?)?
+        std.sys.write_text(t.join("b.txt")?, "one\ntwo one\n")?
+        std.sys.write_text(t.join("a.blood")?, "// One\n")?
+        std.sys.write_text(t.join("src/c.txt")?, "none\n")?
+        std.sys.write_text(t.join("src/deep/d.md")?, "x\nx\n  one")?
+        std.sys.write_text(t.join(".git/e.txt")?, "one\n")?
+        std.sys.write_text(t.join(".hidden")?, "one\n")?
+        std.sys.Fs.write(t.join("bad.bin")?, [255u8, 'o', 'n', 'e'])?
+        std.sys.write_text(t.join("zero.bin")?, "one\0one")?
+        if !std.os.windows() { std.sys.Fs.symlink(t.join("src")?, t.join("link")?)? }
+        let s = searched(root, [], "one", false, 1)
+        let got = ""
+        for h in s.hits { got.push("${relative(root, h.path)}:${h.line}:${h.col} ".replace("\\", "/")) }
+        assert got == "src/deep/d.md:2:2 src/c.txt:0:1 a.blood:0:3 b.txt:0:0 b.txt:1:4 " && s.files == 4 && !s.full
+        assert s.text(root).replace("\\", "/").starts_with("src/deep/d.md:3: one\n")
+        // Lo que está abierto cuenta como está en el editor, no como está en el disco.
+        let d = Doc.new(join(root, "b.txt"), "nothing", .None)
+        let e = Doc.new(join(join(root, "src"), "c.txt"), "one one", .None)
+        let docs: Vec<Doc> = [move d, move e]
+        let now = searched(root, docs, "one", false, 1000000)
+        assert now.hits.len() == 4 && now.files == 3 && now.hits[1].col == 0 && now.hits[2].col == 4
+        assert searched(root, [], "", false, 1).hits.is_empty() && searched(join(root, "gone"), [], "one", false, 1).done()
+    }
+}
+
+test "búsqueda: se para en lo máximo que se guarda, y lo dice" {
+    let s = Search.new("/", "a", false)
+    s.look("/a", std.text.repeat("a\n", 6000))
+    assert s.full && s.hits.len() == 5000 && s.hits[4999].line == 4999
+}
+
+test "búsqueda: encuentra lo mismo que la búsqueda en un documento, sea cual sea el texto" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(40) { text.push(["a", "A", "b", "ab", "\n", "\r\n", "ñ", "Ñ", "  ", "€"][t.pick(10)]) }
+        let what = ["a", "ab", "ñ", "aa", "bÑ", "  ", "€a"][t.pick(7)]
+        let exact = t.pick(2) == 0
+        // Con finales de línea mezclados el editor conserva los `\r` como texto, igual que la búsqueda.
+        let b = Buffer.new(text)
+        let s = Search.new("/", what, exact)
+        s.look("/a", text)
+        let places: Vec<Pos> = []
+        let shown = true
+        for h in s.hits {
+            places.push(Pos { line: h.line, col: h.col })
+            shown = shown && matches_at(h.text, h.at, what, exact)
+        }
+        shown && places == find_all(b, what, exact)
+    }
+}

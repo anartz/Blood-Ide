@@ -61,12 +61,19 @@ try {
     Teclas 'viejo'; Teclas '^s'; Start-Sleep 1
     if (-not ([IO.File]::ReadAllText($extra).Contains('// archivo viejo'))) { Foto 'sin-encontrar'; throw 'buscar no eligió el texto' }
     Teclas '^w'; Remove-Item $extra
+
+    # Lo que se encuentra en toda la carpeta se abre donde está, elegido.
+    Teclas '^+f'; Teclas 'El total'; Start-Sleep 1; Teclas '{ENTER}'; Foto '4-en-todo'; Teclas '{ESC}'
+    Teclas 'Mi total'; Teclas '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($main).Contains('"Mi total es'))) { Foto 'sin-buscar-en-todo'; throw 'la búsqueda en la carpeta no eligió el texto' }
+    foreach ($i in 1..8) { if (-not ([IO.File]::ReadAllText($main).Contains('"El total es'))) { Teclas '^z'; Teclas '^s'; Start-Sleep 1 } }
+    if (-not ([IO.File]::ReadAllText($main).Contains('"El total es'))) { throw 'deshacer no devolvió el texto' }
     if ($ConCompilador) {
         Teclas '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
     }
-    Foto '4-final'
+    Foto '5-final'
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
     $codigo = $p.ExitCode
@@ -78,10 +85,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Fotos\errores.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
-    Foto '5-elegir'
+    Foto '6-elegir'
     Teclas "$otro{ENTER}"; Start-Sleep 2; Teclas '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
-    Start-Sleep 2; Foto '6-elegida'
+    Start-Sleep 2; Foto '7-elegida'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la segunda ventana no se cerró' }

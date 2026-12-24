@@ -9,6 +9,8 @@ const TITLE: f32 = if std.os.macos() { 28.0 } else { 0.0 }
 const TABS: f32 = 34.0
 const TOOLS: f32 = 32.0
 const FIND: f32 = 40.0
+/// Cuánto trabaja cada vez la búsqueda en la carpeta antes de dejar seguir a la ventana.
+const SEARCH_NS: u64 = 8000000
 const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
@@ -71,6 +73,13 @@ pub enum Msg {
     FindExact { area: Area }
     FindStep { down: bool, area: Area }
     Swap { all: bool, area: Area }
+    /// Busca en toda la carpeta, o de nuevo solo en el archivo abierto.
+    FindIn { everywhere: bool }
+    SearchTick
+    HitPick { i: u64, area: Area }
+    HitScroll(u64)
+    /// Enseña lo que encontró la búsqueda, o la salida de las órdenes.
+    Panel { hits: bool }
 }
 
 pub struct App {
@@ -109,7 +118,17 @@ pub struct App {
     picked: str = ""
     /// Los errores de la última orden, para los archivos que se abran después.
     faults: Vec<Fault> = []
+    /// La búsqueda en toda la carpeta, con lo que ha encontrado hasta ahora.
+    search: Option<Search> = .None
+    /// El panel de abajo la enseña, en lugar de la salida.
+    show_hits: bool = false
+    hits_top: u64 = 0
+    /// El último resultado al que se fue.
+    hit: Option<u64> = .None
 }
+
+/// La búsqueda en la carpeta no ha acabado.
+pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
 /// Hay una pregunta esperando respuesta.
 fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) }
@@ -128,6 +147,8 @@ fn name_field() -> ui.Id { ui.key("root").child("name").child("center").child("m
 pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs } {
     app.tree = Tree { root: path.clone() }
     app.picked = ""
+    app.search = .None
+    app.show_hits = false
     app.tree.refresh()
     app.index.read_folder(path)
 }
@@ -279,7 +300,11 @@ pub fn resync(mut app: App) needs { std.sys.Fs } {
         let now = stamp(app.docs[i].path)
         if now is .Some(_) && now != app.docs[i].stamp && !app.docs[i].buf.dirty() { reload(mut app, i) }
     }
+    look_again(mut app)
 }
+
+/// Hace que lo resaltado en el archivo abierto sea lo que se busca en él tal como está ahora.
+fn look_again(mut app: App) { if app.docs.len() > 0 { app.find.update(app.docs[app.active]) } }
 
 /// Con qué trabajan los botones de la lista de archivos: lo último elegido, o el archivo abierto.
 fn target(app: App) -> str {
@@ -386,17 +411,53 @@ fn finish_erase(mut app: App, path: str) needs { std.sys.Fs } {
 
 /// Abre la búsqueda, con lo que haya elegido si cabe en una línea.
 fn open_find(mut app: App, swap: bool, mut cmds: ui.Cmds<Msg>) {
-    let b = app.docs[app.active].buf
-    let (from, to) = b.selection()
-    let text = b.selected()
-    if from.line == to.line && from != to { app.find.what.set(text) }
-    app.find.origin = from
+    if app.docs.len() > 0 {
+        let b = app.docs[app.active].buf
+        let (from, to) = b.selection()
+        let text = b.selected()
+        if from.line == to.line && from != to { app.find.what.set(text) }
+        app.find.origin = from
+    }
     app.find.open = true
     app.find.swap = swap || app.find.swap
     app.find.stale = true
     app.find.swapped = .None
     app.find.what.select_all()
     cmds.focus(find_field("what"))
+}
+
+/// Busca en la carpeta desde el principio lo que hay escrito, o se para si es muy poco: una sola
+/// letra está en todas partes, y solo cuenta cuando se pide con Intro.
+fn search_folder(mut app: App, asked: bool) {
+    let what = app.find.what.value.clone()
+    app.hit = .None
+    app.hits_top = 0
+    if what.is_empty() || (!asked && std.text.char_count(what) < 2) {
+        app.search = .None
+        app.show_hits = false
+        return
+    }
+    app.search = .Some(Search.new(app.tree.root, what, app.find.exact))
+    app.show_hits = true
+}
+
+/// Abre el archivo de un resultado y lo elige allí, si sigue en su sitio.
+fn go_to_hit(mut app: App, i: u64, area: Area) -> bool needs { std.sys.Fs } {
+    let .Some(s) = app.search else { return false }
+    if i >= s.hits.len() { return false }
+    let h = s.hits[i]
+    let (path, line, col) = (h.path.clone(), h.line, h.col)
+    let (what, exact) = (s.what.clone(), s.exact)
+    app.hit = .Some(i)
+    if !open_file(mut app, path) { return false }
+    let k = app.active
+    app.picked = app.docs[k].path.clone()
+    app.docs[k].buf.place(Pos { line, col }, false)
+    if line < app.docs[k].buf.lines.len() && matches_at(app.docs[k].buf.lines[line], col, what, exact) {
+        app.docs[k].buf.place(Pos { line, col: col + what.len() }, true)
+    }
+    app.docs[k].show(area)
+    true
 }
 
 fn start(mut app: App, action: Action) needs { std.sys.Fs } {
@@ -407,6 +468,7 @@ fn start(mut app: App, action: Action) needs { std.sys.Fs } {
     let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
     let job = job_for(action, target) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
     app.console = Console {}
+    app.show_hits = false
     app.console.note("$ blood ${std.text.join(job.args, " ")}")
     app.out_follow = true
     app.cwd = job.cwd.clone()
@@ -419,14 +481,14 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
     if app.busy() && msg is .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
     // Tampoco cambia nada de lo que hay detrás.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
     let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
     // Las sugerencias solo siguen mientras se sigue escribiendo.
-    if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .Tick | .Window(_)) { app.docs[now].menu = .None }
+    if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Tick | .Window(_)) { app.docs[now].menu = .None }
     match move msg {
         .Open(path) => {
             app.notice = ""
@@ -510,7 +572,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 focus_editor(mut app, mut cmds)
             }
         }
-        .OutCopy => { let _ = ui.engine.host_clipboard_write(app.host, std.text.join(app.console.lines, "\n")) }
+        .OutCopy => {
+            let text = if app.show_hits && app.search is .Some(s) { s.text(app.tree.root) } else { std.text.join(app.console.lines, "\n") }
+            let _ = ui.engine.host_clipboard_write(app.host, text)
+        }
         .Window(focused) => {
             if focused && !app.focused { resync(mut app) }
             app.focused = focused
@@ -537,29 +602,58 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let .Some(it) = std.mem.take(mut app.doomed) else { return }
             if yes { finish_erase(mut app, it.path) }
         }
-        .FindOpen { swap } => { if open { open_find(mut app, swap, mut cmds) } }
+        .FindOpen { swap } => {
+            if !open { return }
+            app.find.everywhere = false
+            open_find(mut app, swap, mut cmds)
+        }
+        .FindIn { everywhere } => {
+            if !everywhere && !open { return }
+            app.find.everywhere = everywhere
+            open_find(mut app, false, mut cmds)
+            if everywhere { search_folder(mut app, false) }
+        }
+        .SearchTick => {
+            let .Some(s) = std.mem.take(mut app.search) else { return }
+            let begun = ui.WindowHost.now_ns()
+            while !s.done() && ui.WindowHost.now_ns() - begun < SEARCH_NS { s.advance(app.docs, 131072) }
+            app.search = .Some(move s)
+        }
+        .HitPick { i, area } => { if go_to_hit(mut app, i, area) { focus_editor(mut app, mut cmds) } }
+        .HitScroll(top) => { app.hits_top = top }
+        .Panel { hits } => { app.show_hits = hits && app.search is .Some(_) }
         .FindClose => { app.find.open = false }
         .FindWhat { change, area } => {
             let before = app.find.what.value.clone()
             let _ = app.find.what.apply_change(change)
             if app.find.what.value == before { return }
             app.find.stale = true
-            if !open { return }
             app.find.swapped = .None
-            app.find.seek(mut app.docs[now], app.find.origin, area)
+            if app.find.everywhere { search_folder(mut app, false) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
         .FindWith(change) => { let _ = app.find.with.apply_change(change) }
         .FindExact { area } => {
             app.find.exact = !app.find.exact
             app.find.stale = true
-            if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
+            if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
         .FindStep { down, area } => {
             app.find.swapped = .None
-            if open && app.find.open { app.find.step(mut app.docs[now], down, area) }
+            if app.find.everywhere {
+                let n = if app.search is .Some(s) { s.hits.len() } else { 0 }
+                // Lo que hay escrito aún no se ha buscado: una sola letra, por ejemplo.
+                if app.search is .None { search_folder(mut app, true) }
+                    else if n > 0 {
+                        let to = if app.hit is .Some(i) { if down { (i + 1) % n } else { (i + n - 1) % n } } else if down { 0 } else { n - 1 }
+                        let _ = go_to_hit(mut app, to, area)
+                        // La lista acompaña, con el resultado en el centro.
+                        app.hits_top = to.saturating_sub(fit_rows() / 2)
+                        app.show_hits = true
+                    }
+            } else if open && app.find.open { app.find.step(mut app.docs[now], down, area) }
         }
         .Swap { all, area } => {
-            if !open { return }
+            if !open || app.find.everywhere { return }
             app.find.swapped = if all { .Some(app.find.swap_all(mut app.docs[now])) } else { .None }
             if !all { app.find.swap_one(mut app.docs[now], area) }
         }
@@ -594,18 +688,16 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     if resume && app.docs.len() > 0 && !app.busy() { focus_editor(mut app, mut cmds) }
     // Otro documento a la vista, aunque tenga la misma ruta, tiene otros resultados.
     if app.active != now || app.docs.len() != had { app.find.stale = true }
-    if app.docs.len() > 0 {
-        app.docs[app.active].prime()
-        app.find.update(app.docs[app.active])
-    }
+    if app.docs.len() > 0 { app.docs[app.active].prime() }
+    look_again(mut app)
 }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let cell = v.measure_text("0000000000", code_font()) / 10.0
     let w = v.width()
     let open = app.docs.len() > 0
-    let finding = open && app.find.open
-    let find_h = if !finding { 0.0 } else if app.find.swap { FIND * 2.0 } else { FIND }
+    let finding = app.find.open && (open || app.find.everywhere)
+    let find_h = if !finding { 0.0 } else if app.find.swap && !app.find.everywhere { FIND * 2.0 } else { FIND }
     let edit_h = std.f32.max(v.height() - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0 - find_h, LINE * 2.0)
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
     let area = Area { w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), cell) } else { 0.0 }), h: edit_h, cell }
@@ -619,6 +711,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 110u32 }, ctrl, .Name(.File))
             v.key(.F { n: 2u8 }, ui.Mods {}, .Name(.Rename))
             v.key(.Char { ch: 102u32 }, ctrl, .FindOpen { swap: false })
+            v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FindIn { everywhere: true })
             // En un Mac ⌘H oculta la ventana.
             if std.os.macos() { v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, opt: true }, .FindOpen { swap: true }) }
                 else { v.key(.Char { ch: 104u32 }, ctrl, .FindOpen { swap: true }) }
@@ -648,7 +741,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                         })
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)
-                    draw_console(app, mut v, main_w, cell)
+                    draw_console(app, mut v, main_w, area)
                 }
             }
             ui.kit.divider_h(mut v, "d5", .Dark)
@@ -702,27 +795,30 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
     let f = app.find
     let l = app.lang
     let row = ui.Box { w: .Fill, h: .Fixed { pt: FIND }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let swap = f.swap && !f.everywhere
     let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
-    v.col("find", ui.Box { w: .Fill, h: .Fixed { pt: if f.swap { FIND * 2.0 } else { FIND } } }) { mut v =>
+    v.col("find", ui.Box { w: .Fill, h: .Fixed { pt: if swap { FIND * 2.0 } else { FIND } } }) { mut v =>
         v.row("first", row) { mut v =>
             let st = input_style(mut v, v.scope_id().child("what"))
             v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
             v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
             v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
             v.on_key(.Escape, ui.Mods {}, .FindClose)
-            let count = if f.swapped is .Some(n) { l.say("${n} replaced", "${n} cambiados") }
+            let count = if f.everywhere { tally(app) }
+                else if f.swapped is .Some(n) { l.say("${n} replaced", "${n} cambiados") }
                 else if f.what.value.is_empty() { "" }
                 else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
                 else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
                 else { "${f.hits.len()}" }
-            v.text_box("count", count, .Fixed { pt: 92.0 }, .Hug, quiet)
+            v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
+            tool(mut v, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere })
             tool(mut v, "exact", "Aa", f.exact, .FindExact { area })
             tool(mut v, "up", "↑", false, .FindStep { down: false, area })
             tool(mut v, "down", "↓", false, .FindStep { down: true, area })
-            if !f.swap { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, .FindOpen { swap: true }) }
+            if !swap && !f.everywhere { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, .FindOpen { swap: true }) }
             tool(mut v, "close", "×", false, .FindClose)
         }
-        if f.swap {
+        if swap {
             v.row("second", row) { mut v =>
                 let st = input_style(mut v, v.scope_id().child("with"))
                 v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
@@ -869,18 +965,87 @@ fn line_color(line: str) -> u32 {
     else { 0xd4d4d8u32 }
 }
 
-fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, cell: f32) {
+/// Cómo va la búsqueda en la carpeta.
+fn tally(app: App) -> str {
+    let l = app.lang
+    let .Some(s) = app.search else { return "" }
+    let n = s.hits.len()
+    if !s.done() { return l.say("${n} so far…", "${n} hasta ahora…") }
+    if n == 0 { return l.say("Nothing found", "Sin resultados") }
+    let more = if s.full { "+" } else { "" }
+    let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
+    l.say("${n}${more} in ${files}", "${n}${more} en ${files}")
+}
+
+/// Cuántas filas caben en el panel de abajo.
+fn fit_rows() -> u64 { ((OUT_BODY - 6.0) / OUT_LINE).to_u64() }
+
+/// Lo que ha encontrado la búsqueda en la carpeta: dónde, y la línea, con el resultado resaltado.
+fn draw_hits(app: App, s: Search, mut v: ui.View<Msg>, w: f32, area: Area) {
+    let cell = area.cell
+    let count = s.hits.len()
+    let max = count.saturating_sub(fit_rows())
+    let top = std.num.min<u64>(app.hits_top, max)
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+    v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: OUT_BODY } }) { mut v =>
+        v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            let slot = Slot { y: 0.0, left: 0.0, first: 0, last: (w / cell).to_u64() + 1, cell }
+            for i in top..std.num.min<u64>(top + fit_rows() + 1, count) {
+                let h = s.hits[i]
+                let y = (i - top).to_f32() * OUT_LINE + 4.0
+                if app.hit == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, OUT_LINE), fill: rgb(0x26262cu32) }) }
+                let place = "${relative(app.tree.root, h.path)}:${h.line + 1}"
+                let from = visual(place, place.len()) + 2
+                let a = visual_from(h.text, 0, h.at, from)
+                let z = visual_from(h.text, h.at, std.num.min<u64>(h.at + s.what.len(), h.text.len()), a)
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + a.to_f32() * cell, y + 1.0, (z - a).to_f32() * cell, OUT_LINE - 2.0), fill: rgb(0x5a4a1cu32), radius: 2.0 })
+                let line = Slot { y: y - (LINE - OUT_LINE) / 2.0, ..slot }
+                let _ = paint_span(mut v, place, 0, place.len(), 0, line, rgb(0x6cb6ffu32))
+                let _ = paint_span(mut v, h.text, 0, h.text.len(), from, line, rgb(0xd4d4d8u32))
+            }
+        }
+    }
+    let blocked = app.busy()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.HitScroll(wheel_to(top, dy, max)))
+            .Down { button: .Left, .. } => {
+                let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
+                if i < count { .Send(.HitPick { i, area }) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+}
+
+/// La primera fila que enseñar tras girar la rueda.
+fn wheel_to(top: u64, dy: f32, max: u64) -> u64 {
+    let step = std.num.max<u64>((std.f32.abs(dy) * 2.5 / OUT_LINE).to_u64(), 1)
+    if dy < 0.0 { top.saturating_sub(step) } else { std.num.min<u64>(top + step, max) }
+}
+
+fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
+    let cell = area.cell
     v.row("out-bar", ui.Box { w: .Fill, h: .Fixed { pt: OUT_HEAD }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-        v.text("t", if app.running { app.lang.say("Output — running…", "Salida — en marcha…") } else { app.lang.say("Output", "Salida") }, head)
+        let title = if app.running { app.lang.say("Output — running…", "Salida — en marcha…") } else { app.lang.say("Output", "Salida") }
+        if app.search is .Some(s) {
+            tool(mut v, "output", title, !app.show_hits, .Panel { hits: false })
+            tool(mut v, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
+        } else { v.text("t", title, head) }
         v.space()
         ui.kit.button(mut v, "copy", app.lang.say("Copy", "Copiar"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OutCopy)
+    }
+    if app.show_hits && app.search is .Some(s) {
+        draw_hits(app, s, mut v, w, area)
+        return
     }
     let rows = wrap(app.console.lines, (std.f32.max(w - PAD * 2.0, cell * 8.0) / cell).to_u64())
     // La última línea está vacía mientras no se escriba en ella.
     let last = rows[rows.len() - 1]
     let count = if last.from == last.to { rows.len() - 1 } else { rows.len() }
-    let fit = ((OUT_BODY - 6.0) / OUT_LINE).to_u64()
+    let fit = fit_rows()
     let max = count.saturating_sub(fit)
     let top = if app.out_follow { max } else { std.num.min<u64>(app.out_top, max) }
     let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
@@ -899,8 +1064,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, cell: f32) {
         if blocked { return .Pass }
         match e.kind {
             .Wheel { dy, .. } => {
-                let step = std.num.max<u64>((std.f32.abs(dy) * 2.5 / OUT_LINE).to_u64(), 1)
-                let to = if dy < 0.0 { top.saturating_sub(step) } else { std.num.min<u64>(top + step, max) }
+                let to = wheel_to(top, dy, max)
                 .Send(.OutScroll { top: to, follow: to == max })
             }
             .Down { button: .Left, .. } => {

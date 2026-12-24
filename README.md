@@ -66,6 +66,7 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | F2 | Renombrar |
 | Ctrl+F | Buscar |
 | Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
+| Ctrl+Mayús+F | Buscar en toda la carpeta |
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
@@ -88,6 +89,9 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O
   pasa por la papelera.
 - Buscar va al primer resultado mientras escribes. No distingue mayúsculas salvo que pulses «Aa»; `Ñ`
   encuentra `ñ`, pero `n` no. «Reemplazar todo» se deshace de una vez.
+- Buscar en toda la carpeta empieza mientras escribes, desde la segunda letra, y muestra cada resultado
+  con su línea. Haz clic en uno, o pulsa Intro, para ir a él. También cuenta lo que no has guardado. Deja
+  fuera los archivos ocultos, los enlaces y lo que no es texto, y se para en 5000 resultados.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
   ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
@@ -97,7 +101,7 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O
 
 ## Lo que aún no hace
 
-- Buscar en todos los archivos del proyecto a la vez.
+- Reemplazar en todos los archivos del proyecto a la vez: solo en el abierto.
 - Marcar errores mientras escribes: salen al comprobar, probar o ejecutar.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
 - Enviar texto a un programa en marcha.
@@ -124,6 +128,7 @@ El código del IDE está en `ide/`:
 | `complete.blood` | Autocompletado: los nombres que conoce y lo que sugiere |
 | `files.blood` | Crear, renombrar y borrar |
 | `find.blood` | Buscar y reemplazar |
+| `search.blood` | Buscar en todos los archivos de la carpeta |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |

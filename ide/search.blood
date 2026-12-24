@@ -1,0 +1,129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Buscar en todos los archivos de la carpeta abierta, poco a poco para que la ventana siga respondiendo.
+namespace ide
+
+/// Cuántos resultados se guardan, como mucho.
+const MOST_FOUND: u64 = 5000
+/// Cuánto se enseña de una línea, y cuánto de eso va antes del resultado, en bytes.
+const SHOWN: u64 = 200
+const LEAD: u64 = 60
+/// Lo que cuenta leer una carpeta, o abrir un archivo, al lado de leer su texto, en bytes.
+const ENTRY_COST: u64 = 16384
+
+/// Un resultado: su archivo, su sitio y la parte de su línea que se enseña, donde empieza en `at`.
+pub struct Hit { path: str, line: u64, col: u64, text: str, at: u64 }
+
+struct Todo { path: str, dir: bool }
+
+pub struct Search {
+    what: str
+    exact: bool = false
+    /// Lo que queda por mirar, con lo siguiente al final.
+    todo: Vec<Todo> = []
+    hits: Vec<Hit> = []
+    /// En cuántos archivos hay resultados.
+    files: u64 = 0
+    /// Se paró en `MOST_FOUND`: puede haber más.
+    full: bool = false
+}
+
+pub fn Search.new(root: str, what: str, exact: bool) -> Search {
+    let s = Search { what: what.clone(), exact }
+    if !what.is_empty() { s.todo.push(Todo { path: root.clone(), dir: true }) }
+    s
+}
+
+pub fn Search.done(s: Search) -> bool { s.todo.is_empty() }
+
+fn is_ascii(text: str) -> bool {
+    for i in 0..text.len() { if text.byte(i) >= 128u8 { return false } }
+    true
+}
+
+/// El siguiente resultado en un texto a partir de un byte.
+fn next_match(text: str, what: str, exact: bool, from: u64) -> Option<u64> {
+    // La búsqueda de la biblioteca es mucho más rápida, y no distingue mayúsculas en las letras sin tilde.
+    if exact || is_ascii(what) {
+        let at = (if exact { std.text.find_from(text, what, from)? } else { std.text.find_fold_from(text, what, from)? }) catch { NotFound {} => return .None }
+        return .Some(at)
+    }
+    let i = from
+    while i + what.len() <= text.len() {
+        if matches_at(text, i, what, false) { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Añade los resultados de un texto. Las líneas y columnas son las que le daría el editor.
+pub fn Search.look(mut s: Search, path: str, text: str) {
+    let before = s.hits.len()
+    let start: u64 = 0
+    let line: u64 = 0
+    let from: u64 = 0
+    while !s.full && next_match(text, s.what, s.exact, from) is .Some(at) {
+        for i in from..at { if text.byte(i) == '\n' { line += 1; start = i + 1 } }
+        let end = line_end(text, at)
+        if end > start && text.byte(end - 1) == '\r' { end -= 1 }
+        s.hits.push(hit(path, text, start, end, at, line))
+        s.full = s.hits.len() >= MOST_FOUND
+        from = at + s.what.len()
+    }
+    if s.hits.len() > before { s.files += 1 }
+}
+
+fn hit(path: str, text: str, start: u64, end: u64, at: u64, line: u64) -> Hit {
+    let a = std.num.min<u64>(skip_spaces(text, start), at)
+    if at - a > LEAD { a = text.floor_char_boundary(at - LEAD) }
+    let z = std.num.max<u64>(text.floor_char_boundary(std.num.min<u64>(a + SHOWN, end)), a)
+    Hit { path: path.clone(), line, col: at - start, text: text[a..z].clone(), at: at - a }
+}
+
+/// Sigue mientras dure `budget`, contado en bytes leídos. Lo que está abierto en el editor se busca
+/// como está allí, guardado o no. Quedan fuera los archivos ocultos, los enlaces y lo que no es texto.
+pub fn Search.advance(mut s: Search, docs: Vec<Doc>, budget: u64) needs { std.sys.Fs } {
+    let left = budget
+    while left > 0 {
+        if s.full { s.todo.clear() }
+        let next = s.todo.pop() catch { NotFound {} => return }
+        left = left.saturating_sub(ENTRY_COST)
+        if next.dir {
+            s.enter(next.path)
+            continue
+        }
+        let open: Option<str> = .None
+        for d in docs { if d.path == next.path { open = .Some(d.buf.text()) } }
+        let text = if open is .Some(t) { t } else {
+            let st = std.sys.Fs.lstat(next.path) catch { std.sys.IoError { .. } => continue }
+            if st.len > MAX_FILE { continue }
+            std.sys.Fs.read_text(next.path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        }
+        left = left.saturating_sub(text.len())
+        // Un byte a cero es la señal de un archivo que no es texto.
+        if text.contains("\0") { continue }
+        s.look(next.path, text)
+    }
+}
+
+/// Deja para después lo que tiene una carpeta, en el orden de la lista: primero las carpetas.
+fn Search.enter(mut s: Search, dir: str) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for folders in [false, true] {
+        let i = entries.len()
+        while i > 0 {
+            i -= 1
+            let e = entries[i]
+            if e.hidden || e.name.starts_with(".") { continue }
+            if folders && e.kind is .Dir { s.todo.push(Todo { path: join(dir, e.name), dir: true }) }
+            if !folders && e.kind is .File { s.todo.push(Todo { path: join(dir, e.name), dir: false }) }
+        }
+    }
+}
+
+/// Los resultados como texto, uno por línea, para copiarlos.
+pub fn Search.text(s: Search, root: str) -> str {
+    let out = ""
+    for h in s.hits { out.push("${relative(root, h.path)}:${h.line + 1}: ${h.text}\n") }
+    out
+}

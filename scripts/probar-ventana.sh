@@ -20,6 +20,7 @@ if [ "$(uname)" = Darwin ]; then
     final() { sys 'key code 125 using command down'; }
     intro() { sys 'key code 36'; }
     escape() { sys 'key code 53'; }
+    en_todo() { sys 'keystroke "f" using {command down, shift down}'; }
     ejecutar() { sys 'key code 96'; }
     raton=$(mktemp -d)/raton
     clang -x c - -framework ApplicationServices -o "$raton" <<'C'
@@ -48,6 +49,7 @@ else
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
     escape() { tecla Escape; }
+    en_todo() { tecla ctrl+shift+f; }
     ejecutar() { tecla F5; }
     guardar_con_raton() {
         xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
@@ -83,13 +85,21 @@ orden f; escribe "nuevo"; foto 3-buscar; escape
 escribe "viejo"; orden s; sleep 1
 grep -q "// archivo viejo" "$extra" || falla "buscar no eligió el texto"
 orden w; rm "$extra"
+
+# Lo que se encuentra en toda la carpeta se abre donde está, elegido.
+en_todo; escribe "El total"; sleep 1; intro; foto 4-en-todo; escape
+escribe "Mi total"; orden s; sleep 1
+grep -q '"Mi total es' "$main" || falla "la búsqueda en la carpeta no eligió el texto"
+orden z; orden s; sleep 1
+for _ in 1 2 3; do grep -q '"El total es' "$main" || { orden z; orden s; sleep 1; }; done
+grep -q '"El total es' "$main" || falla "deshacer no devolvió el texto"
 if [ "${3:-}" = con-compilador ]; then
     ejecutar
     sleep 1
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
-foto 4-final
+foto 5-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
@@ -108,7 +118,7 @@ if [ "$(uname)" = Darwin ]; then
     done
     [ -n "$pid" ] || falla "con doble clic no arranca"
     sleep 3
-    foto 5-elegir
+    foto 6-elegir
     # En un equipo lento el panel puede perder alguna tecla: se repite mientras la carpeta no se abra.
     titulo=
     for intento in 1 2 3; do
@@ -124,7 +134,7 @@ if [ "$(uname)" = Darwin ]; then
         kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo al elegir carpeta"
         echo "intento $intento: ventanas [$titulo], delante: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
-    foto 6-elegida
+    foto 7-elegida
     [[ "$titulo" == *"proyecto — Fleam"* ]] || falla "no abrió la carpeta elegida: [$titulo]"
     orden q
 fi
