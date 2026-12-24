@@ -2,6 +2,7 @@
 
 **New in 0.4.0**
 - **Find in the whole folder** with Ctrl+Shift+F (⇧⌘F on a Mac). Matches are listed as you type, with their line; click one or press Enter to go to it. Text you have not saved yet counts too. It works a little at a time, so the window keeps responding in large projects.
+- **Fixed:** if a command changed an open file while you were searching in it, the old matches stayed marked until your next action (0.3.0 and 0.3.1). It never changed your text.
 
 | Your computer | File |
 |---|---|
@@ -26,6 +27,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 
 **Novedades de la 0.4.0**
 - **Buscar en toda la carpeta** con Ctrl+Mayús+F (⇧⌘F en un Mac). Los resultados salen mientras escribes, con su línea; haz clic en uno o pulsa Intro para ir a él. También cuenta el texto que no has guardado. Trabaja poco a poco, así que la ventana sigue respondiendo en proyectos grandes.
+- **Corregido:** si una orden cambiaba un archivo abierto mientras buscabas en él, los resultados viejos seguían marcados hasta tu siguiente acción (0.3.0 y 0.3.1). Nunca cambió tu texto.
 
 | Tu equipo | Archivo |
 |---|---|
