@@ -1,10 +1,10 @@
-Desangrador for 64-bit Windows 10 and 11
+Fleam Code Editor for 64-bit Windows 10 and 11
 
-1. Extract this whole folder wherever you like. Keep desangrador.exe next to the blood folder: the
+1. Extract this whole folder wherever you like. Keep fleam.exe next to the blood folder: the
    compiler is in there.
 2. The first time, open Prepare.cmd. It installs clang and the Microsoft C++ tools, which are needed
    to run programs. Editing and checking work without them.
-3. Open desangrador.exe and choose your project folder. There is one to try in "example".
+3. Open fleam.exe and choose your project folder. There is one to try in "example".
 
 The program has no digital signature, so Windows warns you the first time: click "More info" and then
 "Run anyway".
