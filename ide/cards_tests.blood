@@ -57,7 +57,7 @@ test "cards: the character under the pointer, with tabs and accents" {
 }
 
 fn opened(text: str) -> App {
-    let app = App { tree: Tree { root: "/p" } }
+    let app = App { tree: Tree { root: "/p" }, insight: Insight { root: .Some("/p"), state: .Ready } }
     app.docs.push(Doc.new("/p/a.blood", text, .None))
     app
 }
@@ -67,9 +67,16 @@ fn point(line: u64, cell: u64) -> Msg {
     .Point { frame: Frame { x: 300.0, y: 80.0, area: AREA }, x: 300.0 + PAD + cell.to_f32() * 8.0 + 3.0, y: 80.0 + line.to_f32() * LINE + 5.0 }
 }
 
-fn problem(line: u64, col: u64, end: u64, text: str) -> Fault {
-    Fault { path: "/p/a.blood", line, col: .Some(col), end: .Some(end), text: text.clone(), checked: true }
+fn problem(line: u64, col: u64, end: u64, text: str) -> Mark {
+    Mark { from: Pos { line, col }, to: Pos { line, col: end }, text: "rejected ${text}" }
 }
+
+/// The server says what is wrong with the text numbered `rev`.
+fn say(mut app: App, rev: u64, move marks: Vec<Mark>) -> bool { reported(mut app, Check { path: "/p/a.blood", rev, marks: move marks }) }
+
+fn tells(q: Query, text: str) -> Hover { Hover { path: q.path.clone(), rev: q.rev, at: q.at, text: text.clone() } }
+
+fn leads(q: Query, to: Option<(str, Pos)>) -> Place { Place { path: q.path.clone(), rev: q.rev, at: q.at, to: to.clone() } }
 
 /// The marks of a document, one per line.
 fn marks(d: Doc) -> str {
@@ -85,17 +92,17 @@ test "cards: a rest on a name asks about it, and the answer shows while it is st
     provide { std.sys.Host, ui.WindowHost } {
         let app = opened("let n = std.num.min(1, 2)\nfn f() {}\n")
         let _ = send(mut app, point(0, 17))
-        assert app.question is .None && app.card is .None
+        assert app.insight.queries.is_empty() && app.card is .None
         let _ = send(mut app, .Rest)
-        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
-        assert !q.define && q.at == Pos { line: 0, col: 17 }
-        explained(mut app, q, MIN)
+        let q = app.insight.queries.pop()?
+        assert q.hover && q.at == Pos { line: 0, col: 17 }
+        assert explained(mut app, tells(q, MIN))
         assert app.card is .Some(c) && c.from == 16 && c.to == 19 && c.lines.len() == 3
         // On the word and on the card it stays; anywhere else it goes away.
         let _ = send(mut app, point(0, 18))
         assert app.card is .Some(_)
         let _ = send(mut app, .Rest)
-        assert app.question is .None
+        assert app.insight.queries.is_empty()
         let _ = send(mut app, point(1, 20))
         assert app.card is .Some(_)
         let _ = send(mut app, point(0, 5))
@@ -103,9 +110,20 @@ test "cards: a rest on a name asks about it, and the answer shows while it is st
         // An answer that arrives late is not shown.
         let _ = send(mut app, point(0, 17))
         let _ = send(mut app, .Rest)
+        // Nor with the pointer already on something else, or gone.
+        let q = app.insight.queries.pop()?
+        let _ = track(mut app, 300.0 + PAD + 5.0 * 8.0 + 3.0, 85.0, 1)
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
+        let _ = track(mut app, 300.0 + PAD + 17.0 * 8.0 + 3.0, 85.0, 2)
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        let _ = send(mut app, .Away)
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
+        let _ = send(mut app, point(0, 17))
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
         let _ = send(mut app, .Type { text: "x", area: AREA })
-        explained(mut app, q, MIN)
-        assert app.card is .None
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
     }
 }
 
@@ -115,18 +133,17 @@ test "cards: nothing is asked about what has no name of its own" {
         for cell in [0u64, 8, 13, 31, 34, 41, 45, 49, 200] {
             let _ = send(mut app, point(0, cell))
             let _ = send(mut app, .Rest)
-            assert app.question is .None
+            assert app.insight.queries.is_empty()
         }
         // Below the last line there is nothing either.
         let _ = send(mut app, point(90, 0))
         let _ = send(mut app, .Rest)
-        assert app.question is .None && app.card is .None
+        assert app.insight.queries.is_empty() && app.card is .None
         // The server tells about the whole function for a name it does not know.
         let _ = send(mut app, point(0, 3))
         let _ = send(mut app, .Rest)
-        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
-        explained(mut app, q, "```blood\nfn ide.other()\n```")
-        assert app.card is .None
+        let q = app.insight.queries.pop()?
+        assert explained(mut app, tells(q, "```blood\nfn ide.other()\n```")) && app.card is .None && app.notice.is_empty()
     }
 }
 
@@ -134,18 +151,18 @@ test "errors while writing: the marks are those of the text as it is now" {
     provide { std.sys.Host, ui.WindowHost } {
         let app = opened("let a = 1\nlet b: u8 = \"x\"\nlet c = 3\n")
         let rev = app.docs[0].buf.rev
-        reported(mut app, "/p/a.blood", rev, [problem(1, 12, 15, "expected u8")])
+        assert say(mut app, rev, [problem(1, 12, 15, "expected u8")])
         assert marks(app.docs[0]) == "1:12-15 expected u8\n"
         // With the text changed, an older answer is not used, and a newer one replaces everything.
         let _ = send(mut app, .Type { text: "\n", area: AREA })
         assert marks(app.docs[0]) == "2:12-15 expected u8\n"
-        reported(mut app, "/p/a.blood", rev, [problem(0, 0, 3, "old")])
+        assert !say(mut app, rev, [problem(0, 0, 3, "old")])
         assert marks(app.docs[0]) == "2:12-15 expected u8\n"
-        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(3, 4, 5, "unused"), problem(90, 0, 1, "gone")])
-        assert marks(app.docs[0]) == "3:4-5 unused\n"
-        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [])
+        assert say(mut app, app.docs[0].buf.rev, [problem(3, 4, 5, "unused"), problem(90, 0, 1, "below")])
+        assert marks(app.docs[0]) == "3:4-5 unused\n4:0-0 below\n"
+        assert say(mut app, app.docs[0].buf.rev, [])
         assert marks(app.docs[0]) == ""
-        reported(mut app, "/p/other.blood", 0, [problem(0, 0, 1, "not open")])
+        assert !reported(mut app, Check { path: "/p/other.blood", rev: 0, marks: [problem(0, 0, 1, "not open")] })
         assert marks(app.docs[0]) == ""
     }
 }
@@ -157,7 +174,7 @@ test "errors while writing: a failed test stays marked, and what a command check
         app.console.feed(std.bytes.of_str("[check] rejected bad: thing\n --> a.blood:1:1\nblood failure: assert failed in t at a.blood:2:1\n1 != 2\n"))
         mark_faults(mut app)
         assert app.docs[0].buf.flags.len() == 2
-        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(2, 0, 5, "bad: other")])
+        assert say(mut app, app.docs[0].buf.rev, [problem(2, 0, 5, "bad: other")])
         assert app.docs[0].buf.flags.len() == 2 && app.docs[0].buf.flag_at(0) is .None
         // The same command again: the server has already spoken about this very text.
         mark_faults(mut app)
@@ -173,7 +190,7 @@ test "cards: the whole text of an error shows, also from the end of its line" {
     provide { std.sys.Host, ui.WindowHost } {
         let app = opened("let b: u8 = \"x\"\n")
         let long = "type_mismatch: expected `u8`, found `str`, and a good deal more to say about it than what fits after the line"
-        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(0, 12, 15, long)])
+        assert say(mut app, app.docs[0].buf.rev, [problem(0, 12, 15, long)])
         for cell in [12u64, 60] {
             let _ = send(mut app, point(0, cell))
             let _ = send(mut app, .Rest)
@@ -201,16 +218,16 @@ test "definitions: it goes there, says so if there is none, and comes back" {
         let b = t.join("b.blood")?
         std.sys.write_text(a, "fn main() { other() }\n")?
         std.sys.write_text(b, "\n\nfn other() {}\n")?
-        let app = App { tree: Tree { root: t.path().clone() } }
+        let app = App { tree: Tree { root: t.path().clone() }, insight: Insight { root: .Some(t.path().clone()) } }
         let _ = send(mut app, .Open(a.clone()))
         // Ctrl and a click, in the middle of the name.
         let _ = send(mut app, .Follow { x: 10.0 + 14.0 * 8.0, y: 4.0, area: AREA })
-        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
-        assert q.define && q.at.line == 0 && q.at.col >= 12 && q.at.col <= 17
-        defined(mut app, q, .Some(Place { path: b.clone(), at: Pos { line: 2, col: 3 } }))
+        let q = app.insight.queries.pop()?
+        assert !q.hover && q.at.line == 0 && q.at.col >= 12 && q.at.col <= 17
+        assert defined(mut app, leads(q, .Some((b.clone(), Pos { line: 2, col: 3 }))))
         assert app.docs[app.active].path == b && app.docs[app.active].buf.caret == Pos { line: 2, col: 3 }
         // The answer to a question about another document is not for this one.
-        defined(mut app, q, .Some(Place { path: a.clone(), at: Pos {} }))
+        assert !defined(mut app, leads(q, .Some((a.clone(), Pos {}))))
         assert app.docs[app.active].path == b
         let _ = send(mut app, .GoBack { area: AREA })
         assert app.docs[app.active].path == a && app.docs[app.active].buf.caret == q.at && app.trail.is_empty()
@@ -219,12 +236,52 @@ test "definitions: it goes there, says so if there is none, and comes back" {
         // Right after the name also counts, and a place that no longer exists does no harm.
         app.docs[app.active].buf.place(Pos { line: 0, col: 17 }, false)
         let _ = send(mut app, .Define { area: AREA })
-        let .Some(again) = std.mem.take(mut app.question) else { assert false; return }
-        defined(mut app, again, .None)
-        assert !app.notice.is_empty() && app.docs[app.active].path == a
-        defined(mut app, again, .Some(Place { path: b.clone(), at: Pos { line: 900, col: 900 } }))
-        assert app.docs[app.active].path == b
-        defined(mut app, Question { path: b.clone(), rev: app.docs[app.active].buf.rev, ..again }, .Some(Place { path: t.join("gone.blood")?, at: Pos {} }))
+        let again = app.insight.queries.pop()?
+        assert defined(mut app, leads(again, .None)) && !app.notice.is_empty() && app.docs[app.active].path == a
+        let _ = send(mut app, .Define { area: AREA })
+        assert defined(mut app, leads(again, .Some((b.clone(), Pos { line: 900, col: 900 })))) && app.docs[app.active].path == b
+        let _ = send(mut app, .Do { cmd: .Go { to: .Up, extend: false }, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Go { to: .End, extend: false }, area: AREA })
+        app.docs[app.active].buf.place(Pos { line: 2, col: 4 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let last = app.insight.queries.pop()?
+        assert defined(mut app, leads(last, .Some((t.join("gone.blood")?, Pos {}))))
         assert app.docs[app.active].path == b && app.trail.len() == 1
+    }
+}
+
+test "definitions: nobody is taken elsewhere after going on to something else" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn main() { other() }\nfn other() {}\n")
+        // Letting the button go, moving the pointer or scrolling is not going on to something else.
+        let still: Vec<Msg> = [.Release, .Away, .Scroll { dx: 0.0, dy: 5.0, area: AREA }, .Tick, .Window(false)]
+        for m in move still {
+            app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+            let _ = send(mut app, .Define { area: AREA })
+            let q = app.insight.queries.pop()?
+            let _ = send(mut app, move m)
+            assert defined(mut app, leads(q, .Some(("/p/a.blood", Pos { line: 1, col: 3 })))) && app.docs[0].buf.caret.line == 1
+        }
+        let other: Vec<Msg> = [.Do { cmd: .Go { to: .Left, extend: false }, area: AREA }, .Type { text: "x", area: AREA }, .FindOpen { swap: false }, .Press { x: 0.0, y: 0.0, clicks: 1u32, extend: false, area: AREA }]
+        for m in move other {
+            app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+            let _ = send(mut app, .Define { area: AREA })
+            let q = app.insight.queries.pop()?
+            let _ = send(mut app, move m)
+            assert !defined(mut app, leads(q, .Some(("/p/a.blood", Pos { line: 1, col: 3 })))) && app.docs[0].buf.caret.line == 0
+        }
+    }
+}
+
+test "definitions: outside a project, or with nobody to ask, it says why" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn main() { other() }\n")
+        app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+        app.insight.root = .Some("/q")
+        let _ = send(mut app, .Define { area: AREA })
+        assert app.insight.queries.is_empty() && app.seeking is .None && !app.notice.is_empty()
+        app.insight.root = .Some("/p")
+        for why in [Why.Idle, Why.Missing, Why.Old, Why.Failing] { for l in [Lang.En, Lang.Es] { assert !no_answer(l, why, "").is_empty() } }
+        assert no_answer(.En, .Old, "no lsp here") == "Blood: no lsp here"
     }
 }

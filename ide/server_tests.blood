@@ -1,0 +1,1129 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The language server: what is said to it, what is understood of what it says, and above all
+/// that nothing it does or fails to do holds the editor.
+namespace ide
+
+const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{\"positionEncoding\":\"utf-8\"}}}"
+
+fn framed(body: str) -> str { "Content-Length: ${body.len()}\r\n\r\n${body}" }
+
+/// The messages the client has ready to send, taken out of it.
+fn sent(mut c: Client) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = std.text.from_utf8_lossy(c.pending(c.out.len()))
+    c.wrote(c.out.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\r\n\r\n", at) ?? text.len()
+        let len = std.num.parse_u64(text[at + 16..end]) ?? 0
+        out.push(text[end + 4..end + 4 + len].clone())
+        at = end + 4 + len
+    }
+    out
+}
+
+fn hear(mut c: Client, body: str) -> Vec<Event> {
+    c.back.push_str(framed(body))
+    c.read()
+}
+
+/// A client that has already been greeted.
+fn greeted(root: str) -> Client {
+    let c = Client.new(root)
+    let _ = hear(mut c, HELLO)
+    let _ = sent(mut c)
+    c
+}
+
+/// The number of the ping in what was said, which is always the last thing.
+fn ping_of(bodies: Vec<str>) -> u64 {
+    let last = (try std.json.decode<Envelope>(bodies[bodies.len() - 1])).ok() ?? return 0
+    if last.method != "$$/ping" { return 0 }
+    std.num.parse_u64(last.id) ?? 0
+}
+
+/// Answers the ping the client is waiting for: the server has finished.
+fn finish(mut c: Client) -> Vec<Event> { hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${c.ping},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}") }
+
+fn published(uri: str, version: str, items: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"${uri}\"${version},\"diagnostics\":[${items}]}}"
+}
+
+fn item(line: u64, from: u64, to: u64, text: str) -> str {
+    "{\"range\":{\"start\":{\"line\":${line},\"character\":${from}},\"end\":{\"line\":${line},\"character\":${to}}},\"severity\":1,\"code\":\"type_mismatch\",\"source\":\"blood\",\"message\":\"${text}\"}"
+}
+
+/// What the events say, in a line.
+fn heard(events: Vec<Event>) -> str {
+    let out = ""
+    for e in events {
+        match e {
+            .Marks(c) => {
+                out.push("marks ${c.path}@${c.rev}:")
+                for m in c.marks { out.push(" ${m.from.line}:${m.from.col}-${m.to.line}:${m.to.col} ${m.code} ${m.text}${if m.advice { " (advice)" } else { "" }};") }
+            }
+            .Hover(h) => out.push("hover ${h.path}@${h.rev} ${h.at.line}:${h.at.col} [${h.text}]")
+            .Place(p) => out.push("place ${p.path}@${p.rev} ${p.at.line}:${p.at.col} -> ${if p.to is .Some((path, pos)) { "${path} ${pos.line}:${pos.col}" } else { "nowhere" }}")
+        }
+        out.push("|")
+    }
+    out
+}
+
+test "server: the address of a file, and back" {
+    assert uri_of("/home/u/a.blood", .Posix) == "file:///home/u/a.blood"
+    assert uri_of("/tmp/odd dir ñ %41 #1/má in.blood", .Posix) == "file:///tmp/odd%20dir%20%C3%B1%20%2541%20%231/m%C3%A1%20in.blood"
+    assert uri_of("/a/b?c/[d]", .Posix) == "file:///a/b%3Fc/%5Bd%5D"
+    assert uri_of("C:\\Users\\Ana María\\a.blood", .Windows) == "file:///C:/Users/Ana%20Mar%C3%ADa/a.blood"
+    assert uri_of("\\\\host\\share\\a b.blood", .Windows) == "file://host/share/a%20b.blood"
+    assert path_of("file:///home/u/a.blood", .Posix) == .Some("/home/u/a.blood")
+    assert path_of("file:///tmp/odd%20dir%20%C3%B1%20%2541%20%231/m%C3%A1%20in.blood", .Posix) == .Some("/tmp/odd dir ñ %41 #1/má in.blood")
+    assert path_of("file:///C:/Users/Ana%20Mar%C3%ADa/a.blood", .Windows) == .Some("C:\\Users\\Ana María\\a.blood")
+    // The drive may come in small letters, and its colon written out.
+    assert path_of("file:///c%3A/Users/a.blood", .Windows) == .Some("c:\\Users\\a.blood")
+    assert path_of("file://host/share/a%20b.blood", .Windows) == .Some("\\\\host\\share\\a b.blood")
+    assert path_of("file://localhost/etc/hosts", .Posix) == .Some("/etc/hosts")
+    // What is not a file here leads nowhere.
+    assert path_of("https://example.com/a.blood", .Posix) is .None && path_of("file://other/etc/hosts", .Posix) is .None
+    assert path_of("file:///a#b", .Posix) is .None && path_of("file:///a%zz", .Posix) is .None && path_of("", .Posix) is .None && path_of("file:relative", .Posix) is .None
+}
+
+test "server: any path comes back from its address as it went" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let windows = t.pick(2) == 0
+        let path = if windows { "C:" } else { "" }
+        for _ in 0..1 + t.pick(5) {
+            path.push(if windows { "\\" } else { "/" })
+            for _ in 0..1 + t.pick(4) { path.push(["a", "B", "ñ", " ", "%", "#", "?", "€", "+", "&", "%20", "..b", "'", "[", "~", "="][t.pick(16)]) }
+        }
+        let rules: std.path.PathFlavor = if windows { .Windows } else { .Posix }
+        let uri = uri_of(path, rules)
+        // Only letters that need no care are left in an address.
+        let plain = true
+        for i in 0..uri.len() { plain = plain && uri.byte(i) > 32u8 && uri.byte(i) < 127u8 && uri.byte(i) != '#' && uri.byte(i) != '?' }
+        plain && path_of(uri, rules) == .Some(std.path.normalize_in(rules, path))
+    }
+}
+
+test "server: it is greeted first, and told nothing until it answers" {
+    let c = Client.new("/p q")
+    let first = sent(mut c)
+    assert first.len() == 1 && first[0].contains("\"method\":\"initialize\"") && first[0].contains("\"rootUri\":\"file:///p%20q\"") && first[0].contains("\"positionEncodings\":[\"utf-8\"]")
+    assert !c.free() && !c.wants("/p q/a.blood", 0, 0)
+    c.tell("/p q/a.blood", "x", 0)
+    assert !c.settle() && sent(mut c).len() == 0
+    let _ = hear(mut c, HELLO)
+    assert c.free() && sent(mut c) == ["{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"]
+    // A document just opened is given a moment later, like one just typed in.
+    assert !c.wants("/p q/a.blood", 0, PAUSE_NS - 1) && c.due == PAUSE_NS && c.wants("/p q/a.blood", 0, PAUSE_NS)
+}
+
+test "server: one that counts columns another way is not used" {
+    let c = Client.new("/p")
+    let _ = hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"capabilities\":{}}}")
+    assert c.old && !c.free()
+    let d = Client.new("/p")
+    let _ = hear(mut d, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32600,\"message\":\"no\"}}")
+    assert d.old && !d.free()
+}
+
+test "server: a text goes whole, with its number, and nothing more until it has been checked" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "fn a() {\n\t\"ñ\\\"\n}", 7)
+    assert c.settle(5)
+    let first = sent(mut c)
+    assert first.len() == 2 && ping_of(first) == c.ping && c.ping != 0 && c.sent_at == 5
+    assert first[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\",\"languageId\":\"blood\",\"version\":1,\"text\":\"fn a() {\\n\\t\\\"ñ\\\\\\\"\\n}\"}}}"
+    // Busy: neither this document nor another one is wanted, and telling does nothing.
+    assert !c.free() && !c.wants("/p/a.blood", 8, PAUSE_NS * 9) && !c.wants("/p/b.blood", 0, 0)
+    c.tell("/p/b.blood", "x", 0)
+    assert !c.settle() && sent(mut c).len() == 0
+    // It has finished and has said nothing about it: there is nothing wrong with it.
+    assert heard(finish(mut c)) == "marks /p/a.blood@7:|" && c.free()
+    // The second time it is a change, with a higher number.
+    assert c.wants("/p/a.blood", 8, PAUSE_NS * 10)
+    c.tell("/p/a.blood", "y", 8)
+    let _ = c.settle()
+    assert sent(mut c)[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didChange\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\",\"version\":2},\"contentChanges\":[{\"text\":\"y\"}]}}"
+}
+
+test "server: only one text at a time" {
+    let c = greeted("/p")
+    assert !c.wants("/p/a.blood", 0, 0) && !c.wants("/p/b.blood", 0, 0) && c.wants("/p/a.blood", 0, PAUSE_NS)
+    c.tell("/p/a.blood", "a", 0)
+    // The message has not even been closed, and there is no room for another text.
+    assert !c.wants("/p/b.blood", 0, PAUSE_NS)
+    c.tell("/p/b.blood", "b", 0)
+    let _ = c.settle()
+    let first = sent(mut c)
+    assert first.len() == 2 && first[0].contains("a.blood") && ping_of(first) != 0
+    let _ = finish(mut c)
+    assert c.wants("/p/b.blood", 0, PAUSE_NS) && !c.wants("/p/a.blood", 0, PAUSE_NS)
+}
+
+test "server: a text is sent once the typing pauses" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 1)
+    let _ = c.settle()
+    let _ = finish(mut c)
+    assert !c.wants("/p/a.blood", 1, 1000)
+    // Each letter starts the wait again.
+    assert !c.wants("/p/a.blood", 2, 1000) && c.due == 1000 + PAUSE_NS
+    assert !c.wants("/p/a.blood", 2, 999 + PAUSE_NS)
+    assert !c.wants("/p/a.blood", 3, 999 + PAUSE_NS) && !c.wants("/p/a.blood", 3, 998 + PAUSE_NS * 2)
+    assert c.wants("/p/a.blood", 3, 999 + PAUSE_NS * 2)
+    // What was typed while it was busy has already waited when it finishes.
+    c.tell("/p/a.blood", "b", 3)
+    let _ = c.settle()
+    assert !c.wants("/p/a.blood", 4, PAUSE_NS * 5) && !c.wants("/p/a.blood", 4, PAUSE_NS * 7)
+    let _ = finish(mut c)
+    assert c.wants("/p/a.blood", 4, PAUSE_NS * 7)
+}
+
+test "server: marks only for the text it was last given" {
+    let c = greeted("/p")
+    c.tell("/p/a b.blood", "a", 40)
+    let _ = c.settle()
+    let uri = "file:///p/a%20b.blood"
+    assert heard(hear(mut c, published(uri, ",\"version\":1", item(2, 4, 9, "expected `u64`")))) == "marks /p/a b.blood@40: 2:4-2:9 type_mismatch expected `u64`;|"
+    // Of an earlier text, of no text in particular, of a file it was not told about: not shown.
+    assert heard(hear(mut c, published(uri, ",\"version\":0", item(2, 4, 9, "x")))) == ""
+    assert heard(hear(mut c, published(uri, "", item(2, 4, 9, "x")))) == ""
+    assert heard(hear(mut c, published(uri, ",\"version\":null", item(2, 4, 9, "x")))) == ""
+    assert heard(hear(mut c, published("file:///p/other.blood", ",\"version\":1", item(2, 4, 9, "x")))) == ""
+    // It did say something about it: finishing adds nothing.
+    assert heard(finish(mut c)) == ""
+    c.tell("/p/a b.blood", "b", 41)
+    let _ = c.settle()
+    assert heard(hear(mut c, published(uri, ",\"version\":1", item(2, 4, 9, "x")))) == ""
+    assert heard(hear(mut c, published(uri, ",\"version\":2", ""))) == "marks /p/a b.blood@41:|"
+    // A code that is a number, a mark that is only advice, and fields nobody asked for.
+    let odd = "{\"range\":{\"start\":{\"line\":0,\"character\":1},\"end\":{\"line\":3,\"character\":0}},\"severity\":2,\"code\":17,\"message\":\"m\",\"tags\":[1],\"data\":{\"a\":[]}}"
+    assert heard(hear(mut c, published(uri, ",\"version\":2", odd))) == "marks /p/a b.blood@41: 0:1-3:0 17 m (advice);|"
+}
+
+test "server: a closed document is closed there too, and nothing more is heard of it" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 0)
+    let _ = c.settle()
+    // While it is busy the closing waits.
+    c.forget("/p/a.blood")
+    assert !c.settle() && sent(mut c).len() == 2
+    assert heard(hear(mut c, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 1, "x")))) == ""
+    let _ = finish(mut c)
+    assert c.settle()
+    let next = sent(mut c)
+    assert next.len() == 2 && next[0] == "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didClose\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"}}}" && ping_of(next) != 0
+    let _ = finish(mut c)
+    // Opened again, it is new to the server, and its old marks are still not for it.
+    assert !c.wants("/p/a.blood", 0, 0) && c.wants("/p/a.blood", 0, PAUSE_NS)
+    c.tell("/p/a.blood", "a", 0)
+    let _ = c.settle()
+    assert sent(mut c)[0].contains("didOpen") && sent(mut c).len() == 0
+    assert heard(hear(mut c, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 1, "x")))) == ""
+    assert heard(hear(mut c, published("file:///p/a.blood", ",\"version\":2", item(0, 0, 1, "x")))) == "marks /p/a.blood@0: 0:0-0:1 type_mismatch x;|"
+}
+
+test "server: the documents that are no longer open are forgotten" {
+    let c = greeted("/p")
+    for name in ["a", "b", "c"] {
+        c.tell("/p/${name}.blood", name, 0)
+        let _ = c.settle()
+        let _ = sent(mut c)
+        let _ = finish(mut c)
+    }
+    c.keep { path => path == "/p/b.blood" }
+    let _ = c.settle()
+    let out = sent(mut c)
+    assert out.len() == 3 && out[0].contains("didClose") && out[0].contains("c.blood") && out[1].contains("a.blood")
+    assert !c.wants("/p/b.blood", 0, 0) && c.find("/p/a.blood") is .None
+}
+
+test "server: a text does not travel behind a document that is being closed" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 0)
+    let _ = c.settle()
+    let _ = sent(mut c)
+    let _ = finish(mut c)
+    // Closing sets the server to work at once: a text sent behind it would wait in the pipe, which
+    // holds little. So the new name of a file goes in the next turn, not with the old one.
+    assert !c.wants("/p/b.blood", 0, 0)
+    c.forget("/p/a.blood")
+    assert !c.wants("/p/b.blood", 0, PAUSE_NS)
+    c.tell("/p/b.blood", "a", 0)
+    assert c.settle()
+    let out = sent(mut c)
+    assert out.len() == 2 && out[0].contains("didClose") && ping_of(out) != 0
+    let _ = finish(mut c)
+    assert c.wants("/p/b.blood", 0, PAUSE_NS)
+    c.tell("/p/b.blood", "a", 0)
+    let _ = c.settle()
+    assert sent(mut c)[0].contains("didOpen")
+}
+
+test "server: a text too long for it is not sent, and what it had is closed" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 0)
+    let _ = c.settle()
+    let _ = sent(mut c)
+    let _ = finish(mut c)
+    let long = std.text.repeat("0123456789abcdef", MAX_SEND / 16 + 1)
+    assert !c.wants("/p/a.blood", 1, 0) && c.wants("/p/a.blood", 1, PAUSE_NS)
+    c.tell("/p/a.blood", long, 1)
+    assert c.settle()
+    let out = sent(mut c)
+    assert out.len() == 2 && out[0].contains("didClose")
+    let _ = finish(mut c)
+    // It is not offered again until it changes, and then it is a new document for the server.
+    assert !c.wants("/p/a.blood", 1, PAUSE_NS * 9) && c.body.len() == 0
+    assert !c.wants("/p/a.blood", 2, PAUSE_NS * 9) && c.wants("/p/a.blood", 2, PAUSE_NS * 10)
+    c.tell("/p/a.blood", "short", 2)
+    let _ = c.settle()
+    assert sent(mut c)[0].contains("didOpen")
+    // Letters that take six bytes each when written out: it is measured as it goes, not as it is.
+    let d = greeted("/p")
+    d.tell("/p/b.blood", std.text.repeat("\u{1}", MAX_SEND / 5), 0)
+    assert !d.settle() && d.out.len() == 0
+}
+
+test "server: questions go once it has the text they are about, and each gets its answer" {
+    let c = greeted("/p")
+    c.ask(Query { hover: true, path: "/p/a.blood", at: Pos { line: 3, col: 9 }, rev: 5 })
+    // It does not have the document yet.
+    assert !c.settle()
+    c.tell("/p/a.blood", "a", 5)
+    c.ask(Query { hover: true, path: "/p/a.blood", at: Pos { line: 4, col: 1 }, rev: 5 })
+    c.ask(Query { hover: false, path: "/p/a.blood", at: Pos { line: 4, col: 2 }, rev: 5 })
+    let _ = c.settle()
+    let out = sent(mut c)
+    // The text, then the last question of each kind, then the ping.
+    assert out.len() == 4 && out[0].contains("didOpen")
+    assert out[1] == "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///p/a.blood\"},\"position\":{\"line\":4,\"character\":1}}}"
+    assert out[2].contains("\"id\":3,\"method\":\"textDocument/definition\"") && ping_of(out) == 4
+    let hover = "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"contents\":{\"kind\":\"markdown\",\"value\":\"```blood\\nfn a()\\n```\"},\"range\":{\"start\":{\"line\":4,\"character\":0},\"end\":{\"line\":4,\"character\":3}}}}"
+    assert heard(hear(mut c, hover)) == "hover /p/a.blood@5 4:1 [```blood\nfn a()\n```]|"
+    // An answer comes once: the same number again says nothing.
+    assert heard(hear(mut c, hover)) == ""
+    let place = "{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"uri\":\"file:///p/dir%20x/b.blood\",\"range\":{\"start\":{\"line\":66,\"character\":7},\"end\":{\"line\":66,\"character\":19}}}}"
+    assert heard(hear(mut c, place)) == "place /p/a.blood@5 4:2 -> /p/dir x/b.blood 66:7|"
+    let _ = finish(mut c)
+    // Nothing to say, an error, several places, and an address that is not a file.
+    for (reply, want) in [
+        ("\"result\":null", "place /p/a.blood@5 0:0 -> nowhere|"),
+        ("\"error\":{\"code\":-32602,\"message\":\"no\"}", "place /p/a.blood@5 0:0 -> nowhere|"),
+        ("\"result\":[{\"uri\":\"file:///x.blood\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":3}}},{\"uri\":\"file:///y\",\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,\"character\":0}}}]", "place /p/a.blood@5 0:0 -> /x.blood 1:2|"),
+        ("\"result\":{\"uri\":\"untitled:1\",\"range\":{\"start\":{\"line\":1,\"character\":2},\"end\":{\"line\":1,\"character\":3}}}", "place /p/a.blood@5 0:0 -> nowhere|"),
+        ("\"result\":[]", "place /p/a.blood@5 0:0 -> nowhere|"),
+    ] {
+        c.ask(Query { hover: false, path: "/p/a.blood", at: Pos {}, rev: 5 })
+        let _ = c.settle()
+        let id = ping_of(sent(mut c)) - 1
+        assert heard(hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id},${reply}}")) == want
+        let _ = finish(mut c)
+    }
+    c.ask(Query { hover: true, path: "/p/a.blood", at: Pos {}, rev: 5 })
+    let _ = c.settle()
+    let id = ping_of(sent(mut c)) - 1
+    assert heard(hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":null}")) == "hover /p/a.blood@5 0:0 []|"
+}
+
+test "server: a question about a text that is gone is not asked" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 5)
+    let _ = c.settle()
+    let _ = sent(mut c)
+    // Asked about what it has, while it is busy: it waits. The text moves on: it is dropped.
+    c.ask(Query { hover: true, path: "/p/a.blood", at: Pos {}, rev: 5 })
+    let _ = finish(mut c)
+    c.tell("/p/a.blood", "b", 6)
+    assert c.settle() && sent(mut c).len() == 2
+    let _ = finish(mut c)
+    assert !c.settle()
+    // Asked about a text it does not have yet: it goes with that text.
+    c.ask(Query { hover: false, path: "/p/a.blood", at: Pos {}, rev: 7 })
+    assert !c.settle()
+    c.tell("/p/a.blood", "c", 7)
+    assert c.settle() && sent(mut c).len() == 3
+    let _ = finish(mut c)
+    // Asked about a document that is then closed.
+    c.ask(Query { hover: true, path: "/p/a.blood", at: Pos {}, rev: 8 })
+    c.forget("/p/a.blood")
+    assert c.settle() && sent(mut c).len() == 2
+    // An answer that never came is not waited for after the ping.
+    let _ = finish(mut c)
+    c.tell("/p/b.blood", "b", 0)
+    c.ask(Query { hover: true, path: "/p/b.blood", at: Pos {}, rev: 0 })
+    let _ = c.settle()
+    let id = ping_of(sent(mut c)) - 1
+    let _ = finish(mut c)
+    assert heard(hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":null}")) == ""
+}
+
+test "server: what it asks of the editor is refused, so that it does not wait" {
+    let c = greeted("/p")
+    assert heard(hear(mut c, "{\"jsonrpc\":\"2.0\",\"id\":\"x-1\",\"method\":\"workspace/configuration\",\"params\":{\"items\":[]}}")) == ""
+    assert sent(mut c) == ["{\"jsonrpc\":\"2.0\",\"id\":\"x-1\",\"error\":{\"code\":-32601,\"message\":\"not supported\"}}"]
+    // What it merely says is heard and left.
+    assert heard(hear(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"hi\"}}")) == "" && sent(mut c).len() == 0
+}
+
+test "server: messages cut anywhere are read the same" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let uri = "file:///p/a.blood"
+        let parts = [
+            published(uri, ",\"version\":1", item(1, 2, 3, "ñ€")),
+            "{\"jsonrpc\":\"2.0\",\"method\":\"window/logMessage\",\"params\":{\"type\":3,\"message\":\"\\r\\n\\r\\nContent-Length: 5\"}}",
+            published(uri, ",\"version\":1", ""),
+            "not json at all",
+            published(uri, ",\"version\":1", "${item(0, 0, 1, "a")},${item(9, 0, 1, "b")}"),
+        ]
+        let all = ""
+        for p in parts {
+            // The header may be written in other ways, and bring more lines.
+            let head = ["Content-Length: ${p.len()}\r\n\r\n", "content-length:${p.len()}\r\n\r\n", "Content-Type: x; charset=utf-8\r\nCONTENT-LENGTH:  ${p.len()} \r\n\r\n"][t.pick(3)]
+            all.push(head)
+            all.push(p)
+        }
+        let whole = greeted("/p")
+        whole.tell("/p/a.blood", "a", 3)
+        whole.back.push_str(all)
+        let want = heard(whole.read())
+        let cut = greeted("/p")
+        cut.tell("/p/a.blood", "a", 3)
+        let got = ""
+        let at: u64 = 0
+        while at < all.len() {
+            let n = std.num.min<u64>(1 + t.pick(if t.pick(3) == 0 { 200 } else { 7 }), all.len() - at)
+            cut.back.push_bytes(std.bytes.of_str(all).view_of()[at..at + n])
+            got.push(heard(cut.read()))
+            at += n
+        }
+        want == "marks /p/a.blood@3: 1:2-1:3 type_mismatch ñ€;|marks /p/a.blood@3:|marks /p/a.blood@3: 0:0-0:1 type_mismatch a; 9:0-9:1 type_mismatch b;|" && got == want && cut.back.len() == 0 && !cut.broken
+    }
+}
+
+test "server: two messages cut in two at every byte, and a byte at a time" {
+    let uri = "file:///p/a.blood"
+    let all = std.bytes.of_str("${framed(published(uri, ",\"version\":1", item(1, 2, 3, "ñ€")))}${framed(published(uri, ",\"version\":1", ""))}")
+    let want = "marks /p/a.blood@3: 1:2-1:3 type_mismatch ñ€;|marks /p/a.blood@3:|"
+    for k in 0..all.len() + 1 {
+        let c = greeted("/p")
+        c.tell("/p/a.blood", "a", 3)
+        c.back.push_bytes(all.view_of()[0..k])
+        let got = heard(c.read())
+        c.back.push_bytes(all.view_of()[k..all.len()])
+        got.push(heard(c.read()))
+        assert got == want && c.back.len() == 0 && !c.broken
+    }
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 3)
+    let got = ""
+    for k in 0..all.len() {
+        c.back.push_bytes(all.view_of()[k..k + 1])
+        got.push(heard(c.read()))
+    }
+    assert got == want && c.back.len() == 0
+}
+
+test "server: a message that is too big is let through without keeping it" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 0)
+    let big = MAX_BODY + 1
+    c.back.push_str("Content-Length: ${big}\r\n\r\n")
+    let chunk = std.text.repeat("x", 65536)
+    let fed: u64 = 0
+    while fed < big {
+        let n = std.num.min<u64>(65536, big - fed)
+        c.back.push_str(chunk[0..n])
+        assert c.read().len() == 0 && c.back.len() == 0
+        fed += n
+    }
+    // The next one is read as if nothing had happened.
+    assert !c.broken && heard(hear(mut c, published("file:///p/a.blood", ",\"version\":1", ""))) == "marks /p/a.blood@0:|"
+    // One of the greatest size allowed is kept until it is whole.
+    c.back.push_str("Content-Length: ${MAX_BODY}\r\n\r\n")
+    c.back.push_str(std.text.repeat(" ", MAX_BODY - 1))
+    assert c.read().len() == 0 && c.back.len() > MAX_BODY - 1 && !c.broken
+}
+
+test "server: what cannot be a message breaks the conversation, and that is all" {
+    for junk in ["hello\r\n\r\n", "Content-Length: x\r\n\r\n{}", "Content-Length: -1\r\n\r\n", "Content-Length: 99999999999999999999999\r\n\r\n", "Length: 2\r\n\r\n{}", "\r\n\r\n", std.text.repeat("a", MAX_HEAD + 1)] {
+        let c = greeted("/p")
+        c.back.push_str(junk)
+        assert c.read().len() == 0 && c.broken && !c.free()
+        // Broken, it reads no more.
+        assert hear(mut c, published("file:///p/a.blood", "", "")).len() == 0
+    }
+    // Bytes that are not text.
+    let c = greeted("/p")
+    c.back.push_bytes([255u8, 254u8, 13u8, 10u8, 13u8, 10u8])
+    assert c.read().len() == 0 && c.broken
+    // A header that has not finished is waited for, while it could still be one.
+    let d = greeted("/p")
+    d.back.push_str("Content-Len")
+    assert d.read().len() == 0 && !d.broken
+}
+
+test "server: a body that says anything at all does no harm" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let c = greeted("/p")
+        c.tell("/p/a.blood", "a", 0)
+        c.ask(Query { hover: true, path: "/p/a.blood", at: Pos {}, rev: 0 })
+        let _ = c.settle()
+        let _ = sent(mut c)
+        let pieces = ["{", "}", "[", "]", "\"", ":", ",", "null", "1", "-1", "1e999", "\\", "\"id\"", "\"method\"", "\"params\"", "\"result\"", "\"uri\"", "\"version\"", "\"diagnostics\"",
+            "\"range\"", "\"start\"", "\"line\"", "\"character\"", "\"textDocument/publishDiagnostics\"", "\"file:///p/a.blood\"", "2", "3", "18446744073709551616", "\u{0}", "ñ", "\"contents\"", "\"value\"", " "]
+        let body = ""
+        if t.pick(2) == 0 { body.push("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/a.blood\",\"version\":1,") }
+        for _ in 0..t.pick(30) { body.push(pieces[t.pick(pieces.len())]) }
+        let events = hear(mut c, body)
+        // Whatever it was, the next message is read, and no mark is out of the text's own numbering.
+        let fine = true
+        for e in events { if e is .Marks(c) { fine = fine && c.rev == 0 } }
+        fine && !c.broken && heard(hear(mut c, published("file:///p/a.blood", ",\"version\":1", ""))) == "marks /p/a.blood@0:|"
+    }
+}
+
+test "server: something nested without end is refused, not followed" {
+    let c = greeted("/p")
+    c.tell("/p/a.blood", "a", 0)
+    let deep = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{\"uri\":\"file:///p/a.blood\",\"version\":1,\"diagnostics\":${std.text.repeat("[", 200000)}"
+    assert hear(mut c, deep).len() == 0 && !c.broken
+    let nested = "{\"jsonrpc\":\"2.0\",\"id\":${std.text.repeat("{\"a\":", 100000)}1${std.text.repeat("}", 100000)}}"
+    assert hear(mut c, nested).len() == 0 && !c.broken
+    // More marks than anybody would read.
+    let many = ""
+    for i in 0..MAX_MARKS + 50 {
+        if i > 0 { many.push(",") }
+        many.push(item(i, 0, 1, "m"))
+    }
+    let events = hear(mut c, published("file:///p/a.blood", ",\"version\":1", many))
+    assert events.len() == 1
+    if events[0] is .Marks(c) { assert c.marks.len() == MAX_MARKS }
+}
+
+test "server: what goes out a few bytes at a time is what would have gone out at once" (seed: u64) {
+    verify.property(seed: seed, trials: 100) { mut t =>
+        // Two clients are told the same things. The pipe of one takes whatever it likes each time.
+        let slow = greeted("/p")
+        let fast = greeted("/p")
+        let arrived = std.bytes.Bytes.new()
+        let whole = std.bytes.Bytes.new()
+        for step in 0..30 {
+            let path = ["/p/a.blood", "/p/ñ b.blood"][t.pick(2)]
+            let text = std.text.repeat(["x", "\"é\"\n", "\t"][t.pick(3)], t.pick(400))
+            match t.pick(4) {
+                0 => {
+                    slow.tell(path, text, step)
+                    fast.tell(path, text, step)
+                }
+                1 => {
+                    slow.ask(Query { hover: true, path: path.clone(), at: Pos { line: step }, rev: step })
+                    fast.ask(Query { hover: true, path: path.clone(), at: Pos { line: step }, rev: step })
+                }
+                2 => {
+                    slow.forget(path)
+                    fast.forget(path)
+                }
+                _ => {
+                    let _ = finish(mut slow)
+                    let _ = finish(mut fast)
+                }
+            }
+            let _ = slow.settle()
+            let _ = fast.settle()
+            whole.push_bytes(fast.pending(std.u64.MAX))
+            fast.wrote(std.u64.MAX)
+            for _ in 0..t.pick(4) {
+                let part = slow.pending(1 + t.pick(300))
+                let n = t.pick(part.len() + 1)
+                arrived.push_bytes(part[0..n])
+                slow.wrote(n)
+            }
+        }
+        arrived.push_bytes(slow.pending(std.u64.MAX))
+        std.bytes.cmp(arrived.view_of(), whole.view_of()) is .Equal && whole.len() > 0
+    }
+}
+
+/// What the server is told and what it answers, in any order: it never has two texts to check at
+/// once, never a text while it has not finished, and what it says is only shown for the text it is about.
+test "server: any conversation keeps to one thing at a time" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let c = greeted("/p")
+        let paths = ["/p/a.blood", "/p/b c.blood", "/p/d/e.blood"]
+        // The text each document has in the editor, and the last one given to the server.
+        let revs: Vec<u64> = [0, 0, 0]
+        let given: Vec<Option<u64>> = [.None, .None, .None]
+        let now: u64 = 0
+        let fine = true
+        for _ in 0..40 {
+            now += [1u64, PAUSE_NS / 3, PAUSE_NS][t.pick(3)]
+            let k = t.pick(3)
+            match t.pick(7) {
+                0 => revs[k] += 1
+                1 => {
+                    c.forget(paths[k])
+                    given[k] = .None
+                }
+                2 => c.ask(Query { hover: t.pick(2) == 0, path: paths[k].clone(), at: Pos { line: t.pick(9), col: t.pick(9) }, rev: revs[k] })
+                3 | 4 => {
+                    if c.ping != 0 {
+                        // Before it finishes it may say something about any text it was ever given.
+                        let about = t.pick(3)
+                        let events = hear(mut c, published(uri_of(paths[about]), ",\"version\":${1 + t.pick(c.version + 1)}", item(0, 0, 1, "x")))
+                        for e in events { if e is .Marks(c) { fine = fine && c.path == paths[about] && given[about] == .Some(c.rev) } }
+                        for e in finish(mut c) { if e is .Marks(c) { for i in 0..3 { if paths[i] == c.path { fine = fine && given[i] == .Some(c.rev) && c.marks.is_empty() } } } }
+                    }
+                }
+                _ => {
+                    for i in 0..3 {
+                        if c.wants(paths[i], revs[i], now) {
+                            fine = fine && c.free()
+                            c.tell(paths[i], "text", revs[i])
+                            given[i] = .Some(revs[i])
+                        }
+                    }
+                }
+            }
+            let was = c.ping
+            let _ = c.settle(now)
+            let out = sent(mut c)
+            let texts: u64 = 0
+            let closes: u64 = 0
+            for body in out {
+                fine = fine && (try std.json.decode<Envelope>(body)).is_ok()
+                if body.contains("didOpen") || body.contains("didChange") { texts += 1 }
+                if body.contains("didClose") { closes += 1 }
+            }
+            // Nothing goes out while it works; what goes out is one text at most, never behind
+            // something else that sets it to work, and ends with the ping.
+            fine = fine && texts <= 1 && (texts == 0 || closes == 0) && (out.len() == 0 || (was == 0 && ping_of(out) == c.ping && c.ping != 0))
+        }
+        fine
+    }
+}
+
+/// A script that `sh` runs in place of the server: it is the file `lsp` of the folder.
+fn fake(t: std.r#test.TempDir, script: str) -> Server needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(t.join("lsp")?, script)?
+    let s = Server.new(["sh"])
+    s.aim(.Some(t.path().clone()))
+    s
+}
+
+/// How a server that greets, and then does as it pleases, begins. Each start leaves its number in `starts`.
+fn greeting() -> str { "echo $$$$ >> starts\nprintf 'Content-Length: ${HELLO.len()}\\r\\n\\r\\n%s' '${HELLO}'\n" }
+
+/// Calls `poll` every couple of milliseconds until `done` says so, for at most `ms`. `skew` is
+/// added to the time, to let hours pass. Returns the longest a call took, in milliseconds.
+fn drive(mut s: Server, ms: u64, skew: u64, mut events: Vec<Event>, done: Server -> bool from { done }) -> u64 needs { std.sys.Clock, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    let longest: u64 = 0
+    loop {
+        let before = std.sys.Clock.now()
+        let got = s.poll(before + skew)
+        longest = std.num.max<u64>(longest, std.sys.Clock.now() - before)
+        events.append_move(move got)
+        if done(s) || std.sys.Clock.now() - begun > ms * 1000000 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    longest / 1000000
+}
+
+fn lines_of(path: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text(path) ?? "").trim().split("\n") }
+
+/// The process with this number is still there.
+fn lives(pid: str) -> bool needs { std.sys.Process } {
+    let n = std.num.parse_u64(pid) ?? return false
+    (try std.sys.Process.kill(n, 0)).is_ok()
+}
+
+test "server: with no blood it stays off, and says why" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let s = Server.new(["${t.path()}/no-such-blood", "no-such-blood-in-the-path"])
+        assert s.state() == .Off(.Idle) && s.poll(0).len() == 0 && s.wake() is .None
+        s.aim(.Some(t.path().clone()))
+        assert s.state() == .Starting
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 200, 0, mut events) { s => s.state() != .Starting }
+        assert s.state() == .Off(.Missing) && s.wake() is .None && !s.wants("/a.blood", 0, 0)
+        // Asked for nothing, it is off for no reason.
+        s.aim(.None)
+        assert s.state() == .Off(.Idle)
+        Server.stop(move s)
+    }
+}
+
+test "server: a blood that has no language server is left alone after one try" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let s = fake(t, "echo $$$$ >> starts\necho 'usage: blood [options] <verb>' >&2\necho 'unknown verb: lsp' >&2\nexit 2\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() != .Starting }
+        assert s.state() == .Off(.Old) && s.note == "unknown verb: lsp" && s.wake() is .None
+        // However long it is left, it is not tried again.
+        let _ = drive(mut s, 50, 3600000000000, mut events) { _s => false }
+        assert s.state() == .Off(.Old) && lines_of(starts).len() == 1
+        // Until something may have changed: a command has been run.
+        s.revive()
+        assert s.state() == .Starting
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() != .Starting }
+        assert s.state() == .Off(.Old) && lines_of(starts).len() == 2
+        Server.stop(move s)
+    }
+}
+
+test "server: it starts in the editor's environment, told not to go and fetch another compiler" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let s = fake(t, "echo \"auto=$$BLOOD_TOOLCHAIN_AUTO path=$${PATH:+set} in=$$(basename \"$$PWD\")\" >&2\nexit 2\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() != .Starting }
+        assert s.note == "auto=0 path=set in=${short(t.path())}"
+        Server.stop(move s)
+    }
+}
+
+test "server: one that keeps ending is started again a few times, each later, and then left off" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let s = fake(t, "${greeting()}exit 3\n")?
+        let events: Vec<Event> = []
+        let skew: u64 = 0
+        let waits: Vec<u64> = []
+        for _ in 0..TRIES + 2 {
+            let _ = drive(mut s, 5000, skew, mut events) { s => s.wake() is .Some(_) && s.client.root.is_empty() || s.state() == .Off(.Failing) }
+            if s.state() == .Off(.Failing) { break }
+            // It says when it wants to be tried again; before that, nothing is started.
+            let at = s.wake() ?? 0
+            let now = std.sys.Clock.now() + skew
+            waits.push((at - now + 500000000) / 1000000000)
+            let before = lines_of(starts).len()
+            let _ = drive(mut s, 30, skew, mut events) { _s => false }
+            assert lines_of(starts).len() == before
+            skew += at - now
+        }
+        assert s.state() == .Off(.Failing) && waits == [1, 4, 16] && lines_of(starts).len() == TRIES + 1
+        // The same project asked for again is a fresh start.
+        s.aim(.None)
+        s.aim(.Some(t.path().clone()))
+        assert s.state() == .Starting
+        Server.stop(move s)
+    }
+}
+
+test "server: one that neither reads nor answers costs nothing, and does not outlive the editor" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let s = fake(t, "${greeting()}exec sleep 60\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+        assert s.state() == .Ready
+        // Eight megabytes for a pipe that takes sixty-four kilobytes and is never emptied.
+        let text = std.text.repeat("let x = \"0123456789\"\n", 400000)
+        let path = "${t.path()}/a.blood"
+        assert !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS)
+        s.tell(path, text, 0)
+        let longest = drive(mut s, 300, 0, mut events) { _s => false }
+        let held = s.client.out.len()
+        assert s.state() == .Busy && longest < 50 && held > 8000000
+        // Typing goes on and nothing piles up: what cannot be sent is not even asked for.
+        assert !s.wants(path, 1, 0) && !s.wants(path, 1, PAUSE_NS * 2) && s.client.out.len() == held
+        let pid = lines_of(starts)[0].clone()
+        assert lives(pid)
+        // Two minutes without an answer: it is ended, and another one started later.
+        let slow = drive(mut s, 2000, STUCK_NS + 1000000000, mut events) { s => s.state() == .Starting }
+        assert s.state() == .Starting && !lives(pid) && slow < 100
+        // Leaving while the new one is stuck too: no time lost and nobody left behind.
+        let _ = drive(mut s, 5000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Ready }
+        s.tell(path, "x", 1)
+        let _ = drive(mut s, 1000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Busy }
+        let next = lines_of(starts)
+        assert next.len() == 2 && lives(next[1]) && s.state() == .Busy
+        let before = std.sys.Clock.now()
+        Server.stop(move s)
+        assert std.sys.Clock.now() - before < 100000000 && !lives(next[1])
+    }
+}
+
+test "server: all it writes to its error output is taken away, and the last line kept" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let flooded = t.join("flooded")?
+        // Three megabytes of complaints, then one last line, then it waits for its input to close.
+        let s = fake(t, "${greeting()}i=0\nwhile [ $$i -lt 3000 ]; do printf '%01000d\\n' $$i >&2; i=$$((i+1)); done\necho 'blood lsp: discover failed' >&2\necho done > flooded\ncat > /dev/null\n")?
+        let events: Vec<Event> = []
+        let longest = drive(mut s, 20000, 0, mut events) { s => s.note == "blood lsp: discover failed" }
+        assert s.note == "blood lsp: discover failed" && s.state() == .Ready && longest < 100
+        assert lines_of(flooded) == ["done"]
+        // Its input closes when the editor leaves, and it goes on its own.
+        let pid = lines_of(starts)[0].clone()
+        let before = std.sys.Clock.now()
+        Server.stop(move s)
+        assert std.sys.Clock.now() - before < 400000000 && !lives(pid)
+    }
+}
+
+test "server: a long text reaches it whole, a little at a time" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let got = t.join("got")?
+        // It keeps everything it is sent, as slowly as a pipe lets it.
+        let s = fake(t, "${greeting()}cat > got\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+        let text = std.text.repeat("let ñ = \"0123456789\"\n\t// €\n", 280000)
+        let path = "${t.path()}/a.blood"
+        s.tell(path, text, 3)
+        let longest = drive(mut s, 30000, 0, mut events) { s => s.client.out.len() == 0 }
+        assert s.client.out.len() == 0 && s.state() == .Busy && longest < 50
+        // The same conversation, without a process: byte for byte what arrives.
+        let twin = Client.new(t.path())
+        let _ = hear(mut twin, HELLO)
+        twin.tell(path, text, 3)
+        let _ = twin.settle()
+        let want = twin.out.len()
+        let _ = drive(mut s, 30000, 0, mut events) { _s => if stamp(got) is .Some(st) { st.len >= want } else { false } }
+        Server.stop(move s)
+        let arrived = std.sys.Fs.read(got) ?? []
+        assert arrived.len() > 9000000 && arrived.len() == twin.out.len() && std.bytes.cmp(arrived, twin.out.view_of()) is .Equal
+    }
+}
+
+test "server: nonsense from it ends it, and it is started again" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let s = fake(t, "${greeting()}printf 'blood trap: bounds_check in lsp.blood:1\\r\\n\\r\\n'\nexec sleep 60\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.wake() is .Some(_) && s.client.root.is_empty() }
+        let pid = lines_of(starts)[0].clone()
+        assert s.state() == .Starting && !lives(pid) && events.len() == 0
+        // The next one talks nonsense too, and is ended too.
+        let _ = drive(mut s, 5000, 2000000000, mut events) { _s => lines_of(starts).len() == 2 }
+        let _ = drive(mut s, 5000, 2000000000, mut events) { s => s.client.root.is_empty() }
+        let next = lines_of(starts)
+        assert next.len() == 2 && !lives(next[1]) && events.len() == 0
+        Server.stop(move s)
+    }
+}
+
+test "server: killed from outside, it comes back and is told everything again" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let s = fake(t, "${greeting()}cat > /dev/null\n")?
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+        let path = "${t.path()}/a.blood"
+        s.tell(path, "a", 0)
+        let _ = drive(mut s, 100, 0, mut events) { _s => false }
+        assert s.state() == .Busy && !s.wants(path, 0, 0)
+        let pid = std.num.parse_u64(lines_of(starts)[0]) ?? 0
+        std.sys.Process.kill(pid, 9) ?? ()
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Starting }
+        assert s.state() == .Starting
+        let _ = drive(mut s, 5000, 1500000000, mut events) { s => s.state() == .Ready }
+        // The new one knows nothing: the document is wanted as if it had never been sent.
+        assert s.state() == .Ready && !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS) && lines_of(starts).len() == 2
+        Server.stop(move s)
+    }
+}
+
+/// The real server, if there is a `blood` to run: a mistake is marked where it is, goes away when
+/// it is put right, and a name can be asked about. In a folder whose name needs care.
+test "server: with the real one, from a mistake to its place and back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("pro yecto ñ %41")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+        let path = join(root, "p.blood")
+        let good = "namespace p\n\n/// Two times `n`.\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn answer() -> u64 {\n    twice(21)\n}\n"
+        let bad = good.replace("twice(21)", "twice(\"ñ\")")
+        std.sys.write_text(path, good)?
+        let s = Server.new(["blood"])
+        defer Server.stop(move s)
+        s.aim(.Some(root.clone()))
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 60000, 0, mut events) { s => s.state() != .Starting }
+        // No compiler here: nothing to try.
+        if s.state() != .Ready { return }
+        // The text in the editor is not the one on disk.
+        assert !s.wants(path, 4, 0) && s.wants(path, 4, PAUSE_NS)
+        s.tell(path, bad, 4)
+        let slow = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+        assert heard(events).starts_with("marks ${path}@4: 6:10-6:14 type_mismatch ") && events.len() == 1 && slow < 100
+        events.clear()
+        s.tell(path, good, 5)
+        s.ask(Query { hover: true, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+        let got = heard(events)
+        assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
+        assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
+        // A question on its own is answered at once.
+        events.clear()
+        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
+        let before = std.sys.Clock.now()
+        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+        assert heard(events) == "place ${path}@5 3:30 -> ${path} 3:13|" && std.sys.Clock.now() - before < 1000000000
+        // Closed, and nothing more is said about it.
+        events.clear()
+        s.keep { _p => false }
+        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+        assert events.len() == 0 && s.note.is_empty()
+    }
+}
+
+fn marked(line: u64, from: u64, to: u64) -> Mark { Mark { from: Pos { line, col: from }, to: Pos { line, col: to }, text: "m" } }
+
+test "safety: what the server says is kept only for the text it is about, and inside it" {
+    let app = App { tree: Tree { root: "/p" } }
+    app.docs.push(Doc.new("/p/a.blood", "one\nñandú\n", .None))
+    let odd: Vec<Mark> = [marked(1, 1, 3), marked(1, 4, 900), marked(77, 2, 5), Mark { from: Pos { line: 1, col: 3 }, to: Pos { line: 0, col: 1 }, text: "back" }, Mark { from: Pos { line: 0, col: 1 }, to: Pos { line: 1, col: 2 }, text: "long" }]
+    assert reported(mut app, Check { path: "/p/a.blood", rev: 0, marks: move odd })
+    let got = ""
+    for f in app.docs[0].buf.flags {
+        let (from, to) = f.reach(app.docs[0].buf.lines[f.line])
+        got.push("${f.line}:${from}-${to} ")
+    }
+    // Never inside a letter, never past the end of its line, never past the last line.
+    assert got == "1:0-3 1:4-7 2:0-0 1:3-7 0:1-3 "
+    // What comes late for the old text, or for a document that is not open, is not kept.
+    app.docs[0].buf.type_text("x")
+    assert !reported(mut app, Check { path: "/p/a.blood", rev: 0, marks: [] }) && !reported(mut app, Check { path: "/p/other.blood", rev: 1, marks: [] })
+    assert reported(mut app, Check { path: "/p/a.blood", rev: 1, marks: [] }) && app.docs[0].buf.flags.is_empty()
+}
+
+/// Marks on the line of the cursor and on the last one with text, for the text it has now.
+fn put_marks(mut app: App) -> bool {
+    let d = app.docs[0]
+    let c = Check { path: d.path.clone(), rev: d.buf.rev, marks: [marked(d.buf.caret.line, 0, 3), marked(d.buf.lines.len() - 2, 0, 3)] }
+    reported(mut app, move c)
+}
+
+test "safety: a mark goes where its line goes, and goes away with it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, "one two\nthree\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        // Looking at the text leaves them.
+        assert put_marks(mut app)
+        let _ = send(mut app, .Do { cmd: .Go { to: .Right, extend: true }, area: AREA })
+        let _ = send(mut app, .Scroll { dx: 0.0, dy: 10.0, area: AREA })
+        let _ = send(mut app, .Save)
+        assert app.docs[0].buf.flags.len() == 2
+        // Changing a line, in any of the ways there are, takes away its own and no other.
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[0].buf.flags[0].line == 1
+        for cmd in [Cmd.Undo, Cmd.Redo, Cmd.Enter, Cmd.Back { word: false }, Cmd.Tab, Cmd.Delete { word: true }] {
+            assert put_marks(mut app)
+            let _ = send(mut app, .Do { cmd, area: AREA })
+            assert app.docs[0].buf.flags.len() == 1 && app.docs[0].buf.lines[app.docs[0].buf.flags[0].line] == "three"
+            app.docs[0].buf.place(app.docs[0].buf.clamp(Pos { line: 0, col: 1 }), false)
+        }
+        // Turned off, what it said is no longer there, and nothing else is.
+        assert put_marks(mut app)
+        app.insight.state = .Ready
+        let _ = send(mut app, .Live)
+        assert app.docs[0].buf.flags.is_empty() && !app.insight.wanted
+        let _ = send(mut app, .Live)
+        assert app.insight.wanted && !app.insight.retry
+        app.insight.state = .Off(.Failing)
+        let _ = send(mut app, .Live)
+        assert app.insight.wanted && app.insight.retry
+    }
+}
+
+test "safety: a text read again from disk, or a tab opened again, is another text for the server" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, "one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let first = app.docs[0].buf.rev
+        assert reported(mut app, Check { path: a.clone(), rev: first, marks: [marked(0, 0, 3)] })
+        // Another program writes the file: the tab shows the new text, under a number it never had.
+        std.sys.write_text(a, "a much longer line\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.docs[0].buf.text() == "a much longer line\n" && app.docs[0].buf.rev > first && app.docs[0].buf.flags.is_empty()
+        assert !reported(mut app, Check { path: a.clone(), rev: first, marks: [marked(0, 0, 3)] })
+        let second = app.docs[0].buf.rev
+        std.sys.write_text(a, "x\n")?
+        resync(mut app)
+        assert app.docs[0].buf.rev > second
+        // Closed and opened again its number starts over: so the server is told that it was closed.
+        let _ = send(mut app, .CloseActive)
+        let _ = send(mut app, .Open(a.clone()))
+        assert app.docs[0].buf.rev == first && app.insight.gone == [a.clone()]
+        let server = Server.new(["${t.path()}/no-such-blood"])
+        defer Server.stop(move server)
+        let _ = serve(mut app, mut server, 1)
+        assert app.insight.gone.len() == 0
+    }
+}
+
+test "server: which project it looks at, and which files it is told about" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        for dir in ["work/app/src", "work/lib", "lone/pkg", "plain"] { std.sys.Fs.make_dir_all(join(root, dir))? }
+        std.sys.write_text(join(root, "work/workspace.blood"), "Workspace { members: [\"app\", \"lib\"] }\n")?
+        for file in ["work/app/package.blood", "work/lib/package.blood", "lone/pkg/package.blood"] { std.sys.write_text(join(root, file), "Package { name: \"p\" }\n")? }
+        for file in ["work/app/src/a.blood", "lone/pkg/b.blood", "plain/c.blood", "plain/notes.txt"] { std.sys.write_text(join(root, file), "x\n")? }
+        let server = Server.new(["${root}/no-such-blood"])
+        defer Server.stop(move server)
+        // A package of a workspace, or a folder inside it: the workspace.
+        for dir in ["work", "work/app", "work/app/src"] {
+            let app = App { tree: Tree { root: join(root, dir) } }
+            assert home(mut app) == .Some(join(root, "work"))
+        }
+        // A package on its own.
+        let app = App { tree: Tree { root: join(root, "lone/pkg") } }
+        assert home(mut app) == .Some(join(root, "lone/pkg"))
+        // A folder that is in no project: that of the file in view, if it has one.
+        let app = App { tree: Tree { root: root.clone() } }
+        assert home(mut app) is .None
+        let _ = serve(mut app, mut server, 1)
+        assert app.insight.state == .Off(.Idle) && app.insight.wake is .None
+        let _ = send(mut app, .Open(join(root, "plain/c.blood")))
+        assert home(mut app) is .None
+        let _ = send(mut app, .Open(join(root, "plain/notes.txt")))
+        assert home(mut app) is .None
+        let _ = send(mut app, .Open(join(root, "lone/pkg/b.blood")))
+        assert home(mut app) == .Some(join(root, "lone/pkg"))
+        let _ = send(mut app, .Open(join(root, "work/app/src/a.blood")))
+        assert home(mut app) == .Some(join(root, "work"))
+        // With a project and no `blood` to run, it says so and asks for nothing more.
+        let _ = serve(mut app, mut server, 2)
+        let _ = serve(mut app, mut server, 3)
+        assert app.insight.state == .Off(.Missing) && app.insight.wake is .None && app.insight.root == .Some(join(root, "work"))
+        // Not wanted, it looks at nothing.
+        app.insight.wanted = false
+        let _ = serve(mut app, mut server, 4)
+        assert home(mut app) is .None && app.insight.state == .Off(.Idle)
+        // Code of the project, and nothing else: not what is outside, not a manifest, not other files.
+        let at = join(root, "work")
+        assert checked(join(at, "app/src/a.blood"), at) && checked(join(at, "x.blood"), at)
+        assert !checked(join(root, "lone/pkg/b.blood"), at) && !checked(join(at, "app/package.blood"), at) && !checked(join(at, "workspace.blood"), at)
+        assert !checked(join(at, "notes.txt"), at) && checked(join(at, "app/mypackage.blood"), at) && !checked(join(at, "a.blood"), "")
+        assert named("C:\\p\\package.blood", "package.blood") && !named("package.blood", "package.blood")
+    }
+}
+
+/// Lets the editor and its server get on with each other until `done` says so. Returns false
+/// if that takes too long.
+fn get_on(mut app: App, mut server: Server, skew: u64, done: App -> bool from { done }) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    loop {
+        let _ = serve(mut app, mut server, std.sys.Clock.now() + skew)
+        if done(app) { return true }
+        if std.sys.Clock.now() - begun > 15000000000 { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// The whole way round, with the real server if there is one: what is typed in the window is
+/// checked a moment later, and a mark never outlives the text it was put on.
+test "server: from the window to the marks and back" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+        let a = join(root, "p.blood")
+        let b = join(root, "q.blood")
+        std.sys.write_text(a, "namespace p\n\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn four() -> u64 { twice(2) }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        // Time is the clock's plus what the test lets pass.
+        let skew: u64 = 0
+        assert get_on(mut app, mut server, skew) { app => app.insight.state == .Busy || app.insight.state is .Off(_) }
+        assert get_on(mut app, mut server, skew) { app => app.insight.state != .Busy }
+        // No compiler here: nothing to try.
+        if app.insight.state != .Ready { return }
+        // Clean code: the server says nothing, there is nothing to show, and the loop may sleep.
+        let _ = serve(mut app, mut server, std.sys.Clock.now())
+        assert app.docs[0].judged == .Some(0) && app.docs[0].buf.flags.is_empty() && app.insight.wake is .None
+        // A name used, and where it is defined.
+        app.docs[0].buf.place(Pos { line: 4, col: 23 }, false)
+        let _ = send(mut app, .Explain { area: AREA })
+        assert get_on(mut app, mut server, skew) { app => app.about is .None }
+        assert app.card is .Some(card) && card.lines[0].text == "pub fn twice(n: u64) -> u64"
+        let _ = send(mut app, .Define { area: AREA })
+        assert app.card is .None && app.seeking is .Some(_)
+        assert get_on(mut app, mut server, skew) { app => app.seeking is .None }
+        assert app.docs[0].buf.caret == Pos { line: 2, col: 7 } && app.trail.len() == 1
+        // A mistake is typed. Until the typing pauses the server is not told, and the loop knows when to come back.
+        app.docs[0].buf.place(Pos { line: 2, col: 0 }, false)
+        let _ = send(mut app, .Type { text: "let ", area: AREA })
+        let rev = app.docs[0].buf.rev
+        let now = std.sys.Clock.now() + skew
+        assert !serve(mut app, mut server, now) && app.insight.state == .Ready && app.insight.wake == .Some(now + PAUSE_NS)
+        skew += PAUSE_NS
+        assert get_on(mut app, mut server, skew) { app => app.docs[0].judged == .Some(rev) }
+        assert app.docs[0].buf.flags.len() > 0 && app.docs[0].buf.flags[0].line == 2
+        // One more letter and what was said of that line is not for it any more.
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert app.docs[0].buf.flag_at(2) is .None
+        // Checked again, it is back: the mistake is still there.
+        skew += PAUSE_NS
+        assert get_on(mut app, mut server, skew) { app => app.docs[0].judged == .Some(rev + 1) }
+        assert app.docs[0].buf.flag_at(2) is .Some(_)
+        // The file gets another name: the server is told of the new one, and the old one is closed.
+        let _ = send(mut app, .Save)
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "q.blood")
+        let _ = send(mut app, .NameDone)
+        assert app.docs[0].path == b && app.docs[0].buf.flag_at(2) is .Some(_)
+        skew += PAUSE_NS
+        assert get_on(mut app, mut server, skew) { app => app.insight.state == .Busy }
+        assert get_on(mut app, mut server, skew) { app => app.insight.state == .Ready }
+        assert app.docs[0].buf.flag_at(2) is .Some(_) && server.client.find(a) is .None && server.client.find(b) is .Some(_)
+        // Put right, the marks go.
+        for _ in 0..5 { let _ = send(mut app, .Do { cmd: .Back { word: false }, area: AREA }) }
+        skew += PAUSE_NS
+        assert get_on(mut app, mut server, skew) { app => app.docs[0].judged == .Some(app.docs[0].buf.rev) }
+        assert app.docs[0].buf.flags.is_empty()
+        // The tab is closed: nothing is kept there either.
+        let _ = send(mut app, .CloseActive)
+        let _ = send(mut app, .Reply(.Discard))
+        let _ = serve(mut app, mut server, std.sys.Clock.now() + skew)
+        assert app.docs.is_empty() && server.client.find(b) is .None
+    }
+}

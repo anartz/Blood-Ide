@@ -81,7 +81,8 @@ try {
     if ($WithCompiler) {
         Set-Clipboard 'nothing'
         Keys '{F5}'
-        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
+        # The language server stays for as long as the IDE: the command is over when no other `blood` is left.
+        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'" | Where-Object { $_.CommandLine -notmatch ' lsp\s*$' })) { break } }
         Start-Sleep 1
         # The button that copies the output says what the program wrote.
         Click -42 -241

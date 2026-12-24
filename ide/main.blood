@@ -19,8 +19,11 @@ fn pointer(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<(f32, f32)> {
     .Some(at)
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui.WindowHost, std.sys.Fs } {
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
     app.host = r.window_handle(ui.app.MAIN)
+    // The language server is never waited for: the loop comes back by itself when it may have said
+    // something. Without a message, so that nothing is drawn again for it.
+    r.set_idle_wait_ms(rest(app.insight.wake, ui.WindowHost.now_ns()))
     let open = r.next(
         mut app,
         { s, mut sh => {
@@ -39,10 +42,90 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui
         { _w, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
     )
-    if app.over is .Some(_) && pointer(mut r) is .Some((x, y)) {
-        if track(mut app, x, y, ui.WindowHost.now_ns()) { r.invalidate(ui.app.MAIN) }
+    if !open { return false }
+    let now = ui.WindowHost.now_ns()
+    let gone = if app.over is .Some(_) && pointer(mut r) is .Some((x, y)) { track(mut app, x, y, now) } else { false }
+    if serve(mut app, mut server, now) || gone { r.invalidate(ui.app.MAIN) }
+    true
+}
+
+/// How long the loop may sleep with nothing to do, in milliseconds: until `wake`, or as long as it likes.
+fn rest(wake: Option<u64>, now: u64) -> u64 {
+    let .Some(at) = wake else { return ui.app.DEFAULT_IDLE_WAIT_MS }
+    std.num.clamp<u64>((at.saturating_sub(now) + 999999) / 1000000, 1, ui.app.DEFAULT_IDLE_WAIT_MS)
+}
+
+/// The project a folder is in: its workspace or, with none, its package.
+fn project_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if above(dir, "package.blood") is .Some(pkg) { return .Some(above(pkg, "workspace.blood") ?? pkg) }
+    above(dir, "workspace.blood")
+}
+
+/// The project the language server looks at: the one the open folder is in or, if it is in none,
+/// the one of the file in view. It is only worked out again when one of the two changes.
+fn home(mut app: App) -> Option<str> needs { std.sys.Fs } {
+    let here = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
+    if app.insight.folder != app.tree.root || app.insight.file != here {
+        let found = project_of(app.tree.root)
+        if found is .None && extension(here) == "blood" { found = project_of(parent(here) ?? here.clone()) }
+        app.insight.root = move found
+        app.insight.folder = app.tree.root.clone()
+        app.insight.file = move here
     }
-    open
+    if app.insight.wanted { app.insight.root.clone() } else { .None }
+}
+
+/// The file at `path` is called `name`.
+fn named(path: str, name: str) -> bool {
+    if !path.ends_with(name) || path.len() == name.len() { return false }
+    let c = path.byte(path.len() - name.len() - 1)
+    c == '/' || c == '\\'
+}
+
+/// What the server is told about: the Blood code of its project. A manifest is not code to check.
+fn checked(path: str, root: str) -> bool {
+    path.ends_with(".blood") && within(path, root) && !named(path, "package.blood") && !named(path, "workspace.blood")
+}
+
+/// Tells the language server what has changed in the open documents and shows what it has said.
+/// Returns whether the window has to be drawn for it.
+pub fn serve(mut app: App, mut server: Server, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let root = home(mut app)
+    server.aim(root)
+    if std.mem.take(mut app.insight.retry) { server.revive() }
+    let gone = std.mem.take(mut app.insight.gone)
+    for path in gone { server.forget(path) }
+    let at = root ?? ""
+    server.keep { path => checked(path, at) && find_doc(app, path) is .Some(_) }
+    // What is asked while it starts waits for it here.
+    if server.state() is .Ready | .Busy {
+        let queries = std.mem.take(mut app.insight.queries)
+        for q in move queries { server.ask(move q) }
+    } else if app.seeking is .Some(q) { app.insight.ask(q.clone()) }
+    for d in app.docs {
+        // The text is only put together when it is about to be sent.
+        if checked(d.path, at) && server.wants(d.path, d.buf.rev, now) { server.tell(d.path, d.buf.text(), d.buf.rev) }
+    }
+    let news = false
+    for e in server.poll(now) {
+        let used = match e {
+            .Marks(check) => reported(mut app, check.clone())
+            .Hover(h) => explained(mut app, h)
+            .Place(p) => defined(mut app, p)
+        }
+        news = news || used
+    }
+    let state = server.state()
+    if state != app.insight.state { news = true }
+    app.insight.state = state
+    if app.insight.note != server.note { app.insight.note = server.note.clone() }
+    if state is .Off(why) {
+        app.insight.queries.clear()
+        app.about = .None
+        if std.mem.take(mut app.seeking) is .Some(_) { app.notice = no_answer(app.lang, why, app.insight.note); news = true }
+    }
+    app.insight.wake = server.wake()
+    news
 }
 
 fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
@@ -61,7 +144,7 @@ fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, pty.PtyS
 }
 
 /// Starts a command and stays with it until it ends. Returns false if the program has to quit.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } {
     let begun = ui.WindowHost.now_ns()
     let p = launch(job) catch {
         std.sys.IoError { kind, .. } => {
@@ -75,7 +158,7 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -
     }
     let bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
-        if !turn(mut r, mut app) {
+        if !turn(mut r, mut app, mut server) {
             let _ = pty.Pty.kill_and_close(move p)
             return false
         }
@@ -105,6 +188,8 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -
     app.stop = false
     resync(mut app)
     mark_faults(mut app)
+    // A command may have put right what kept the language server off.
+    server.revive()
     r.invalidate(ui.app.MAIN)
     true
 }
@@ -151,16 +236,21 @@ pub fn main() -> u8 {
                 return 2u8
             }
         }
+        // `FLEAM_SERVER=0` leaves the language server off.
+        app.insight.wanted = std.sys.Env.var("FLEAM_SERVER") != .Some("0")
+        // Ended last, once the window has closed.
+        let server = Server.new(compilers())
+        defer Server.stop(move server)
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
-        while turn(mut r, mut app) && r.open_error_count() == 0 {
+        while turn(mut r, mut app, mut server) && r.open_error_count() == 0 {
             if app.picking {
                 app.picking = false
                 if pick_folder() is .Some(path) { open_folder(mut app, path) }
                 r.invalidate(ui.app.MAIN)
             }
             if std.mem.take(mut app.job) is .Some(job) {
-                if !attend(mut r, mut app, move job) { break }
+                if !attend(mut r, mut app, mut server, move job) { break }
             }
         }
         if r.open_error_count() > 0 {

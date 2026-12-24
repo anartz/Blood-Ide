@@ -39,10 +39,7 @@ pub struct Naming { act: Act, at: str, field: ui.TextField = ui.TextField {}, tr
 pub struct Doomed { path: str, files: Option<u64> = .None }
 
 /// A place in a file, to come back to.
-pub struct Place { path: str, at: Pos }
-
-/// Something to ask the server about a document: what is at a place, or where that is defined.
-pub struct Question { define: bool, path: str, rev: u64, at: Pos, area: Area }
+pub struct Bookmark { path: str, at: Pos }
 
 pub enum Msg {
     Open(str)
@@ -57,6 +54,8 @@ pub enum Msg {
     Point { frame: Frame, x: f32, y: f32 }
     Rest
     Away
+    /// Turns the errors that show while writing on or off.
+    Live
     /// Tells about what is at the cursor.
     Explain { area: Area }
     /// Goes to where the name at the cursor is defined, or the one that is clicked.
@@ -146,10 +145,15 @@ pub struct App {
     /// Where the pointer is on the code.
     over: Option<Over> = .None
     card: Option<Card> = .None
-    /// What the server has to be asked; the main loop takes it.
-    question: Option<Question> = .None
     /// Where the jumps to definitions started.
-    trail: Vec<Place> = []
+    trail: Vec<Bookmark> = []
+    /// The language server, as far as the window knows.
+    insight: Insight = Insight {}
+    /// What was asked of it last and still matters: what a name is, and where one is defined.
+    about: Option<Query> = .None
+    seeking: Option<Query> = .None
+    /// The size of the text when that was asked.
+    asked: Area = Area {}
 }
 
 /// The search in the folder has not finished.
@@ -247,38 +251,55 @@ pub fn mark_faults(mut app: App) {
     for i in 0..app.docs.len() { flag_doc(mut app, i) }
 }
 
-/// Takes what the server says of a document: all its errors, about the version `rev` of its text.
-/// The marks of an older version would be in the wrong place, so they are not used.
-pub fn reported(mut app: App, path: str, rev: u64, move found: Vec<Fault>) {
-    let .Some(i) = find_doc(app, path) else { return }
-    if app.docs[i].buf.rev != rev { return }
+/// Takes what the server finds wrong in a document. For an older version of its text the marks would
+/// be in the wrong place, so they are not used. Returns whether they are.
+pub fn reported(mut app: App, move c: Check) -> bool {
+    let .Some(i) = find_doc(app, c.path) else { return false }
+    if app.docs[i].buf.rev != c.rev { return false }
+    let found: Vec<Fault> = []
     let flags: Vec<Flag> = []
-    for f in found { if f.line < app.docs[i].buf.lines.len() { flags.push(flag_of(f, true)) } }
+    for m in c.marks {
+        let from = app.docs[i].buf.clamp(m.from)
+        let to = app.docs[i].buf.clamp(m.to)
+        // One that goes on to other lines is marked up to the end of its first.
+        let end = if to.line > from.line { app.docs[i].buf.lines[from.line].len() } else { std.num.max<u64>(from.col, to.col) }
+        let text = if m.text.starts_with("rejected ") { m.text[9..m.text.len()].clone() } else { m.text.clone() }
+        let f = Fault { path: c.path.clone(), line: from.line, col: .Some(from.col), end: .Some(end), text: move text, advice: m.advice, checked: true }
+        flags.push(flag_of(f, true))
+        found.push(move f)
+    }
     // What tests and the linter said stays until its line changes.
     let old = std.mem.take(mut app.docs[i].buf.flags)
     for f in move old { if !f.checked { flags.push(move f) } }
     app.docs[i].buf.flags = move flags
-    app.docs[i].judged = .Some(rev)
+    app.docs[i].judged = .Some(c.rev)
     // The next time the file is opened, the old errors would be wrong.
     let kept: Vec<Fault> = []
     let before = std.mem.take(mut app.faults)
-    for f in move before { if !(f.checked && f.path == path) { kept.push(move f) } }
+    for f in move before { if !(f.checked && f.path == c.path) { kept.push(move f) } }
     if !app.docs[i].buf.dirty() { for f in move found { kept.push(move f) } }
     app.faults = move kept
+    true
 }
 
 fn forget_card(mut app: App) {
     app.card = .None
     app.over = .None
+    app.about = .None
 }
 
-/// The question about a place in the document in view, if there is a name there.
-fn ask_about(mut app: App, at: Pos, define: bool, area: Area) {
+/// Asks the server about a place in the document in view, if there is a name there.
+fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
     let i = app.active
-    let .Some((_, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return }
+    let .Some((_, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
     // About `fn` or `needs` the server would tell of the function they are in.
-    if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return }
-    app.question = .Some(Question { define, path: app.docs[i].path.clone(), rev: app.docs[i].buf.rev, at, area })
+    if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return false }
+    if !app.insight.reaches(app.docs[i].path) { return false }
+    let q = Query { hover, path: app.docs[i].path.clone(), at, rev: app.docs[i].buf.rev }
+    app.asked = area
+    app.insight.ask(q.clone())
+    if hover { app.about = .Some(move q) } else { app.seeking = .Some(move q) }
+    true
 }
 
 /// Shows the card of a place: what its error says, and what the server answers later. Past the end
@@ -298,7 +319,7 @@ fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
         add_wrapped(mut card.lines, f.text, if f.advice { .Advice } else { .Error }, card_cols(area))
     }
     app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
-    if col is .Some(c) { ask_about(mut app, Pos { line, col: c }, false, area) }
+    if col is .Some(c) { let _ = ask_about(mut app, Pos { line, col: c }, true, area) }
 }
 
 /// Asks where the name at the cursor is defined.
@@ -307,44 +328,55 @@ fn define(mut app: App, area: Area) {
     let at = app.docs[app.active].buf.caret
     let line = app.docs[app.active].buf.lines[at.line].clone()
     let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
-    ask_about(mut app, Pos { line: at.line, col }, true, area)
-}
-
-/// The document a question was about, if it is still in view with the same text.
-fn still(app: App, q: Question) -> bool {
-    app.docs.len() > 0 && app.docs[app.active].path == q.path && app.docs[app.active].buf.rev == q.rev
-        && q.at.line < app.docs[app.active].buf.lines.len()
-}
-
-/// Adds to the card what the server says about a name.
-pub fn explained(mut app: App, q: Question, text: str) {
-    if !still(app, q) || app.over is .None { return }
-    let line = app.docs[app.active].buf.lines[q.at.line].clone()
-    let .Some((from, to)) = word_at(line, q.at.col) else { return }
-    // For what it does not know, it tells about the function around it.
-    if !has_word(text, line[from..to].clone()) { return }
-    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: q.at.line, from, to } }
-    let about = card.line == q.at.line && card.from <= q.at.col && q.at.col < card.to
-    if about {
-        if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
-        for l in card_lines(text, card_cols(q.area)) { card.lines.push(CardLine { text: l.text.clone(), look: l.look }) }
+    if !ask_about(mut app, Pos { line: at.line, col }, false, area) && !app.insight.reaches(app.docs[app.active].path) {
+        app.notice = app.lang.say("Definitions are only known in the code of a Blood project.", "Solo se conocen las definiciones en el código de un proyecto de Blood.")
     }
-    app.card = .Some(move card)
+}
+
+/// An answer is to what was asked last, about the document in view with the same text.
+fn answers(app: App, asked: Option<Query>, path: str, rev: u64, at: Pos) -> bool {
+    let .Some(q) = asked else { return false }
+    q.path == path && q.rev == rev && q.at == at && app.docs.len() > 0 && app.docs[app.active].path == path
+        && app.docs[app.active].buf.rev == rev && at.line < app.docs[app.active].buf.lines.len()
+}
+
+/// Adds to the card what the server says about a name. Returns whether there was something to add.
+pub fn explained(mut app: App, h: Hover) -> bool {
+    if !answers(app, app.about, h.path, h.rev, h.at) { return false }
+    app.about = .None
+    let .Some(o) = app.over else { return false }
+    let line = app.docs[app.active].buf.lines[h.at.line].clone()
+    let .Some((from, to)) = word_at(line, h.at.col) else { return false }
+    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to } }
+    // For what it does not know, it tells about the function around it.
+    if has_word(h.text, line[from..to].clone()) {
+        if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
+        for l in card_lines(h.text, card_cols(app.asked)) { card.lines.push(CardLine { text: l.text.clone(), look: l.look }) }
+    } else if o.frame is .None && card.lines.is_empty() {
+        app.notice = app.lang.say("Nothing is known about this name.", "No se sabe nada de este nombre.")
+    }
+    app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
+    true
 }
 
 /// Goes to the definition the server has found, and remembers where it left from.
-pub fn defined(mut app: App, q: Question, place: Option<Place>) needs { std.sys.Fs } {
-    if !still(app, q) || app.busy() { return }
-    let .Some(to) = place else {
+/// Returns whether that was still wanted.
+pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
+    if !answers(app, app.seeking, p.path, p.rev, p.at) { return false }
+    app.seeking = .None
+    if app.busy() { return true }
+    let .Some((path, at)) = p.to else {
         app.notice = app.lang.say("No definition to go to: it is this one, or it is in Blood's library.", "No hay definición a la que ir: es esta misma, o es de la biblioteca de Blood.")
-        return
+        return true
     }
-    if !go_to(mut app, to, q.area) { return }
-    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return }
-    app.trail.push(Place { path: q.path.clone(), at: q.at })
+    let area = app.asked
+    if !go_to(mut app, Bookmark { path: path.clone(), at }, area) { return true }
+    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return true }
+    app.trail.push(Bookmark { path: p.path.clone(), at: p.at })
+    true
 }
 
-fn go_to(mut app: App, to: Place, area: Area) -> bool needs { std.sys.Fs } {
+fn go_to(mut app: App, to: Bookmark, area: Area) -> bool needs { std.sys.Fs } {
     forget_card(mut app)
     let before = app.active
     if !open_file(mut app, to.path) { return false }
@@ -411,6 +443,7 @@ fn drop_doc(mut app: App, i: u64) {
     let gone = app.docs.remove(i) catch { NotFound {} => return }
     // With its tab closed, it is no longer what the buttons over the list work on.
     if app.picked == gone.path { app.picked = "" }
+    app.insight.gone.push(gone.path.clone())
     if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
 }
 
@@ -428,6 +461,8 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
     let d = Doc.new(path, text, at)
+    // It is another text: whatever was said about the one before must not pass for being about it.
+    d.buf.rev = app.docs[i].buf.rev + 1
     d.buf.place(app.docs[i].buf.caret, false)
     d.top = std.f32.min(app.docs[i].top, d.buf.lines.len().to_f32() * LINE - LINE)
     d.left = app.docs[i].left
@@ -639,6 +674,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // The suggestions only stay while the writing goes on.
     if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Tick | .Window(_)) { app.docs[now].menu = .None }
     if !(msg is .Point { .. } | .Rest | .Tick | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
+    // The answer may take a while: nobody is taken elsewhere after going on to something else.
+    if !(msg is .Point { .. } | .Rest | .Away | .Release | .Scroll { .. } | .Window(_) | .Tick | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
     match move msg {
         .Point { frame, x, y } => {
             app.over = .Some(Over { frame: .Some(frame) })
@@ -653,6 +690,17 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             }
         }
         .Away => ()
+        .Live => {
+            app.notice = ""
+            // One that could not go on is tried again; one that works is turned off.
+            if app.insight.wanted && app.insight.state is .Off(_) { app.insight.retry = true } else { app.insight.wanted = !app.insight.wanted }
+            if !app.insight.wanted {
+                for d in mut app.docs {
+                    d.judged = .None
+                    d.buf.flags.retain { f => !f.live }
+                }
+            }
+        }
         .Explain { area } => {
             if !open { return }
             let at = app.docs[now].buf.caret
@@ -928,7 +976,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                             typing: app.typing && app.focused
                             dragging: app.dragging
                             blocked: app.busy()
-                            over: app.over
+                            over: if app.over is .Some(o) { o.frame } else { .None }
                         })
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)
@@ -1285,8 +1333,27 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
         if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+            else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
             else if flag is .Some(i) { v.text("fault", brief_to(app.docs[app.active].buf.flags[i].text, 110), loud) }
             else { v.text("credit", CREDIT, quiet) }
+        if app.insight.root is .Some(_) { draw_live(mut v, app.lang, app.insight, app.busy()) }
+    }
+}
+
+/// Whether the errors show while writing. Clicking on it turns them on or off.
+fn draw_live(mut v: ui.View<Msg>, l: Lang, n: Insight, blocked: bool) {
+    let state = if !n.wanted { l.say("off", "apagados") } else {
+        match n.state {
+            .Ready => l.say("on", "encendidos")
+            .Busy => l.say("checking…", "comprobando…")
+            .Off(.Missing) | .Off(.Old) | .Off(.Failing) => l.say("not available", "no disponibles")
+            _ => l.say("starting…", "arrancando…")
+        }
+    }
+    v.row("live", ui.Box { h: .Fill, align: .Center }) { mut v =>
+        let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+        v.text("state", "${l.say("Live errors:", "Errores al momento:")} ${state}", quiet)
+        v.on_input { move e => if !blocked && e.kind is .Down { button: .Left, .. } { .Send(.Live) } else { .Pass } }
     }
 }
 

@@ -1,0 +1,747 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Blood's language server, `blood lsp`: what it is told about the open text and what it answers.
+/// Nothing here waits for it: the window asks, goes on, and looks later for what has arrived.
+namespace ide
+
+/// How long a text has to stay unchanged before the server is told about it: every text it gets
+/// costs it a whole check, which takes seconds.
+pub const PAUSE_NS: u64 = 400000000
+/// With no answer for this long the server is taken for stuck, and started again.
+const STUCK_NS: u64 = 120000000000
+/// How many times in a row it may end badly before it is left off.
+const TRIES: u64 = 3
+/// The server stops at a message over 16 MiB.
+const MAX_SEND: u64 = 16000000
+/// A message from it over this size is skipped without keeping it.
+const MAX_BODY: u64 = 8 * 1024 * 1024
+const MAX_HEAD: u64 = 512
+/// At most this many marks are kept for a document.
+const MAX_MARKS: u64 = 2000
+
+/// Something the server says about a stretch of the code.
+pub struct Mark { from: Pos, to: Pos, text: str, code: str = "", advice: bool = false }
+
+/// Why there is no server.
+@derive(Copy, Eq, Show)
+pub enum Why {
+    /// Nobody has asked for it: there is no Blood project to look at, or it is not wanted.
+    Idle
+    /// The `blood` program was not found.
+    Missing
+    /// It ended before saying hello, or counts columns another way than in bytes: this `blood`
+    /// has no language server the editor can use. What it said last is in `note`.
+    Old
+    /// It ended badly several times in a row.
+    Failing
+}
+
+@derive(Copy, Eq, Show)
+pub enum State { Off(Why), Starting, Ready, Busy }
+
+/// A place in a document to ask the server about: what it is (`hover`), or where it is defined.
+pub struct Query { hover: bool, path: str, at: Pos, rev: u64 }
+
+/// All that the server finds wrong in a document, as its text was at `rev`: nothing, if it is right.
+pub struct Check { path: str, rev: u64, marks: Vec<Mark> }
+
+/// What the name at a place is. The text is empty if there is nothing to say.
+pub struct Hover { path: str, rev: u64, at: Pos, text: str }
+
+/// Where the name at a place is defined: nowhere, if the server does not know.
+pub struct Place { path: str, rev: u64, at: Pos, to: Option<(str, Pos)> }
+
+/// Something the server has said.
+pub enum Event { Marks(Check), Hover(Hover), Place(Place) }
+
+/// The address of a file as the server writes it: `file:///C:/a%20b`.
+pub fn uri_of(path: str, rules: std.path.PathFlavor = std.path.host_flavor()) -> str {
+    let clean = std.path.normalize_in(rules, path).replace("\\", "/")
+    // A share on another machine, `//host/dir`, already starts with its two bars.
+    let out = if clean.starts_with("//") { "file:" } else if clean.starts_with("/") { "file://" } else { "file:///" }
+    std.enc.push_percent(mut out, clean, .Path)
+    out
+}
+
+/// The file an address leads to, if it is a file on this machine or on a share.
+pub fn path_of(uri: str, rules: std.path.PathFlavor = std.path.host_flavor()) -> Option<str> {
+    let parts = std.url.parse_view(uri) catch { std.Malformed { .. } => return .None }
+    if !std.text.eq_ignore_ascii_case(parts.scheme, "file") || parts.query is .Some(_) || parts.fragment is .Some(_) { return .None }
+    let path = ""
+    std.url.decode_segment(parts.path, mut path) catch { std.Malformed { .. } => return .None }
+    let local = parts.host.is_empty() || std.text.eq_ignore_ascii_case(parts.host, "localhost")
+    if !(rules is .Windows) { return if local && path.starts_with("/") { .Some(std.path.normalize_in(rules, path)) } else { .None } }
+    if !local { return .Some(std.path.normalize_in(rules, "//${parts.host}${path}")) }
+    // `/C:/dir` is `C:\dir`.
+    let drive = path.len() >= 3 && path.byte(0) == '/' && path.byte(2) == ':'
+    .Some(std.path.normalize_in(rules, if drive { path[1..path.len()].clone() } else { move path }))
+}
+
+/// A document as the server has it: the text it was given last, `rev`, under which number,
+/// `version`, and the newest text seen in the editor with the time it appeared. One that has not
+/// been given yet is `fresh`; one that is too big for the server is remembered without being sent.
+struct Told { path: str, uri: str, rev: u64, version: u64, sent: bool, seen: u64, since: u64, fresh: bool = false }
+
+/// A question on its way, waiting for its answer.
+struct Asked { id: u64, query: Query }
+
+/// A message from the server, as far as it is read: who it answers, or what it announces.
+@derive(std.Json)
+struct Envelope {
+    @std.Json(raw: true, omit_empty: true) id: str
+    @std.Json(omit_empty: true) method: str = ""
+    @std.Json(raw: true, omit_empty: true) params: str
+    @std.Json(raw: true, omit_empty: true) result: str
+}
+
+@derive(std.Json, Copy)
+struct Point { line: u64, character: u64 }
+
+@derive(std.Json, Copy)
+struct Reach { start: Point, end: Point }
+
+@derive(std.Json)
+struct Item {
+    range: Reach
+    severity: u64 = 1
+    // A number or a text: whichever it is, as it was written.
+    @std.Json(raw: true, omit_empty: true) code: str
+    @std.Json(omit_empty: true) message: str = ""
+}
+
+@derive(std.Json)
+struct Published {
+    uri: str
+    @std.Json(omit_empty: true) version: Option<u64> = .None
+    @std.Json(omit_empty: true) diagnostics: Vec<Item> = []
+}
+
+@derive(std.Json)
+struct Words { @std.Json(omit_empty: true) value: str = "" }
+
+@derive(std.Json)
+struct Hovered { contents: Words }
+
+@derive(std.Json)
+struct Found { uri: str, range: Reach }
+
+@derive(std.Json)
+struct Able { @std.Json(rename: "positionEncoding", omit_empty: true) encoding: str = "utf-16" }
+
+@derive(std.Json)
+struct Hello { capabilities: Able }
+
+fn pos_of(p: Point) -> Pos { Pos { line: p.line, col: p.character } }
+
+/// The conversation with the server, without the process: what goes to it comes out in `out`, and
+/// what comes from it goes into `back`.
+///
+/// It gets one thing to do at a time. What is sent ends with a question it does not know and has
+/// to refuse, `$/ping`; it answers in order, so that refusal says it has finished and is waiting.
+/// Until then nothing else is sent: its pipe never fills while it works, and it never checks a
+/// text that is no longer the last one. A text is the last long thing of what is sent with it,
+/// because the server sets to work as soon as it has read one.
+pub struct Client {
+    root: str
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `out` has already gone.
+    priv gone: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// It has said hello and can be told things.
+    ready: bool = false
+    /// What it says cannot be understood any more.
+    broken: bool = false
+    /// It answered that it counts columns some other way.
+    old: bool = false
+    /// The ping whose answer is awaited, and when it was sent. Zero if none.
+    ping: u64 = 0
+    sent_at: u64 = 0
+    /// Something has gone into `out` that the server will have to work on.
+    priv wrote: bool = false
+    /// A text has: there is no room for another before it answers.
+    priv loaded: bool = false
+    /// The document whose text went last, as long as nothing has been said of it.
+    priv silent: str = ""
+    priv told: Vec<Told> = []
+    priv asked: Vec<Asked> = []
+    /// What waits for the server to be free: addresses to close and, at most, one question of each kind.
+    priv closing: Vec<str> = []
+    priv queries: Vec<Query> = []
+    priv next_id: u64 = 1
+    priv version: u64 = 0
+    /// Bytes still to throw away of a message that was too big.
+    priv skip: u64 = 0
+    /// When the earliest typing pause ends, if a text is waiting for one.
+    priv due: u64 = 0
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn quote(mut out: std.bytes.Bytes, text: str) { std.json.push_str_with(mut out, text, std.json.PutStrOptions {}) }
+
+/// Puts in `out` what is in `body`, as one message.
+fn Client.post(mut c: Client) {
+    c.out.push_str("Content-Length: ")
+    c.out.push_u64(c.body.len())
+    c.out.push_str("\r\n\r\n")
+    c.out.push_bytes(c.body.view_of())
+    c.body.clear()
+}
+
+/// Starts a message. With `id`, it is a question.
+fn Client.open(mut c: Client, id: Option<u64>, method: str) {
+    c.body.clear()
+    c.body.push_str("{\"jsonrpc\":\"2.0\",")
+    if id is .Some(n) {
+        c.body.push_str("\"id\":")
+        c.body.push_u64(n)
+        c.body.push_str(",")
+    }
+    c.body.push_str("\"method\":\"${method}\"")
+}
+
+fn Client.id(mut c: Client) -> u64 {
+    c.next_id += 1
+    c.next_id - 1
+}
+
+pub fn Client.new(root: str) -> Client {
+    let c = Client { root: root.clone() }
+    let id = c.id()
+    c.open(.Some(id), "initialize")
+    c.body.push_str(",\"params\":{\"processId\":null,\"rootUri\":")
+    quote(mut c.body, uri_of(root))
+    // Columns in bytes, as the editor counts them.
+    c.body.push_str(",\"capabilities\":{\"general\":{\"positionEncodings\":[\"utf-8\"]}}}}")
+    c.post()
+    c
+}
+
+/// It can be told something now.
+pub fn Client.free(c: Client) -> bool { c.ready && c.ping == 0 && !c.broken }
+
+/// It can be given a text now. Not with another text, nor after a document it has to close:
+/// either sets it to work, and what came behind would wait in a pipe that only holds so much.
+fn Client.roomy(c: Client) -> bool { c.free() && !c.loaded && c.closing.is_empty() }
+
+/// What is still to be written to the server, `most` bytes of it at most.
+pub fn Client.pending(c: Client, most: u64) -> [u8] { c.out.view_range(c.gone, std.num.min<u64>(c.out.len(), c.gone.saturating_add(most))) }
+
+/// The first `n` bytes of what was pending have been written.
+pub fn Client.wrote(mut c: Client, n: u64) {
+    c.gone = c.gone.saturating_add(n)
+    if c.gone >= c.out.len() {
+        c.out.clear()
+        c.gone = 0
+    }
+}
+
+fn Client.find(c: Client, path: str) -> Option<u64> {
+    for i in 0..c.told.len() { if c.told[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Whether the server should be given this text now: it does not have it, the text has been still
+/// for a moment, and it is free to take it. A document just opened waits too: going through
+/// several files in a row does not have each of them checked.
+pub fn Client.wants(mut c: Client, path: str, rev: u64, now: u64) -> bool {
+    let i = c.find(path) ?? c.told.len()
+    if i == c.told.len() { c.told.push(Told { path: path.clone(), uri: uri_of(path), rev, version: 0, sent: false, seen: rev, since: now, fresh: true }) }
+    if c.told[i].rev == rev && !c.told[i].fresh { return false }
+    if c.told[i].seen != rev {
+        c.told[i].seen = rev
+        c.told[i].since = now
+    }
+    let at = c.told[i].since + PAUSE_NS
+    if now >= at { return c.roomy() }
+    if c.due == 0 || at < c.due { c.due = at }
+    false
+}
+
+/// Gives the server the text of a document. It only takes one at a time: `wants` says when.
+pub fn Client.tell(mut c: Client, path: str, text: str, rev: u64) {
+    if !c.roomy() { return }
+    let at = c.find(path)
+    let was = if at is .Some(i) { c.told[i].sent } else { false }
+    let uri = if at is .Some(i) { c.told[i].uri.clone() } else { uri_of(path) }
+    let since = if at is .Some(i) { c.told[i].since } else { 0 }
+    c.version += 1
+    let fits = text.len() <= MAX_SEND
+    if fits {
+        c.open(.None, if was { "textDocument/didChange" } else { "textDocument/didOpen" })
+        c.body.push_str(",\"params\":{\"textDocument\":{\"uri\":")
+        quote(mut c.body, uri)
+        if !was { c.body.push_str(",\"languageId\":\"blood\"") }
+        c.body.push_str(",\"version\":")
+        c.body.push_u64(c.version)
+        c.body.push_str(if was { "},\"contentChanges\":[{\"text\":" } else { ",\"text\":" })
+        quote(mut c.body, text)
+        c.body.push_str(if was { "}]}}" } else { "}}}" })
+        fits = c.body.len() <= MAX_SEND
+    }
+    if fits {
+        c.post()
+        c.wrote = true
+        c.loaded = true
+        c.silent = path.clone()
+    } else {
+        c.body.clear()
+        // What it has is no longer the text, and the text does not fit: it is better without it.
+        if was { c.closing.push(uri.clone()) }
+    }
+    let next = Told { path: path.clone(), uri: move uri, rev, version: c.version, sent: fits, seen: rev, since }
+    if at is .Some(i) { c.told[i] = move next } else { c.told.push(move next) }
+}
+
+/// The server no longer has to keep a document: its tab was closed, or it has another name.
+pub fn Client.forget(mut c: Client, path: str) {
+    let .Some(i) = c.find(path) else { return }
+    let gone = c.told.remove(i) catch { NotFound {} => return }
+    if gone.sent { c.closing.push(gone.uri.clone()) }
+    // Opened again before the server finishes, it is another one, that it has not seen.
+    if c.silent == path { c.silent = "" }
+    c.queries.retain { q => q.path != path }
+}
+
+/// The documents the server has been told about, for which `open` no longer answers yes, are forgotten.
+pub fn Client.keep(mut c: Client, open: str -> bool from { open }) {
+    let i = c.told.len()
+    while i > 0 {
+        i -= 1
+        if !open(c.told[i].path) {
+            let path = c.told[i].path.clone()
+            c.forget(path)
+        }
+    }
+}
+
+/// Asks about a place. The answer comes as an event, once the server has the text of `rev`.
+/// A newer question of the same kind takes the place of one that has not gone out yet.
+pub fn Client.ask(mut c: Client, move q: Query) {
+    c.queries.retain { it => it.hover != q.hover }
+    c.queries.push(move q)
+}
+
+/// Sends what was waiting, if the server is free, and closes what goes out with the ping.
+/// Returns whether anything went out.
+pub fn Client.settle(mut c: Client, now: u64 = 0) -> bool {
+    if !c.free() { return false }
+    let closing = std.mem.take(mut c.closing)
+    for uri in closing {
+        c.open(.None, "textDocument/didClose")
+        c.body.push_str(",\"params\":{\"textDocument\":{\"uri\":")
+        quote(mut c.body, uri)
+        c.body.push_str("}}}")
+        c.post()
+        c.wrote = true
+    }
+    let waiting: Vec<Query> = []
+    let queries = std.mem.take(mut c.queries)
+    for q in move queries {
+        let .Some(i) = c.find(q.path) else { waiting.push(move q); continue }
+        // A question about a text the server does not have would be answered about another one:
+        // it waits for its text, unless the server will never have it.
+        if c.told[i].rev != q.rev || !c.told[i].sent {
+            if c.told[i].fresh || c.told[i].rev < q.rev { waiting.push(move q) }
+            continue
+        }
+        let id = c.id()
+        c.open(.Some(id), if q.hover { "textDocument/hover" } else { "textDocument/definition" })
+        c.body.push_str(",\"params\":{\"textDocument\":{\"uri\":")
+        quote(mut c.body, c.told[i].uri)
+        c.body.push_str("},\"position\":{\"line\":${q.at.line},\"character\":${q.at.col}}}}")
+        c.post()
+        c.asked.push(Asked { id, query: move q })
+        c.wrote = true
+    }
+    c.queries = move waiting
+    if !c.wrote { return false }
+    c.ping = c.id()
+    c.open(.Some(c.ping), "$$/ping")
+    c.body.push_str("}")
+    c.post()
+    c.sent_at = now
+    c.wrote = false
+    c.loaded = false
+    true
+}
+
+/// The length the header gives for the message that follows it.
+fn length_in(head: [u8]) -> Option<u64> {
+    let text = std.text.from_utf8_slice(head) catch { std.Malformed { .. } => return .None }
+    for line in text.split("\r\n") {
+        let parts = line.split(":")
+        if parts.len() != 2 || !std.text.eq_ignore_ascii_case(parts[0].trim(), "content-length") { continue }
+        return .Some(std.num.parse_u64(parts[1].trim()) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None })
+    }
+    .None
+}
+
+/// Reads the whole messages there are in `back` and returns what they mean for the editor.
+pub fn Client.read(mut c: Client) -> Vec<Event> {
+    let events: Vec<Event> = []
+    let at: u64 = 0
+    while !c.broken {
+        let n = c.back.len()
+        if c.skip > 0 {
+            let cut = std.num.min<u64>(c.skip, n - at)
+            c.skip -= cut
+            at += cut
+            if c.skip > 0 { break }
+        }
+        let end = std.bytes.find(c.back.view_of(), at, n, "\r\n\r\n")
+        // A header is a line or two: more than that is something else.
+        if end - at > MAX_HEAD { c.broken = true }
+        if end == n || c.broken { break }
+        let .Some(len) = length_in(c.back.view_range(at, end)) else { c.broken = true; break }
+        if len > MAX_BODY {
+            at = end + 4
+            c.skip = len
+            continue
+        }
+        if n - (end + 4) < len { break }
+        let message = (try std.json.decode_bytes<Envelope>(c.back.view_range(end + 4, end + 4 + len))).ok()
+        at = end + 4 + len
+        if message is .Some(m) { c.take(m, mut events) }
+    }
+    c.back.consume(std.num.min<u64>(at, c.back.len()))
+    events
+}
+
+fn Client.take(mut c: Client, m: Envelope, mut events: Vec<Event>) {
+    if m.method == "textDocument/publishDiagnostics" {
+        if c.marks(m.params) is .Some(e) { events.push(move e) }
+        return
+    }
+    if !m.method.is_empty() {
+        // It asks the editor for something. Nothing it could ask for is done here, and it has to be told.
+        if !m.id.is_empty() {
+            c.body.clear()
+            c.body.push_str("{\"jsonrpc\":\"2.0\",\"id\":${m.id},\"error\":{\"code\":-32601,\"message\":\"not supported\"}}")
+            c.post()
+        }
+        return
+    }
+    let id = std.num.parse_u64(m.id) catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+    if !c.ready {
+        if id != 1 { return }
+        let hello = (try std.json.decode<Hello>(m.result)).ok()
+        c.old = if hello is .Some(h) { h.capabilities.encoding != "utf-8" } else { true }
+        if c.old { return }
+        c.open(.None, "initialized")
+        c.body.push_str(",\"params\":{}}")
+        c.post()
+        c.ready = true
+        return
+    }
+    if id == c.ping {
+        // It answers in order: whatever was asked before the ping and has no answer will not get one.
+        c.ping = 0
+        c.asked.clear()
+        // It says nothing of a document it opens and finds right: that there is nothing wrong with it.
+        let right = std.mem.take(mut c.silent)
+        if c.find(right) is .Some(i) { events.push(.Marks(Check { path: move right, rev: c.told[i].rev, marks: [] })) }
+        return
+    }
+    for i in 0..c.asked.len() {
+        if c.asked[i].id != id { continue }
+        let a = c.asked.remove(i) catch { NotFound {} => return }
+        events.push(answer(a.query, m.result))
+        return
+    }
+}
+
+/// The marks of a document, if they are about the text the server was last given.
+fn Client.marks(mut c: Client, params: str) -> Option<Event> {
+    let p = (try std.json.decode<Published>(params)).ok()?
+    for t in c.told {
+        if t.uri != p.uri { continue }
+        if !t.sent || p.version != .Some(t.version) { return .None }
+        let marks: Vec<Mark> = []
+        for d in p.diagnostics {
+            if marks.len() >= MAX_MARKS { break }
+            // A code that is a text comes between quotes.
+            let code = if d.code.len() >= 2 && d.code.starts_with("\"") { (try std.json.decode<str>(d.code)).ok() ?? "" } else { d.code.clone() }
+            marks.push(Mark { from: pos_of(d.range.start), to: pos_of(d.range.end), text: d.message.clone(), code: move code, advice: d.severity > 1 })
+        }
+        if c.silent == t.path { c.silent = "" }
+        return .Some(.Marks(Check { path: t.path.clone(), rev: t.rev, marks: move marks }))
+    }
+    .None
+}
+
+fn answer(q: Query, result: str) -> Event {
+    if q.hover {
+        let text = if (try std.json.decode<Hovered>(result)).ok() is .Some(h) { h.contents.value.clone() } else { "" }
+        return .Hover(Hover { path: q.path.clone(), rev: q.rev, at: q.at, text: move text })
+    }
+    // One place, or several: the first.
+    let found = (try std.json.decode<Found>(result)).ok()
+    if found is .None {
+        if (try std.json.decode<Vec<Found>>(result)).ok() is .Some(many) { if many.len() > 0 { found = .Some(many[0].clone()) } }
+    }
+    let to: Option<(str, Pos)> = if found is .Some(f) { if path_of(f.uri) is .Some(path) { .Some((move path, pos_of(f.range.start))) } else { .None } } else { .None }
+    .Place(Place { path: q.path.clone(), rev: q.rev, at: q.at, to })
+}
+
+/// The server's process, and the conversation with it. It has to be handed back to `Server.stop`.
+///
+/// Its pipes are only ever tried, never waited on: a server that is busy, stuck or gone costs the
+/// window nothing. If it ends, it is started again, a few times; then it is left off.
+pub struct Server {
+    /// Where `blood` may be, in order, and the environment it is started in.
+    programs: Vec<str>
+    priv env: Vec<str>
+    /// The project it looks at. With none, it is not running.
+    root: Option<str> = .None
+    client: Client = Client { root: "" }
+    /// Why it is off, if it is.
+    why: Option<Why> = .Some(.Idle)
+    /// The last line it wrote to its error output: why it does nothing, when it says so.
+    note: str = ""
+    priv child: Option<std.sys.IoChild> = .None
+    /// Its pipe took something the last time.
+    priv moving: bool = false
+    /// How many times in a row it has ended badly, and when to start it again.
+    priv fails: u64 = 0
+    priv again: u64 = 0
+    priv born: u64 = 0
+    /// When the loop has to come back without being called, as the last `poll` left it.
+    priv next: Option<u64> = .None
+    priv errors: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// The editor's own environment with one thing changed. A project may name the version of Blood it
+/// wants, and `blood` would go and download it: not for the server, which starts without anybody
+/// asking as soon as a folder is opened. A command does it, when one is run.
+fn surroundings() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = ["BLOOD_TOOLCHAIN_AUTO=0"]
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(e.key.view_of()) catch { std.Malformed { .. } => continue }
+        let value = std.text.from_utf8_slice(e.value.view_of()) catch { std.Malformed { .. } => continue }
+        if key != "BLOOD_TOOLCHAIN_AUTO" { out.push("${key}=${value}") }
+    }
+    out
+}
+
+pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings() } }
+
+pub fn Server.state(s: Server) -> State {
+    if s.why is .Some(w) { return .Off(w) }
+    if s.child is .None || !s.client.ready { return .Starting }
+    if s.client.free() { .Ready } else { .Busy }
+}
+
+/// When to call `poll` again if nothing else happens before: there is something to wait for.
+pub fn Server.wake(s: Server) -> Option<u64> { s.next }
+
+/// Chooses the project the server looks at. Another one, or none, ends the one it was looking at.
+pub fn Server.aim(mut s: Server, root: Option<str>) needs { std.sys.Process } {
+    if s.root == root { return }
+    s.halt()
+    s.root = root.clone()
+    s.why = if root is .Some(_) { .None } else { .Some(.Idle) }
+    s.fails = 0
+    s.again = 0
+    s.note = ""
+}
+
+/// Gives a server that was left off another chance: something may have changed since, like the
+/// compiler it needed having been installed by a command.
+pub fn Server.revive(mut s: Server) {
+    if s.root is .Some(_) && s.why is .Some(_) {
+        s.why = .None
+        s.fails = 0
+        s.again = 0
+    }
+}
+
+pub fn Server.wants(mut s: Server, path: str, rev: u64, now: u64) -> bool { s.child is .Some(_) && s.client.wants(path, rev, now) }
+
+pub fn Server.tell(mut s: Server, path: str, text: str, rev: u64) { if s.child is .Some(_) { s.client.tell(path, text, rev) } }
+
+pub fn Server.forget(mut s: Server, path: str) { s.client.forget(path) }
+
+pub fn Server.keep(mut s: Server, open: str -> bool from { open }) { s.client.keep(open) }
+
+pub fn Server.ask(mut s: Server, move q: Query) { if s.child is .Some(_) { s.client.ask(move q) } }
+
+fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    for program in programs {
+        let cmd = std.sys.Command { program: program.clone(), args: ["lsp"], cwd: root.clone(), env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        return std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
+    }
+    fail std.sys.IoError { kind: .NotFound, path: "blood" }
+}
+
+/// Ends the process at once, if there is one.
+fn Server.halt(mut s: Server) needs { std.sys.Process } {
+    if std.mem.take(mut s.child) is .Some(c) { std.sys.IoChild.abort(move c) }
+    s.client = Client { root: "" }
+    s.next = .None
+}
+
+/// The process has ended, or had to be ended: it is started again later, unless it never worked
+/// or has failed too often.
+fn Server.failed(mut s: Server, now: u64) needs { std.sys.Process } {
+    let worked = s.client.ready
+    s.halt()
+    // One that ran for a good while had not been failing.
+    if now.saturating_sub(s.born) > STUCK_NS { s.fails = 0 }
+    s.fails += 1
+    if !worked { s.why = .Some(.Old) } else if s.fails > TRIES { s.why = .Some(.Failing) }
+    // One second, then four, then sixteen.
+    s.again = now + (1000000000 << (2 * (s.fails - 1)))
+}
+
+/// Moves what there is between the process and the conversation, without waiting for either.
+/// Returns false if the process is gone.
+fn Server.carry(mut s: Server) -> bool needs { std.sys.Process } {
+    let .Some(c) = std.mem.take(mut s.child) else { return false }
+    // Looked at before reading: once it has ended, this reading gets the rest.
+    let done = (c.try_wait() ?? .None) is .Some(_)
+    let alive = true
+    // A megabyte at most each time, so that a long text does not hold the window.
+    let room: u64 = 1048576
+    s.moving = false
+    while room > 0 && s.client.pending(room).len() > 0 {
+        let n = c.write_some(s.client.pending(room)) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => { alive = false; 0 }
+        }
+        if n == 0 { break }
+        s.client.wrote(n)
+        s.moving = true
+        room -= std.num.min<u64>(n, room)
+    }
+    for _ in 0..32 {
+        let n = c.read_stdout_within(mut s.client.back, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => { alive = false; break }
+        }
+        if n == 0 { alive = false; break }
+    }
+    // Its complaints are taken away so that they never fill its pipe; only the last line is kept.
+    for _ in 0..32 {
+        s.errors.clear()
+        if (c.read_stderr_within(mut s.errors, 0) ?? 0) == 0 { break }
+        let lines = std.text.from_utf8_lossy(s.errors.view_of()).trim().split("\n")
+        if lines.len() > 0 { s.note = brief_to(lines[lines.len() - 1], 200) }
+    }
+    s.hold(move c)
+    alive && !done
+}
+
+/// Keeps the process. There is never another one there to end, but it cannot be left to chance.
+fn Server.hold(mut s: Server, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut s.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+/// Starts the server if it has to be running, gives it what is ready for it and returns what it has said.
+pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Process } {
+    s.next = .None
+    if s.why is .Some(_) { return [] }
+    let .Some(root) = s.root else { return [] }
+    if s.child is .None {
+        if now >= s.again {
+            s.client = Client.new(root)
+            s.born = now
+            let c = spawn(s.programs, s.env, root) catch {
+                std.sys.IoError { kind, .. } => {
+                    s.why = .Some(.Missing)
+                    if !(kind is .NotFound) { s.note = "blood: ${kind}" }
+                    return []
+                }
+            }
+            s.hold(move c)
+        } else {
+            s.next = .Some(s.again)
+            return []
+        }
+    }
+    let busy = !s.client.free()
+    let asked = s.client.ping != 0
+    let _ = s.client.settle(now)
+    let alive = s.carry()
+    let events = s.client.read()
+    // It has done what it was asked: whatever went wrong before is over.
+    if asked && s.client.ping == 0 { s.fails = 0 }
+    // What was waiting for it to be free, and any answer it is owed, goes out at once.
+    let _ = s.client.settle(now)
+    if s.client.out.len() > 0 { let _ = s.carry() }
+    let waited = now.saturating_sub(if s.client.ready { s.client.sent_at } else { s.born })
+    if s.client.old {
+        s.halt()
+        s.why = .Some(.Old)
+    } else if !alive || s.client.broken || (!s.client.free() && waited > STUCK_NS) {
+        s.failed(now)
+        if s.why is .None { s.next = .Some(s.again) }
+    } else if s.client.out.len() > 0 {
+        // More to send than its pipe holds: the rest follows as fast as it reads, if it is reading.
+        s.next = .Some(now + (if s.moving { 2000000 } else { 30000000 }))
+    } else if !s.client.free() {
+        // An answer to a question comes at once. The end of a check takes seconds: no hurry to see it.
+        s.next = .Some(now + (if waited < 300000000 { 15000000 } else { 60000000 }))
+    } else if busy {
+        // Free again: whatever changed meanwhile can go now.
+        s.next = .Some(now)
+    } else if s.client.due != 0 {
+        s.next = .Some(s.client.due)
+    }
+    s.client.due = 0
+    events
+}
+
+/// Ends the server. One that is doing nothing has its input closed first, which is how it ends on
+/// its own and cleans up after itself, and is given a moment to do so. A busy one would take as
+/// long as its check: it is not waited for.
+pub fn Server.stop(move s: Server) needs { std.sys.Process } {
+    let Server { child, client, .. } = move s
+    let .Some(c) = move child else { return }
+    if client.free() {
+        c.close_stdin()
+        let _ = c.wait_within(150000000) ?? .None
+    }
+    std.sys.IoChild.abort(move c)
+}
+
+/// What the window knows of the server, and what it has for it. What the server says of a text goes
+/// straight to its document or its card.
+pub struct Insight {
+    /// False leaves the server off, whatever is opened.
+    wanted: bool = true
+    /// One that was left off is to be tried again.
+    retry: bool = false
+    state: State = .Off(.Idle)
+    /// The last line of the server's complaints: why it does nothing, when it says so.
+    note: str = ""
+    /// The server's project, if it has one.
+    root: Option<str> = .None
+    /// What to ask next: the loop takes it from here.
+    queries: Vec<Query> = []
+    /// Documents that were closed: one opened later under the same name is another one.
+    gone: Vec<str> = []
+    /// When the loop has to come back to hear the server.
+    wake: Option<u64> = .None
+    /// The folder and the file the project was last worked out for.
+    priv folder: str = ""
+    priv file: str = ""
+}
+
+/// Leaves a question for the server. A newer one of the same kind takes the place of the one before.
+pub fn Insight.ask(mut n: Insight, move q: Query) {
+    n.queries.retain { it => it.hover != q.hover }
+    n.queries.push(move q)
+}
+
+/// The server is told about the document at `path`.
+pub fn Insight.reaches(n: Insight, path: str) -> bool { n.root is .Some(root) && checked(path, root) }
+
+/// Why nothing can be asked.
+pub fn no_answer(l: Lang, why: Why, note: str) -> str {
+    match why {
+        .Idle => l.say("Live errors are off: click on them below to turn them on.", "Los errores al momento están apagados: pulsa abajo en ellos para encenderlos.")
+        .Missing => l.say("The Blood compiler was not found.", "No se encuentra el compilador de Blood.")
+        .Old => if note.is_empty() { l.say("This version of Blood cannot tell. Update it.", "Esta versión de Blood no sabe decirlo. Actualízala.") } else { "Blood: ${note}" }
+        .Failing => l.say("Blood keeps failing with this project. Press F7 to see why.", "Blood falla una y otra vez con este proyecto. Pulsa F7 para ver por qué.")
+    }
+}

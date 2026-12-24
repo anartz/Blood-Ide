@@ -23,6 +23,8 @@ if [ "$(uname)" = Darwin ]; then
     escape() { sys 'key code 53'; }
     everywhere() { sys 'keystroke "f" using {command down, shift down}'; }
     run() { sys 'key code 96'; }
+    left() { sys 'key code 123'; }
+    definition() { sys 'key code 111'; }
     mouse=$(mktemp -d)/mouse
     clang -x c - -framework ApplicationServices -o "$mouse" <<'C'
 #include <ApplicationServices/ApplicationServices.h>
@@ -59,6 +61,8 @@ else
     escape() { key Escape; }
     everywhere() { key ctrl+shift+f; }
     run() { key F5; }
+    left() { key Left; }
+    definition() { key F12; }
     click() {
         local x=$1 y=$2 id WIDTH HEIGHT
         there
@@ -71,6 +75,9 @@ else
     save_with_mouse() { click 66 23; }
     clipboard() { xclip -o -selection clipboard; }
 fi
+# The language servers of the IDE, which stay for as long as it does, and what else it has running.
+servers() { for child in $(pgrep -P $pid); do ! ps -o args= -p "$child" | grep -q ' lsp$' || echo "$child"; done; }
+at_work() { for child in $(pgrep -P $pid); do ps -o args= -p "$child" | grep -q ' lsp$' || echo "$child"; done; }
 visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
 fail() { shoot failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
 # Before every key, click and photo: an IDE that has gone must not pass for one that did nothing.
@@ -137,7 +144,7 @@ if [ "${3:-}" = with-compiler ]; then
     said=
     for _ in $(seq 120); do
         sleep 1
-        busy=$(pgrep -P $pid || true)
+        busy=$(at_work)
         click -35 -234
         said=$(clipboard 2> /dev/null || true)
         [[ "$said" != *"The total is 42"* ]] || break
@@ -145,13 +152,23 @@ if [ "${3:-}" = with-compiler ]; then
         [[ "$said" != *'$ blood'* ]] || [ -n "$busy" ] || break
     done
     [[ "$said" == *"The total is 42"* ]] || fail "F5 did not run the example; the output says: $said"
-    for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
+    for _ in $(seq 60); do [ -n "$(at_work)" ] || break; sleep 1; done
+    # From where a function is used to where it is defined, which the language server knows.
+    server=$(servers)
+    [ -n "$server" ] || fail "the language server is not there"
+    shortcut f; write "sum(Point { x: 40"; escape; left; definition; sleep 6; photo 5-definition
+    write "my_"; shortcut s; sleep 1
+    grep -q "pub fn my_sum(p" "$main" || fail "F12 did not go to the definition"
     sleep 1
 fi
-photo 5-final
+photo 6-final
 shortcut q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || fail "the window did not close"
+if [ -n "${server:-}" ]; then
+    sleep 1
+    ! kill -0 $server 2>/dev/null || fail "the language server is still there after closing"
+fi
 
 # With a double click there is no folder: the IDE asks for it.
 if [ "$(uname)" = Darwin ]; then
@@ -166,7 +183,7 @@ if [ "$(uname)" = Darwin ]; then
     done
     [ -n "$pid" ] || fail "it does not start with a double click"
     sleep 3
-    photo 6-choose
+    photo 7-choose
     # On a slow machine the panel may miss some keys: it is tried again while the folder does not open.
     title=
     for attempt in 1 2 3; do
@@ -182,7 +199,7 @@ if [ "$(uname)" = Darwin ]; then
         kill -0 "$pid" 2>/dev/null || fail "the IDE closed by itself while choosing a folder"
         echo "attempt $attempt: windows [$title], in front: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
-    photo 7-chosen
+    photo 8-chosen
     [[ "$title" == *"project — Fleam"* ]] || fail "it did not open the chosen folder: [$title]"
     shortcut q
 fi
