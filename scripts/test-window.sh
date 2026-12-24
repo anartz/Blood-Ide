@@ -19,6 +19,7 @@ if [ "$(uname)" = Darwin ]; then
     shortcut() { sys "keystroke \"$1\" using command down"; }
     go_end() { sys 'key code 125 using command down'; }
     enter() { sys 'key code 36'; }
+    escape() { sys 'key code 53'; }
     run() { sys 'key code 96'; }
     mouse=$(mktemp -d)/mouse
     clang -x c - -framework ApplicationServices -o "$mouse" <<'C'
@@ -46,6 +47,7 @@ else
     shortcut() { key "ctrl+$1"; }
     go_end() { key ctrl+End; }
     enter() { key Return; }
+    escape() { key Escape; }
     run() { key F5; }
     save_with_mouse() {
         xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
@@ -71,13 +73,23 @@ sleep 1
 grep -q "hello from" "$main" || fail "what was typed did not reach the file"
 for _ in 1 2 3; do ! grep -q "hello from" "$main" || { shortcut z; save_with_mouse; sleep 1; }; done
 ! grep -q "hello from" "$main" || fail "undo or the Save button did not work"
+
+# A new file, through the dialog that asks for its name; then what is found in it gets written over.
+extra="$proj/extra.blood"
+shortcut n; write "extra.blood"; enter; sleep 0.5
+write "// new file"; shortcut s; sleep 1
+grep -q "// new file" "$extra" || fail "the new file was not created or written"
+shortcut f; write "new"; photo 3-find; escape
+write "old"; shortcut s; sleep 1
+grep -q "// old file" "$extra" || fail "find did not select the text"
+shortcut w; rm "$extra"
 if [ "${3:-}" = with-compiler ]; then
     run
     sleep 1
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
-photo 3-final
+photo 4-final
 shortcut q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || fail "the window did not close"
@@ -89,7 +101,7 @@ if [ "$(uname)" = Darwin ]; then
     open "${ide%/Contents/*}"
     sleep 10
     pid=$(pgrep -nf "${ide##*/Fleam/}") || fail "it does not start with a double click"
-    photo 4-choose
+    photo 5-choose
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; write "$other"; sleep 1
     enter; sleep 1; enter
@@ -98,7 +110,7 @@ if [ "$(uname)" = Darwin ]; then
         title=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
         [[ "$title" != project* ]] || break
     done
-    photo 5-chosen
+    photo 6-chosen
     [[ "$title" == project* ]] || fail "it did not open the chosen folder: $title"
     shortcut q
 fi

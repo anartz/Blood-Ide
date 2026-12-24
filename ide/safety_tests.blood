@@ -1,0 +1,434 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What must never go wrong: losing text, touching a file that is not the one in view, or stopping.
+namespace ide
+
+fn type_what(mut app: App, text: str) needs { ui.WindowHost, std.sys.Fs } {
+    let all = ui.FieldSelection { anchor: 0, caret: app.find.what.value.len() }
+    let _ = send(mut app, .FindWhat { change: ui.FieldChange { operation: .Type, selection: all, text: text.clone() }, area: AREA })
+}
+
+fn type_with(mut app: App, text: str) needs { ui.WindowHost, std.sys.Fs } {
+    let all = ui.FieldSelection { anchor: 0, caret: app.find.with.value.len() }
+    let _ = send(mut app, .FindWith(ui.FieldChange { operation: .Type, selection: all, text: text.clone() }))
+}
+
+test "safety: delete acts on the file in view, also after closing a tab" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("one")?)?
+        std.sys.Fs.make_dir_all(t.join("two")?)?
+        let a = t.join("one/package.blood")?
+        let b = t.join("two/package.blood")?
+        std.sys.write_text(a, "a\n")?
+        std.sys.write_text(b, "b\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Open(b.clone()))
+        // The tab of the second one is closed: the first is the one in view, and the only one open.
+        let _ = send(mut app, .CloseActive)
+        assert app.docs.len() == 1 && app.docs[app.active].path == a
+        let _ = send(mut app, .Doom)
+        let .Some(it) = app.doomed else { fail std.NotFound {} }
+        assert it.path == a
+    }
+}
+
+test "safety: rename acts on the file opened from the output" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, "a\n")?
+        std.sys.write_text(b, "b\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, cwd: t.path().clone() }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        app.console.note(" --> b.blood:1:1")
+        let _ = send(mut app, .OutPick(0))
+        assert app.docs[app.active].path == b
+        let _ = send(mut app, .Name(.Rename))
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.at == b
+    }
+}
+
+test "safety: replace all in a new file with the name of a deleted one" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "one two one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .FindOpen { swap: true })
+        type_what(mut app, "one")
+        type_with(mut app, "1")
+        assert app.find.hits.len() == 2
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert app.docs.len() == 0 && !taken(a)
+        let _ = send(mut app, .Name(.File))
+        write_name(mut app, "a.txt")
+        let _ = send(mut app, .NameDone)
+        assert app.docs.len() == 1 && app.docs[0].buf.text() == ""
+        assert app.find.hits.len() == 0
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.docs[0].buf.text() == ""
+    }
+}
+
+test "safety: replace all after the file changed while its tab was closed" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "one two one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .FindOpen { swap: true })
+        type_what(mut app, "one")
+        type_with(mut app, "1")
+        let _ = send(mut app, .CloseActive)
+        assert app.docs.len() == 0
+        std.sys.write_text(a, "abcdefghijk\n")?
+        let _ = send(mut app, .Open(a.clone()))
+        assert app.docs[0].buf.text() == "abcdefghijk\n"
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.docs[0].buf.text() == "abcdefghijk\n" && app.find.swapped == .Some(0)
+    }
+}
+
+test "safety: nothing changes while a question is showing" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "one two one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .FindOpen { swap: true })
+        type_what(mut app, "one")
+        type_with(mut app, "1")
+        let _ = send(mut app, .CloseActive)
+        assert app.ask == .Close(0)
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.docs[0].buf.text() == "xone two one\n"
+    }
+}
+
+test "safety: a folder that is a root, whose path ends in its separator" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let a = t.join("src/a.txt")?
+        std.sys.write_text(a, "a\n")?
+        // The same shape as `C:\` or `/`: the root ends in its separator.
+        let app = App { tree: Tree { root: "${t.path()}/" } }
+        app.tree.refresh()
+        let _ = send(mut app, .Fold(app.tree.rows[0].path.clone()))
+        assert names(app.tree) == "src/ -a.txt "
+        let _ = send(mut app, .Open(app.tree.rows[1].path.clone()))
+        assert app.docs.len() == 1
+        let _ = send(mut app, .Doom)
+        assert app.doomed is .Some(_)
+    }
+}
+
+test "safety: replace all replaces all, however many there are" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, std.text.repeat("a,", 100001))?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .FindOpen { swap: true })
+        type_what(mut app, ",")
+        type_with(mut app, ",,")
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.find.swapped == .Some(100001)
+        assert app.docs[0].buf.text() == std.text.repeat("a,,", 100001)
+    }
+}
+
+test "safety: a file has a single tab, also when it is reached through a link" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // Windows only lets you create links with special permissions.
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("real")?)?
+        std.sys.write_text(t.join("real/a.txt")?, "one\n")?
+        std.sys.Fs.symlink(t.join("real")?, t.join("link")?)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(t.join("real/a.txt")?))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Fold(t.join("link")?))
+        assert names(app.tree) == "link/ -a.txt real/ "
+        let _ = send(mut app, .Open(t.join("link/a.txt")?))
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "b.txt")
+        let _ = send(mut app, .NameDone)
+        assert taken(t.join("real/b.txt")?) && !taken(t.join("real/a.txt")?)
+        let _ = send(mut app, .Pick(0))
+        let _ = send(mut app, .Save)
+        // The unsaved text goes to the file, under its new name, and the old name does not come back.
+        assert !taken(t.join("real/a.txt")?)
+    }
+}
+
+test "safety: two tabs never share a path" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        let b = t.join("b.txt")?
+        std.sys.write_text(a, "aaa one\n")?
+        std.sys.write_text(b, "one bbb one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(b.clone()))
+        // Another program deletes b.txt: its tab stays.
+        std.sys.Fs.remove(b)?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert tabs(app) == "b.txt "
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "b.txt")
+        let _ = send(mut app, .NameDone)
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.trouble == "b.txt is open under that name. Close it first." && tabs(app) == "b.txt a.txt " && taken(a) && !taken(b)
+    }
+}
+
+test "safety: a deleted file does not come back by itself" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, "namespace a\n")?
+        std.sys.write_text(b, "namespace b\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(b.clone()))
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert !taken(a) && tabs(app) == "b.blood a.blood* "
+        let _ = send(mut app, .Pick(0))
+        let _ = send(mut app, .Start(.Check))
+        assert !taken(a) && app.running && app.notice == "a.blood is no longer on disk and has not been saved."
+    }
+}
+
+test "safety: after deleting its folder, an unsaved text can still be saved" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let a = t.join("src/a.txt")?
+        std.sys.write_text(a, "one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert !taken(t.join("src")?) && tabs(app) == "a.txt* "
+        let _ = send(mut app, .Save)
+        assert app.notice == "" && !any_dirty(app)
+    }
+}
+
+test "safety: rename selects the name without the extension, with accents" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("ñandú€.blood")?
+        std.sys.write_text(a, "one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Name(.Rename))
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.field.selected() == "ñandú€"
+        write_name(mut app, "Ñ.blood")
+        let _ = send(mut app, .NameDone)
+        assert tabs(app) == "Ñ.blood "
+    }
+}
+
+test "safety: replace all in a file with Windows line ends, saved and undone" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "one two\r\nONE\r\n\r\nñone\r\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .FindOpen { swap: true })
+        type_what(mut app, "one")
+        type_with(mut app, "1\n2")
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.find.swapped == .Some(3)
+        let _ = send(mut app, .Save)
+        assert app.find.with.value == "1 2"
+        assert load(a)? == "1 2 two\r\n1 2\r\n\r\nñ1 2\r\n"
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        let _ = send(mut app, .Save)
+        assert load(a)? == "one two\r\nONE\r\n\r\nñone\r\n"
+    }
+}
+
+test "safety: what another program deleted is not deleted or renamed again" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        let b = t.join("b.txt")?
+        std.sys.write_text(a, "a\n")?
+        std.sys.write_text(b, "b\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(b.clone()))
+        let _ = send(mut app, .Open(a.clone()))
+        std.sys.Fs.remove(a)?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        let _ = send(mut app, .Doom)
+        assert app.doomed is .None && taken(b)
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "c.txt")
+        let _ = send(mut app, .NameDone)
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.trouble == "a.txt: it does not exist." && taken(b) && !taken(t.join("c.txt")?)
+    }
+}
+
+test "safety: after opening another folder nothing of the old one is the target" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("one")?)?
+        std.sys.Fs.make_dir_all(t.join("two")?)?
+        let a = t.join("one/a.txt")?
+        std.sys.write_text(a, "a\n")?
+        std.sys.write_text(t.join("two/a.txt")?, "a\n")?
+        let app = App { tree: Tree { root: t.join("one")? } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        open_folder(mut app, t.join("two")?)
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Name(.Rename))
+        assert app.doomed is .None && app.naming is .None
+        let _ = send(mut app, .Name(.File))
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.at == t.join("two")?
+    }
+}
+
+test "safety: deleting a folder that is a link leaves what it leads to" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // Windows only lets you create links with special permissions.
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("real/sub")?)?
+        std.sys.write_text(t.join("real/a.txt")?, "a\n")?
+        std.sys.write_text(t.join("real/sub/b.txt")?, "b\n")?
+        std.sys.Fs.symlink(t.join("real")?, t.join("link")?)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Fold(t.join("link")?))
+        let _ = send(mut app, .Open(t.join("link/a.txt")?))
+        let _ = send(mut app, .Fold(t.join("link")?))
+        let _ = send(mut app, .Doom)
+        let .Some(it) = app.doomed else { fail std.NotFound {} }
+        assert it.files is .None && it.path == t.join("link")?
+        let _ = send(mut app, .Erase(true))
+        assert !taken(t.join("link")?) && taken(t.join("real/a.txt")?) && taken(t.join("real/sub/b.txt")?) && app.docs.len() == 0
+        // A folder inside a link is a real folder: it goes, with what it has.
+        std.sys.Fs.symlink(t.join("real")?, t.join("link")?)?
+        app.tree.refresh()
+        let _ = send(mut app, .Fold(t.join("link")?))
+        let _ = send(mut app, .Fold(t.join("link/sub")?))
+        let _ = send(mut app, .Doom)
+        let .Some(again) = app.doomed else { fail std.NotFound {} }
+        assert again.files == .Some(1)
+        let _ = send(mut app, .Erase(true))
+        assert !taken(t.join("real/sub")?) && taken(t.join("real/a.txt")?)
+    }
+}
+
+test "safety: going to an error in the middle of a letter, past the line or past the file" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.write_text(t.join("a.blood")?, "ñandú€\n\n")?
+        std.sys.write_text(t.join("e.blood")?, "")?
+        let app = App { tree: Tree { root: t.path().clone() }, cwd: t.path().clone() }
+        app.console.note(" --> a.blood:1:2\n --> a.blood:1:400\n --> a.blood:999999999:7\n --> e.blood:3:3\n --> a.blood:0:0\n --> a.blood:2:99999999999999999999")
+        for i in 0..7 {
+            let _ = send(mut app, .OutPick(i))
+            let v = ui.View.new<Msg>(1024, 1180.0, 760.0)
+            draw(app, mut v)
+            assert sound(app)
+        }
+        mark_faults(mut app)
+        let v = ui.View.new<Msg>(1024, 1180.0, 760.0)
+        draw(app, mut v)
+        assert app.docs.len() == 2
+    }
+}
+
+/// Draws a document and says how many pieces it has taken.
+fn paint(d: Doc, f: Find, w: f32, h: f32) -> u64 {
+    let v = ui.View.new<Msg>(256, 1200.0, 800.0)
+    v.stack("root", ui.Box.fill()) { mut v =>
+        v.col("app", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            draw_doc(mut v, d, f, w, h, 8.0, Mode {})
+        }
+    }
+    v.decl.len()
+}
+
+test "safety: drawing marks on odd lines" {
+    let d = Doc.new("/x/a.blood", "ñandú€\n\n\tx\nñ", .None)
+    d.buf.flags = [
+        Flag { line: 0, col: .Some(1), text: "in the middle of a letter" },
+        Flag { line: 1, col: .Some(40), text: "past the end of an empty line ñññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññññ" },
+        Flag { line: 2, col: .None, text: "no column" },
+        Flag { line: 3, col: .Some(2), text: "at the end" },
+        Flag { line: 99, col: .Some(2), text: "no such line" },
+    ]
+    assert paint(d, Find {}, 900.0, 400.0) > 0
+    assert paint(d, Find {}, 100.0, 400.0) > 0
+    assert paint(d, Find {}, 131.0, 40.0) > 0
+    d.left = 5000.0
+    assert paint(d, Find {}, 900.0, 400.0) > 0
+    d.top = 5000.0
+    assert paint(d, Find {}, 900.0, 400.0) > 0
+}
+
+test "safety: drawing matches that are not of this text" {
+    let d = Doc.new("/x/a.blood", "ñandú€\n\n\tx\nñ", .None)
+    let f = Find { open: true }
+    f.what.set("ñandú")
+    f.hits = [Pos { line: 0, col: 1 }, Pos { line: 0, col: 900 }, Pos { line: 1, col: 3 }, Pos { line: 3, col: 1 }, Pos { line: 700, col: 1 }]
+    assert paint(d, f, 900.0, 400.0) > 0
+    let e = Doc.new("/x/a.blood", "", .None)
+    assert paint(e, f, 900.0, 400.0) > 0
+}

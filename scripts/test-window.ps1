@@ -51,12 +51,22 @@ try {
     if (-not ([IO.File]::ReadAllText($main).Contains('// hello from Windows: ñandú'))) { Photo 'not-saved'; throw 'what was typed did not reach the file' }
     foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hello from')) { Keys '^z'; Click 200 54; Start-Sleep 1 } }
     if ([IO.File]::ReadAllText($main).Contains('hello from')) { Photo 'not-undone'; throw 'undo or the Save button did not work' }
+
+    # A new file, through the dialog that asks for its name; then what is found in it gets written over.
+    $extra = Join-Path $proj 'extra.blood'
+    Keys '^n'; Keys 'extra.blood{ENTER}'; Start-Sleep -Milliseconds 500
+    Keys '// new file'; Keys '^s'; Start-Sleep 1
+    if (-not (Test-Path $extra) -or -not ([IO.File]::ReadAllText($extra).Contains('// new file'))) { Photo 'no-new-file'; throw 'the new file was not created or written' }
+    Keys '^f'; Keys 'new'; Photo '3-find'; Keys '{ESC}'
+    Keys 'old'; Keys '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($extra).Contains('// old file'))) { Photo 'not-found'; throw 'find did not select the text' }
+    Keys '^w'; Remove-Item $extra
     if ($WithCompiler) {
         Keys '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
     }
-    Photo '3-final'
+    Photo '4-final'
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
     $code = $p.ExitCode
@@ -68,10 +78,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Photos\errors.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "it does not start with a double click: $(Get-Content -Raw "$Photos\errors.txt")" }
-    Photo '4-choose'
+    Photo '5-choose'
     Keys "$other{ENTER}"; Start-Sleep 2; Keys '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'project*') { break } }
-    Start-Sleep 2; Photo '5-chosen'
+    Start-Sleep 2; Photo '6-chosen'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'project*') { throw "it did not open the chosen folder: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the second window did not close' }

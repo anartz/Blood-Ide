@@ -61,6 +61,11 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 |---|---|
 | Ctrl+S | Save |
 | Ctrl+W | Close the tab |
+| Ctrl+N | New file |
+| F2 | Rename |
+| Ctrl+F | Find |
+| Ctrl+H | Find and replace (⌥⌘F on a Mac) |
+| F3, Shift+F3 | Next match, previous match |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
 | F5 | Run (`blood run`) |
@@ -75,7 +80,13 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O
 
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.
-- Click an error in the output to go to its line.
+- Click an error in the output to go to its line. Errors are also marked on the code, with what is
+  wrong next to them, until you change that line.
+- The buttons over the list of files create a file or a folder next to what is highlighted, and rename
+  or delete what is highlighted. Nothing that already exists is overwritten. Deleting asks first, and
+  does not go through the trash.
+- Find goes to the first match as you type. It ignores the case of the letters unless you press
+  “Aa”; `Ñ` finds `ñ`, but `n` does not. “Replace all” is a single step to undo.
 - As you type, a list suggests keywords, words from your files, what your project defines and what
   Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
   Tab accepts (Enter too, once you have chosen) and Esc closes the list.
@@ -85,8 +96,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O
 
 ## What it does not do yet
 
-- Create, rename or delete files.
-- Find and replace, or mark errors on the code.
+- Find in all the files of the project at once.
+- Mark errors as you type: they appear after checking, testing or running.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a running program.
 - Change the font size.
@@ -110,6 +121,9 @@ The IDE's code is in `ide/`:
 | `console.blood` | Output text and links to errors |
 | `colors.blood` | What each piece of code is, for its colour |
 | `complete.blood` | Autocompletion: the names it knows and what it suggests |
+| `files.blood` | Creating, renaming and deleting |
+| `find.blood` | Find and replace |
+| `errors.blood` | The errors in the output, to mark them on the code |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
