@@ -65,6 +65,7 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | F2 | Rename |
 | Ctrl+F | Find |
 | Ctrl+H | Find and replace (⌥⌘F on a Mac) |
+| Ctrl+Shift+F | Find in the whole folder |
 | F3, Shift+F3 | Next match, previous match |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
@@ -87,6 +88,9 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O
   does not go through the trash.
 - Find goes to the first match as you type. It ignores the case of the letters unless you press
   “Aa”; `Ñ` finds `ñ`, but `n` does not. “Replace all” is a single step to undo.
+- Finding in the whole folder starts as you type, from the second letter, and lists each match with its
+  line. Click one, or press Enter, to go to it. What you have not saved yet counts too. Hidden files,
+  links and files that are not text are left out, and it stops at 5000 matches.
 - As you type, a list suggests keywords, words from your files, what your project defines and what
   Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
   Tab accepts (Enter too, once you have chosen) and Esc closes the list.
@@ -96,7 +100,7 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O
 
 ## What it does not do yet
 
-- Find in all the files of the project at once.
+- Replace in all the files of the project at once: only in the open one.
 - Mark errors as you type: they appear after checking, testing or running.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a running program.
@@ -123,6 +127,7 @@ The IDE's code is in `ide/`:
 | `complete.blood` | Autocompletion: the names it knows and what it suggests |
 | `files.blood` | Creating, renaming and deleting |
 | `find.blood` | Find and replace |
+| `search.blood` | Find in every file of the folder |
 | `errors.blood` | The errors in the output, to mark them on the code |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |

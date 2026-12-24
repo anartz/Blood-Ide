@@ -20,6 +20,7 @@ if [ "$(uname)" = Darwin ]; then
     go_end() { sys 'key code 125 using command down'; }
     enter() { sys 'key code 36'; }
     escape() { sys 'key code 53'; }
+    everywhere() { sys 'keystroke "f" using {command down, shift down}'; }
     run() { sys 'key code 96'; }
     mouse=$(mktemp -d)/mouse
     clang -x c - -framework ApplicationServices -o "$mouse" <<'C'
@@ -48,6 +49,7 @@ else
     go_end() { key ctrl+End; }
     enter() { key Return; }
     escape() { key Escape; }
+    everywhere() { key ctrl+shift+f; }
     run() { key F5; }
     save_with_mouse() {
         xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
@@ -83,13 +85,21 @@ shortcut f; write "new"; photo 3-find; escape
 write "old"; shortcut s; sleep 1
 grep -q "// old file" "$extra" || fail "find did not select the text"
 shortcut w; rm "$extra"
+
+# What is found in the whole folder opens where it is, selected.
+everywhere; write "The total"; sleep 1; enter; photo 4-everywhere; escape
+write "My total"; shortcut s; sleep 1
+grep -q '"My total is' "$main" || fail "the search in the folder did not select the text"
+shortcut z; shortcut s; sleep 1
+for _ in 1 2 3; do grep -q '"The total is' "$main" || { shortcut z; shortcut s; sleep 1; }; done
+grep -q '"The total is' "$main" || fail "undo did not bring the text back"
 if [ "${3:-}" = with-compiler ]; then
     run
     sleep 1
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
-photo 4-final
+photo 5-final
 shortcut q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || fail "the window did not close"
@@ -101,7 +111,7 @@ if [ "$(uname)" = Darwin ]; then
     open "${ide%/Contents/*}"
     sleep 10
     pid=$(pgrep -nf "${ide##*/Fleam/}") || fail "it does not start with a double click"
-    photo 5-choose
+    photo 6-choose
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; write "$other"; sleep 1
     enter; sleep 1; enter
@@ -110,7 +120,7 @@ if [ "$(uname)" = Darwin ]; then
         title=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
         [[ "$title" != project* ]] || break
     done
-    photo 6-chosen
+    photo 7-chosen
     [[ "$title" == project* ]] || fail "it did not open the chosen folder: $title"
     shortcut q
 fi

@@ -61,12 +61,19 @@ try {
     Keys 'old'; Keys '^s'; Start-Sleep 1
     if (-not ([IO.File]::ReadAllText($extra).Contains('// old file'))) { Photo 'not-found'; throw 'find did not select the text' }
     Keys '^w'; Remove-Item $extra
+
+    # What is found in the whole folder opens where it is, selected.
+    Keys '^+f'; Keys 'The total'; Start-Sleep 1; Keys '{ENTER}'; Photo '4-everywhere'; Keys '{ESC}'
+    Keys 'My total'; Keys '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($main).Contains('"My total is'))) { Photo 'not-everywhere'; throw 'the search in the folder did not select the text' }
+    foreach ($i in 1..8) { if (-not ([IO.File]::ReadAllText($main).Contains('"The total is'))) { Keys '^z'; Keys '^s'; Start-Sleep 1 } }
+    if (-not ([IO.File]::ReadAllText($main).Contains('"The total is'))) { throw 'undo did not bring the text back' }
     if ($WithCompiler) {
         Keys '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
     }
-    Photo '4-final'
+    Photo '5-final'
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
     $code = $p.ExitCode
@@ -78,10 +85,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Photos\errors.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "it does not start with a double click: $(Get-Content -Raw "$Photos\errors.txt")" }
-    Photo '5-choose'
+    Photo '6-choose'
     Keys "$other{ENTER}"; Start-Sleep 2; Keys '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'project*') { break } }
-    Start-Sleep 2; Photo '6-chosen'
+    Start-Sleep 2; Photo '7-chosen'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'project*') { throw "it did not open the chosen folder: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the second window did not close' }
