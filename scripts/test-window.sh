@@ -15,6 +15,7 @@ if [ "$(uname)" = Darwin ]; then
     shoot() { screencapture -x "$photos/$1.png"; }
     sys() { there; osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
     front() { sys "set frontmost of (first process whose unix id is $pid) to true"; }
+    windows() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo none; }
     write() { sys "keystroke \"$1\""; }
     shortcut() { sys "keystroke \"$1\" using command down"; }
     go_end() { sys 'key code 125 using command down'; }
@@ -39,7 +40,8 @@ C
     click() {
         local x=$1 y=$2 left top wide high
         there
-        IFS=', ' read -r left top wide high <<< "$(osascript -e "tell application \"System Events\" to get {position, size} of window 1 of (first process whose unix id is $pid)")"
+        IFS=', ' read -r left top wide high <<< "$(osascript -e "tell application \"System Events\" to get {position, size} of window 1 of (first process whose unix id is $pid)" 2>/dev/null)"
+        [ -n "$high" ] || fail "there is no window to click on"
         [ "$x" -ge 0 ] || x=$((wide + x))
         [ "$y" -ge 0 ] || y=$((high + y))
         "$mouse" $((left + x)) $((top + y)); sleep 0.4
@@ -109,6 +111,17 @@ grep -q "//closed" "$main" || fail "closing a tab did not leave the other file i
 rm "$extra"
 shortcut z; shortcut s; sleep 1
 ! grep -q "//closed" "$main" || fail "undo did not take away what was typed after closing a tab"
+if [ "$(uname)" = Darwin ]; then
+    # The panel to open another folder gives the keyboard back to the window when it goes.
+    shortcut o
+    for _ in $(seq 20); do sleep 0.5; [[ "$(windows)" != *", "* ]] || break; done
+    [[ "$(windows)" == *", "* ]] || fail "the panel to open another folder did not appear"
+    escape; sleep 1
+    write "//back"; shortcut s; sleep 1
+    grep -q "//back" "$main" || fail "the window did not get the keyboard back after the folder panel"
+    shortcut z; shortcut s; sleep 1
+    ! grep -q "//back" "$main" || fail "undo did not take away what was typed after the folder panel"
+fi
 
 # What is found in the whole folder opens where it is, selected.
 everywhere; write "The total"; sleep 1; enter; photo 4-everywhere; escape
@@ -145,7 +158,6 @@ if [ "$(uname)" = Darwin ]; then
     other=$(mktemp -d /tmp/ide.XXXX)/project
     cp -R "$(dirname "$0")/example" "$other"
     open "${ide%/Contents/*}"
-    windows() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo none; }
     pid=
     for _ in $(seq 60); do
         sleep 0.5
