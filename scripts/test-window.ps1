@@ -29,6 +29,8 @@ function Alive {
     $p.Refresh()
     if ($p.HasExited) { Photo 'closed'; throw "the IDE closed by itself with code $($p.ExitCode): $(Get-Content -Raw "$Photos\errors.txt")" }
 }
+# The language servers that are running: those of a process, or all of them.
+function Servers($of) { Get-CimInstance Win32_Process -Filter "Name='blood.exe'" | Where-Object { $_.CommandLine -match ' lsp\s*$' -and (-not $of -or $_.ParentProcessId -eq $of) } }
 function Keys($k) { Alive; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
 # Without its type, a number below zero arrives as text.
 function Click([int]$x, [int]$y) {
@@ -87,11 +89,19 @@ try {
         # The button that copies the output says what the program wrote.
         Click -42 -241
         if (-not "$(Get-Clipboard -Raw)".Contains('The total is 42')) { Photo 'not-run'; throw "F5 did not run the program: $(Get-Clipboard -Raw)" }
+        # From where a function is used to where it is defined, which the language server knows.
+        if (-not (Servers $p.Id)) { Photo 'no-server'; throw 'the language server is not there' }
+        Click 600 300
+        Keys '^f'; Keys 'sum{(}Point {{} x: 40'; Keys '{ESC}'; Keys '{LEFT}{F12}'; Start-Sleep 6; Photo '5-definition'
+        Keys 'my_'; Keys '^s'; Start-Sleep 1
+        if (-not ([IO.File]::ReadAllText($main).Contains('pub fn my_sum(p'))) { Photo 'not-defined'; throw 'F12 did not go to the definition' }
     }
-    Photo '5-final'
+    Photo '6-final'
     Alive
     if (-not $p.CloseMainWindow()) { throw 'there was no window to close' }
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
+    Start-Sleep 1
+    if (Servers) { throw 'the language server is still there after closing' }
     $code = $p.ExitCode
 
     # With a double click there is no folder: the IDE asks for it.
@@ -101,10 +111,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Photos\errors.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "it does not start with a double click: $(Get-Content -Raw "$Photos\errors.txt")" }
-    Photo '6-choose'
+    Photo '7-choose'
     Keys "$other{ENTER}"; Start-Sleep 2; Keys '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'project*') { break } }
-    Start-Sleep 2; Photo '7-chosen'
+    Start-Sleep 2; Photo '8-chosen'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'project*') { throw "it did not open the chosen folder: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the second window did not close' }
