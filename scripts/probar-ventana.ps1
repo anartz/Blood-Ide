@@ -24,10 +24,20 @@ function Foto($name) {
     [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $img.Save("$Fotos\$name.png"); $img.Dispose()
 }
-function Teclas($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
-function Clic($x, $y) {
+# Haga lo que haga después, el IDE tiene que estar ahí para recibirlo.
+function Viva {
+    $p.Refresh()
+    if ($p.HasExited) { Foto 'cerrado'; throw "el IDE se cerró solo con código $($p.ExitCode): $(Get-Content -Raw "$Fotos\errores.txt")" }
+}
+function Teclas($k) { Viva; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
+# Sin su tipo, un número negativo llega como texto.
+function Clic([int]$x, [int]$y) {
+    Viva
     $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
-    [void][W]::SetCursorPos($r.L + $x, $r.T + $y); Start-Sleep -Milliseconds 100
+    # En negativo, desde la derecha y desde abajo: el tamaño de la ventana depende de la pantalla.
+    $x += if ($x -lt 0) { $r.Ri } else { $r.L }
+    $y += if ($y -lt 0) { $r.B } else { $r.T }
+    [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 100
     [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
 }
 
@@ -69,12 +79,17 @@ try {
     foreach ($i in 1..8) { if (-not ([IO.File]::ReadAllText($main).Contains('"El total es'))) { Teclas '^z'; Teclas '^s'; Start-Sleep 1 } }
     if (-not ([IO.File]::ReadAllText($main).Contains('"El total es'))) { throw 'deshacer no devolvió el texto' }
     if ($ConCompilador) {
+        Set-Clipboard 'nada'
         Teclas '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
+        # El botón que copia la salida dice lo que ha escrito el programa.
+        Clic -42 -241
+        if (-not "$(Get-Clipboard -Raw)".Contains('El total es 42')) { Foto 'sin-ejecutar'; throw "F5 no ejecutó el programa: $(Get-Clipboard -Raw)" }
     }
     Foto '5-final'
-    [void]$p.CloseMainWindow()
+    Viva
+    if (-not $p.CloseMainWindow()) { throw 'no había ventana que cerrar' }
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
     $codigo = $p.ExitCode
 

@@ -155,6 +155,7 @@ en `licencias/`.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
 - `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
 - `patches/win-close.patch`: en Windows 10, la ventana se colgaba a veces al acabar un programa.
+- `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel.
 
