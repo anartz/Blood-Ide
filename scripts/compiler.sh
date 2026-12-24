@@ -8,8 +8,8 @@
 #   For Linux itself:                scripts/compiler.sh linux OUTPUT
 set -euo pipefail
 
-version=v0.0.19
-commit=2d107f1
+version=v0.0.22
+commit=0d07ddc
 root=$(cd "$(dirname "$0")/.." && pwd)
 export BLOOD_CPU=generic
 

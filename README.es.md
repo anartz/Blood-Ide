@@ -50,7 +50,7 @@ BLOOD_CC=clang-19 blood build ide.main -o fleam   # la orden exacta la dice setu
 ```
 
 `setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
-y Blood 0.0.19 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
+y Blood 0.0.22 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
 uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
 
 ## Usarlo
@@ -146,7 +146,7 @@ en `licenses/`.
 
 `pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
 
-- `patches/dead-keys.patch`: escribir tildes en Linux. Ya existe en la rama `dev` oficial.
+- `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
 - `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
 - `patches/win-close.patch`: en Windows 10, la ventana se colgaba a veces al acabar un programa.

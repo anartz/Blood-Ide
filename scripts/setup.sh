@@ -6,7 +6,7 @@
 # system packages and to put the wgpu-native graphics library in /usr/local.
 set -eu
 
-BLOOD_VERSION=0.0.19
+BLOOD_VERSION=0.0.22
 WGPU_VERSION=v29.0.1.1
 WGPU_SHA256=95a4d90c071005a98d03eab348beaa6b07e16eb00d1dcdb9f8348f75eb97ec5a
 

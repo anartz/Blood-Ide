@@ -49,7 +49,7 @@ BLOOD_CC=clang-19 blood build ide.main -o fleam   # setup.sh prints the exact co
 ```
 
 `setup.sh` installs system packages with `apt`, the wgpu-native graphics library in `/usr/local` and
-Blood 0.0.19 in `~/.blood`. That official compiler needs a processor from 2013 or later; for an older
+Blood 0.0.22 in `~/.blood`. That official compiler needs a processor from 2013 or later; for an older
 one, use the ready-made package, which has its own.
 
 ## Using it
@@ -145,7 +145,7 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 
 `pkg/` holds copies of packages from Blood 0.0.19 (MIT licence, `pkg/LICENSE`), with these fixes:
 
-- `patches/dead-keys.patch`: typing accents on Linux. Already in the official `dev` branch.
+- `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
 - `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
 - `patches/win-close.patch`: on Windows 10, the window sometimes hung when a program ended.
