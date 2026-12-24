@@ -11,6 +11,8 @@ const TOOLS: f32 = 32.0
 const FIND: f32 = 40.0
 /// How long the search in the folder works each time before letting the window go on.
 const SEARCH_NS: u64 = 8000000
+/// How many places to come back to are remembered.
+const MOST_TRAIL: u64 = 50
 const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
@@ -36,6 +38,12 @@ pub struct Naming { act: Act, at: str, field: ui.TextField = ui.TextField {}, tr
 /// What is about to be deleted. A folder says how many files it has inside.
 pub struct Doomed { path: str, files: Option<u64> = .None }
 
+/// A place in a file, to come back to.
+pub struct Place { path: str, at: Pos }
+
+/// Something to ask the server about a document: what is at a place, or where that is defined.
+pub struct Question { define: bool, path: str, rev: u64, at: Pos, area: Area }
+
 pub enum Msg {
     Open(str)
     Fold(str)
@@ -45,6 +53,16 @@ pub enum Msg {
     Save
     Start(Action)
     Stop
+    /// The pointer got to the text, has rested on a character, or is gone.
+    Point { frame: Frame, x: f32, y: f32 }
+    Rest
+    Away
+    /// Tells about what is at the cursor.
+    Explain { area: Area }
+    /// Goes to where the name at the cursor is defined, or the one that is clicked.
+    Define { area: Area }
+    Follow { x: f32, y: f32, area: Area }
+    GoBack { area: Area }
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
@@ -125,6 +143,13 @@ pub struct App {
     hits_top: u64 = 0
     /// The match that was last gone to.
     hit: Option<u64> = .None
+    /// Where the pointer is on the code.
+    over: Option<Over> = .None
+    card: Option<Card> = .None
+    /// What the server has to be asked; the main loop takes it.
+    question: Option<Question> = .None
+    /// Where the jumps to definitions started.
+    trail: Vec<Place> = []
 }
 
 /// The search in the folder has not finished.
@@ -193,28 +218,147 @@ pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Puts on a document the marks of its errors.
+/// Puts on a document the marks of its errors: those of the last command, unless the text has
+/// changed since then, and those of the server, if they are about this very text.
 fn flag_doc(mut app: App, i: u64) {
+    let sure = app.docs[i].judged is .Some(rev) && rev == app.docs[i].buf.rev
     let flags: Vec<Flag> = []
-    for f in app.faults {
-        if f.path == app.docs[i].path && f.line < app.docs[i].buf.lines.len() {
-            flags.push(Flag { line: f.line, col: f.col, text: f.text.clone(), advice: f.advice })
+    let old = std.mem.take(mut app.docs[i].buf.flags)
+    if sure { for f in move old { if f.live { flags.push(move f) } } }
+    if !app.docs[i].buf.dirty() {
+        for f in app.faults {
+            // What the server says about the code is newer than what a command said.
+            if f.path == app.docs[i].path && f.line < app.docs[i].buf.lines.len() && !(sure && f.checked) { flags.push(flag_of(f, false)) }
         }
     }
     app.docs[i].buf.flags = move flags
 }
 
-/// Marks on the code what the last command complained about. A document changed since then is left
-/// without marks: they would be in the wrong place.
+fn flag_of(f: Fault, live: bool) -> Flag {
+    Flag { line: f.line, col: f.col, end: f.end, text: f.text.clone(), advice: f.advice, checked: f.checked, live }
+}
+
+/// Marks on the code what the last command complained about.
 pub fn mark_faults(mut app: App) {
     if stale_notes(app.console.lines) {
         app.console.note(app.lang.say("This project was last checked by another version of Blood. Press F7 once and try again.", "Este proyecto se comprobó por última vez con otra versión de Blood. Pulsa F7 una vez y repite."))
     }
     app.faults = faults(app.console.lines, app.cwd)
-    for i in 0..app.docs.len() { if app.docs[i].buf.dirty() { app.docs[i].buf.flags.clear() } else { flag_doc(mut app, i) } }
+    for i in 0..app.docs.len() { flag_doc(mut app, i) }
 }
 
-/// The errors of a file no longer hold once its text is another.
+/// Takes what the server says of a document: all its errors, about the version `rev` of its text.
+/// The marks of an older version would be in the wrong place, so they are not used.
+pub fn reported(mut app: App, path: str, rev: u64, move found: Vec<Fault>) {
+    let .Some(i) = find_doc(app, path) else { return }
+    if app.docs[i].buf.rev != rev { return }
+    let flags: Vec<Flag> = []
+    for f in found { if f.line < app.docs[i].buf.lines.len() { flags.push(flag_of(f, true)) } }
+    // What tests and the linter said stays until its line changes.
+    let old = std.mem.take(mut app.docs[i].buf.flags)
+    for f in move old { if !f.checked { flags.push(move f) } }
+    app.docs[i].buf.flags = move flags
+    app.docs[i].judged = .Some(rev)
+    // The next time the file is opened, the old errors would be wrong.
+    let kept: Vec<Fault> = []
+    let before = std.mem.take(mut app.faults)
+    for f in move before { if !(f.checked && f.path == path) { kept.push(move f) } }
+    if !app.docs[i].buf.dirty() { for f in move found { kept.push(move f) } }
+    app.faults = move kept
+}
+
+fn forget_card(mut app: App) {
+    app.card = .None
+    app.over = .None
+}
+
+/// The question about a place in the document in view, if there is a name there.
+fn ask_about(mut app: App, at: Pos, define: bool, area: Area) {
+    let i = app.active
+    let .Some((_, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return }
+    // About `fn` or `needs` the server would tell of the function they are in.
+    if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return }
+    app.question = .Some(Question { define, path: app.docs[i].path.clone(), rev: app.docs[i].buf.rev, at, area })
+}
+
+/// Shows the card of a place: what its error says, and what the server answers later. Past the end
+/// of the line there is the text of the error, which may have been cut.
+fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
+    let i = app.active
+    let text = app.docs[i].buf.lines[line].clone()
+    let card = Card { line, from: text.len(), to: text.len() }
+    if col is .Some(c) && word_at(text, c) is .Some((from, to)) { card.from = from; card.to = to }
+    for f in app.docs[i].buf.flags {
+        if f.line != line { continue }
+        let (from, to) = f.reach(text)
+        if col is .Some(c) {
+            if c < from || c >= to { continue }
+            if word_at(text, c) is .None { card.from = from; card.to = to }
+        }
+        add_wrapped(mut card.lines, f.text, if f.advice { .Advice } else { .Error }, card_cols(area))
+    }
+    app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
+    if col is .Some(c) { ask_about(mut app, Pos { line, col: c }, false, area) }
+}
+
+/// Asks where the name at the cursor is defined.
+fn define(mut app: App, area: Area) {
+    app.notice = ""
+    let at = app.docs[app.active].buf.caret
+    let line = app.docs[app.active].buf.lines[at.line].clone()
+    let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
+    ask_about(mut app, Pos { line: at.line, col }, true, area)
+}
+
+/// The document a question was about, if it is still in view with the same text.
+fn still(app: App, q: Question) -> bool {
+    app.docs.len() > 0 && app.docs[app.active].path == q.path && app.docs[app.active].buf.rev == q.rev
+        && q.at.line < app.docs[app.active].buf.lines.len()
+}
+
+/// Adds to the card what the server says about a name.
+pub fn explained(mut app: App, q: Question, text: str) {
+    if !still(app, q) || app.over is .None { return }
+    let line = app.docs[app.active].buf.lines[q.at.line].clone()
+    let .Some((from, to)) = word_at(line, q.at.col) else { return }
+    // For what it does not know, it tells about the function around it.
+    if !has_word(text, line[from..to].clone()) { return }
+    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: q.at.line, from, to } }
+    let about = card.line == q.at.line && card.from <= q.at.col && q.at.col < card.to
+    if about {
+        if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
+        for l in card_lines(text, card_cols(q.area)) { card.lines.push(CardLine { text: l.text.clone(), look: l.look }) }
+    }
+    app.card = .Some(move card)
+}
+
+/// Goes to the definition the server has found, and remembers where it left from.
+pub fn defined(mut app: App, q: Question, place: Option<Place>) needs { std.sys.Fs } {
+    if !still(app, q) || app.busy() { return }
+    let .Some(to) = place else {
+        app.notice = app.lang.say("No definition to go to: it is this one, or it is in Blood's library.", "No hay definición a la que ir: es esta misma, o es de la biblioteca de Blood.")
+        return
+    }
+    if !go_to(mut app, to, q.area) { return }
+    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return }
+    app.trail.push(Place { path: q.path.clone(), at: q.at })
+}
+
+fn go_to(mut app: App, to: Place, area: Area) -> bool needs { std.sys.Fs } {
+    forget_card(mut app)
+    let before = app.active
+    if !open_file(mut app, to.path) { return false }
+    let i = app.active
+    app.picked = app.docs[i].path.clone()
+    app.docs[i].menu = .None
+    app.docs[i].buf.place(app.docs[i].buf.clamp(to.at), false)
+    app.docs[i].show(area)
+    if before != i { app.find.stale = true }
+    app.docs[i].prime()
+    look_again(mut app)
+    true
+}
+
 fn drop_faults(mut app: App, path: str) {
     let kept: Vec<Fault> = []
     let old = std.mem.take(mut app.faults)
@@ -484,7 +628,7 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
     // Nor does anything behind it change.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
     let open = app.docs.len() > 0
@@ -494,7 +638,42 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
     // The suggestions only stay while the writing goes on.
     if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Tick | .Window(_)) { app.docs[now].menu = .None }
+    if !(msg is .Point { .. } | .Rest | .Tick | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     match move msg {
+        .Point { frame, x, y } => {
+            app.over = .Some(Over { frame: .Some(frame) })
+            let _ = track(mut app, x, y, ui.WindowHost.now_ns())
+        }
+        .Rest => {
+            let .Some(o) = app.over else { return }
+            if !open || o.told { return }
+            app.over = .Some(Over { told: true, ..o })
+            if o.at is .Some((line, cell)) && o.frame is .Some(f) && line < app.docs[now].buf.lines.len() && app.docs[now].menu is .None {
+                look_at(mut app, line, byte_under(app.docs[now].buf.lines[line], cell), f.area)
+            }
+        }
+        .Away => ()
+        .Explain { area } => {
+            if !open { return }
+            let at = app.docs[now].buf.caret
+            let line = app.docs[now].buf.lines[at.line].clone()
+            // Right after a word also counts as being on it.
+            let col = if word_at(line, at.col) is .None && at.col > 0 && word_at(line, at.col - 1) is .Some(_) { at.col - 1 } else { at.col }
+            app.over = .Some(Over { told: true })
+            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, area)
+        }
+        .Define { area } => { if open { define(mut app, area) } }
+        .Follow { x, y, area } => {
+            if !open { return }
+            app.typing = true
+            let p = app.docs[now].hit(x, y, area)
+            app.docs[now].buf.place(p, false)
+            define(mut app, area)
+        }
+        .GoBack { area } => {
+            let to = app.trail.pop() catch { NotFound {} => return }
+            if go_to(mut app, to, area) { focus_editor(mut app, mut cmds) }
+        }
         .Open(path) => {
             app.notice = ""
             app.first = .None
@@ -725,6 +904,11 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
             v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
             v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
+            v.key(.F { n: 1u8 }, ui.Mods {}, .Explain { area })
+            v.key(.F { n: 12u8 }, ui.Mods {}, .Define { area })
+            // On a Mac ⌥← moves by words.
+            if std.os.macos() { v.key(.Char { ch: 45u32 }, ui.Mods { ctrl: true }, .GoBack { area }) }
+                else { v.key(.Left, ui.Mods { opt: true }, .GoBack { area }) }
             v.key(.F { n: 5u8 }, ui.Mods {}, .Start(.Run))
             v.key(.F { n: 5u8 }, ui.Mods { shift: true }, .Stop)
             v.key(.F { n: 7u8 }, ui.Mods {}, .Start(.Check))
@@ -740,10 +924,11 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     ui.kit.divider_h(mut v, "d3", .Dark)
                     if finding { draw_find(app, mut v, area) }
                     if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, main_w, edit_h, cell, Mode {
+                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, edit_h, cell, Mode {
                             typing: app.typing && app.focused
                             dragging: app.dragging
                             blocked: app.busy()
+                            over: app.over
                         })
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)

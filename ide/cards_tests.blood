@@ -1,0 +1,230 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace ide
+
+fn texts(lines: Vec<CardLine>) -> str {
+    let out = ""
+    for l in lines {
+        out.push(match l.look { .Code => "c:", .Plain => "p:", .Error => "e:", .Advice => "a:" })
+        out.push(l.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// An answer of the server, as it arrives.
+const MIN: str = "```blood\nfn std.num.min<T: std.Ord>(move a: T, move b: T) -> T\n```\n\n---\n\nThe smaller of `a` and `b`; `a` when\nthey are equal."
+
+test "cards: the text of the server becomes code and paragraphs" {
+    assert texts(card_lines(MIN, 80)) == "c:fn std.num.min<T: std.Ord>(move a: T, move b: T) -> T\np:\np:The smaller of `a` and `b`; `a` when they are equal.\n"
+    assert texts(card_lines("one\n- two\n- three\n\nfour", 80)) == "p:one\np:- two\np:- three\np:\np:four\n"
+    assert texts(card_lines("", 80)) == ""
+    // A fence that never closes, and text without any.
+    assert texts(card_lines("```blood\nfn a()", 80)) == "c:fn a()\n"
+}
+
+test "cards: words are kept whole where they fit" {
+    assert fold_words("one two three", 7) == ["one two", "three"]
+    assert fold_words("ñandúñandú", 4) == ["ñand", "úñan", "dú"]
+    assert fold_words("", 5) == [""]
+}
+
+test "cards: folding loses nothing and respects the width" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(40) { text.push(["a", "ñ", " ", "word", "→", "`x`"][t.pick(6)]) }
+        let cols = t.pick(12) + 1
+        let joined = ""
+        let fits = true
+        for line in fold_words(text, cols) {
+            fits = fits && std.text.char_count(line) <= cols
+            joined.push(line)
+        }
+        fits && joined.replace(" ", "") == text.replace(" ", "")
+    }
+}
+
+test "cards: the character under the pointer, with tabs and accents" {
+    assert byte_under("abc", 0) == .Some(0) && byte_under("abc", 2) == .Some(2) && byte_under("abc", 3) == .None
+    assert byte_under("ñb", 0) == .Some(0) && byte_under("ñb", 1) == .Some(2)
+    assert byte_under("", 0) == .None
+    // Every cell of a tab is the tab.
+    let line = "\tx"
+    for cell in 0..visual(line, 1) { assert byte_under(line, cell) == .Some(0) }
+    assert byte_under(line, visual(line, 1)) == .Some(1)
+    assert word_at("let total = 1", 6) == .Some((4, 9)) && word_at("let total = 1", 9) == .None && word_at("a", 1) == .None
+    assert has_word(MIN, "min") && !has_word(MIN, "mi") && !has_word(MIN, "needs") && !has_word(MIN, "")
+}
+
+fn opened(text: str) -> App {
+    let app = App { tree: Tree { root: "/p" } }
+    app.docs.push(Doc.new("/p/a.blood", text, .None))
+    app
+}
+
+/// The pointer on a cell of a document that is not scrolled.
+fn point(line: u64, cell: u64) -> Msg {
+    .Point { frame: Frame { x: 300.0, y: 80.0, area: AREA }, x: 300.0 + PAD + cell.to_f32() * 8.0 + 3.0, y: 80.0 + line.to_f32() * LINE + 5.0 }
+}
+
+fn problem(line: u64, col: u64, end: u64, text: str) -> Fault {
+    Fault { path: "/p/a.blood", line, col: .Some(col), end: .Some(end), text: text.clone(), checked: true }
+}
+
+/// The marks of a document, one per line.
+fn marks(d: Doc) -> str {
+    let out = ""
+    for f in d.buf.flags {
+        let (from, to) = f.reach(d.buf.lines[f.line])
+        out.push("${f.line}:${from}-${to} ${f.text}\n")
+    }
+    out
+}
+
+test "cards: a rest on a name asks about it, and the answer shows while it is still there" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let n = std.num.min(1, 2)\nfn f() {}\n")
+        let _ = send(mut app, point(0, 17))
+        assert app.question is .None && app.card is .None
+        let _ = send(mut app, .Rest)
+        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
+        assert !q.define && q.at == Pos { line: 0, col: 17 }
+        explained(mut app, q, MIN)
+        assert app.card is .Some(c) && c.from == 16 && c.to == 19 && c.lines.len() == 3
+        // On the word and on the card it stays; anywhere else it goes away.
+        let _ = send(mut app, point(0, 18))
+        assert app.card is .Some(_)
+        let _ = send(mut app, .Rest)
+        assert app.question is .None
+        let _ = send(mut app, point(1, 20))
+        assert app.card is .Some(_)
+        let _ = send(mut app, point(0, 5))
+        assert app.card is .None
+        // An answer that arrives late is not shown.
+        let _ = send(mut app, point(0, 17))
+        let _ = send(mut app, .Rest)
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        explained(mut app, q, MIN)
+        assert app.card is .None
+    }
+}
+
+test "cards: nothing is asked about what has no name of its own" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn f() needs { std.sys.Fs } { \"word\" } // word 12\n")
+        for cell in [0u64, 8, 13, 31, 34, 41, 45, 49, 200] {
+            let _ = send(mut app, point(0, cell))
+            let _ = send(mut app, .Rest)
+            assert app.question is .None
+        }
+        // Below the last line there is nothing either.
+        let _ = send(mut app, point(90, 0))
+        let _ = send(mut app, .Rest)
+        assert app.question is .None && app.card is .None
+        // The server tells about the whole function for a name it does not know.
+        let _ = send(mut app, point(0, 3))
+        let _ = send(mut app, .Rest)
+        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
+        explained(mut app, q, "```blood\nfn ide.other()\n```")
+        assert app.card is .None
+    }
+}
+
+test "errors while writing: the marks are those of the text as it is now" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let a = 1\nlet b: u8 = \"x\"\nlet c = 3\n")
+        let rev = app.docs[0].buf.rev
+        reported(mut app, "/p/a.blood", rev, [problem(1, 12, 15, "expected u8")])
+        assert marks(app.docs[0]) == "1:12-15 expected u8\n"
+        // With the text changed, an older answer is not used, and a newer one replaces everything.
+        let _ = send(mut app, .Type { text: "\n", area: AREA })
+        assert marks(app.docs[0]) == "2:12-15 expected u8\n"
+        reported(mut app, "/p/a.blood", rev, [problem(0, 0, 3, "old")])
+        assert marks(app.docs[0]) == "2:12-15 expected u8\n"
+        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(3, 4, 5, "unused"), problem(90, 0, 1, "gone")])
+        assert marks(app.docs[0]) == "3:4-5 unused\n"
+        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [])
+        assert marks(app.docs[0]) == ""
+        reported(mut app, "/p/other.blood", 0, [problem(0, 0, 1, "not open")])
+        assert marks(app.docs[0]) == ""
+    }
+}
+
+test "errors while writing: a failed test stays marked, and what a command checks does not repeat" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("one\ntwo\nthree\n")
+        app.cwd = "/p"
+        app.console.feed(std.bytes.of_str("[check] rejected bad: thing\n --> a.blood:1:1\nblood failure: assert failed in t at a.blood:2:1\n1 != 2\n"))
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 2
+        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(2, 0, 5, "bad: other")])
+        assert app.docs[0].buf.flags.len() == 2 && app.docs[0].buf.flag_at(0) is .None
+        // The same command again: the server has already spoken about this very text.
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 2 && app.docs[0].buf.flag_at(0) is .None && app.docs[0].buf.flag_at(1) is .Some(_) && app.docs[0].buf.flag_at(2) is .Some(_)
+        // Changed since the command ran: only what the server says of the new text.
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.is_empty()
+    }
+}
+
+test "cards: the whole text of an error shows, also from the end of its line" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let b: u8 = \"x\"\n")
+        let long = "type_mismatch: expected `u8`, found `str`, and a good deal more to say about it than what fits after the line"
+        reported(mut app, "/p/a.blood", app.docs[0].buf.rev, [problem(0, 12, 15, long)])
+        for cell in [12u64, 60] {
+            let _ = send(mut app, point(0, cell))
+            let _ = send(mut app, .Rest)
+            let told = ""
+            if app.card is .Some(c) { for l in c.lines { assert l.look is .Error; told.push(l.text); told.push(" ") } }
+            assert told.trim() == long
+        }
+        let _ = send(mut app, point(0, 4))
+        let _ = send(mut app, .Rest)
+        assert app.card is .None
+        // With the keyboard, from the cursor.
+        app.docs[0].buf.place(Pos { line: 0, col: 13 }, false)
+        let _ = send(mut app, .Explain { area: AREA })
+        assert app.card is .Some(_)
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert app.card is .None
+    }
+}
+
+test "definitions: it goes there, says so if there is none, and comes back" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, "fn main() { other() }\n")?
+        std.sys.write_text(b, "\n\nfn other() {}\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        // Ctrl and a click, in the middle of the name.
+        let _ = send(mut app, .Follow { x: 10.0 + 14.0 * 8.0, y: 4.0, area: AREA })
+        let .Some(q) = std.mem.take(mut app.question) else { assert false; return }
+        assert q.define && q.at.line == 0 && q.at.col >= 12 && q.at.col <= 17
+        defined(mut app, q, .Some(Place { path: b.clone(), at: Pos { line: 2, col: 3 } }))
+        assert app.docs[app.active].path == b && app.docs[app.active].buf.caret == Pos { line: 2, col: 3 }
+        // The answer to a question about another document is not for this one.
+        defined(mut app, q, .Some(Place { path: a.clone(), at: Pos {} }))
+        assert app.docs[app.active].path == b
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[app.active].path == a && app.docs[app.active].buf.caret == q.at && app.trail.is_empty()
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[app.active].path == a
+        // Right after the name also counts, and a place that no longer exists does no harm.
+        app.docs[app.active].buf.place(Pos { line: 0, col: 17 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let .Some(again) = std.mem.take(mut app.question) else { assert false; return }
+        defined(mut app, again, .None)
+        assert !app.notice.is_empty() && app.docs[app.active].path == a
+        defined(mut app, again, .Some(Place { path: b.clone(), at: Pos { line: 900, col: 900 } }))
+        assert app.docs[app.active].path == b
+        defined(mut app, Question { path: b.clone(), rev: app.docs[app.active].buf.rev, ..again }, .Some(Place { path: t.join("gone.blood")?, at: Pos {} }))
+        assert app.docs[app.active].path == b && app.trail.len() == 1
+    }
+}

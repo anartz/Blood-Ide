@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The card that tells about what is under the pointer: the whole text of an error, or what a name is.
+namespace ide
+
+/// How long the pointer rests on something before its card shows.
+pub const REST_NS: u64 = 350000000
+const CARD_ROWS: u64 = 16
+const CARD_COLS: u64 = 84
+
+@derive(Copy, Eq)
+pub enum Look { Code, Plain, Error, Advice }
+
+pub struct CardLine { text: str, look: Look }
+
+/// What there is to tell about `from..to`, in bytes, of a line of the document. If both are its end,
+/// it is about what is written after it.
+pub struct Card { line: u64, from: u64, to: u64, lines: Vec<CardLine> = [] }
+
+/// Where the text of the document starts in the window, and its size.
+@derive(Copy, Eq)
+pub struct Frame { x: f32, y: f32, area: Area }
+
+/// The pointer on the text: the line and the cell, and since when. With the keyboard there is no frame.
+@derive(Copy, Eq)
+pub struct Over { frame: Option<Frame> = .None, at: Option<(u64, u64)> = .None, since: u64 = 0, told: bool = false }
+
+/// Follows the pointer to `x`, `y` of the window. The main loop does it, because every message draws
+/// the whole window again; `true` is that it has to be drawn, because the card is gone.
+pub fn track(mut app: App, x: f32, y: f32, now: u64) -> bool {
+    let .Some(o) = app.over else { return false }
+    let .Some(f) = o.frame else { return false }
+    if app.docs.len() == 0 { return false }
+    let (dx, dy) = (x - f.x - PAD, y - f.y)
+    let inside = dx >= 0.0 && dy >= 0.0 && x - f.x < f.area.w && dy < f.area.h
+    let d = app.docs[app.active]
+    let at: Option<(u64, u64)> = if inside { .Some((((dy + d.top) / LINE).to_u64(), ((dx + d.left) / f.area.cell).to_u64())) } else { .None }
+    if at == o.at { return false }
+    let kept = app.card is .Some(c) && at is .Some((line, cell)) && d.keeps(c, line, cell, f.area)
+    app.over = .Some(Over { at, since: now, told: kept || !inside, ..o })
+    if kept || app.card is .None { return false }
+    app.card = .None
+    true
+}
+
+/// Cuts a text into lines of at most `cols` characters, between words where it can.
+fn fold_words(text: str, cols: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let line = ""
+    let used: u64 = 0
+    for word in text.split(" ") {
+        let n = std.text.char_count(word)
+        if used > 0 && used + 1 + n > cols {
+            out.push(std.mem.take(mut line))
+            used = 0
+        }
+        if used > 0 { line.push(" "); used += 1 }
+        for c in word.chars() {
+            if used >= cols {
+                out.push(std.mem.take(mut line))
+                used = 0
+            }
+            line.push_char(c)
+            used += 1
+        }
+    }
+    if used > 0 || out.is_empty() { out.push(move line) }
+    out
+}
+
+fn add_wrapped(mut out: Vec<CardLine>, text: str, look: Look, cols: u64) {
+    for line in fold_words(text, cols) { out.push(CardLine { text: line.clone(), look }) }
+}
+
+/// The lines of a card for a text in Markdown: the code between its fences, and the paragraphs,
+/// which arrive cut at some width, joined again.
+pub fn card_lines(text: str, cols: u64) -> Vec<CardLine> {
+    let out: Vec<CardLine> = []
+    let code = false
+    let paragraph = ""
+    // An empty line is owed before what comes next.
+    let gap = false
+    for raw in text.split("\n") {
+        let line = raw.trim()
+        let fence = line.starts_with("```")
+        let breaks = fence || line.is_empty() || line == "---" || line.starts_with("- ") || line.starts_with("#")
+        if !code && breaks && !paragraph.is_empty() {
+            add_wrapped(mut out, std.mem.take(mut paragraph), .Plain, cols)
+        }
+        if fence { code = !code; gap = gap || !out.is_empty(); continue }
+        if !code && (line.is_empty() || line == "---") { gap = !out.is_empty(); continue }
+        if gap { out.push(CardLine { text: "", look: .Plain }); gap = false }
+        if code { add_wrapped(mut out, raw, .Code, cols) } else {
+            if !paragraph.is_empty() { paragraph.push(" ") }
+            paragraph.push(line)
+        }
+    }
+    if !paragraph.is_empty() { add_wrapped(mut out, paragraph, .Plain, cols) }
+    out
+}
+
+/// Whether a text has `word` in it, and not only as a piece of a longer one.
+pub fn has_word(text: str, word: str) -> bool {
+    if word.is_empty() { return false }
+    let from: u64 = 0
+    loop {
+        let at = std.text.find_from(text, word, from) catch { NotFound {} => return false }
+        let end = at + word.len()
+        if (at == 0 || !is_word(text.byte(at - 1))) && (end == text.len() || !is_word(text.byte(end))) { return true }
+        from = end
+    }
+}
+
+/// The byte of the character that takes a cell of a line; none past its end.
+pub fn byte_under(line: str, goal: u64) -> Option<u64> {
+    let cell: u64 = 0
+    let i: u64 = 0
+    while i < line.len() {
+        let next = ui.doc.boundary(line, i + 1, .After)
+        cell = visual_from(line, i, next, cell)
+        if cell > goal { return .Some(i) }
+        i = next
+    }
+    .None
+}
+
+/// The word that a byte of a line belongs to, `from..to`.
+pub fn word_at(line: str, col: u64) -> Option<(u64, u64)> {
+    if col >= line.len() || !is_word(line.byte(col)) { return .None }
+    let from = col
+    while from > 0 && is_word(line.byte(from - 1)) { from -= 1 }
+    .Some((from, word_end(line, col)))
+}
+
+/// Which part of a line a mark is about, `from..to`.
+pub fn Flag.reach(f: Flag, line: str) -> (u64, u64) {
+    let from = line.floor_char_boundary(std.num.min<u64>(f.col ?? indent_of(line), line.len()))
+    let to = if f.end is .Some(e) && e > from { e } else if f.col is .None { line.len() } else { std.num.max<u64>(word_end(line, from), from + 1) }
+    (from, line.floor_char_boundary(std.num.min<u64>(to, line.len())))
+}
+
+/// How many characters fit across a card.
+pub fn card_cols(area: Area) -> u64 {
+    std.num.min<u64>(std.num.max<u64>((area.w / area.cell).to_u64(), 24) - 4, CARD_COLS)
+}
+
+/// Whether what a card is about is still there: a text read again from the disk may be shorter.
+fn Doc.has_place(d: Doc, c: Card) -> bool { c.line < d.buf.lines.len() && c.to <= d.buf.lines[c.line].len() }
+
+/// Puts a card under its word, or over it if there is more room there. What does not fit is left out.
+pub fn place_card(d: Doc, c: Card, area: Area) -> Cover {
+    if !d.has_place(c) { return Cover {} }
+    let cell = area.cell
+    let cols: u64 = 8
+    for l in c.lines { cols = std.num.max<u64>(cols, std.text.char_count(l.text)) }
+    cols = std.num.min<u64>(cols, card_cols(area))
+    let w = (cols + 2).to_f32() * cell
+    let line = d.buf.lines[c.line]
+    let x = std.f32.clamp(PAD + visual(line, c.from).to_f32() * cell - d.left - cell, 0.0, std.f32.max(area.w - w - 2.0, 0.0))
+    let under = (std.f32.max(area.h - 4.0 - ((c.line + 1).to_f32() * LINE - d.top), 0.0) / LINE).to_u64()
+    let over = (std.f32.max(c.line.to_f32() * LINE - d.top, 0.0) / LINE).to_u64()
+    let wanted = std.num.min<u64>(c.lines.len(), CARD_ROWS)
+    let above = under < wanted && over > under
+    let rows = std.num.min<u64>(wanted, if above { over } else { under })
+    let from = std.f32.max(x + d.left - PAD, 0.0)
+    Cover {
+        x, w, rows, cols
+        line: if above { c.line - rows } else { c.line + 1 }
+        first: (from / cell).to_u64()
+        last: ((from + w) / cell).to_u64() + 1
+    }
+}
+
+/// Whether a card stays with the pointer there: on what it is about, or on the card itself.
+pub fn Doc.keeps(d: Doc, c: Card, line: u64, cell: u64, area: Area) -> bool {
+    if !d.has_place(c) { return false }
+    let text = d.buf.lines[c.line]
+    if line == c.line { return cell >= visual(text, c.from) && (cell < visual(text, c.to) || c.from == c.to) }
+    let k = place_card(d, c, area)
+    line >= k.line && line < k.line + k.rows && cell >= k.first && cell < k.last
+}
+
+pub fn draw_card(mut v: ui.View<Msg>, card: Card, c: Cover, scrolled: f32, cell: f32) {
+    if c.rows == 0 { return }
+    let y = c.line.to_f32() * LINE - scrolled
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x, y - 2.0, c.w, c.rows.to_f32() * LINE + 4.0), fill: rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: rgb(0x3f3f46u32) })
+    let painter = Painter.new("blood")
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
+    for k in 0..c.rows {
+        let l = card.lines[k]
+        let cut = k + 1 == c.rows && c.rows < card.lines.len()
+        // The text starts one cell inside the card.
+        let s = Slot { y: y + k.to_f32() * LINE, left: PAD - c.x - cell, first: 0, last: c.cols, cell }
+        if l.look is .Code && !cut {
+            painter.line(l.text, mut spans, mut parts)
+            paint_parts(mut v, l.text, parts, s)
+            continue
+        }
+        let _ = v.paint_text(if cut { "…" } else { l.text }, ui.PaintText {
+            at: ui.Rect.new(c.x + cell, s.y + DROP, c.w - cell, LINE)
+            color: rgb(match l.look { .Error => 0xf47067u32, .Advice => 0xe6c66cu32, _ => 0xb4b4bcu32 })
+            font: code_font()
+        })
+    }
+}
