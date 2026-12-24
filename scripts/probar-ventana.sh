@@ -99,19 +99,33 @@ if [ "$(uname)" = Darwin ]; then
     otro=$(mktemp -d /tmp/ide.XXXX)/proyecto
     cp -R "$(dirname "$0")/ejemplo" "$otro"
     open "${ide%/Contents/*}"
-    sleep 10
-    pid=$(pgrep -nf "${ide##*/Fleam/}") || falla "con doble clic no arranca"
-    foto 5-elegir
-    sys 'keystroke "/"'; sleep 1
-    sys 'key code 51'; escribe "$otro"; sleep 1
-    intro; sleep 1; intro
-    for _ in $(seq 40); do
+    ventanas() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo ninguna; }
+    pid=
+    for _ in $(seq 60); do
         sleep 0.5
-        titulo=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
-        [[ "$titulo" != proyecto* ]] || break
+        pid=$(pgrep -nf "${ide##*/Fleam/}") || continue
+        [ "$(ventanas)" = ninguna ] || [ -z "$(ventanas)" ] || break
+    done
+    [ -n "$pid" ] || falla "con doble clic no arranca"
+    sleep 3
+    foto 5-elegir
+    # En un equipo lento el panel puede perder alguna tecla: se repite mientras la carpeta no se abra.
+    titulo=
+    for intento in 1 2 3; do
+        delante
+        sys 'keystroke "/"'; sleep 1
+        sys 'keystroke "a" using command down'; escribe "$otro"; sleep 1
+        intro; sleep 1; intro
+        for _ in $(seq 20); do
+            sleep 0.5
+            titulo=$(ventanas)
+            [[ "$titulo" != *"proyecto — Fleam"* ]] || break 2
+        done
+        kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo al elegir carpeta"
+        echo "intento $intento: ventanas [$titulo], delante: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
     foto 6-elegida
-    [[ "$titulo" == proyecto* ]] || falla "no abrió la carpeta elegida: $titulo"
+    [[ "$titulo" == *"proyecto — Fleam"* ]] || falla "no abrió la carpeta elegida: [$titulo]"
     orden q
 fi
 echo "ventana: bien"
