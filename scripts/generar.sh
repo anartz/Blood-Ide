@@ -11,6 +11,6 @@ cd "$(dirname "$0")/.."
 export BLOOD_CPU=generic
 emit() { MACOSX_DEPLOYMENT_TARGET=${3:-} blood --no-color build ide.main --emit ir --target "$2" -o "$out/$1"; }
 emit windows x86_64-pc-windows-msvc
-emit mac-arm64 arm64-apple-macosx 11.0
+BLOOD_CPU=apple-m1 emit mac-arm64 arm64-apple-macosx 11.0
 emit mac-intel x86_64-apple-macosx 10.15
 scripts/mac-intel.py "$out/mac-intel"
