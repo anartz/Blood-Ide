@@ -12,6 +12,8 @@ pub const MENU_ROWS: u64 = 8
 /// How much of a folder is read to learn its names.
 const MAX_FILES: u64 = 3000
 const MAX_BYTES: u64 = 48 * 1024 * 1024
+const MAX_DEPTH: u64 = 13
+const MAX_NS: u64 = 700000000
 /// How far from the caret the words of a file are read, in lines.
 const REACH: u64 = 4000
 const NONE: u64 = std.u64.MAX
@@ -330,25 +332,24 @@ pub fn Index.renamed(mut ix: Index, from: str, to: Option<str>) {
     ix.files = move kept
 }
 
+/// What is left to read of a folder: files, bytes, and until when.
 @derive(Copy)
-struct Budget { files: u64, bytes: u64 }
+struct Budget { files: u64, bytes: u64, until: u64 }
 
-fn walk(mut ix: Index, dir: str, mut left: Budget, depth: u64) needs { std.sys.Fs } {
-    if depth > 12 { return }
-    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+/// Reads the Blood files of a folder, and puts the folders inside it in `inner`. False if there is no budget left.
+fn read_level(mut ix: Index, dir: str, mut left: Budget, mut inner: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if std.sys.Clock.now() >= left.until { return false }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
     for e in entries {
-        if left.files == 0 { return }
         if e.hidden || e.name.starts_with(".") { continue }
         let path = join(dir, e.name)
         match e.kind {
-            .Dir => walk(mut ix, path, mut left, depth + 1)
+            .Dir => inner.push(move path)
             .File => {
                 if !e.name.ends_with(".blood") { continue }
+                if left.files == 0 || std.sys.Clock.now() >= left.until { return false }
                 let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
-                if text.len() > left.bytes {
-                    left.files = 0
-                    return
-                }
+                if text.len() > left.bytes { return false }
                 left.bytes -= text.len()
                 left.files -= 1
                 let entries: Vec<Entry> = []
@@ -358,13 +359,23 @@ fn walk(mut ix: Index, dir: str, mut left: Budget, depth: u64) needs { std.sys.F
             _ => continue
         }
     }
+    true
 }
 
-/// Learns the names of the Blood files in a folder, up to a limit that keeps it quick.
-pub fn Index.read_folder(mut ix: Index, root: str) needs { std.sys.Fs } {
+/// Learns the names of the Blood files in a folder, up to a limit that keeps it quick: the window
+/// waits for this. It goes level by level, so that if time runs out what is missing is the deepest.
+/// The home folder is not a project, and going through all of it would take long.
+pub fn Index.read_folder(mut ix: Index, root: str, most_ns: u64 = MAX_NS) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     ix.files.clear()
-    let left = Budget { files: MAX_FILES, bytes: MAX_BYTES }
-    walk(mut ix, root, mut left, 0)
+    if std.sys.home_dir() is .Some(home) && normalize(home) == root { return }
+    let left = Budget { files: MAX_FILES, bytes: MAX_BYTES, until: std.sys.Clock.now() + most_ns }
+    let level: Vec<str> = [root.clone()]
+    for _ in 0..MAX_DEPTH {
+        let inner: Vec<str> = []
+        for dir in level { if !read_level(mut ix, dir, mut left, mut inner) { return } }
+        if inner.is_empty() { return }
+        level = move inner
+    }
 }
 
 fn on_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {

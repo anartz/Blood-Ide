@@ -4,6 +4,11 @@
 - **Find in the whole folder** with Ctrl+Shift+F (⇧⌘F on a Mac). Matches are listed as you type, with their line; click one or press Enter to go to it. Text you have not saved yet counts too. It works a little at a time, so the window keeps responding in large projects.
 - **Fixed:** if a command changed an open file while you were searching in it, the old matches stayed marked until your next action (0.3.0 and 0.3.1). It never changed your text.
 - **Fixed on Windows:** copying could do nothing, without a word, if another program was using the clipboard at that moment (all earlier versions). Fleam now tries again, and tells you if it could not copy.
+- **Fixed on Mac** (all earlier versions):
+  - ⌘W closed Fleam instead of the tab. With unsaved changes it did ask first.
+  - After a double click and choosing the folder, sometimes no window appeared. Opening Fleam again showed it.
+  - After ⌘O, what you typed went nowhere until you switched to another program and back.
+- **Fixed:** opening a huge folder, such as your home folder, could keep the window waiting for many seconds (0.2.0 and later).
 
 | Your computer | File |
 |---|---|
@@ -30,6 +35,11 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Buscar en toda la carpeta** con Ctrl+Mayús+F (⇧⌘F en un Mac). Los resultados salen mientras escribes, con su línea; haz clic en uno o pulsa Intro para ir a él. También cuenta el texto que no has guardado. Trabaja poco a poco, así que la ventana sigue respondiendo en proyectos grandes.
 - **Corregido:** si una orden cambiaba un archivo abierto mientras buscabas en él, los resultados viejos seguían marcados hasta tu siguiente acción (0.3.0 y 0.3.1). Nunca cambió tu texto.
 - **Corregido en Windows:** copiar podía no hacer nada, sin avisar, si otro programa usaba el portapapeles en ese momento (todas las versiones anteriores). Ahora Fleam lo reintenta y te avisa si no ha podido copiar.
+- **Corregido en Mac** (todas las versiones anteriores):
+  - ⌘W cerraba Fleam en vez de la pestaña. Si había cambios sin guardar, antes preguntaba.
+  - Tras hacer doble clic y elegir la carpeta, a veces no salía ninguna ventana. Al abrir Fleam otra vez aparecía.
+  - Después de ⌘O, lo que escribías no llegaba a ningún sitio hasta cambiar a otro programa y volver.
+- **Corregido:** al abrir una carpeta enorme, como tu carpeta personal, la ventana podía tardar muchos segundos en salir (desde la 0.2.0).
 
 | Tu equipo | Archivo |
 |---|---|
