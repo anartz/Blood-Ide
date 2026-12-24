@@ -23,13 +23,17 @@ uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
         // window, and a panel shown before then can leave that window off the screen.
         if (NSApp.windows.count == 0) [NSApp finishLaunching];
         [NSApp activateIgnoringOtherApps:YES];
+        NSWindow *window = NSApp.keyWindow;
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = NO;
         panel.canChooseDirectories = YES;
         panel.allowsMultipleSelection = NO;
         panel.message = ide_spanish() ? @"Elige la carpeta del proyecto" : @"Choose the project folder";
         panel.prompt = ide_spanish() ? @"Abrir" : @"Open";
-        if ([panel runModal] != NSModalResponseOK) return 0;
+        NSModalResponse answer = [panel runModal];
+        // AppKit does not hand the keyboard back to the window of a program with its own event loop.
+        [window makeKeyAndOrderFront:nil];
+        if (answer != NSModalResponseOK) return 0;
         const char *path = panel.URL.fileSystemRepresentation;
         size_t len = path ? strlen(path) : 0;
         if (len == 0 || len > cap) return 0;
