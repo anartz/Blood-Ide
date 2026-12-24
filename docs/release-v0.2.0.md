@@ -1,8 +1,11 @@
 **Fleam Code Editor, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
-**New in 0.2.0**
+First release of Fleam Code Editor, an IDE for the [Blood](https://github.com/anomalyco/blood) language written in Blood: open a project folder, edit its files, and check, test and run it without leaving the window. The interface is in English or Spanish, following your system.
+
+**What it does**
+- **Check, test and run** your project with F7, F8 and F5. Click an error in the output to go to its line.
 - **Autocompletion.** As you type, a list suggests keywords, words from your files, what your project defines and what Blood's library offers, with its parameters. After a dot it lists what belongs to that namespace or type: the type of a variable is taken from where it was declared. ↑ and ↓ choose, Tab accepts, Esc closes, and Ctrl+Space asks for the list.
-- **More colours.** The definition of a function, its calls, its parameters, variables and fields each have their own.
+- **Colours** that tell apart the definition of a function, its calls, its parameters, variables and fields.
 
 Where autocompletion cannot tell the type of what is before the dot, it suggests by name. The suggestions from Blood's library need the compiler: the packages include it, except on Apple Silicon, where the official one is installed separately.
 
@@ -28,9 +31,12 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 
 ## Español
 
-**Novedades de la 0.2.0**
+Primera versión de Fleam Code Editor, un IDE para el lenguaje [Blood](https://github.com/anomalyco/blood) escrito en Blood: abre la carpeta de un proyecto, edita sus archivos y compruébalo, pruébalo y ejecútalo sin salir de la ventana. La interfaz sale en español o en inglés, según tu sistema.
+
+**Qué hace**
+- **Comprueba, prueba y ejecuta** tu proyecto con F7, F8 y F5. Haz clic en un error de la salida para ir a su línea.
 - **Autocompletado.** Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y lo que ofrece la biblioteca de Blood, con sus parámetros. Tras un punto, lo que pertenece a ese espacio de nombres o a ese tipo: el tipo de una variable se toma de donde se declaró. ↑ y ↓ eligen, Tab acepta, Esc cierra y Ctrl+Espacio pide la lista.
-- **Más colores.** La definición de una función, sus llamadas, sus parámetros, las variables y los campos tienen cada uno el suyo.
+- **Colores** que distinguen la definición de una función, sus llamadas, sus parámetros, las variables y los campos.
 
 Donde el autocompletado no sabe el tipo de lo que hay antes del punto, sugiere por nombre. Las sugerencias de la biblioteca de Blood necesitan el compilador: los paquetes lo incluyen, salvo en Apple Silicon, donde el oficial se instala aparte.
 
