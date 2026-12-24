@@ -3,7 +3,7 @@
 # Copyright (C) 2026 anartz
 # Abre el IDE en Linux o en un Mac, escribe en él como lo haría una persona y comprueba el resultado.
 # Uso: probar-ventana.sh PROGRAMA CARPETA_DE_FOTOS [con-compilador]
-# En Linux hacen falta xdotool, ImageMagick y una pantalla (`xvfb-run`).
+# En Linux hacen falta xdotool, xclip, ImageMagick y una pantalla (`xvfb-run`).
 set -euo pipefail
 ide=$1
 fotos=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -12,9 +12,10 @@ cp -R "$(dirname "$0")/ejemplo" "$proj"
 main="$proj/main.blood"
 
 if [ "$(uname)" = Darwin ]; then
-    foto() { screencapture -x "$fotos/$1.png"; }
-    sys() { osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
+    retrata() { screencapture -x "$fotos/$1.png"; }
+    sys() { sigue; osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
     delante() { sys "set frontmost of (first process whose unix id is $pid) to true"; }
+    ventanas() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo ninguna; }
     escribe() { sys "keystroke \"$1\""; }
     orden() { sys "keystroke \"$1\" using command down"; }
     final() { sys 'key code 125 using command down'; }
@@ -35,28 +36,46 @@ int main(int n, char **v) {
     }
 }
 C
-    guardar_con_raton() {
-        local en
-        en=$(osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)")
-        "$raton" $((${en%%,*} + 160)) $((${en##*, } + 51)); sleep 0.4
+    # Un clic en un punto de la ventana, contado desde su esquina de arriba a la izquierda, o desde el lado contrario si es negativo.
+    clic() {
+        local x=$1 y=$2 izq arriba ancho alto
+        sigue
+        IFS=', ' read -r izq arriba ancho alto <<< "$(osascript -e "tell application \"System Events\" to get {position, size} of window 1 of (first process whose unix id is $pid)" 2>/dev/null)"
+        [ -n "$alto" ] || falla "no hay ventana en la que hacer clic"
+        [ "$x" -ge 0 ] || x=$((ancho + x))
+        [ "$y" -ge 0 ] || y=$((alto + y))
+        "$raton" $((izq + x)) $((arriba + y)); sleep 0.4
     }
+    guardar_con_raton() { clic 160 51; }
+    portapapeles() { pbpaste; }
 else
-    foto() { import -window root "$fotos/$1.png"; }
-    tecla() { xdotool key "$1"; sleep 0.4; }
-    delante() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Fleam' | head -1)"; sleep 0.4; }
-    escribe() { xdotool type --delay 25 "$1"; sleep 0.4; }
+    retrata() { import -window root "$fotos/$1.png"; }
+    tecla() { sigue; xdotool key "$1"; sleep 0.4; }
+    delante() { sigue; xdotool windowfocus "$(xdotool search --onlyvisible --name 'Fleam' | head -1)"; sleep 0.4; }
+    escribe() { sigue; xdotool type --delay 25 "$1"; sleep 0.4; }
     orden() { tecla "ctrl+$1"; }
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
     escape() { tecla Escape; }
     en_todo() { tecla ctrl+shift+f; }
     ejecutar() { tecla F5; }
-    guardar_con_raton() {
-        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
+    clic() {
+        local x=$1 y=$2 id WIDTH HEIGHT
+        sigue
+        id=$(xdotool search --onlyvisible --name 'Fleam' | head -1)
+        eval "$(xdotool getwindowgeometry --shell "$id" | grep -E '^(WIDTH|HEIGHT)=')"
+        [ "$x" -ge 0 ] || x=$((WIDTH + x))
+        [ "$y" -ge 0 ] || y=$((HEIGHT + y))
+        xdotool mousemove --window "$id" "$x" "$y" click 1; sleep 0.4
     }
+    guardar_con_raton() { clic 66 23; }
+    portapapeles() { xclip -o -selection clipboard; }
 fi
 visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
-falla() { foto fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
+falla() { retrata fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
+# Antes de cada tecla, clic y foto: un IDE que ya no está no puede pasar por uno que no hizo nada.
+sigue() { kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo"; }
+foto() { sigue; retrata "$1"; }
 
 "$ide" "$main" 2> "$fotos/errores.txt" &
 pid=$!
@@ -84,7 +103,25 @@ grep -q "// archivo nuevo" "$extra" || falla "no se creó o no se escribió el a
 orden f; escribe "nuevo"; foto 3-buscar; escape
 escribe "viejo"; orden s; sleep 1
 grep -q "// archivo viejo" "$extra" || falla "buscar no eligió el texto"
-orden w; rm "$extra"
+# Al cerrar su pestaña queda la ventana, con el otro archivo delante: lo que se escribe ahora va ahí.
+orden w; sleep 1
+kill -0 $pid 2>/dev/null || falla "cerrar una pestaña cerró el IDE"
+escribe "//cerrada"; orden s; sleep 1
+grep -q "//cerrada" "$main" || falla "cerrar una pestaña no dejó delante el otro archivo"
+rm "$extra"
+orden z; orden s; sleep 1
+! grep -q "//cerrada" "$main" || falla "deshacer no quitó lo escrito tras cerrar una pestaña"
+if [ "$(uname)" = Darwin ]; then
+    # El panel para abrir otra carpeta devuelve el teclado a la ventana cuando se va.
+    orden o
+    for _ in $(seq 20); do sleep 0.5; [[ "$(ventanas)" != *", "* ]] || break; done
+    [[ "$(ventanas)" == *", "* ]] || falla "no salió el panel para abrir otra carpeta"
+    escape; sleep 1
+    escribe "//vuelta"; orden s; sleep 1
+    grep -q "//vuelta" "$main" || falla "la ventana no recuperó el teclado tras el panel de la carpeta"
+    orden z; orden s; sleep 1
+    ! grep -q "//vuelta" "$main" || falla "deshacer no quitó lo escrito tras el panel de la carpeta"
+fi
 
 # Lo que se encuentra en toda la carpeta se abre donde está, elegido.
 en_todo; escribe "El total"; sleep 1; intro; foto 4-en-todo; escape
@@ -94,8 +131,20 @@ orden z; orden s; sleep 1
 for _ in 1 2 3; do grep -q '"El total es' "$main" || { orden z; orden s; sleep 1; }; done
 grep -q '"El total es' "$main" || falla "deshacer no devolvió el texto"
 if [ "${3:-}" = con-compilador ]; then
+    # Lo que escribe el ejemplo tiene que llegar a la salida, que se obtiene con el botón Copiar: está a la
+    # derecha de la barra que hay sobre la salida, a una altura fija desde abajo de la ventana.
     ejecutar
-    sleep 1
+    dicho=
+    for _ in $(seq 120); do
+        sleep 1
+        ocupado=$(pgrep -P $pid || true)
+        clic -35 -234
+        dicho=$(portapapeles 2> /dev/null || true)
+        [[ "$dicho" != *"El total es 42"* ]] || break
+        # Cuando el compilador ha empezado y se ha ido, lo que dice la salida es todo lo que va a haber.
+        [[ "$dicho" != *'$ blood'* ]] || [ -n "$ocupado" ] || break
+    done
+    [[ "$dicho" == *"El total es 42"* ]] || falla "F5 no ejecutó el ejemplo; la salida dice: $dicho"
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
@@ -109,7 +158,6 @@ if [ "$(uname)" = Darwin ]; then
     otro=$(mktemp -d /tmp/ide.XXXX)/proyecto
     cp -R "$(dirname "$0")/ejemplo" "$otro"
     open "${ide%/Contents/*}"
-    ventanas() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo ninguna; }
     pid=
     for _ in $(seq 60); do
         sleep 0.5
