@@ -1,0 +1,113 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Crear, renombrar y borrar archivos y carpetas. Nunca se pisa algo que ya existe.
+namespace ide
+
+/// Por qué no se puede usar un nombre, si no se puede.
+pub fn bad_name(name: str, windows: bool = std.os.windows()) -> Option<Trouble> {
+    if name.trim().is_empty() { return .Some(Trouble { en: "Write a name.", es: "Escribe un nombre." }) }
+    if name == "." || name == ".." { return .Some(Trouble { en: "That name is reserved.", es: "Ese nombre está reservado." }) }
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if c == '/' || c < 32u8 || (windows && (c == '\\' || c == ':' || c == '*' || c == '?' || c == '"' || c == '<' || c == '>' || c == '|')) {
+            let sign = if c < 32u8 { "\\n" } else { name[i..i + 1].clone() }
+            return .Some(Trouble { en: "A name cannot contain ${sign}", es: "Un nombre no puede llevar ${sign}" })
+        }
+    }
+    if windows && (name.ends_with(".") || name.ends_with(" ")) {
+        return .Some(Trouble { en: "On Windows a name cannot end like that.", es: "En Windows un nombre no puede acabar así." })
+    }
+    .None
+}
+
+/// Hay algo en `path`, aunque sea un enlace que no lleva a ningún sitio.
+fn taken(path: str) -> bool needs { std.sys.Fs } {
+    let _ = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+fn not_done(name: str, kind: std.sys.IoKind) -> Trouble {
+    if kind is .Exists { return exists(name) }
+    Trouble { en: "${name}: ${io_text(kind, .En)}.", es: "${name}: ${io_text(kind, .Es)}." }
+}
+
+fn exists(name: str) -> Trouble { Trouble { en: "${name} already exists.", es: "Ya existe ${name}." } }
+
+/// Crea un archivo vacío o una carpeta dentro de `dir` y devuelve su ruta.
+pub fn make(dir: str, name: str, folder: bool) -> str needs { std.sys.Fs } fails { Trouble } {
+    if bad_name(name) is .Some(t) { fail t }
+    // Si la carpeta ha desaparecido mientras tanto, no vuelve por esto.
+    if !is_dir(dir) { fail not_done(short(dir), .NotFound) }
+    let path = join(dir, name)
+    if taken(path) { fail exists(name) }
+    try {
+        if folder { std.sys.Fs.make_dir_all(path)? } else {
+            let fd = std.sys.Fs.open(path, .CreateNew)?
+            std.sys.Fs.close(move fd)?
+        }
+    } catch { std.sys.IoError { kind, .. } => fail not_done(name, kind) }
+    path
+}
+
+/// Da otro nombre a un archivo o a una carpeta, en el mismo sitio, y devuelve su ruta nueva.
+pub fn rename(path: str, name: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    if bad_name(name) is .Some(t) { fail t }
+    let to = join(parent(path) ?? ".", name)
+    if to == path { return to }
+    // Al cambiar solo las mayúsculas, Windows y Mac encuentran el propio archivo.
+    if taken(to) && !(std.text.eq_fold(name, short(path)) && same_entry(path, to)) { fail exists(name) }
+    std.sys.Fs.rename(path, to) catch { std.sys.IoError { kind, .. } => fail not_done(short(path), kind) }
+    to
+}
+
+/// Dos nombres son una misma cosa en el disco. Un enlace y aquello a lo que lleva no lo son.
+fn same_entry(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = std.sys.Fs.lstat(a) catch { std.sys.IoError { .. } => return false }
+    let y = std.sys.Fs.lstat(b) catch { std.sys.IoError { .. } => return false }
+    let .Some(id) = x.file_id() else { return false }
+    y.file_id() == .Some(id)
+}
+
+/// Dos rutas llevan a un mismo archivo, por un enlace o por las mayúsculas. Solo es cierto cuando
+/// el sistema puede saberlo.
+pub fn same_file(a: str, b: str) -> bool needs { std.sys.Fs } {
+    let x = follow(a) catch { std.sys.IoError { .. } => return false }
+    let y = follow(b) catch { std.sys.IoError { .. } => return false }
+    let .Some(id) = x.file_id() else { return false }
+    y.file_id() == .Some(id)
+}
+
+/// Borra un archivo, o una carpeta con todo lo que tiene. Un enlace se va, no aquello a lo que lleva.
+pub fn erase(path: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        if std.sys.Fs.lstat(path)?.kind is .Dir { std.sys.Fs.remove_tree(path)? } else { std.sys.Fs.remove(path)? }
+    } catch { std.sys.IoError { kind, .. } => fail not_done(short(path), kind) }
+}
+
+/// Cuántos archivos hay en una carpeta, contando hasta `most`.
+pub fn count_files(dir: str, most: u64) -> u64 needs { std.sys.Fs } {
+    let n: u64 = 0
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return 0 }
+    for e in entries {
+        if n >= most { return n }
+        n += if e.kind is .Dir { count_files(join(dir, e.name), most - n) } else { 1 }
+    }
+    n
+}
+
+/// Dónde queda `path` cuando `from` pasa a ser `to`: él mismo, o algo de dentro.
+pub fn moved(path: str, from: str, to: str) -> Option<str> {
+    if path == from { return .Some(to.clone()) }
+    if !within(path, from) { return .None }
+    .Some("${to}${path[from.len()..path.len()]}")
+}
+
+/// `path` está dentro de la carpeta `dir`.
+pub fn within(path: str, dir: str, windows: bool = std.os.windows()) -> bool {
+    if path.len() <= dir.len() || !path.starts_with(dir) || dir.is_empty() { return false }
+    // Una raíz, `/` o `C:\\`, ya acaba en su separador.
+    let last = dir.byte(dir.len() - 1)
+    if last == '/' || (windows && last == '\\') { return true }
+    let c = path.byte(dir.len())
+    c == '/' || (windows && c == '\\')
+}

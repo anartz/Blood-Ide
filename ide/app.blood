@@ -7,10 +7,12 @@ const BAR: f32 = 46.0
 /// En Mac la ventana llega hasta arriba: esta franja deja sitio a sus botones y sirve para moverla.
 const TITLE: f32 = if std.os.macos() { 28.0 } else { 0.0 }
 const TABS: f32 = 34.0
+const TOOLS: f32 = 32.0
+const FIND: f32 = 40.0
 const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
-const SIDE: f32 = 240.0
+const SIDE: f32 = 268.0
 const OUT_LINE: f32 = 18.0
 const CTRL: str = if std.os.macos() { "⌘" } else { "Ctrl+" }
 const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
@@ -21,6 +23,16 @@ pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64) }
 
 @derive(Copy, Eq)
 pub enum Answer { Cancel, Save, Discard }
+
+/// Para qué se está escribiendo un nombre.
+@derive(Copy, Eq)
+pub enum Act { File, Folder, Rename }
+
+/// Un nombre que se está escribiendo. `at` es la carpeta donde va algo nuevo, o lo que se renombra.
+pub struct Naming { act: Act, at: str, field: ui.TextField = ui.TextField {}, trouble: str = "" }
+
+/// Lo que se va a borrar. Una carpeta dice cuántos archivos tiene dentro.
+pub struct Doomed { path: str, files: Option<u64> = .None }
 
 pub enum Msg {
     Open(str)
@@ -46,6 +58,19 @@ pub enum Msg {
     Quit
     Reply(Answer)
     PickFolder
+    Name(Act)
+    NameEdit(ui.FieldChange)
+    NameDone
+    NameCancel
+    Doom
+    Erase(bool)
+    FindOpen { swap: bool }
+    FindClose
+    FindWhat { change: ui.FieldChange, area: Area }
+    FindWith(ui.FieldChange)
+    FindExact { area: Area }
+    FindStep { down: bool, area: Area }
+    Swap { all: bool, area: Area }
 }
 
 pub struct App {
@@ -76,7 +101,18 @@ pub struct App {
     host: u64 = 0
     /// Los nombres que se pueden sugerir al escribir.
     index: Index = Index {}
+    find: Find = Find {}
+    naming: Option<Naming> = .None
+    doomed: Option<Doomed> = .None
+    /// Lo último que se eligió en la lista de archivos. Los nuevos van a su lado, y es lo que se
+    /// renombra o se borra.
+    picked: str = ""
+    /// Los errores de la última orden, para los archivos que se abran después.
+    faults: Vec<Fault> = []
 }
+
+/// Hay una pregunta esperando respuesta.
+fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) }
 
 /// El aviso de foco no llega si el editor acaba de aparecer, así que se da por hecho al pedirlo.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
@@ -84,9 +120,14 @@ fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
     cmds.focus(ui.key("root").child("app").child("body").child("main").child("editor"))
 }
 
+fn find_field(name: str) -> ui.Id { ui.key("root").child("app").child("body").child("main").child("find").child(if name == "with" { "second" } else { "first" }).child(name) }
+
+fn name_field() -> ui.Id { ui.key("root").child("name").child("center").child("middle").child("panel").child("field") }
+
 /// Cambia la carpeta de la izquierda. Los archivos abiertos siguen abiertos.
 pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs } {
     app.tree = Tree { root: path.clone() }
+    app.picked = ""
     app.tree.refresh()
     app.index.read_folder(path)
 }
@@ -115,12 +156,46 @@ pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
         app.active = i
         return true
     }
+    // Un archivo puede tener varias rutas, por enlaces o por las mayúsculas: tiene una sola pestaña.
+    for i in 0..app.docs.len() {
+        if same_file(app.docs[i].path, path) {
+            app.active = i
+            return true
+        }
+    }
     // La marca se toma antes de leer: si el archivo cambia entre medias, se notará después.
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return false } }
     app.docs.push(Doc.new(path, text, at))
     app.active = app.docs.len() - 1
+    flag_doc(mut app, app.docs.len() - 1)
     true
+}
+
+/// Pone en un documento las marcas de sus errores.
+fn flag_doc(mut app: App, i: u64) {
+    let flags: Vec<Flag> = []
+    for f in app.faults {
+        if f.path == app.docs[i].path && f.line < app.docs[i].buf.lines.len() {
+            flags.push(Flag { line: f.line, col: f.col, text: f.text.clone(), advice: f.advice })
+        }
+    }
+    app.docs[i].buf.flags = move flags
+}
+
+/// Marca sobre el código lo que ha señalado la última orden. Un documento cambiado desde entonces se
+/// queda sin marcas: estarían donde no toca.
+pub fn mark_faults(mut app: App) {
+    app.faults = faults(app.console.lines, app.cwd)
+    for i in 0..app.docs.len() { if app.docs[i].buf.dirty() { app.docs[i].buf.flags.clear() } else { flag_doc(mut app, i) } }
+}
+
+/// Los errores de un archivo dejan de valer cuando su texto es otro.
+fn drop_faults(mut app: App, path: str) {
+    let kept: Vec<Fault> = []
+    let old = std.mem.take(mut app.faults)
+    for f in move old { if f.path != path { kept.push(move f) } }
+    app.faults = move kept
 }
 
 fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
@@ -131,16 +206,30 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
         app.ask = .Overwrite(i)
         return false
     }
+    // La carpeta de un archivo abierto puede haberse borrado después: vuelve con el archivo.
+    if now is .None && app.docs[i].stamp is .Some(_) && parent(path) is .Some(dir) {
+        std.sys.Fs.make_dir_all(dir) catch {
+            std.sys.IoError { kind, .. } => {
+                let t = not_done(short(dir), kind)
+                app.notice = app.lang.say(t.en, t.es)
+                return false
+            }
+        }
+    }
     try { store(path, app.docs[i].buf.text())? } catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return false } }
     app.docs[i].buf.mark_saved()
     app.docs[i].stamp = stamp(path)
     if extension(path) == "blood" { app.index.put(path, app.docs[i].buf.text()) }
+    drop_faults(mut app, path)
     true
 }
 
-fn save_all(mut app: App) -> bool needs { std.sys.Fs } {
+/// Guarda lo que tenga cambios. `gone` dice si también los archivos que ya no están en el disco, a
+/// los que guardar haría volver.
+fn save_all(mut app: App, gone: bool = true) -> bool needs { std.sys.Fs } {
     for i in 0..app.docs.len() {
-        if app.docs[i].buf.dirty() && !save_doc(mut app, i, false) { return false }
+        if !app.docs[i].buf.dirty() || (!gone && stamp(app.docs[i].path) is .None) { continue }
+        if !save_doc(mut app, i, false) { return false }
     }
     true
 }
@@ -151,7 +240,9 @@ pub fn any_dirty(app: App) -> bool {
 }
 
 fn drop_doc(mut app: App, i: u64) {
-    let _ = app.docs.remove(i) catch { NotFound {} => return }
+    let gone = app.docs.remove(i) catch { NotFound {} => return }
+    // Con su pestaña cerrada, ya no es aquello con lo que trabajan los botones de la lista.
+    if app.picked == gone.path { app.picked = "" }
     if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
 }
 
@@ -174,6 +265,8 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     d.left = app.docs[i].left
     d.prime()
     app.docs[i] = move d
+    app.find.stale = true
+    drop_faults(mut app, path)
 }
 
 /// Recoge lo que otros programas hayan cambiado. Un documento con cambios sin guardar no se toca.
@@ -185,8 +278,127 @@ pub fn resync(mut app: App) needs { std.sys.Fs } {
     }
 }
 
+/// Con qué trabajan los botones de la lista de archivos: lo último elegido, o el archivo abierto.
+fn target(app: App) -> str {
+    if app.picked == app.tree.root || within(app.picked, app.tree.root) { return app.picked.clone() }
+    if app.docs.len() > 0 && within(app.docs[app.active].path, app.tree.root) { return app.docs[app.active].path.clone() }
+    app.tree.root.clone()
+}
+
+/// Pide un nombre: para algo nuevo junto a lo elegido, o para lo elegido.
+fn ask_name(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let on = target(app)
+    let n = Naming { act, at: on.clone() }
+    if act is .Rename {
+        // La propia carpeta abierta conserva su nombre.
+        if on == app.tree.root { return }
+        let name = short(on)
+        n.field.set(name)
+        // Sin la extensión, que casi siempre se conserva.
+        let ext = extension(on)
+        n.field.select(0, if ext.is_empty() || ext.len() + 1 >= name.len() { name.len() } else { name.len() - ext.len() - 1 })
+    } else if !is_dir(on) { n.at = parent(on) ?? app.tree.root.clone() }
+    app.naming = .Some(move n)
+    cmds.focus(name_field())
+}
+
+/// Hace aquello para lo que era el nombre. Si no puede ser, dice por qué y sigue preguntando.
+fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(n) = std.mem.take(mut app.naming) else { return }
+    if n.act is .Rename {
+        // Una pestaña que sigue abierta sobre algo que ya no está acabaría con la misma ruta.
+        let to = join(parent(n.at) ?? ".", n.field.value)
+        for d in app.docs {
+            if to != n.at && (d.path == to || within(d.path, to)) {
+                n.trouble = app.lang.say("${d.name} is open under that name. Close it first.", "${d.name} está abierto con ese nombre. Ciérralo antes.")
+                app.naming = .Some(move n)
+                cmds.focus(name_field())
+                return
+            }
+        }
+    }
+    // Qué archivos abiertos están como se leyeron o guardaron la última vez. Algunos sistemas distinguen
+    // un archivo renombrado del de antes, y eso no debe parecer un cambio de otro programa.
+    let same: Vec<bool> = []
+    for d in app.docs { same.push(stamp(d.path) == d.stamp) }
+    let done = try {
+        if n.act is .Rename { rename(n.at, n.field.value)? } else { make(n.at, n.field.value, n.act is .Folder)? }
+    } catch {
+        Trouble { en, es } => {
+            n.trouble = app.lang.say(en, es)
+            app.naming = .Some(move n)
+            cmds.focus(name_field())
+            return
+        }
+    }
+    if n.act is .Rename {
+        follow_rename(mut app, n.at, done)
+        for i in 0..app.docs.len() { if same[i] { app.docs[i].stamp = stamp(app.docs[i].path) } }
+    } else {
+        app.tree.unfold(n.at)
+        if n.act is .File { let _ = open_file(mut app, done) }
+    }
+    app.picked = move done
+    app.tree.refresh()
+    if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
+}
+
+/// Todo lo que conocía algo por su nombre anterior aprende el nuevo.
+fn follow_rename(mut app: App, from: str, to: str) {
+    for i in 0..app.docs.len() {
+        let .Some(next) = moved(app.docs[i].path, from, to) else { continue }
+        app.docs[i].name = short(next)
+        app.docs[i].marks = [Painter.new(extension(next))]
+        app.docs[i].buf.touched = 0
+        app.docs[i].path = move next
+    }
+    for i in 0..app.faults.len() { if moved(app.faults[i].path, from, to) is .Some(next) { app.faults[i].path = move next } }
+    app.tree.renamed(from, to)
+    app.index.renamed(from, .Some(to.clone()))
+    app.find.stale = true
+}
+
+/// Pregunta antes de borrar lo elegido.
+fn ask_erase(mut app: App) needs { std.sys.Fs } {
+    let on = target(app)
+    if on == app.tree.root { return }
+    let folder = std.sys.Fs.lstat(on) catch { std.sys.IoError { .. } => return }
+    let files: Option<u64> = if folder.kind is .Dir { .Some(count_files(on, 1000)) } else { .None }
+    app.doomed = .Some(Doomed { path: move on, files })
+}
+
+/// Borra lo que se preguntó. Un documento con cambios sin guardar sigue abierto: su texto no se pierde.
+fn finish_erase(mut app: App, path: str) needs { std.sys.Fs } {
+    try { erase(path)? } catch { Trouble { en, es } => { app.notice = app.lang.say(en, es) } }
+    app.tree.refresh()
+    if std.sys.Fs.exists(path) ?? false { return }
+    let i = app.docs.len()
+    while i > 0 {
+        i -= 1
+        if (app.docs[i].path == path || within(app.docs[i].path, path)) && !app.docs[i].buf.dirty() { drop_doc(mut app, i) }
+    }
+    app.index.renamed(path, .None)
+    app.picked = ""
+}
+
+/// Abre la búsqueda, con lo que haya elegido si cabe en una línea.
+fn open_find(mut app: App, swap: bool, mut cmds: ui.Cmds<Msg>) {
+    let b = app.docs[app.active].buf
+    let (from, to) = b.selection()
+    let text = b.selected()
+    if from.line == to.line && from != to { app.find.what.set(text) }
+    app.find.origin = from
+    app.find.open = true
+    app.find.swap = swap || app.find.swap
+    app.find.stale = true
+    app.find.swapped = .None
+    app.find.what.select_all()
+    cmds.focus(find_field("what"))
+}
+
 fn start(mut app: App, action: Action) needs { std.sys.Fs } {
-    if app.running || !save_all(mut app) { return }
+    if app.running || !save_all(mut app, false) { return }
+    for d in app.docs { if d.buf.dirty() { app.notice = app.lang.say("${d.name} is no longer on disk and has not been saved.", "${d.name} ya no está en el disco y no se ha guardado.") } }
     // Lo que se ve al lanzar la orden es lo que se compila.
     resync(mut app)
     let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
@@ -202,22 +414,33 @@ fn start(mut app: App, action: Action) needs { std.sys.Fs } {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
-    if app.ask != .Nothing && msg is .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder { return }
+    if app.busy() && msg is .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
+    // Tampoco cambia nada de lo que hay detrás.
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
     let open = app.docs.len() > 0
     let now = app.active
+    let had = app.docs.len()
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
-    let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_)
+    let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
     // Las sugerencias solo siguen mientras se sigue escribiendo.
     if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .Tick | .Window(_)) { app.docs[now].menu = .None }
     match move msg {
         .Open(path) => {
             app.notice = ""
             app.first = .None
-            if open_file(mut app, path) { focus_editor(mut app, mut cmds) }
+            // Puede que la pestaña ya lo tenga por otra ruta, y con esa trabajan los botones.
+            if open_file(mut app, path) {
+                app.picked = app.docs[app.active].path.clone()
+                focus_editor(mut app, mut cmds)
+            } else { app.picked = move path }
         }
-        .Fold(path) => app.tree.toggle(path)
+        .Fold(path) => {
+            app.tree.toggle(path)
+            app.picked = move path
+        }
         .Pick(i) => {
             app.active = i
+            app.picked = app.docs[i].path.clone()
             focus_editor(mut app, mut cmds)
         }
         .Close(i) => close_doc(mut app, i)
@@ -253,6 +476,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let listed = app.docs[now].menu is .Some(_)
             if !app.docs[now].menu_key(cmd) {
                 app.docs[now].run(cmd, app.host)
+                if cmd is .Escape { app.find.open = false }
                 let erased = cmd is .Back { word } && !word
                 if cmd is .Complete { offer(mut app, true) } else if listed && erased { offer(mut app, false) }
             }
@@ -278,6 +502,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let .Some(at) = spot(app.console.lines[line]) else { return }
             let path = if is_abs(at.path) { at.path.clone() } else { join(app.cwd, at.path) }
             if open_file(mut app, normalize(path)) {
+                app.picked = app.docs[app.active].path.clone()
                 app.docs[app.active].jump(at.line - 1, at.col - 1)
                 focus_editor(mut app, mut cmds)
             }
@@ -289,7 +514,57 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .Tick => ()
         .PickFolder => { app.picking = PICKER && !app.running }
-        .Quit => { if any_dirty(app) { app.ask = .Quit } else { cmds.quit() } }
+        .Name(act) => {
+            app.notice = ""
+            ask_name(mut app, act, mut cmds)
+        }
+        .NameEdit(change) => {
+            let .Some(n) = std.mem.take(mut app.naming) else { return }
+            let _ = n.field.apply_change(change)
+            n.trouble = ""
+            app.naming = .Some(move n)
+        }
+        .NameDone => finish_name(mut app, mut cmds)
+        .NameCancel => { app.naming = .None }
+        .Doom => {
+            app.notice = ""
+            ask_erase(mut app)
+        }
+        .Erase(yes) => {
+            let .Some(it) = std.mem.take(mut app.doomed) else { return }
+            if yes { finish_erase(mut app, it.path) }
+        }
+        .FindOpen { swap } => { if open { open_find(mut app, swap, mut cmds) } }
+        .FindClose => { app.find.open = false }
+        .FindWhat { change, area } => {
+            let before = app.find.what.value.clone()
+            let _ = app.find.what.apply_change(change)
+            if app.find.what.value == before { return }
+            app.find.stale = true
+            if !open { return }
+            app.find.swapped = .None
+            app.find.seek(mut app.docs[now], app.find.origin, area)
+        }
+        .FindWith(change) => { let _ = app.find.with.apply_change(change) }
+        .FindExact { area } => {
+            app.find.exact = !app.find.exact
+            app.find.stale = true
+            if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
+        }
+        .FindStep { down, area } => {
+            app.find.swapped = .None
+            if open && app.find.open { app.find.step(mut app.docs[now], down, area) }
+        }
+        .Swap { all, area } => {
+            if !open { return }
+            app.find.swapped = if all { .Some(app.find.swap_all(mut app.docs[now])) } else { .None }
+            if !all { app.find.swap_one(mut app.docs[now], area) }
+        }
+        .Quit => {
+            app.naming = .None
+            app.doomed = .None
+            if any_dirty(app) { app.ask = .Quit } else { cmds.quit() }
+        }
         .Reply(answer) => {
             let ask = app.ask
             app.ask = .Nothing
@@ -313,15 +588,24 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             }
         }
     }
-    if resume && app.docs.len() > 0 && app.ask == .Nothing { focus_editor(mut app, mut cmds) }
-    if app.docs.len() > 0 { app.docs[app.active].prime() }
+    if resume && app.docs.len() > 0 && !app.busy() { focus_editor(mut app, mut cmds) }
+    // Otro documento a la vista, aunque tenga la misma ruta, tiene otros resultados.
+    if app.active != now || app.docs.len() != had { app.find.stale = true }
+    if app.docs.len() > 0 {
+        app.docs[app.active].prime()
+        app.find.update(app.docs[app.active])
+    }
 }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
     let cell = v.measure_text("0000000000", code_font()) / 10.0
     let w = v.width()
-    let edit_h = std.f32.max(v.height() - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0, LINE * 2.0)
+    let open = app.docs.len() > 0
+    let finding = open && app.find.open
+    let find_h = if !finding { 0.0 } else if app.find.swap { FIND * 2.0 } else { FIND }
+    let edit_h = std.f32.max(v.height() - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0 - find_h, LINE * 2.0)
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
+    let area = Area { w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), cell) } else { 0.0 }), h: edit_h, cell }
     let ctrl = ui.Mods { cmd: true }
     v.stack("root", ui.Box.fill()) { mut v =>
         let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
@@ -329,6 +613,16 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             v.key(.Char { ch: 115u32 }, ctrl, .Save)
             v.key(.Char { ch: 119u32 }, ctrl, .CloseActive)
             if PICKER { v.key(.Char { ch: 111u32 }, ctrl, .PickFolder) }
+            v.key(.Char { ch: 110u32 }, ctrl, .Name(.File))
+            v.key(.F { n: 2u8 }, ui.Mods {}, .Name(.Rename))
+            v.key(.Char { ch: 102u32 }, ctrl, .FindOpen { swap: false })
+            // En un Mac ⌘H oculta la ventana.
+            if std.os.macos() { v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, opt: true }, .FindOpen { swap: true }) }
+                else { v.key(.Char { ch: 104u32 }, ctrl, .FindOpen { swap: true }) }
+            v.key(.F { n: 3u8 }, ui.Mods {}, .FindStep { down: true, area })
+            v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
+            v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
+            v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
             v.key(.F { n: 5u8 }, ui.Mods {}, .Start(.Run))
             v.key(.F { n: 5u8 }, ui.Mods { shift: true }, .Stop)
             v.key(.F { n: 7u8 }, ui.Mods {}, .Start(.Check))
@@ -342,11 +636,12 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     draw_tabs(app, mut v)
                     ui.kit.divider_h(mut v, "d3", .Dark)
-                    if app.docs.len() > 0 {
-                        draw_doc(mut v, app.docs[app.active], main_w, edit_h, cell, Mode {
+                    if finding { draw_find(app, mut v, area) }
+                    if open {
+                        draw_doc(mut v, app.docs[app.active], app.find, main_w, edit_h, cell, Mode {
                             typing: app.typing && app.focused
                             dragging: app.dragging
-                            blocked: app.ask != .Nothing
+                            blocked: app.busy()
                         })
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)
@@ -357,6 +652,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             draw_status(app, mut v)
         }
         draw_ask(app, mut v)
+        if app.naming is .Some(n) { draw_naming(mut v, n, app.tree.root, app.lang) }
+        if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
     }
 }
 
@@ -381,18 +678,128 @@ fn draw_bar(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Un botón pequeño, solo con su texto.
+fn tool(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        pad: ui.Insets.xy(5.0, 4.0), radius: 4.0, bg: .Some(if on { rgb(0x3f3f46u32) } else { ui.Color.clear() }), hover_bg: .Some(rgb(0x3f3f46u32))
+        color: .Some(rgb(0xc8c8ceu32)), font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+    })
+    v.button_styled(key, label, st, move msg)
+}
+
+fn input_style(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+    v.style(ui.Style {
+        pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, focus_for: id, bg: .Some(rgb(0x111113u32)), color: .Some(rgb(0xe4e4e7u32))
+        border_w: 1.0, border: .Some(rgb(0x3f3f46u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+    })
+}
+
+/// La barra de buscar y, debajo, la de reemplazar.
+fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
+    let f = app.find
+    let l = app.lang
+    let row = ui.Box { w: .Fill, h: .Fixed { pt: FIND }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
+    let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+    v.col("find", ui.Box { w: .Fill, h: .Fixed { pt: if f.swap { FIND * 2.0 } else { FIND } } }) { mut v =>
+        v.row("first", row) { mut v =>
+            let st = input_style(mut v, v.scope_id().child("what"))
+            v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
+            v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
+            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
+            v.on_key(.Escape, ui.Mods {}, .FindClose)
+            let count = if f.swapped is .Some(n) { l.say("${n} replaced", "${n} cambiados") }
+                else if f.what.value.is_empty() { "" }
+                else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
+                else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
+                else { "${f.hits.len()}" }
+            v.text_box("count", count, .Fixed { pt: 92.0 }, .Hug, quiet)
+            tool(mut v, "exact", "Aa", f.exact, .FindExact { area })
+            tool(mut v, "up", "↑", false, .FindStep { down: false, area })
+            tool(mut v, "down", "↓", false, .FindStep { down: true, area })
+            if !f.swap { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, .FindOpen { swap: true }) }
+            tool(mut v, "close", "×", false, .FindClose)
+        }
+        if f.swap {
+            v.row("second", row) { mut v =>
+                let st = input_style(mut v, v.scope_id().child("with"))
+                v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
+                v.on_key(.Enter, ui.Mods {}, .Swap { all: false, area })
+                v.on_key(.Escape, ui.Mods {}, .FindClose)
+                tool(mut v, "one", l.say("Replace", "Reemplazar"), false, .Swap { all: false, area })
+                tool(mut v, "all", l.say("Replace all", "Reemplazar todo"), false, .Swap { all: true, area })
+            }
+        }
+    }
+}
+
+fn draw_naming(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
+    let title = match n.act {
+        .File => l.say("New file", "Archivo nuevo")
+        .Folder => l.say("New folder", "Carpeta nueva")
+        .Rename => l.say("Rename ${relative(root, n.at)}", "Renombrar ${relative(root, n.at)}")
+    }
+    ui.kit.dialog(mut v, "name", true, title, .Dark, .NameCancel) { mut v => draw_name(mut v, n, root, l) }
+}
+
+fn draw_name(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
+    if !(n.act is .Rename) {
+        let where = if n.at == root { short(root) } else { join(short(root), relative(root, n.at)) }
+        let st = label_style(mut v, 0x8b8b95u32, 12.0)
+        v.text("where", l.say("In ${where}", "En ${where}"), st)
+    }
+    let st = input_style(mut v, v.scope_id().child("field"))
+    v.text_field("field", l.say("Name", "Nombre"), n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
+    v.on_key(.Enter, ui.Mods {}, .NameDone)
+    if !n.trouble.is_empty() {
+        let st = label_style(mut v, 0xf47067u32, 12.0)
+        v.text("trouble", n.trouble, st)
+    }
+    v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        ui.kit.button(mut v, "yes", if n.act is .Rename { l.say("Rename", "Renombrar") } else { l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .NameDone)
+        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .NameCancel)
+    }
+}
+
+fn draw_doomed(mut v: ui.View<Msg>, it: Doomed, root: str, l: Lang) {
+    // Con su carpeta: puede haber varios archivos con el mismo nombre.
+    let name = relative(root, it.path)
+    ui.kit.dialog(mut v, "doomed", true, l.say("Delete ${name}?", "¿Borrar ${name}?"), .Dark, .Erase(false)) { mut v => draw_warning(mut v, it, l) }
+}
+
+fn draw_warning(mut v: ui.View<Msg>, it: Doomed, l: Lang) {
+    let st = label_style(mut v, 0xc8c8ceu32, 13.0)
+    if it.files is .Some(n) {
+        let many = if n >= 1000 { l.say("1000 files or more", "1000 archivos o más") } else if n == 1 { l.say("1 file", "1 archivo") } else { l.say("${n} files", "${n} archivos") }
+        v.text("inside", l.say("It is a folder with ${many} inside.", "Es una carpeta con ${many} dentro."), st)
+    }
+    v.text("text", l.say("It is deleted from the disk, not sent to the trash. This cannot be undone.", "Se borra del disco, sin pasar por la papelera. No se puede deshacer."), st)
+    v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
+        ui.kit.button(mut v, "yes", l.say("Delete", "Borrar"), ui.kit.ButtonStyle { kind: .Danger }, .Dark, .Erase(true))
+        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Erase(false))
+    }
+}
+
 fn draw_tree(app: App, mut v: ui.View<Msg>) {
     let here = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
+    // Lo que más resalta es aquello con lo que trabajan los botones, para que esté claro antes de pulsar.
+    let on = target(app)
+    let l = app.lang
     v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
         let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
         v.text_box("name", short(app.tree.root), .Fill, .Fixed { pt: TABS }, head)
+        v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: TOOLS }, align: .Center, gap: 1.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
+            tool(mut v, "file", l.say("+ File", "+ Archivo"), false, .Name(.File))
+            tool(mut v, "folder", l.say("+ Folder", "+ Carpeta"), false, .Name(.Folder))
+            tool(mut v, "rename", l.say("Rename", "Renombrar"), false, .Name(.Rename))
+            tool(mut v, "erase", l.say("Delete", "Borrar"), false, .Doom)
+        }
         ui.kit.divider_h(mut v, "d", .Dark)
         v.scroll("tree", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             for r in app.tree.rows {
-                let current = !r.dir && r.path == here
+                let current = r.path == on
                 let st = v.style(ui.Style {
                     pad: ui.Insets { left: 12.0 + r.depth.to_f32() * 14.0, top: 3.0, right: 8.0, bottom: 3.0 }
-                    bg: .Some(if current { rgb(0x2f4870u32) } else { ui.Color.clear() })
+                    bg: .Some(if current { rgb(0x2f4870u32) } else if r.path == here { rgb(0x2b2b31u32) } else { ui.Color.clear() })
                     hover_bg: .Some(rgb(if current { 0x365280u32 } else { 0x27272au32 }))
                     color: .Some(rgb(if r.dir { 0xf4f4f5u32 } else { 0xc8c8ceu32 }))
                     font: ui.Font.sized(12.5, ui.FACE_REGULAR)
@@ -484,7 +891,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, cell: f32) {
             }
         }
     }
-    let blocked = app.ask != .Nothing
+    let blocked = app.busy()
     v.on_input { move e =>
         if blocked { return .Pass }
         match e.kind {
@@ -518,7 +925,10 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
             if d.buf.dirty() { v.text("dirty", app.lang.say("Unsaved", "Sin guardar"), quiet) }
         }
         v.space()
-        if app.notice.is_empty() { v.text("credit", CREDIT, quiet) } else { v.text("notice", app.notice, loud) }
+        let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
+        if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+            else if flag is .Some(i) { v.text("fault", brief_to(app.docs[app.active].buf.flags[i].text, 110), loud) }
+            else { v.text("credit", CREDIT, quiet) }
     }
 }
 

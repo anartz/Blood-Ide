@@ -51,12 +51,22 @@ try {
     if (-not ([IO.File]::ReadAllText($main).Contains('// hola desde Windows: ñandú'))) { Foto 'sin-guardar'; throw 'lo escrito no llegó al archivo' }
     foreach ($i in 1..8) { if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Teclas '^z'; Clic 200 54; Start-Sleep 1 } }
     if ([IO.File]::ReadAllText($main).Contains('hola desde')) { Foto 'sin-deshacer'; throw 'no funcionó deshacer o el botón de guardar' }
+
+    # Un archivo nuevo, con el diálogo que pide su nombre; luego se escribe encima de lo que se busca en él.
+    $extra = Join-Path $proj 'extra.blood'
+    Teclas '^n'; Teclas 'extra.blood{ENTER}'; Start-Sleep -Milliseconds 500
+    Teclas '// archivo nuevo'; Teclas '^s'; Start-Sleep 1
+    if (-not (Test-Path $extra) -or -not ([IO.File]::ReadAllText($extra).Contains('// archivo nuevo'))) { Foto 'sin-archivo-nuevo'; throw 'no se creó o no se escribió el archivo nuevo' }
+    Teclas '^f'; Teclas 'nuevo'; Foto '3-buscar'; Teclas '{ESC}'
+    Teclas 'viejo'; Teclas '^s'; Start-Sleep 1
+    if (-not ([IO.File]::ReadAllText($extra).Contains('// archivo viejo'))) { Foto 'sin-encontrar'; throw 'buscar no eligió el texto' }
+    Teclas '^w'; Remove-Item $extra
     if ($ConCompilador) {
         Teclas '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
     }
-    Foto '3-final'
+    Foto '4-final'
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
     $codigo = $p.ExitCode
@@ -68,10 +78,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Fotos\errores.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
-    Foto '4-elegir'
+    Foto '5-elegir'
     Teclas "$otro{ENTER}"; Start-Sleep 2; Teclas '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
-    Start-Sleep 2; Foto '5-elegida'
+    Start-Sleep 2; Foto '6-elegida'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la segunda ventana no se cerró' }

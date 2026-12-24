@@ -130,3 +130,168 @@ test "salida: un error lleva a su línea" {
         assert app.docs.len() == 1
     }
 }
+
+/// Escribe en el campo de un nombre, como hace el teclado.
+fn write_name(mut app: App, name: str) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(n) = app.naming else { return }
+    let all = ui.FieldSelection { anchor: 0, caret: n.field.value.len() }
+    let _ = send(mut app, .NameEdit(ui.FieldChange { operation: .Type, selection: all, text: name.clone() }))
+}
+
+fn tabs(app: App) -> str {
+    let out = ""
+    for d in app.docs { out.push("${d.name}${if d.buf.dirty() { "*" } else { "" }} ") }
+    out
+}
+
+test "nombres: un archivo nuevo se abre, junto a lo elegido, y nunca sobre otro" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.write_text(t.join("a.blood")?, "mine\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Name(.Folder))
+        write_name(mut app, "src")
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .None && is_dir(t.join("src")?) && app.picked == t.join("src")?
+        // Dentro de la carpeta recién creada, que se despliega para enseñarlo.
+        let _ = send(mut app, .Name(.File))
+        write_name(mut app, "new.blood")
+        let _ = send(mut app, .NameDone)
+        assert tabs(app) == "new.blood " && app.docs[0].path == join(t.path(), "src/new.blood") && names(app.tree) == "src/ -new.blood a.blood "
+        // Un nombre que ya existe vuelve a preguntar, y dice por qué.
+        let _ = send(mut app, .Open(t.join("a.blood")?))
+        let _ = send(mut app, .Name(.File))
+        write_name(mut app, "a.blood")
+        let _ = send(mut app, .NameDone)
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.trouble == "a.blood already exists." && load(t.join("a.blood")?)? == "mine\n"
+        // No pasa nada más hasta que se responda.
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .CloseActive)
+        assert app.doomed is .None && app.docs.len() == 2
+        let _ = send(mut app, .NameCancel)
+        assert app.naming is .None && app.typing
+    }
+}
+
+test "nombres: un archivo abierto conserva su texto y sus cambios con otro nombre" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let path = t.join("src/a.txt")?
+        std.sys.write_text(path, "one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Name(.Rename))
+        let .Some(n) = app.naming else { fail std.NotFound {} }
+        assert n.field.selected() == "a"
+        write_name(mut app, "b.blood")
+        let _ = send(mut app, .NameDone)
+        assert tabs(app) == "b.blood* " && app.docs[0].marks[0].blood && load(t.join("src/b.blood")?)? == "one\n"
+        // Y la carpeta donde está.
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "lib")
+        let _ = send(mut app, .NameDone)
+        assert app.docs[0].path == t.join("lib/b.blood")? && names(app.tree) == "lib/ -b.blood "
+        // Guardar va al sitio nuevo, y no hace volver al anterior.
+        let _ = send(mut app, .Save)
+        assert app.ask == .Nothing && load(t.join("lib/b.blood")?)? == "xone\n" && !taken(path) && tabs(app) == "b.blood "
+        // La carpeta que está abierta no se puede renombrar ni borrar desde aquí.
+        app.picked = t.path().clone()
+        let _ = send(mut app, .Name(.Rename))
+        let _ = send(mut app, .Doom)
+        assert app.naming is .None && app.doomed is .None
+    }
+}
+
+test "borrar: pregunta antes, y lo que no está guardado sigue abierto" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let a = t.join("src/a.txt")?
+        let b = t.join("src/b.txt")?
+        let c = t.join("c.txt")?
+        for p in [a.clone(), b.clone(), c.clone()] { std.sys.write_text(p, "one\n")? }
+        let app = App { tree: Tree { root: t.path().clone() } }
+        for p in [a.clone(), b.clone(), c.clone()] { let _ = send(mut app, .Open(p.clone())) }
+        let _ = send(mut app, .Pick(1))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Doom)
+        let .Some(it) = app.doomed else { fail std.NotFound {} }
+        assert it.files == .Some(2) && it.path == t.join("src")?
+        let _ = send(mut app, .Erase(false))
+        assert taken(a) && app.doomed is .None
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert !taken(t.join("src")?) && taken(c) && tabs(app) == "b.txt* c.txt "
+        // Una respuesta que llega dos veces no hace nada.
+        let _ = send(mut app, .Erase(true))
+        assert taken(c)
+    }
+}
+
+test "buscar: desde la ventana, con lo elegido y según se escribe" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.txt")?
+        std.sys.write_text(path, "one two\ntwo one\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Press { x: 45.0, y: 5.0, clicks: 2u32, extend: false, area: AREA })
+        assert app.docs[0].buf.selected() == "two"
+        let _ = send(mut app, .FindOpen { swap: false })
+        assert app.find.open && app.find.what.value == "two" && app.find.hits.len() == 2
+        let all = ui.FieldSelection { anchor: 0, caret: 3 }
+        let _ = send(mut app, .FindWhat { change: ui.FieldChange { operation: .Type, selection: all, text: "one" }, area: AREA })
+        assert app.docs[0].buf.selection().0 == Pos { line: 1, col: 4 }
+        let _ = send(mut app, .FindStep { down: true, area: AREA })
+        assert app.docs[0].buf.selection().0 == Pos {}
+        let _ = send(mut app, .FindWith(ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: "1" }))
+        let _ = send(mut app, .Swap { all: true, area: AREA })
+        assert app.docs[0].buf.text() == "1 two\ntwo 1\n" && app.find.swapped == .Some(2) && app.find.hits.is_empty()
+        // Lo que se escribe después cuenta, y Escape en el editor cierra la barra.
+        let _ = send(mut app, .Type { text: "one ", area: AREA })
+        assert app.find.hits.len() == 1
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert !app.find.open
+    }
+}
+
+test "errores: marcados en los archivos abiertos, y fuera al guardarlos con cambios" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        for p in [a.clone(), b.clone()] { std.sys.write_text(p, "one\ntwo\n")? }
+        let app = App { tree: Tree { root: t.path().clone() }, cwd: t.path().clone() }
+        let _ = send(mut app, .Open(a.clone()))
+        app.console.note("[load] rejected x: bad (a.blood) at a.blood:2:1\n  --> a.blood:2:1\n[load] rejected y: worse (b.blood) at b.blood:1:1\n  --> b.blood:1:1")
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[0].buf.flag_at(1) == .Some(0) && app.docs[0].buf.flags[0].text == "x: bad"
+        // Un archivo que se abre después recibe los suyos.
+        let _ = send(mut app, .Open(b.clone()))
+        assert app.docs[1].buf.flags.len() == 1 && app.docs[1].buf.flag_at(0) is .Some(_)
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Save)
+        let _ = send(mut app, .CloseActive)
+        let _ = send(mut app, .Open(b.clone()))
+        assert app.docs[1].buf.flags.is_empty()
+        // Con cambios hechos desde la orden, no hay marcas que poner donde no toca.
+        let _ = send(mut app, .Pick(0))
+        let _ = send(mut app, .Type { text: "x\n", area: AREA })
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.is_empty()
+    }
+}

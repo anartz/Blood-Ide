@@ -19,6 +19,7 @@ if [ "$(uname)" = Darwin ]; then
     orden() { sys "keystroke \"$1\" using command down"; }
     final() { sys 'key code 125 using command down'; }
     intro() { sys 'key code 36'; }
+    escape() { sys 'key code 53'; }
     ejecutar() { sys 'key code 96'; }
     raton=$(mktemp -d)/raton
     clang -x c - -framework ApplicationServices -o "$raton" <<'C'
@@ -46,6 +47,7 @@ else
     orden() { tecla "ctrl+$1"; }
     final() { tecla ctrl+End; }
     intro() { tecla Return; }
+    escape() { tecla Escape; }
     ejecutar() { tecla F5; }
     guardar_con_raton() {
         xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
@@ -71,13 +73,23 @@ sleep 1
 grep -q "hola desde" "$main" || falla "lo escrito no llegó al archivo"
 for _ in 1 2 3; do ! grep -q "hola desde" "$main" || { orden z; guardar_con_raton; sleep 1; }; done
 ! grep -q "hola desde" "$main" || falla "no funcionó deshacer o el botón de guardar"
+
+# Un archivo nuevo, con el diálogo que pide su nombre; luego se escribe encima de lo que se busca en él.
+extra="$proj/extra.blood"
+orden n; escribe "extra.blood"; intro; sleep 0.5
+escribe "// archivo nuevo"; orden s; sleep 1
+grep -q "// archivo nuevo" "$extra" || falla "no se creó o no se escribió el archivo nuevo"
+orden f; escribe "nuevo"; foto 3-buscar; escape
+escribe "viejo"; orden s; sleep 1
+grep -q "// archivo viejo" "$extra" || falla "buscar no eligió el texto"
+orden w; rm "$extra"
 if [ "${3:-}" = con-compilador ]; then
     ejecutar
     sleep 1
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
-foto 3-final
+foto 4-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
@@ -89,7 +101,7 @@ if [ "$(uname)" = Darwin ]; then
     open "${ide%/Contents/*}"
     sleep 10
     pid=$(pgrep -nf "${ide##*/Fleam/}") || falla "con doble clic no arranca"
-    foto 4-elegir
+    foto 5-elegir
     sys 'keystroke "/"'; sleep 1
     sys 'key code 51'; escribe "$otro"; sleep 1
     intro; sleep 1; intro
@@ -98,7 +110,7 @@ if [ "$(uname)" = Darwin ]; then
         titulo=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
         [[ "$titulo" != proyecto* ]] || break
     done
-    foto 5-elegida
+    foto 6-elegida
     [[ "$titulo" == proyecto* ]] || falla "no abrió la carpeta elegida: $titulo"
     orden q
 fi

@@ -75,6 +75,13 @@ pub fn Doc.reveal(mut d: Doc, area: Area) {
     if x < d.left { d.left = std.f32.max(x - area.cell * 8.0, 0.0) }
 }
 
+/// Deja el cursor a la vista. Si su línea no se veía, con algo de contexto por encima.
+pub fn Doc.show(mut d: Doc, area: Area) {
+    let y = d.buf.caret.line.to_f32() * LINE
+    if y < d.top || y + LINE > d.top + area.h { d.top = std.f32.clamp(y - area.h / 3.0, 0.0, d.bottom(area)) }
+    d.reveal(area)
+}
+
 /// Va a una línea y la deja a la vista con algo de contexto por encima.
 pub fn Doc.jump(mut d: Doc, line: u64, col: u64) {
     d.buf.place(Pos { line, col }, false)
@@ -264,7 +271,27 @@ pub fn gutter_width(lines: u64, cell: f32) -> f32 {
 @derive(Copy)
 pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false }
 
-pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mode) {
+/// Subraya aquello de lo que habla un error y lo cuenta tras el final de la línea.
+fn draw_flag(mut v: ui.View<Msg>, line: str, f: Flag, s: Slot, w: f32) {
+    let from = if f.col is .Some(c) { std.num.min<u64>(c, line.len()) } else { std.num.min<u64>(indent_of(line), line.len()) }
+    let to = if f.col is .None { line.len() } else { std.num.max<u64>(word_end(line, from), std.num.min<u64>(from + 1, line.len())) }
+    let a = visual(line, line.floor_char_boundary(from))
+    let z = std.num.max<u64>(visual(line, line.floor_char_boundary(to)), a + 1)
+    let _ = v.paint_rect(ui.PaintRect {
+        at: ui.Rect.new(PAD + a.to_f32() * s.cell - s.left, s.y + LINE - 2.5, (z - a).to_f32() * s.cell, 2.0)
+        fill: rgb(if f.advice { 0xe6c66cu32 } else { 0xf47067u32 })
+    })
+    let x = PAD + (visual(line, line.len()) + 3).to_f32() * s.cell - s.left
+    let room = ((w - x) / s.cell).to_i64()
+    if room < 12 || x < 0.0 { return }
+    let _ = v.paint_text(brief_to(f.text, room.to_u64()), ui.PaintText {
+        at: ui.Rect.new(x, s.y + DROP, w - x, LINE)
+        color: rgb(if f.advice { 0x9a8850u32 } else { 0xb8605au32 })
+        font: code_font()
+    })
+}
+
+pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, w: f32, h: f32, cell: f32, mode: Mode) {
     let count = d.buf.lines.len()
     let gutter = gutter_width(count, cell)
     let first = std.num.min<u64>((d.top / LINE).to_u64(), count - 1)
@@ -277,7 +304,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mo
                 let n = "${i + 1}"
                 let _ = v.paint_text(n, ui.PaintText {
                     at: ui.Rect.new(gutter - (n.len() + 1).to_f32() * cell, i.to_f32() * LINE - d.top + DROP, gutter, LINE)
-                    color: rgb(if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
+                    color: rgb(if d.buf.flag_at(i) is .Some(k) { if d.buf.flags[k].advice { 0xe6c66cu32 } else { 0xf47067u32 } } else if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
                     font: code_font()
                 })
             }
@@ -285,9 +312,20 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mo
         v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             let (from, to) = d.buf.selection()
             let y = caret.line.to_f32() * LINE - d.top
-            if from == to {
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, LINE), fill: rgb(0x1a1a1eu32) })
-            } else {
+            if from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, LINE), fill: rgb(0x1a1a1eu32) }) }
+            if find.open {
+                for at in find.hits {
+                    if at.line < first || at.line >= end { continue }
+                    let line = d.buf.lines[at.line]
+                    let a = visual(line, at.col)
+                    let z = visual(line, std.num.min<u64>(at.col + find.what.value.len(), line.len()))
+                    let _ = v.paint_rect(ui.PaintRect {
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - d.left, at.line.to_f32() * LINE - d.top + 1.0, (z - a).to_f32() * cell, LINE - 2.0)
+                        fill: rgb(0x5a4a1cu32), radius: 2.0
+                    })
+                }
+            }
+            if from != to {
                 for i in std.num.max<u64>(from.line, first)..std.num.min<u64>(to.line + 1, end) {
                     let line = d.buf.lines[i]
                     let a = if i == from.line { visual(line, from.col) } else { 0 }
@@ -312,7 +350,9 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mo
                 painter.line(line, mut spans, mut parts)
                 if i < first { continue }
                 let s = Slot { y: i.to_f32() * LINE - d.top, left: d.left, first: (d.left / cell).to_u64(), last: ((d.left + w) / cell).to_u64() + 1, cell }
-                if i >= cover.line && i < cover.line + cover.rows {
+                let covered = i >= cover.line && i < cover.line + cover.rows
+                if !covered && d.buf.flag_at(i) is .Some(k) { draw_flag(mut v, line, d.buf.flags[k], s, w) }
+                if covered {
                     // La lista tapa parte de esta línea: solo se dibuja lo que queda a sus lados.
                     if cover.first > s.first { paint_parts(mut v, line, parts, Slot { last: std.num.min<u64>(cover.first - 1, s.last), ..s }) }
                     if cover.last < s.last { paint_parts(mut v, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }

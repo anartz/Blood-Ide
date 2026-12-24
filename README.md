@@ -62,6 +62,11 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 |---|---|
 | Ctrl+S | Guardar |
 | Ctrl+W | Cerrar la pestaña |
+| Ctrl+N | Archivo nuevo |
+| F2 | Renombrar |
+| Ctrl+F | Buscar |
+| Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
+| F3, Mayús+F3 | Resultado siguiente, resultado anterior |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
 | F5 | Ejecutar (`blood run`) |
@@ -76,7 +81,13 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
-- Haz clic en un error de la salida para ir a su línea.
+- Haz clic en un error de la salida para ir a su línea. Los errores también se marcan sobre el código,
+  con lo que falla al lado, hasta que cambies esa línea.
+- Los botones sobre la lista de archivos crean un archivo o una carpeta junto a lo que está resaltado, y
+  renombran o borran lo que está resaltado. Nunca se pisa algo que ya existe. Borrar pregunta antes y no
+  pasa por la papelera.
+- Buscar va al primer resultado mientras escribes. No distingue mayúsculas salvo que pulses «Aa»; `Ñ`
+  encuentra `ñ`, pero `n` no. «Reemplazar todo» se deshace de una vez.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
   ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
@@ -86,8 +97,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O
 
 ## Lo que aún no hace
 
-- Crear, renombrar o borrar archivos.
-- Buscar y reemplazar, o marcar los errores sobre el código.
+- Buscar en todos los archivos del proyecto a la vez.
+- Marcar errores mientras escribes: salen al comprobar, probar o ejecutar.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
 - Enviar texto a un programa en marcha.
 - Cambiar el tamaño de la letra.
@@ -111,6 +122,9 @@ El código del IDE está en `ide/`:
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `colors.blood` | Qué es cada trozo de código, para darle su color |
 | `complete.blood` | Autocompletado: los nombres que conoce y lo que sugiere |
+| `files.blood` | Crear, renombrar y borrar |
+| `find.blood` | Buscar y reemplazar |
+| `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
