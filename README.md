@@ -73,16 +73,28 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Shift+F5 | Stop whatever is running |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| F1 | Tell about the name at the cursor, and the whole text of its error |
+| F12, or Ctrl and a click | Go to where the name is defined |
+| Alt+← | Come back (Ctrl+- on a Mac) |
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
 | Ctrl+Q | Quit |
 
-On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
+On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.
-- Click an error in the output to go to its line. Errors are also marked on the code, with what is
-  wrong next to them, until you change that line.
+- Errors are marked on the code while you write, about a second after you stop (three in a large
+  project), with what is wrong next to them. You do not have to save. What F7, F8 and F5 find is
+  marked too, and clicking an error in the output goes to its line.
+- Rest the mouse on a name to see what it is: how it is declared and what its documentation says. On
+  an error, or at the end of its line, the whole text of the error shows.
+- For all this Fleam starts Blood's own language server, `blood lsp`, when the folder has a Blood
+  project. It takes 100 MB of memory with a small project and some 900 with one as big as Fleam.
+  “Live errors”, at the bottom on the right, turns it off and on; starting Fleam with the variable
+  `FLEAM_SERVER` set to `0` leaves it off. Opening a folder never downloads anything nor runs the
+  project's programs. If the project has code that writes code (`@deriver`), it is worked out inside
+  the compiler, which stops it if it takes too long and does not let it reach files or programs.
 - The buttons over the list of files create a file or a folder next to what is highlighted, and rename
   or delete what is highlighted. Nothing that already exists is overwritten. Deleting asks first, and
   does not go through the trash.
@@ -101,7 +113,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O
 ## What it does not do yet
 
 - Replace in all the files of the project at once: only in the open one.
-- Mark errors as you type: they appear after checking, testing or running.
+- Go to definitions inside Blood's library, or list where a name is used: Blood's language server
+  does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a running program.
 - Change the font size.
@@ -129,6 +142,8 @@ The IDE's code is in `ide/`:
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
 | `errors.blood` | The errors in the output, to mark them on the code |
+| `server.blood` | The conversation with Blood's language server |
+| `cards.blood` | The card about what is under the pointer |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
@@ -154,6 +169,7 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
 - `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
 - `patches/win-close.patch`: on Windows 10, the window sometimes hung when a program ended.
+- `patches/click-keys.patch`: on Linux, clicks did not tell whether Ctrl or Shift were held.
 - `patches/win-clipboard.patch`: on Windows, copying failed if another program was using the clipboard.
 
 `patches/mac-intel.patch` is applied to the compiler for Intel Macs.
