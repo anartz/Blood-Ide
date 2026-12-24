@@ -50,7 +50,7 @@ case "$target" in
         fi
         # El nombre y el autor son del IDE: el compilador de Blood, que no tiene ventana, no los lleva.
         resource=manifest.rc
-        [ "$kind" != ventana ] || resource=desangrador.rc
+        [ "$kind" != ventana ] || resource=fleam.rc
         (cd "$here/windows" && llvm-rc -FO "$dir/.obj/app.res" "$resource")
         link+=(.obj/app.res)
         # Sin AVX, las cuentas con números de 16 bits las hace la biblioteca de apoyo de clang.
