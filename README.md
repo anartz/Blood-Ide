@@ -68,19 +68,27 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Mayús+F5 | Detener lo que esté en marcha |
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
+| Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
+| Tab | Aceptar la sugerencia |
 | Ctrl+Q | Salir |
 
-En un Mac, ⌘ en lugar de Ctrl. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
+En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
 - Haz clic en un error de la salida para ir a su línea.
+- Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
+  lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
+  ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
+- Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
+  los campos.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
 
 ## Lo que aún no hace
 
 - Crear, renombrar o borrar archivos.
-- Buscar y reemplazar, autocompletar o marcar los errores sobre el código.
+- Buscar y reemplazar, o marcar los errores sobre el código.
+- Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
 - Enviar texto a un programa en marcha.
 - Cambiar el tamaño de la letra.
 
@@ -101,6 +109,8 @@ El código del IDE está en `ide/`:
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
 | `paths.blood` | Rutas con las reglas de cada sistema |
 | `console.blood` | Texto de la salida y enlaces a los errores |
+| `colors.blood` | Qué es cada trozo de código, para darle su color |
+| `complete.blood` | Autocompletado: los nombres que conoce y lo que sugiere |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
