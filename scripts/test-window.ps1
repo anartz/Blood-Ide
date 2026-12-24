@@ -24,10 +24,19 @@ function Photo($name) {
     [System.Drawing.Graphics]::FromImage($img).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
     $img.Save("$Photos\$name.png"); $img.Dispose()
 }
-function Keys($k) { [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
+# Whatever is done next, the IDE has to be there to receive it.
+function Alive {
+    $p.Refresh()
+    if ($p.HasExited) { Photo 'closed'; throw "the IDE closed by itself with code $($p.ExitCode): $(Get-Content -Raw "$Photos\errors.txt")" }
+}
+function Keys($k) { Alive; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
 function Click($x, $y) {
+    Alive
     $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
-    [void][W]::SetCursorPos($r.L + $x, $r.T + $y); Start-Sleep -Milliseconds 100
+    # Below zero, from the right and the bottom: the size of the window depends on the screen.
+    $x += if ($x -lt 0) { $r.Ri } else { $r.L }
+    $y += if ($y -lt 0) { $r.B } else { $r.T }
+    [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 100
     [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
 }
 
@@ -69,12 +78,17 @@ try {
     foreach ($i in 1..8) { if (-not ([IO.File]::ReadAllText($main).Contains('"The total is'))) { Keys '^z'; Keys '^s'; Start-Sleep 1 } }
     if (-not ([IO.File]::ReadAllText($main).Contains('"The total is'))) { throw 'undo did not bring the text back' }
     if ($WithCompiler) {
+        Set-Clipboard 'nothing'
         Keys '{F5}'
         foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
         Start-Sleep 1
+        # The button that copies the output says what the program wrote.
+        Click -42 -241
+        if (-not "$(Get-Clipboard -Raw)".Contains('The total is 42')) { Photo 'not-run'; throw "F5 did not run the program: $(Get-Clipboard -Raw)" }
     }
     Photo '5-final'
-    [void]$p.CloseMainWindow()
+    Alive
+    if (-not $p.CloseMainWindow()) { throw 'there was no window to close' }
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
     $code = $p.ExitCode
 
