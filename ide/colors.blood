@@ -1,0 +1,169 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What each piece of code is, to give it its colour. On top of the lexer, it tells the definition
+/// of a function from its calls, and its parameters from fields and other variables.
+namespace ide
+
+/// What a piece of code is.
+@derive(Copy, Eq, Show)
+pub enum Role { Text, Keyword, Str, Comment, Number, Type, Def, Call, Field, Param, Var, Mark, Added, Removed, Note }
+
+/// A piece of a line, `from..to` in bytes, and what it is.
+@derive(Copy, Eq)
+pub struct Part { from: u64, to: u64, role: Role }
+
+/// Where the reading of a function is: after `fn`, between the parentheses of its parameters,
+/// between those and its body, or inside the body.
+@derive(Copy, Eq)
+enum Stage { Out, Named, Sig, Head, Body }
+
+/// Colours a file line by line. It carries what one line leaves for the next: the state of the
+/// lexer and the parameters of the function being read.
+pub struct Painter {
+    lexer: syntax.Lexer
+    blood: bool = false
+    params: Vec<str> = []
+    stage: Stage = .Out
+    /// Open parentheses in the parameters, or open braces in the body.
+    depth: u64 = 0
+    /// Open braces of a clause such as `needs { … }`, which are not the body.
+    clause: u64 = 0
+}
+
+pub fn Painter.new(extension: str) -> Painter {
+    let lexer = syntax.start(extension)
+    Painter { lexer, blood: lexer.language is .Blood }
+}
+
+fn role_of(tone: syntax.Tone) -> Role {
+    match tone {
+        .Keyword => .Keyword
+        .StringLit => .Str
+        .Comment => .Comment
+        .Number | .Constant => .Number
+        .Type => .Type
+        .Function => .Call
+        .Property => .Field
+        .Parameter => .Param
+        .Variable => .Var
+        .Operator | .Punctuation => .Mark
+        .Addition => .Added
+        .Deletion => .Removed
+        .Info => .Note
+        .Plain | .Space => .Text
+    }
+}
+
+/// The first byte of the next piece that is not blank, or zero at the end of the line.
+fn byte_after(line: str, spans: Vec<syntax.Span>, i: u64) -> u8 {
+    for k in i + 1..spans.len() {
+        if !(spans[k].tone is .Space) { return line.byte(spans[k].start) }
+    }
+    0u8
+}
+
+/// A keyword that starts something that is not a function.
+fn starts_item(word: str) -> bool {
+    word == "struct" || word == "enum" || word == "trait" || word == "service" || word == "impl" || word == "const" || word == "test" || word == "namespace" || word == "type"
+}
+
+fn Painter.leave(mut p: Painter) {
+    p.stage = .Out
+    p.params.clear()
+    p.depth = 0
+    p.clause = 0
+}
+
+/// Follows the parentheses and braces of a function to know where its parameters and its body end.
+fn Painter.mark(mut p: Painter, c: u8, after_keyword: bool) {
+    match p.stage {
+        .Out => ()
+        .Named => { if c == '(' { p.stage = .Sig; p.depth = 1 } }
+        .Sig => {
+            if c == '(' { p.depth += 1 }
+            if c == ')' {
+                p.depth -= 1
+                if p.depth == 0 { p.stage = .Head }
+            }
+        }
+        .Head => {
+            if c == '{' {
+                if p.clause > 0 || after_keyword { p.clause += 1 } else { p.stage = .Body; p.depth = 1 }
+            }
+            if c == '}' { if p.clause > 0 { p.clause -= 1 } else { p.leave() } }
+        }
+        .Body => {
+            if c == '{' { p.depth += 1 }
+            if c == '}' {
+                p.depth -= 1
+                if p.depth == 0 { p.leave() }
+            }
+        }
+    }
+}
+
+/// Splits a line into pieces with their role. `spans` is only working space.
+pub fn Painter.line(mut p: Painter, line: str, mut spans: Vec<syntax.Span>, mut out: Vec<Part>) {
+    spans.clear()
+    out.clear()
+    syntax.lex_line(mut p.lexer, line, mut spans)
+    if !p.blood {
+        for s in spans { out.push(Part { from: s.start, to: s.end, role: role_of(s.tone) }) }
+        return
+    }
+    // The piece before this one, leaving blanks aside: whether it is a keyword, and whether it is `let`.
+    let keyword = false
+    let binding = false
+    for i in 0..spans.len() {
+        let s = spans[i]
+        let word = line[s.start..s.end]
+        let role: Role = match s.tone {
+            .Function => if p.stage is .Named { .Def } else { .Call }
+            .Variable => {
+                if byte_after(line, spans, i) == ':' {
+                    if p.stage is .Sig && p.depth == 1 {
+                        p.params.push(word.clone())
+                        .Param
+                    } else if binding { .Var } else { .Field }
+                } else if p.params.contains(word) { .Param } else { .Var }
+            }
+            .Punctuation => {
+                for k in s.start..s.end { p.mark(line.byte(k), keyword) }
+                .Mark
+            }
+            .Keyword => {
+                if word == "fn" {
+                    p.leave()
+                    p.stage = .Named
+                } else if p.stage is .Head && starts_item(word) { p.leave() }
+                .Keyword
+            }
+            _ => role_of(s.tone)
+        }
+        if !(s.tone is .Space) {
+            keyword = s.tone is .Keyword
+            binding = keyword && word == "let"
+        }
+        out.push(Part { from: s.start, to: s.end, role })
+    }
+    // A `fn` that no parenthesis follows was not a function.
+    if p.stage is .Named { p.leave() }
+}
+
+pub fn ink(role: Role) -> ui.Color {
+    rgb(match role {
+        .Keyword => 0xff7b72u32
+        .Str | .Added => 0x9ecb8bu32
+        .Comment => 0x7d8590u32
+        .Number => 0xe6c66cu32
+        .Type | .Note => 0x6cb6ffu32
+        .Def => 0x5fd7c8u32
+        .Call => 0xd2a8ffu32
+        .Param => 0xffa657u32
+        .Var => 0x9cdcfeu32
+        .Field => 0xd7dde8u32
+        .Mark => 0xa1a1aau32
+        .Removed => 0xf47067u32
+        .Text => 0xe4e4e7u32
+    })
+}

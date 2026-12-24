@@ -67,20 +67,27 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Shift+F5 | Stop whatever is running |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| Ctrl+Space | Suggest what to write (it also happens as you type) |
+| Tab | Accept the suggestion |
 | Ctrl+Q | Quit |
 
-On a Mac, ⌘ instead of Ctrl. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
+On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.
 - Click an error in the output to go to its line.
+- As you type, a list suggests keywords, words from your files, what your project defines and what
+  Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
+  Tab accepts (Enter too, once you have chosen) and Esc closes the list.
+- Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
 
 ## What it does not do yet
 
 - Create, rename or delete files.
-- Find and replace, autocomplete, or mark errors on the code.
+- Find and replace, or mark errors on the code.
+- Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a running program.
 - Change the font size.
 
@@ -101,6 +108,8 @@ The IDE's code is in `ide/`:
 | `project.blood` | Folders, reading and saving, which command to start |
 | `paths.blood` | Paths with each system's rules |
 | `console.blood` | Output text and links to errors |
+| `colors.blood` | What each piece of code is, for its colour |
+| `complete.blood` | Autocompletion: the names it knows and what it suggests |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |

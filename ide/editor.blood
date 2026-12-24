@@ -26,12 +26,14 @@ pub struct Doc {
     stamp: Option<Stamp> = .None
     top: f32 = 0.0
     left: f32 = 0.0
-    marks: Vec<syntax.Lexer>
+    marks: Vec<Painter>
+    /// The suggestions for what is being written, while they are showing.
+    menu: Option<Menu> = .None
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
     let name = short(path)
-    let d = Doc { path: path.clone(), name: move name, buf: Buffer.new(text), stamp, marks: [syntax.start(extension(path))] }
+    let d = Doc { path: path.clone(), name: move name, buf: Buffer.new(text), stamp, marks: [Painter.new(extension(path))] }
     d.prime()
     d
 }
@@ -43,14 +45,12 @@ pub fn Doc.prime(mut d: Doc) {
     d.buf.touched = std.u64.MAX
     let first = (d.top / LINE).to_u64()
     let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
     while d.marks.len() * STRIDE <= first && d.marks.len() * STRIDE < d.buf.lines.len() {
         let from = (d.marks.len() - 1) * STRIDE
-        let lexer = d.marks[d.marks.len() - 1]
-        for i in from..from + STRIDE {
-            spans.clear()
-            syntax.lex_line(mut lexer, d.buf.lines[i], mut spans)
-        }
-        d.marks.push(lexer)
+        let painter = d.marks[d.marks.len() - 1].clone()
+        for i in from..from + STRIDE { painter.line(d.buf.lines[i], mut spans, mut parts) }
+        d.marks.push(move painter)
     }
 }
 
@@ -91,10 +91,13 @@ pub fn Doc.hit(d: Doc, x: f32, y: f32, area: Area) -> Pos {
 
 /// What the keyboard can ask for inside the editor.
 @derive(Copy, Eq)
-pub enum Cmd { Go { to: Move, extend: bool }, Back { word: bool }, Delete { word: bool }, Enter, Tab, Untab, Space, All, Copy, Cut, Paste, Undo, Redo }
+pub enum Cmd { Go { to: Move, extend: bool }, Back { word: bool }, Delete { word: bool }, Enter, Tab, Untab, Space, All, Copy, Cut, Paste, Undo, Redo, Complete, Escape }
 
 /// The command of a key. On Windows and Linux the Ctrl key arrives as `cmd`, like ⌘ on a Mac.
 pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos()) -> Option<Cmd> {
+    // Ctrl+Space asks for suggestions, also on a Mac, where ⌘ and the space bar belong to the system.
+    if key is .Space && (mods.cmd || mods.ctrl) && !mods.opt { return .Some(.Complete) }
+    if key is .Escape { return .Some(.Escape) }
     if mac && (mods.opt || mods.cmd) && !mods.ctrl {
         if mac_command(key, mods) is .Some(cmd) { return .Some(cmd) }
     }
@@ -113,7 +116,7 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
         .Backspace => return .Some(.Back { word: ctrl })
         .Delete => return .Some(.Delete { word: ctrl })
         .Enter => return if ctrl { .None } else { .Some(.Enter) }
-        .Space => return if ctrl { .None } else { .Some(.Space) }
+        .Space => return .Some(.Space)
         .Tab => return if ctrl { .None } else { .Some(if extend { .Untab } else { .Tab }) }
         .Char { ch } => {
             if !ctrl { return .None }
@@ -165,6 +168,7 @@ pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) needs { ui.WindowHost } {
         .Untab => d.buf.dedent()
         .Space => d.buf.type_text(" ")
         .All => d.buf.select_all()
+        .Complete | .Escape => ()
         .Undo => { let _ = d.buf.undo() }
         .Redo => { let _ = d.buf.redo() }
         .Copy => { if d.buf.has_selection() { let _ = ui.engine.host_clipboard_write(host, d.buf.selected()) } }
@@ -178,20 +182,35 @@ pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) needs { ui.WindowHost } {
     }
 }
 
-fn ink(tone: syntax.Tone) -> ui.Color {
-    rgb(match tone {
-        .Keyword => 0xff7b72u32
-        .StringLit | .Addition => 0x9ecb8bu32
-        .Comment => 0x7d8590u32
-        .Number | .Constant => 0xe3b36bu32
-        .Type => 0x6cb6ffu32
-        .Function => 0xd2a8ffu32
-        .Property | .Parameter => 0xb8c7e0u32
-        .Operator | .Punctuation => 0xa1a1aau32
-        .Deletion => 0xf47067u32
-        .Info => 0x6cb6ffu32
-        .Plain | .Space | .Variable => 0xe4e4e7u32
-    })
+/// Writes the chosen suggestion in place of what was typed of it.
+fn Doc.accept(mut d: Doc, m: Menu) {
+    let at = d.buf.caret
+    d.buf.edit(Pos { line: at.line, col: m.from }, at, m.items[m.pick].name, .Single)
+}
+
+/// What a key does while the suggestions are showing. False if the key is not for them, and then
+/// they go away. Enter only accepts once the arrows have chosen: otherwise it is a new line.
+pub fn Doc.menu_key(mut d: Doc, cmd: Cmd) -> bool {
+    let .Some(m) = std.mem.take(mut d.menu) else { return false }
+    match cmd {
+        .Go { to, extend } => {
+            if extend || !(to is .Up || to is .Down) { return false }
+            m.step(to is .Down)
+            d.menu = .Some(move m)
+            true
+        }
+        .Tab => {
+            d.accept(m)
+            true
+        }
+        .Enter => {
+            if !m.moved { return false }
+            d.accept(m)
+            true
+        }
+        .Escape => true
+        _ => false
+    }
 }
 
 /// Which part of a line is visible: the scroll offset and the first and last cells.
@@ -284,23 +303,59 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, w: f32, h: f32, cell: f32, mode: Mo
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, LINE - 4.0), fill: rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
 
             let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
-            let lexer = d.marks[mark]
+            let painter = d.marks[mark].clone()
             let spans: Vec<syntax.Span> = []
+            let parts: Vec<Part> = []
             for i in mark * STRIDE..end {
                 let line = d.buf.lines[i]
-                spans.clear()
-                syntax.lex_line(mut lexer, line, mut spans)
+                painter.line(line, mut spans, mut parts)
                 if i < first { continue }
                 let s = Slot { y: i.to_f32() * LINE - d.top, left: d.left, first: (d.left / cell).to_u64(), last: ((d.left + w) / cell).to_u64() + 1, cell }
                 let at: u64 = 0
-                for p in spans {
+                for p in parts {
                     if at > s.last { break }
-                    at = paint_span(mut v, line, p.start, p.end, at, s, ink(p.tone))
+                    at = paint_span(mut v, line, p.from, p.to, at, s, ink(p.role))
                 }
             }
+            if d.menu is .Some(m) { draw_menu(mut v, d, m, Area { w, h, cell }) }
         }
     }
     v.on_input { move e => if mode.blocked { .Pass } else { on_editor(move e, cell, gutter, mode.dragging) } }
+}
+
+/// The list of suggestions, under the word being written, or over it if there is no room below.
+fn draw_menu(mut v: ui.View<Msg>, d: Doc, m: Menu, area: Area) {
+    let rows = std.num.min<u64>(m.items.len() - m.top, MENU_ROWS)
+    let names: u64 = 8
+    let notes: u64 = 0
+    for i in m.top..m.top + rows {
+        names = std.num.max<u64>(names, std.text.char_count(m.items[i].name))
+        notes = std.num.max<u64>(notes, std.text.char_count(m.items[i].note))
+    }
+    let cell = area.cell
+    let room = std.num.max<u64>((area.w / cell).to_u64(), 24) - 4
+    names = std.num.min<u64>(names, room)
+    let cols = std.num.min<u64>(names + if notes > 0 { notes + 2 } else { 0 }, room)
+    let width = (cols + 2).to_f32() * cell
+    let height = rows.to_f32() * LINE + 6.0
+    let caret = d.buf.caret
+    let x = std.f32.clamp(PAD + visual(d.buf.lines[caret.line], m.from).to_f32() * cell - d.left - cell, 0.0, std.f32.max(area.w - width - 2.0, 0.0))
+    let below = (caret.line + 1).to_f32() * LINE - d.top
+    let y = if below + height + 4.0 > area.h && below - LINE >= height { below - LINE - height } else { below }
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, width, height), fill: rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: rgb(0x3f3f46u32) })
+    for k in 0..rows {
+        let it = m.items[m.top + k]
+        let top = y + 3.0 + k.to_f32() * LINE
+        if m.top + k == m.pick {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 3.0, top, width - 6.0, LINE), fill: rgb(0x2f4870u32), radius: 4.0 })
+        }
+        let name = it.name[0..it.name.floor_char_boundary(std.num.min<u64>(it.name.len(), names))]
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(x + cell, top + DROP, (names + 1).to_f32() * cell, LINE), color: rgb(0xe4e4e7u32), font: code_font() })
+        if cols > names + 2 {
+            let note = it.note[0..it.note.floor_char_boundary(std.num.min<u64>(it.note.len(), cols - names - 2))]
+            let _ = v.paint_text(note, ui.PaintText { at: ui.Rect.new(x + (names + 3).to_f32() * cell, top + DROP, (cols - names).to_f32() * cell, LINE), color: rgb(0x8b8b95u32), font: code_font() })
+        }
+    }
 }
 
 fn on_editor(move e: ui.InputEvent, cell: f32, gutter: f32, dragging: bool) -> ui.Reply<Msg> {

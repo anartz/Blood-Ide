@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Autocompletion: the names the editor knows, from the project and from Blood's library, and what
+/// it suggests at the caret.
+namespace ide
+
+const KEYWORDS: str = "all as assert break bundle catch const continue copy default defer else ensures enum errdefer extern fail fails false fn for fork from if impl in is layer let linear loop match move mut namespace needs priv prop provide pub quote race race_ok recur region requires return scope self service shareable struct test trait true try type view where while with_timeout"
+
+/// The most suggestions that are kept, and the rows of the list that are shown at once.
+const MOST: u64 = 60
+pub const MENU_ROWS: u64 = 8
+/// How much of a folder is read to learn its names.
+const MAX_FILES: u64 = 3000
+const MAX_BYTES: u64 = 48 * 1024 * 1024
+/// How far from the caret the words of a file are read, in lines.
+const REACH: u64 = 4000
+const NONE: u64 = std.u64.MAX
+
+/// A known name. `owner` is what it belongs to, as `std.sys` in `std.sys.cwd`; `note` is shown next
+/// to it, and `member` says that the owner is a type, so the name comes after a value and a dot.
+pub struct Entry { name: str, owner: str = "", note: str = "", member: bool = false }
+
+struct Source { path: str, entries: Vec<Entry> }
+
+pub struct Index {
+    /// From the listing that comes with Blood, sorted by name.
+    lib: Vec<Entry> = []
+    /// From the Blood files of the open folder.
+    files: Vec<Source> = []
+}
+
+pub struct Hint { name: str, note: str = "" }
+
+/// The suggestions on screen. `from` is the column where the word being written starts.
+pub struct Menu { from: u64, items: Vec<Hint>, pick: u64 = 0, top: u64 = 0, moved: bool = false }
+
+fn is_path(c: u8) -> bool { is_word(c) || c == '.' || c == '#' }
+
+fn skip_spaces(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\t') { i += 1 }
+    i
+}
+
+fn word_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_word(text.byte(i)) { i += 1 }
+    i
+}
+
+fn path_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && is_path(text.byte(i)) { i += 1 }
+    i
+}
+
+/// Where the last part of a dotted path starts.
+fn last_part(path: str) -> u64 {
+    let i = path.len()
+    while i > 0 && path.byte(i - 1) != '.' { i -= 1 }
+    i
+}
+
+fn qualify(space: str, local: str) -> str {
+    if space.is_empty() { local.clone() } else if local.is_empty() { space.clone() } else { "${space}.${local}" }
+}
+
+/// A text short enough to show next to a name.
+fn brief(text: str) -> str {
+    let t = text.trim()
+    if t.len() <= 72 { return t.clone() }
+    "${t[0..t.floor_char_boundary(70)]}…"
+}
+
+/// Where the keyword that says what a line declares starts, after `pub` and the like.
+fn head(line: str) -> u64 {
+    let i = skip_spaces(line, 0)
+    loop {
+        let z = word_end(line, i)
+        let word = line[i..z]
+        if !(word == "pub" || word == "priv" || word == "linear" || word == "shareable" || word == "extern") { return i }
+        i = skip_spaces(line, z)
+    }
+}
+
+/// Cuts `text` at the commas that are not inside brackets.
+fn pieces(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let depth: u64 = 0
+    let a: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let before = if i > 0 { text.byte(i - 1) } else { ' ' }
+        if c == '(' || c == '[' || c == '{' || (c == '<' && is_word(before)) { depth += 1 }
+        if (c == ')' || c == ']' || c == '}' || (c == '>' && before != '-' && before != '=' && before != ' ')) && depth > 0 { depth -= 1 }
+        if c == ',' && depth == 0 {
+            out.push(text[a..i].clone())
+            a = i + 1
+        }
+    }
+    out.push(text[a..text.len()].clone())
+    out
+}
+
+/// The parameters and the result of a function, from what follows its name, without its body.
+fn signature(rest: str) -> str {
+    let from: u64 = 0
+    while from < rest.len() && rest.byte(from) != '(' { from += 1 }
+    let depth: u64 = 0
+    let clause: u64 = 0
+    let i = from
+    while i < rest.len() {
+        let c = rest.byte(i)
+        if c == '(' || c == '[' { depth += 1 }
+        if (c == ')' || c == ']') && depth > 0 { depth -= 1 }
+        if c == '}' && clause > 0 { clause -= 1 }
+        if c == '{' && depth == 0 {
+            // The braces of `needs { … }` and `fails { … }` are not the body.
+            let z = i
+            while z > 0 && rest.byte(z - 1) == ' ' { z -= 1 }
+            let a = z
+            while a > 0 && is_word(rest.byte(a - 1)) { a -= 1 }
+            let word = rest[a..z]
+            if clause > 0 || word == "needs" || word == "fails" || word == "from" { clause += 1 } else { break }
+        }
+        i += 1
+    }
+    brief(rest[from..i])
+}
+
+/// The fields of a struct or the variants of an enum, from the text between its braces.
+fn add_members(fields: bool, body: str, owner: str, mut out: Vec<Entry>) {
+    for piece in pieces(body) {
+        let i = skip_spaces(piece, 0)
+        let z = word_end(piece, i)
+        if piece[i..z] == "priv" { continue }
+        if piece[i..z] == "pub" {
+            i = skip_spaces(piece, z)
+            z = word_end(piece, i)
+        }
+        if z == i { continue }
+        let after = skip_spaces(piece, z)
+        if fields && (after >= piece.len() || piece.byte(after) != ':') { continue }
+        if !fields && !std.text.is_ascii_upper(piece.byte(i)) { continue }
+        out.push(Entry { name: piece[i..z].clone(), owner: owner.clone(), note: brief(piece[after..piece.len()]), member: true })
+    }
+}
+
+/// Adds what a definition declares, with all of it in `whole[from..to]`: `fn a.b(…)`,
+/// `struct a.B { … }` and so on. `space` is the namespace it is written in, when its name does not say so.
+fn add_item(whole: str, from: u64, to: u64, space: str, mut out: Vec<Entry>) {
+    let text = whole[from..to]
+    let i = head(text)
+    let z = word_end(text, i)
+    let kind = text[i..z]
+    if !(kind == "fn" || kind == "struct" || kind == "enum" || kind == "const" || kind == "trait" || kind == "service" || kind == "type") { return }
+    let a = skip_spaces(text, z)
+    let end = path_end(text, a)
+    if end == a { return }
+    let path = text[a..end].clone()
+    let cut = last_part(path)
+    let name = text[a + cut..end].clone()
+    let local = text[a..a + cut.saturating_sub(1)].clone()
+    // The operation of a service comes as `fn the.Service default its.Layer.op(…)`.
+    if kind == "fn" && end + 9 < text.len() && text[end..end + 9] == " default " {
+        let b = path_end(text, end + 9)
+        let op = text[end + 9..b]
+        out.push(Entry { name: op[last_part(op)..op.len()].clone(), owner: qualify(space, path), note: signature(text[b..text.len()]), member: true })
+        return
+    }
+    let owner = qualify(space, local)
+    let member = !owner.is_empty() && std.text.is_ascii_upper(owner.byte(last_part(owner)))
+    let rest = text[end..text.len()]
+    if kind == "fn" {
+        out.push(Entry { name: name.clone(), owner: move owner, note: signature(rest), member })
+        return
+    }
+    if kind == "const" {
+        out.push(Entry { name: name.clone(), owner: move owner, note: brief(rest), member })
+        return
+    }
+    out.push(Entry { name: name.clone(), owner: owner.clone(), note: kind.clone(), member })
+    if !(kind == "struct" || kind == "enum") { return }
+    let open: u64 = 0
+    while open < rest.len() && rest.byte(open) != '{' { open += 1 }
+    let close = rest.len()
+    while close > open && rest.byte(close - 1) != '}' { close -= 1 }
+    if close > open + 1 { add_members(kind == "struct", rest[open + 1..close - 1], qualify(owner, name), mut out) }
+}
+
+fn line_end(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && text.byte(i) != '\n' { i += 1 }
+    i
+}
+
+/// The type that `impl … { … }` is about.
+fn impl_of(line: str, from: u64) -> str {
+    let a = skip_spaces(line, from)
+    let i = a
+    while i + 5 <= line.len() {
+        if line.byte(i) == ' ' && line.byte(i + 1) == 'f' && line.byte(i + 2) == 'o' && line.byte(i + 3) == 'r' && line.byte(i + 4) == ' ' { a = i + 5 }
+        i += 1
+    }
+    line[a..path_end(line, a)].clone()
+}
+
+/// Reads the definitions of a Blood file.
+pub fn scan(text: str, mut out: Vec<Entry>) {
+    let lexer = syntax.start("blood")
+    let spans: Vec<syntax.Span> = []
+    let space = ""
+    // The service, trait or type whose braces the line is in.
+    let holder = ""
+    // A struct or an enum that goes on for several lines, and where it started.
+    let open = ""
+    let open_space = ""
+    let open_depth: u64 = 0
+    let depth: u64 = 0
+    let a: u64 = 0
+    while a < text.len() {
+        let z = line_end(text, a)
+        let line = text[a..if z > a && text.byte(z - 1) == '\r' { z - 1 } else { z }]
+        let start = a
+        a = z + 1
+        spans.clear()
+        syntax.lex_line(mut lexer, line, mut spans)
+        let opens: u64 = 0
+        let closes: u64 = 0
+        let lead: syntax.Tone = .Space
+        for s in spans {
+            if s.tone is .Space { continue }
+            if lead is .Space { lead = s.tone }
+            if s.tone is .Punctuation {
+                for k in s.start..s.end {
+                    if line.byte(k) == '{' { opens += 1 }
+                    if line.byte(k) == '}' { closes += 1 }
+                }
+            }
+        }
+        let was = depth
+        depth = (depth + opens).saturating_sub(closes)
+        if depth == 0 && was == 0 { holder = "" }
+        if !open.is_empty() {
+            if !(lead is .Comment) {
+                open.push(",")
+                open.push(line)
+            }
+            if depth <= open_depth {
+                add_item(open, 0, open.len(), open_space, mut out)
+                open = ""
+            }
+            continue
+        }
+        if !(lead is .Keyword) || was > 1 || (was == 1 && holder.is_empty()) { continue }
+        let h = head(line)
+        let end = word_end(line, h)
+        let kind = line[h..end]
+        let inside = if was == 1 { qualify(space, holder) } else { space.clone() }
+        if kind == "namespace" && was == 0 {
+            space = line[end..line.len()].trim().clone()
+        } else if kind == "struct" || kind == "enum" {
+            if opens > closes {
+                open = line.clone()
+                open_space = move inside
+                open_depth = was
+            } else { add_item(text, start, start + line.len(), inside, mut out) }
+        } else if kind == "fn" || kind == "const" || kind == "type" {
+            add_item(text, start, start + line.len(), inside, mut out)
+        } else if kind == "service" || kind == "trait" {
+            let from = skip_spaces(line, end)
+            if was == 0 && opens > closes { holder = line[from..path_end(line, from)].clone() }
+            add_item(text, start, start + line.len(), inside, mut out)
+        } else if kind == "impl" && was == 0 && opens > closes {
+            let from = if end < line.len() && line.byte(end) == '<' { line_gt(line, end) } else { end }
+            holder = impl_of(line, from)
+        }
+    }
+    if !open.is_empty() { add_item(open, 0, open.len(), open_space, mut out) }
+}
+
+/// Just after the `>` that closes the `<` at `from`.
+fn line_gt(line: str, from: u64) -> u64 {
+    let i = from
+    while i < line.len() && line.byte(i) != '>' { i += 1 }
+    std.num.min<u64>(i + 1, line.len())
+}
+
+/// Takes the names from the listing of its library that Blood comes with, one definition per line.
+pub fn Index.load_lib(mut ix: Index, text: str) {
+    let out: Vec<Entry> = []
+    let a: u64 = 0
+    while a < text.len() {
+        let z = line_end(text, a)
+        if z > a && text.byte(a) != '#' { add_item(text, a, z, "", mut out) }
+        a = z + 1
+    }
+    out.sort_by({ x, y => std.text.cmp(x.name, y.name) })
+    ix.lib = move out
+}
+
+/// Reads a file of the project again, or for the first time.
+pub fn Index.put(mut ix: Index, path: str, text: str) {
+    let entries: Vec<Entry> = []
+    scan(text, mut entries)
+    for i in 0..ix.files.len() {
+        if ix.files[i].path == path {
+            ix.files[i].entries = move entries
+            return
+        }
+    }
+    ix.files.push(Source { path: path.clone(), entries: move entries })
+}
+
+@derive(Copy)
+struct Budget { files: u64, bytes: u64 }
+
+fn walk(mut ix: Index, dir: str, mut left: Budget, depth: u64) needs { std.sys.Fs } {
+    if depth > 12 { return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        if left.files == 0 { return }
+        if e.hidden || e.name.starts_with(".") { continue }
+        let path = join(dir, e.name)
+        match e.kind {
+            .Dir => walk(mut ix, path, mut left, depth + 1)
+            .File => {
+                if !e.name.ends_with(".blood") { continue }
+                let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+                if text.len() > left.bytes {
+                    left.files = 0
+                    return
+                }
+                left.bytes -= text.len()
+                left.files -= 1
+                let entries: Vec<Entry> = []
+                scan(text, mut entries)
+                ix.files.push(Source { path: move path, entries: move entries })
+            }
+            _ => continue
+        }
+    }
+}
+
+/// Learns the names of the Blood files in a folder, up to a limit that keeps it quick.
+pub fn Index.read_folder(mut ix: Index, root: str) needs { std.sys.Fs } {
+    ix.files.clear()
+    let left = Budget { files: MAX_FILES, bytes: MAX_BYTES }
+    walk(mut ix, root, mut left, 0)
+}
+
+fn on_path() -> Option<str> needs { std.sys.Fs, std.sys.Env } {
+    let name = if std.os.windows() { "blood.exe" } else { "blood" }
+    let .Some(path) = std.sys.Env.var("PATH") else { return .None }
+    for dir in path.split(if std.os.windows() { ";" } else { ":" }) {
+        if dir.is_empty() { continue }
+        let file = join(dir, name)
+        if std.sys.Fs.exists(file) ?? false { return .Some(move file) }
+    }
+    .None
+}
+
+/// The listing of Blood's library, which comes next to the compiler.
+pub fn lib_listing() -> Option<str> needs { Native, std.sys.Fs, std.sys.Env } {
+    for program in compilers() {
+        let found: Option<str> = if program == "blood" { on_path() } else { .Some(program.clone()) }
+        let .Some(file) = found else { continue }
+        let exe = real(file) catch { std.sys.IoError { .. } => continue }
+        let .Some(dir) = parent(exe) else { continue }
+        let text = std.sys.Fs.read_text(normalize(join(dir, "share/skill/std.sig"))) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        return .Some(move text)
+    }
+    .None
+}
+
+fn fold(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32u8 } else { c } }
+
+/// `name` starts with `prefix`, whatever the case of the letters.
+fn starts(name: str, prefix: str) -> bool {
+    if prefix.len() > name.len() { return false }
+    for i in 0..prefix.len() { if fold(name.byte(i)) != fold(prefix.byte(i)) { return false } }
+    true
+}
+
+/// `owner` is `path`, or ends with it: `ide.Doc` is `Doc` for whoever writes inside `ide`.
+fn owns(owner: str, path: str, dotted: str) -> bool { owner == path || owner.ends_with(dotted) }
+
+/// Gathers suggestions that start with `prefix`, each name once and no more than `MOST`. Those
+/// that start with other capitals go in `loose`, to come after the rest.
+struct Finder { prefix: str, seen: std.Set<str> = std.Set.new(), out: Vec<Hint> = [], loose: Vec<Hint> = [] }
+
+fn Finder.full(f: Finder) -> bool { f.out.len() >= MOST }
+
+fn Finder.offer(mut f: Finder, name: str, note: str) {
+    if f.full() || !starts(name, f.prefix) || name == f.prefix || f.seen.contains_str(name) { return }
+    let _ = f.seen.insert(name.clone())
+    let hint = Hint { name: name.clone(), note: note.clone() }
+    if name.starts_with(f.prefix) { f.out.push(move hint) } else if f.loose.len() < MOST { f.loose.push(move hint) }
+}
+
+/// What has been gathered, in the order to show it.
+fn Finder.result(mut f: Finder) -> Vec<Hint> {
+    let all = std.mem.take(mut f.out)
+    let rest = std.mem.take(mut f.loose)
+    rest.truncate(MOST - all.len())
+    all.append_move(move rest)
+    all
+}
+
+/// Offers the piece `a..z` of a text.
+fn Finder.offer_part(mut f: Finder, text: str, a: u64, z: u64) {
+    if z - a < f.prefix.len() || f.full() { return }
+    for i in 0..f.prefix.len() { if fold(text.byte(a + i)) != fold(f.prefix.byte(i)) { return } }
+    let name = text[a..z].clone()
+    f.offer(name, "")
+}
+
+/// The words of a line. `skip` is the column where the word being written ends, and `dotted` asks
+/// only for words that come after a dot.
+fn Finder.line_words(mut f: Finder, line: str, skip: u64, dotted: bool) {
+    let i: u64 = 0
+    while i < line.len() {
+        if !is_word(line.byte(i)) {
+            i += 1
+            continue
+        }
+        let z = word_end(line, i)
+        if !std.text.is_ascii_digit(line.byte(i)) && z != skip && (!dotted || (i > 0 && line.byte(i - 1) == '.')) { f.offer_part(line, i, z) }
+        i = z
+    }
+}
+
+/// The words of a document, the nearest to `at` first.
+fn Finder.words(mut f: Finder, d: Doc, at: Pos, dotted: bool) {
+    let n = d.buf.lines.len()
+    let line = std.num.min<u64>(at.line, n - 1)
+    for k in 0..REACH {
+        if f.full() || (k > line && line + k >= n) { return }
+        if k <= line { f.line_words(d.buf.lines[line - k], if k == 0 { at.col } else { NONE }, dotted) }
+        if k > 0 && line + k < n { f.line_words(d.buf.lines[line + k], NONE, dotted) }
+    }
+}
+
+/// What belongs to `path`, and the namespaces right under it.
+fn Finder.children(mut f: Finder, entries: Vec<Entry>, path: str, dotted: str, under: str) {
+    for e in entries {
+        if f.full() { return }
+        if owns(e.owner, path, dotted) { f.offer(e.name, e.note) }
+        if e.owner.starts_with(under) {
+            let z = under.len()
+            while z < e.owner.len() && e.owner.byte(z) != '.' { z += 1 }
+            f.offer_part(e.owner, under.len(), z)
+        }
+    }
+}
+
+/// What comes after a value and a dot, whatever the type.
+fn Finder.members(mut f: Finder, entries: Vec<Entry>) {
+    for e in entries {
+        if f.full() { return }
+        if e.member { f.offer(e.name, e.note) }
+    }
+}
+
+/// What can be written with nothing before it inside the namespace `here`.
+fn Finder.plain(mut f: Finder, entries: Vec<Entry>, here: str) {
+    for e in entries {
+        if f.full() { return }
+        if !e.member && e.owner == here { f.offer(e.name, e.note) }
+    }
+}
+
+/// The first part of every namespace.
+fn Finder.roots(mut f: Finder, entries: Vec<Entry>) {
+    for e in entries {
+        if f.full() { return }
+        let z: u64 = 0
+        while z < e.owner.len() && e.owner.byte(z) != '.' { z += 1 }
+        if z > 0 { f.offer_part(e.owner, 0, z) }
+    }
+}
+
+fn known_in(entries: Vec<Entry>, path: str, dotted: str, under: str) -> bool {
+    for e in entries { if owns(e.owner, path, dotted) || e.owner.starts_with(under) { return true } }
+    false
+}
+
+/// Something is known to belong to `path`.
+fn Index.knows(ix: Index, path: str) -> bool {
+    let dotted = ".${path}"
+    let under = "${path}."
+    for s in ix.files { if known_in(s.entries, path, dotted, under) { return true } }
+    known_in(ix.lib, path, dotted, under)
+}
+
+fn type_in(entries: Vec<Entry>, owner: str, dotted: str, field: str) -> Option<str> {
+    for e in entries {
+        if e.name == field && e.note.starts_with(":") && owns(e.owner, owner, dotted) {
+            let a = skip_spaces(e.note, 1)
+            let z = path_end(e.note, a)
+            if z > a { return .Some(e.note[a..z].clone()) }
+        }
+    }
+    .None
+}
+
+/// The type of a field of the type `owner`.
+fn Index.field_type(ix: Index, owner: str, field: str) -> Option<str> {
+    let dotted = ".${owner}"
+    for s in ix.files { if type_in(s.entries, owner, dotted, field) is .Some(t) { return .Some(t) } }
+    type_in(ix.lib, owner, dotted, field)
+}
+
+fn same_at(line: str, at: u64, word: str) -> bool {
+    if at + word.len() > line.len() { return false }
+    for i in 0..word.len() { if line.byte(at + i) != word.byte(i) { return false } }
+    true
+}
+
+/// The type a name was declared with, looking upwards from a line: `name: Type` or `let name = Type…`.
+fn declared(d: Doc, name: str, from: u64) -> Option<str> {
+    for back in 0..std.num.min<u64>(from + 1, 500) {
+        let line = d.buf.lines[from - back]
+        let at: u64 = 0
+        while at + name.len() <= line.len() {
+            let z = at + name.len()
+            if !same_at(line, at, name) || (at > 0 && is_word(line.byte(at - 1))) || (z < line.len() && is_word(line.byte(z))) {
+                at += 1
+                continue
+            }
+            let k = skip_spaces(line, z)
+            if k < line.len() && line.byte(k) == ':' {
+                let a = skip_spaces(line, k + 1)
+                if path_end(line, a) > a { return .Some(line[a..path_end(line, a)].clone()) }
+            }
+            if k < line.len() && line.byte(k) == '=' && at >= 4 && same_at(line, at - 4, "let ") {
+                // Up to the last part that starts with a capital: `Doc` in `let d = Doc.new(…)`.
+                let a = skip_spaces(line, k + 1)
+                let end = path_end(line, a)
+                let cut = a
+                let part = a
+                for j in a..end + 1 {
+                    if j == end || line.byte(j) == '.' {
+                        if part < j && std.text.is_ascii_upper(line.byte(part)) { cut = j }
+                        part = j + 1
+                    }
+                }
+                if cut > a { return .Some(line[a..cut].clone()) }
+            }
+            at = z
+        }
+    }
+    .None
+}
+
+/// What a path before a dot leads to: the type of a variable, following its fields, or a
+/// namespace or a type written as such.
+fn Index.resolve(ix: Index, d: Doc, path: str, line: u64) -> Option<str> {
+    let end: u64 = 0
+    while end < path.len() && path.byte(end) != '.' { end += 1 }
+    if declared(d, path[0..end], line) is .Some(first) {
+        let kind = if first == "str" { "std.text" } else { first.clone() }
+        while end < path.len() {
+            let a = end + 1
+            end = a
+            while end < path.len() && path.byte(end) != '.' { end += 1 }
+            let .Some(next) = ix.field_type(kind, path[a..end]) else { return .None }
+            kind = if next == "str" { "std.text" } else { move next }
+        }
+        return if ix.knows(kind) { .Some(move kind) } else { .None }
+    }
+    if ix.knows(path) { .Some(path.clone()) } else { .None }
+}
+
+/// The namespace a document says it is in.
+fn space_of(d: Doc) -> str {
+    for i in 0..std.num.min<u64>(d.buf.lines.len(), 200) {
+        let line = d.buf.lines[i]
+        if line.starts_with("namespace ") { return line[10..line.len()].trim().clone() }
+    }
+    ""
+}
+
+/// What the text just before a position is, for the colours.
+pub fn Doc.role_before(d: Doc, at: Pos) -> Role {
+    let mark = std.num.min<u64>(at.line / STRIDE, d.marks.len() - 1)
+    let painter = d.marks[mark].clone()
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
+    for i in mark * STRIDE..at.line + 1 { painter.line(d.buf.lines[i], mut spans, mut parts) }
+    for p in parts { if at.col > p.from && at.col <= p.to { return p.role } }
+    .Text
+}
+
+/// What to suggest at the caret of the active document, if anything. It suggests by itself once
+/// there is something to go on; `forced` is for when it is asked for.
+pub fn suggest(ix: Index, docs: Vec<Doc>, active: u64, forced: bool) -> Option<Menu> {
+    let d = docs[active]
+    let at = d.buf.caret
+    if d.buf.has_selection() { return .None }
+    let line = d.buf.lines[at.line]
+    if at.col < line.len() && is_word(line.byte(at.col)) { return .None }
+    let from = at.col
+    while from > 0 && is_word(line.byte(from - 1)) { from -= 1 }
+    let prefix = line[from..at.col]
+    if !prefix.is_empty() && std.text.is_ascii_digit(prefix.byte(0)) { return .None }
+    // After one dot, not after the two of a range.
+    let dotted = from > 0 && line.byte(from - 1) == '.' && !(from > 1 && line.byte(from - 2) == '.')
+    if !dotted && !forced && std.text.char_count(prefix) < 2 { return .None }
+    if d.role_before(at) is .Comment | .Str | .Number { return .None }
+    let f = Finder { prefix: prefix.clone() }
+    if dotted {
+        let a = from - 1
+        while a > 0 && is_path(line.byte(a - 1)) { a -= 1 }
+        let path = line[a..from - 1].clone()
+        let found = false
+        if !path.is_empty() && !path.starts_with(".") {
+            if ix.resolve(d, path, at.line) is .Some(owner) {
+                found = true
+                let dot = ".${owner}"
+                let under = "${owner}."
+                for s in ix.files { f.children(s.entries, owner, dot, under) }
+                f.children(ix.lib, owner, dot, under)
+            }
+        }
+        // Without knowing what is before the dot, by name alone, and only once a letter is written.
+        if !found && (forced || !prefix.is_empty()) {
+            f.words(d, at, true)
+            for s in ix.files { f.members(s.entries) }
+            f.members(ix.lib)
+        }
+    } else {
+        let here = space_of(d)
+        f.words(d, at, false)
+        for s in ix.files { f.plain(s.entries, here) }
+        let a: u64 = 0
+        while a < KEYWORDS.len() {
+            let z = word_end(KEYWORDS, a)
+            f.offer_part(KEYWORDS, a, z)
+            a = z + 1
+        }
+        for i in 0..docs.len() { if i != active { f.words(docs[i], Pos { line: 0, col: NONE }, false) } }
+        f.plain(ix.lib, "std")
+        for s in ix.files { f.roots(s.entries) }
+        f.roots(ix.lib)
+    }
+    let items = f.result()
+    if items.is_empty() { return .None }
+    .Some(Menu { from, items: move items })
+}
+
+/// Moves the choice up or down, going round at the ends.
+pub fn Menu.step(mut m: Menu, down: bool) {
+    let n = m.items.len()
+    m.pick = if down { (m.pick + 1) % n } else { (m.pick + n - 1) % n }
+    if m.pick < m.top { m.top = m.pick }
+    if m.pick >= m.top + MENU_ROWS { m.top = m.pick + 1 - MENU_ROWS }
+    m.moved = true
+}
