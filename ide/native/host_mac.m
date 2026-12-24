@@ -19,6 +19,9 @@ uint64_t ide_pick_folder(uint8_t *out, uint64_t cap) {
     @autoreleasepool {
         // At startup there is no window yet, and the panel would open without coming to the front.
         [[NSApplication sharedApplication] setActivationPolicy:NSApplicationActivationPolicyRegular];
+        // Nor has the application finished launching: the window library sees to that with its first
+        // window, and a panel shown before then can leave that window off the screen.
+        if (NSApp.windows.count == 0) [NSApp finishLaunching];
         [NSApp activateIgnoringOtherApps:YES];
         NSOpenPanel *panel = [NSOpenPanel openPanel];
         panel.canChooseFiles = NO;
