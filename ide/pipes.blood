@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The language server's process, and who looks after its pipes.
+///
+/// A pipe is meant to be tried and never waited on. On Windows writing is not like that: what
+/// does not fit in the pipe waits until the other side reads, however long that takes, and a
+/// server that has stopped reading would hold the window with it. So on Windows a thread of its
+/// own writes and reads; everywhere, the window only leaves things on a tray and picks up what
+/// has been left there for it.
+namespace ide
+
+/// At most this much waits on the tray, either way, so that a long text does not hold the window.
+const HELD: u64 = 1048576
+/// How much goes to the pipe in one go.
+const PIECE: u64 = 65536
+/// How long the thread sleeps with nothing to do: while something is expected, and otherwise.
+const SHORT_NAP_NS: u64 = 10000000
+const LONG_NAP_NS: u64 = 250000000
+
+/// What the window and the porter leave for each other.
+struct Tray {
+    /// Which process is meant: another number ends the one before.
+    turn: u64 = 0
+    /// One just started, that the porter has not taken up yet.
+    fresh: Option<std.sys.IoChild> = .None
+    /// What is to be written to it, and whether its input is closed after that.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    shut: bool = false
+    /// Its number while it is being written to, which may be waiting for it to read: ended from
+    /// the window, it lets the porter go.
+    busy: u32 = 0
+    /// How much has been written to it, what it has written, the last line of its complaints,
+    /// and whether it has ended or its pipes have broken.
+    wrote: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    note: str = ""
+    gone: bool = false
+    /// Something is expected of it soon: the thread looks more often.
+    eager: bool = false
+    /// The thread is to end. It could not be started, if `refused`.
+    quit: bool = false
+    refused: bool = false
+}
+
+struct Hub { tray: std.sync.Mutex<Tray>, bell: std.sync.Channel<u8> }
+
+/// A hold on the tray. The window has one and the thread another; each is given back to `Line.drop`.
+pub struct Line { priv hub: std.sync.Shared<Hub> }
+
+pub fn Line.new() -> Line { Line { hub: std.sync.Shared.new(Hub { tray: std.sync.Mutex.new(Tray {}), bell: std.sync.Channel.new<u8>(1) }) } }
+
+pub fn Line.share(l: Line) -> Line { Line { hub: l.hub.share() } }
+
+/// Whatever was left on the tray goes with the last hold on it.
+pub fn Line.drop(move l: Line) needs { std.sys.Process } {
+    let Line { hub } = move l
+    std.sync.Shared.release_with(move hub) { move h =>
+        let Hub { tray, bell } = move h
+        let Tray { fresh, .. } = std.sync.Mutex.into_inner(move tray)
+        if move fresh is .Some(c) { std.sys.IoChild.abort(move c) }
+        std.sync.Channel.release(move bell)
+    }
+}
+
+fn Line.with<R: ?Discard>(l: Line, body: (mut Tray) -> R from { body }) -> R { std.sync.Shared.with(l.hub) { hub => hub.tray.with(body) } }
+
+/// Wakes the thread: there is something for it.
+fn Line.ring(l: Line) { std.sync.Shared.with(l.hub) { hub => { let _ = hub.bell.try_send(1u8) } } }
+
+fn Line.nap(l: Line, ns: u64) { std.sync.Shared.with(l.hub) { hub => { let _ = hub.bell.recv_timeout(ns) } } }
+
+/// Leaves another process to look after, or none, in place of the one there was. Returns one that
+/// was left before and never taken up, for the caller to end.
+fn Line.swap(l: Line, move next: Option<std.sys.IoChild>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let other = move next
+    l.with { mut t =>
+        t.turn += 1
+        if t.busy != 0 { std.sys.Process.kill(t.busy.to_u64(), 9) ?? () }
+        t.busy = 0
+        t.out.clear()
+        t.back.clear()
+        t.wrote = 0
+        t.shut = false
+        t.gone = false
+        t.eager = false
+        std.mem.swap(mut t.fresh, mut other)
+    }
+    other
+}
+
+/// Leaves on the tray as much of `bytes` as there is room for, and returns how much that was.
+fn Line.give(l: Line, bytes: [u8], eager: bool) -> u64 {
+    l.with { mut t =>
+        let n = std.num.min<u64>(bytes.len(), HELD.saturating_sub(t.out.len()))
+        t.out.push_bytes(bytes[0..n])
+        t.eager = eager
+        n
+    }
+}
+
+/// What the tray holds for the window, as `take` found it.
+@derive(Copy)
+struct Left { alive: bool, held: u64, wrote: u64 }
+
+/// Picks up what the server has written and the last line of its complaints, if there is a new one.
+fn Line.take(l: Line, mut back: std.bytes.Bytes, mut note: str) -> Left {
+    l.with { mut t =>
+        back.push_bytes(t.back.view_of())
+        t.back.clear()
+        if !t.note.is_empty() { note = std.mem.take(mut t.note) }
+        Left { alive: !t.gone, held: t.out.len(), wrote: t.wrote }
+    }
+}
+
+/// Has the process's input closed once everything has been written to it, which is how a server
+/// ends on its own, and gives it up to `ns` to do so.
+fn Line.close_and_wait(l: Line, ns: u64) needs { std.sys.Clock } {
+    l.with { mut t =>
+        t.shut = true
+        t.eager = true
+    }
+    l.ring()
+    let begun = std.sys.Clock.now()
+    while !l.gone() && std.sys.Clock.now() - begun < ns { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+fn Line.gone(l: Line) -> bool { l.with { mut t => t.gone } }
+
+/// Tells the thread to end, and with it whatever process it has. If that process is being
+/// written to and is not reading, it is ended from here, or the thread would go on waiting.
+fn Line.quit(l: Line) needs { std.sys.Process } {
+    l.with { mut t =>
+        t.quit = true
+        if t.busy != 0 { std.sys.Process.kill(t.busy.to_u64(), 9) ?? () }
+        t.busy = 0
+    }
+    l.ring()
+}
+
+/// There was no thread to be had: the window has to look after the pipes itself.
+pub fn Line.refused(l: Line) -> bool { l.with { mut t => t.refused } }
+
+/// Who holds the server's process and moves what there is between its pipes and the tray: the
+/// window itself where a pipe can be tried, a thread where it cannot.
+struct Porter {
+    child: Option<std.sys.IoChild> = .None
+    turn: u64 = 0
+    /// The process has ended: there is nothing more to move until there is another.
+    over: bool = false
+    piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    errors: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Moves what there is between the process and the tray. Only the writing may wait, and only on
+/// Windows. Returns whether anything moved.
+fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
+    // Another process, or none: it takes the place of the one there was, which is ended.
+    let other: Option<std.sys.IoChild> = .None
+    let turn = p.turn
+    l.with { mut t =>
+        if t.turn != turn { std.mem.swap(mut t.fresh, mut other) }
+        turn = t.turn
+    }
+    if turn != p.turn {
+        p.turn = turn
+        p.over = false
+        std.mem.swap(mut p.child, mut other)
+    }
+    if move other is .Some(old) { std.sys.IoChild.abort(move old) }
+    if p.over { return false }
+    let .Some(c) = std.mem.take(mut p.child) else { return false }
+    // Looked at before reading: once it has ended, this reading gets the rest.
+    let done = (c.try_wait() ?? .None) is .Some(_)
+    let alive = true
+    let moved = false
+    loop {
+        p.piece.clear()
+        let shut = l.with { mut t =>
+            let mine = t.turn == p.turn
+            if mine { p.piece.push_bytes(t.out.view_range(0, std.num.min<u64>(t.out.len(), PIECE))) }
+            if p.piece.len() > 0 { t.busy = c.pid() }
+            mine && t.shut && t.out.is_empty()
+        }
+        if p.piece.is_empty() {
+            if shut { c.close_stdin() }
+            break
+        }
+        let n = c.write_some(p.piece.view_of()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => { alive = false; 0 }
+        }
+        l.with { mut t =>
+            t.busy = 0
+            if t.turn == p.turn {
+                t.out.consume(n)
+                t.wrote += n
+            }
+        }
+        if n == 0 { break }
+        moved = true
+    }
+    // What it writes is only taken while the window keeps picking it up: left there, it would pile up.
+    let reads: u64 = l.with { mut t => if t.back.len() < HELD { 32 } else { 0 } }
+    for _ in 0..reads {
+        let n = c.read_stdout_within(mut p.back, 0) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => { alive = false; break }
+        }
+        if n == 0 { alive = false; break }
+        moved = true
+    }
+    // Its complaints are taken away so that they never fill its pipe; only the last line is kept.
+    let note = ""
+    for _ in 0..32 {
+        p.errors.clear()
+        if (c.read_stderr_within(mut p.errors, 0) ?? 0) == 0 { break }
+        let lines = std.text.from_utf8_lossy(p.errors.view_of()).trim().split("\n")
+        if lines.len() > 0 { note = brief_to(lines[lines.len() - 1], 200) }
+    }
+    p.over = !alive || done
+    l.with { mut t =>
+        if t.turn == p.turn {
+            t.back.push_bytes(p.back.view_of())
+            if !note.is_empty() { t.note = note.clone() }
+            t.gone = p.over
+        }
+    }
+    p.back.clear()
+    // There is never another one there to end, but it cannot be left to chance.
+    if std.mem.replace(mut p.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+    moved
+}
+
+/// Looks after the pipes until the window says it is leaving: what a thread of its own does.
+/// `from` is the thread that asked for it. With no thread to be had this runs on that same one,
+/// which must not stay here: it says so and goes back.
+pub fn mind(move l: Line, from: u64) needs { std.sys.Process } {
+    if std.perf.thread_id() == from {
+        l.with { mut t => t.refused = true }
+        Line.drop(move l)
+        return
+    }
+    let p = Porter {}
+    loop {
+        let moved = p.carry(l)
+        let quit = false
+        let eager = false
+        l.with { mut t =>
+            quit = t.quit
+            eager = t.eager
+        }
+        if quit || std.tasks.scope_cancelled() { break }
+        if !moved { l.nap(if eager { SHORT_NAP_NS } else { LONG_NAP_NS }) }
+    }
+    let Porter { child, .. } = move p
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Line.drop(move l)
+}

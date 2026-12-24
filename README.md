@@ -143,6 +143,7 @@ The IDE's code is in `ide/`:
 | `search.blood` | Find in every file of the folder |
 | `errors.blood` | The errors in the output, to mark them on the code |
 | `server.blood` | The conversation with Blood's language server |
+| `pipes.blood` | The language server's process, and who writes to it and reads from it |
 | `cards.blood` | The card about what is under the pointer |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |

@@ -11,6 +11,8 @@ pub const PAUSE_NS: u64 = 400000000
 const STUCK_NS: u64 = 120000000000
 /// How many times in a row it may end badly before it is left off.
 const TRIES: u64 = 3
+/// How long one that is doing nothing is given to end on its own when the editor leaves.
+const GOODBYE_NS: u64 = 150000000
 /// The server stops at a message over 16 MiB.
 const MAX_SEND: u64 = 16000000
 /// A message from it over this size is skipped without keeping it.
@@ -485,8 +487,8 @@ fn answer(q: Query, result: str) -> Event {
 
 /// The server's process, and the conversation with it. It has to be handed back to `Server.stop`.
 ///
-/// Its pipes are only ever tried, never waited on: a server that is busy, stuck or gone costs the
-/// window nothing. If it ends, it is started again, a few times; then it is left off.
+/// Its pipes are never waited on from here: a server that is busy, stuck or gone costs the window
+/// nothing. If it ends, it is started again, a few times; then it is left off.
 pub struct Server {
     /// Where `blood` may be, in order, and the environment it is started in.
     programs: Vec<str>
@@ -498,16 +500,23 @@ pub struct Server {
     why: Option<Why> = .Some(.Idle)
     /// The last line it wrote to its error output: why it does nothing, when it says so.
     note: str = ""
-    priv child: Option<std.sys.IoChild> = .None
-    /// Its pipe took something the last time.
+    /// The tray it shares with whoever looks after the process: `porter` here, unless a thread
+    /// of its own does (`minded`).
+    priv line: Line
+    priv porter: Porter = Porter {}
+    priv minded: bool = false
+    /// There is a process.
+    priv running: bool = false
+    /// Its pipe took something the last time; how much it has taken, and how much still waits.
     priv moving: bool = false
+    priv wrote: u64 = 0
+    priv held: u64 = 0
     /// How many times in a row it has ended badly, and when to start it again.
     priv fails: u64 = 0
     priv again: u64 = 0
     priv born: u64 = 0
     /// When the loop has to come back without being called, as the last `poll` left it.
     priv next: Option<u64> = .None
-    priv errors: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
 /// The editor's own environment with one thing changed. A project may name the version of Blood it
@@ -523,11 +532,11 @@ fn surroundings() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings() } }
+pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), line: Line.new() } }
 
 pub fn Server.state(s: Server) -> State {
     if s.why is .Some(w) { return .Off(w) }
-    if s.child is .None || !s.client.ready { return .Starting }
+    if !s.running || !s.client.ready { return .Starting }
     if s.client.free() { .Ready } else { .Busy }
 }
 
@@ -555,15 +564,15 @@ pub fn Server.revive(mut s: Server) {
     }
 }
 
-pub fn Server.wants(mut s: Server, path: str, rev: u64, now: u64) -> bool { s.child is .Some(_) && s.client.wants(path, rev, now) }
+pub fn Server.wants(mut s: Server, path: str, rev: u64, now: u64) -> bool { s.running && s.client.wants(path, rev, now) }
 
-pub fn Server.tell(mut s: Server, path: str, text: str, rev: u64) { if s.child is .Some(_) { s.client.tell(path, text, rev) } }
+pub fn Server.tell(mut s: Server, path: str, text: str, rev: u64) { if s.running { s.client.tell(path, text, rev) } }
 
 pub fn Server.forget(mut s: Server, path: str) { s.client.forget(path) }
 
 pub fn Server.keep(mut s: Server, open: str -> bool from { open }) { s.client.keep(open) }
 
-pub fn Server.ask(mut s: Server, move q: Query) { if s.child is .Some(_) { s.client.ask(move q) } }
+pub fn Server.ask(mut s: Server, move q: Query) { if s.running { s.client.ask(move q) } }
 
 fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     for program in programs {
@@ -575,7 +584,8 @@ fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs 
 
 /// Ends the process at once, if there is one.
 fn Server.halt(mut s: Server) needs { std.sys.Process } {
-    if std.mem.take(mut s.child) is .Some(c) { std.sys.IoChild.abort(move c) }
+    if s.running { s.put(.None) }
+    s.running = false
     s.client = Client { root: "" }
     s.next = .None
 }
@@ -593,47 +603,28 @@ fn Server.failed(mut s: Server, now: u64) needs { std.sys.Process } {
     s.again = now + (1000000000 << (2 * (s.fails - 1)))
 }
 
-/// Moves what there is between the process and the conversation, without waiting for either.
-/// Returns false if the process is gone.
+/// Moves what there is between the conversation and the tray, where the process's pipes are
+/// looked after, without waiting for anything. Returns false if the process is gone.
 fn Server.carry(mut s: Server) -> bool needs { std.sys.Process } {
-    let .Some(c) = std.mem.take(mut s.child) else { return false }
-    // Looked at before reading: once it has ended, this reading gets the rest.
-    let done = (c.try_wait() ?? .None) is .Some(_)
-    let alive = true
-    // A megabyte at most each time, so that a long text does not hold the window.
-    let room: u64 = 1048576
-    s.moving = false
-    while room > 0 && s.client.pending(room).len() > 0 {
-        let n = c.write_some(s.client.pending(room)) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => 0
-            std.sys.IoError { .. } => { alive = false; 0 }
-        }
-        if n == 0 { break }
-        s.client.wrote(n)
-        s.moving = true
-        room -= std.num.min<u64>(n, room)
-    }
-    for _ in 0..32 {
-        let n = c.read_stdout_within(mut s.client.back, 0) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => break
-            std.sys.IoError { .. } => { alive = false; break }
-        }
-        if n == 0 { alive = false; break }
-    }
-    // Its complaints are taken away so that they never fill its pipe; only the last line is kept.
-    for _ in 0..32 {
-        s.errors.clear()
-        if (c.read_stderr_within(mut s.errors, 0) ?? 0) == 0 { break }
-        let lines = std.text.from_utf8_lossy(s.errors.view_of()).trim().split("\n")
-        if lines.len() > 0 { s.note = brief_to(lines[lines.len() - 1], 200) }
-    }
-    s.hold(move c)
-    alive && !done
+    if !s.running { return false }
+    // Said with it: whether something is expected of the server soon.
+    let n = s.line.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
+    s.client.wrote(n)
+    if !s.minded { let _ = s.porter.carry(s.line) } else if n > 0 { s.line.ring() }
+    let left = s.line.take(mut s.client.back, mut s.note)
+    s.moving = left.wrote != s.wrote
+    s.wrote = left.wrote
+    s.held = left.held
+    left.alive
 }
 
-/// Keeps the process. There is never another one there to end, but it cannot be left to chance.
-fn Server.hold(mut s: Server, move c: std.sys.IoChild) needs { std.sys.Process } {
-    if std.mem.replace(mut s.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+/// Leaves a process to be looked after, or none, in place of the one there was, which is ended.
+fn Server.put(mut s: Server, move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if s.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
+    s.wrote = 0
+    s.held = 0
+    // Where the window looks after the process itself, the one there was ends now.
+    if !s.minded { let _ = s.porter.carry(s.line) } else { s.line.ring() }
 }
 
 /// Starts the server if it has to be running, gives it what is ready for it and returns what it has said.
@@ -641,7 +632,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     s.next = .None
     if s.why is .Some(_) { return [] }
     let .Some(root) = s.root else { return [] }
-    if s.child is .None {
+    if !s.running {
         if now >= s.again {
             s.client = Client.new(root)
             s.born = now
@@ -652,7 +643,8 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
                     return []
                 }
             }
-            s.hold(move c)
+            s.put(.Some(move c))
+            s.running = true
         } else {
             s.next = .Some(s.again)
             return []
@@ -675,7 +667,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     } else if !alive || s.client.broken || (!s.client.free() && waited > STUCK_NS) {
         s.failed(now)
         if s.why is .None { s.next = .Some(s.again) }
-    } else if s.client.out.len() > 0 {
+    } else if s.client.out.len() > 0 || s.held > 0 {
         // More to send than its pipe holds: the rest follows as fast as it reads, if it is reading.
         s.next = .Some(now + (if s.moving { 2000000 } else { 30000000 }))
     } else if !s.client.free() {
@@ -694,14 +686,41 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
 /// Ends the server. One that is doing nothing has its input closed first, which is how it ends on
 /// its own and cleans up after itself, and is given a moment to do so. A busy one would take as
 /// long as its check: it is not waited for.
-pub fn Server.stop(move s: Server) needs { std.sys.Process } {
-    let Server { child, client, .. } = move s
-    let .Some(c) = move child else { return }
-    if client.free() {
-        c.close_stdin()
-        let _ = c.wait_within(150000000) ?? .None
+pub fn Server.stop(move s: Server) needs { std.sys.Process, std.sys.Clock } {
+    let Server { line, porter, minded, running, client, .. } = move s
+    let Porter { child, .. } = move porter
+    if minded {
+        // The thread closes its input, sees it go and, told to leave, ends whatever is left.
+        if running && client.free() { line.close_and_wait(GOODBYE_NS) }
+        line.quit()
     }
-    std.sys.IoChild.abort(move c)
+    if move child is .Some(c) {
+        if client.free() {
+            c.close_stdin()
+            let _ = c.wait_within(GOODBYE_NS) ?? .None
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    Line.drop(move line)
+}
+
+/// Runs `body` with a thread of its own looking after the server's pipes, and ends the server and
+/// the thread after it. With no thread to be had, the window looks after them itself.
+@inline
+pub fn minded(move s: Server, body: (mut Server) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let line = s.line.share()
+    let from = std.perf.thread_id()
+    let code = scope {
+        let minder = fork { mind(move line.share(), from) }
+        s.minded = !line.refused()
+        let code = body(mut s)
+        Server.stop(move s)
+        // Cancelled, even a pipe it could not get away from lets it go.
+        std.tasks.Task.cancel(move minder)
+        code
+    }
+    Line.drop(move line)
+    code
 }
 
 /// What the window knows of the server, and what it has for it. What the server says of a text goes

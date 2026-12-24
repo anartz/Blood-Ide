@@ -724,40 +724,69 @@ test "server: one that keeps ending is started again a few times, each later, an
     }
 }
 
+/// A server that greets and then neither reads nor answers: it costs the window nothing, is ended
+/// after two minutes and another one started. Returns the number of that one, left stuck too.
+/// Where a thread looks after its pipes (`minded`) it is the thread that ends it, a moment later,
+/// and writing to the pipe is made to wait as it does on Windows, where it can be.
+fn check_stuck(mut s: Server, starts: str, path: str, minded: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let events: Vec<Event> = []
+    let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+    assert s.state() == .Ready
+    if minded { assert make_wait((std.num.parse_u64(lines_of(starts)[0]) ?? 0).to_u32()) || !std.os.linux() }
+    // Eight megabytes for a pipe that takes sixty-four kilobytes and is never emptied.
+    let text = std.text.repeat("let x = \"0123456789\"\n", 400000)
+    assert !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS)
+    s.tell(path, text, 0)
+    let longest = drive(mut s, 300, 0, mut events) { _s => false }
+    let held = s.client.out.len()
+    assert s.state() == .Busy && longest < 50 && held > 8000000
+    // Typing goes on and nothing piles up: what cannot be sent is not even asked for.
+    assert !s.wants(path, 1, 0) && !s.wants(path, 1, PAUSE_NS * 2) && s.client.out.len() == held
+    let pid = lines_of(starts)[0].clone()
+    assert lives(pid)
+    // Two minutes without an answer: it is ended, and another one started later.
+    let slow = drive(mut s, 2000, STUCK_NS + 1000000000, mut events) { s => s.state() == .Starting && !(minded && lives(pid)) }
+    assert s.state() == .Starting && !lives(pid) && slow < 100
+    // The new one is stuck too.
+    let _ = drive(mut s, 5000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Ready }
+    s.tell(path, "x", 1)
+    let _ = drive(mut s, 1000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Busy }
+    let next = lines_of(starts)
+    assert next.len() == 2 && lives(next[1]) && s.state() == .Busy
+    next[1].clone()
+}
+
 test "server: one that neither reads nor answers costs nothing, and does not outlive the editor" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let starts = t.join("starts")?
         let s = fake(t, "${greeting()}exec sleep 60\n")?
-        let events: Vec<Event> = []
-        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
-        assert s.state() == .Ready
-        // Eight megabytes for a pipe that takes sixty-four kilobytes and is never emptied.
-        let text = std.text.repeat("let x = \"0123456789\"\n", 400000)
-        let path = "${t.path()}/a.blood"
-        assert !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS)
-        s.tell(path, text, 0)
-        let longest = drive(mut s, 300, 0, mut events) { _s => false }
-        let held = s.client.out.len()
-        assert s.state() == .Busy && longest < 50 && held > 8000000
-        // Typing goes on and nothing piles up: what cannot be sent is not even asked for.
-        assert !s.wants(path, 1, 0) && !s.wants(path, 1, PAUSE_NS * 2) && s.client.out.len() == held
-        let pid = lines_of(starts)[0].clone()
-        assert lives(pid)
-        // Two minutes without an answer: it is ended, and another one started later.
-        let slow = drive(mut s, 2000, STUCK_NS + 1000000000, mut events) { s => s.state() == .Starting }
-        assert s.state() == .Starting && !lives(pid) && slow < 100
-        // Leaving while the new one is stuck too: no time lost and nobody left behind.
-        let _ = drive(mut s, 5000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Ready }
-        s.tell(path, "x", 1)
-        let _ = drive(mut s, 1000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Busy }
-        let next = lines_of(starts)
-        assert next.len() == 2 && lives(next[1]) && s.state() == .Busy
+        let last = check_stuck(mut s, starts, "${t.path()}/a.blood", false)
+        // Leaving while it is stuck: no time lost and nobody left behind.
         let before = std.sys.Clock.now()
         Server.stop(move s)
-        assert std.sys.Clock.now() - before < 100000000 && !lives(next[1])
+        assert std.sys.Clock.now() - before < 100000000 && !lives(last)
+    }
+}
+
+test "server: with a thread for its pipes, one that neither reads nor answers costs the same" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let path = "${t.path()}/a.blood"
+        let s = fake(t, "${greeting()}exec sleep 60\n")?
+        let last = ""
+        let before: u64 = 0
+        let _ = minded(move s) { mut s =>
+            last = check_stuck(mut s, starts, path, true)
+            before = std.sys.Clock.now()
+            0u8
+        }
+        assert std.sys.Clock.now() - before < 100000000 && !lives(last)
     }
 }
 
@@ -854,50 +883,99 @@ test "server: killed from outside, it comes back and is told everything again" {
     }
 }
 
+test "server: with a thread for its pipes, a long text reaches it whole" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let got = t.join("got")?
+        let s = fake(t, "${greeting()}cat > got\n")?
+        let text = std.text.repeat("let ñ = \"0123456789\"\n\t// €\n", 280000)
+        let path = "${t.path()}/a.blood"
+        let twin = Client.new(t.path())
+        let _ = hear(mut twin, HELLO)
+        twin.tell(path, text, 3)
+        let _ = twin.settle()
+        let want = twin.out.len()
+        let _ = minded(move s) { mut s =>
+            let events: Vec<Event> = []
+            let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+            assert s.state() == .Ready
+            s.tell(path, text, 3)
+            let longest = drive(mut s, 30000, 0, mut events) { s => s.client.out.len() == 0 }
+            assert s.client.out.len() == 0 && s.state() == .Busy && longest < 50
+            let _ = drive(mut s, 30000, 0, mut events) { _s => if stamp(got) is .Some(st) { st.len >= want } else { false } }
+            0u8
+        }
+        let arrived = std.sys.Fs.read(got) ?? []
+        assert arrived.len() > 9000000 && arrived.len() == twin.out.len() && std.bytes.cmp(arrived, twin.out.view_of()) is .Equal
+    }
+}
+
 /// The real server, if there is a `blood` to run: a mistake is marked where it is, goes away when
 /// it is put right, and a name can be asked about. In a folder whose name needs care.
+fn check_real(mut s: Server, root: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+    let path = join(root, "p.blood")
+    let good = "namespace p\n\n/// Two times `n`.\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn answer() -> u64 {\n    twice(21)\n}\n"
+    let bad = good.replace("twice(21)", "twice(\"ñ\")")
+    std.sys.write_text(path, good)?
+    s.aim(.Some(root.clone()))
+    let events: Vec<Event> = []
+    let _ = drive(mut s, 60000, 0, mut events) { s => s.state() != .Starting }
+    // No compiler here: nothing to try.
+    if s.state() != .Ready { return }
+    // The text in the editor is not the one on disk.
+    assert !s.wants(path, 4, 0) && s.wants(path, 4, PAUSE_NS)
+    s.tell(path, bad, 4)
+    let slow = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert heard(events).starts_with("marks ${path}@4: 6:10-6:14 type_mismatch ") && events.len() == 1 && slow < 100
+    events.clear()
+    s.tell(path, good, 5)
+    s.ask(Query { hover: true, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+    s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    let got = heard(events)
+    assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
+    assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
+    // A question on its own is answered at once.
+    events.clear()
+    s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
+    let before = std.sys.Clock.now()
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert heard(events) == "place ${path}@5 3:30 -> ${path} 3:13|" && std.sys.Clock.now() - before < 1000000000
+    // Closed, and nothing more is said about it.
+    events.clear()
+    s.keep { _p => false }
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert events.len() == 0 && s.note.is_empty()
+}
+
 test "server: with the real one, from a mistake to its place and back" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let root = t.join("pro yecto ñ %41")?
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
-        let path = join(root, "p.blood")
-        let good = "namespace p\n\n/// Two times `n`.\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn answer() -> u64 {\n    twice(21)\n}\n"
-        let bad = good.replace("twice(21)", "twice(\"ñ\")")
-        std.sys.write_text(path, good)?
         let s = Server.new(["blood"])
         defer Server.stop(move s)
-        s.aim(.Some(root.clone()))
-        let events: Vec<Event> = []
-        let _ = drive(mut s, 60000, 0, mut events) { s => s.state() != .Starting }
-        // No compiler here: nothing to try.
-        if s.state() != .Ready { return }
-        // The text in the editor is not the one on disk.
-        assert !s.wants(path, 4, 0) && s.wants(path, 4, PAUSE_NS)
-        s.tell(path, bad, 4)
-        let slow = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert heard(events).starts_with("marks ${path}@4: 6:10-6:14 type_mismatch ") && events.len() == 1 && slow < 100
-        events.clear()
-        s.tell(path, good, 5)
-        s.ask(Query { hover: true, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
-        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        let got = heard(events)
-        assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
-        assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
-        // A question on its own is answered at once.
-        events.clear()
-        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
-        let before = std.sys.Clock.now()
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert heard(events) == "place ${path}@5 3:30 -> ${path} 3:13|" && std.sys.Clock.now() - before < 1000000000
-        // Closed, and nothing more is said about it.
-        events.clear()
-        s.keep { _p => false }
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert events.len() == 0 && s.note.is_empty()
+        check_real(mut s, root)?
+    }
+}
+
+/// The same with a thread of its own looking after the pipes, as on Windows.
+test "server: with the real one and a thread for its pipes, from a mistake to its place and back" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("pro yecto ñ %41")?
+        let s = Server.new(["blood"])
+        let failed = false
+        let _ = minded(move s) { mut s =>
+            check_real(mut s, root) catch { std.sys.IoError { .. } => failed = true }
+            0u8
+        }
+        assert !failed
     }
 }
 

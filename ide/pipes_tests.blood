@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The server's pipes: a process that does not read holds whoever writes to it, never the window.
+namespace ide
+
+/// A process that never reads what it is sent, and does not end by itself for a good while.
+fn deaf() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = if std.os.windows() { "ping" } else { "sleep" }
+    let args: Vec<str> = if std.os.windows() { ["-n", "120", "127.0.0.1"] } else { ["120"] }
+    std.sys.spawn_io(std.sys.Command { program, args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, std.sys.SpawnOptions.piped())?
+}
+
+/// Makes writing to a process wait for it to read once its pipe is full, as it always does on
+/// Windows: of this program's own files, the one that is the other end of its input is told to.
+/// False where that cannot be found out, which is anywhere but Linux.
+fn make_wait(pid: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let theirs = std.sys.Fs.read_link("/proc/${pid}/fd/0") catch { std.sys.IoError { .. } => return false }
+    let entries = std.sys.Fs.list("/proc/self/fd") catch { std.sys.IoError { .. } => return false }
+    let found = false
+    for e in entries {
+        if (std.sys.Fs.read_link("/proc/self/fd/${e.name}") ?? "") != theirs { continue }
+        let fd = std.num.parse_i64(e.name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        std.os.fcntl_nonblocking(fd.to_i32(), false) catch { std.os.Errno { .. } => continue }
+        found = true
+    }
+    found
+}
+
+/// The process with this number is still there.
+fn there(pid: u32) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok() }
+
+/// Waits until the process with this number is gone, for two seconds at most. Returns whether it is.
+fn left(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while there(pid) && std.sys.Clock.now() - begun < 2000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    !there(pid)
+}
+
+/// Ends a process that was left on the tray and never taken up, if there is one. Returns whether there was.
+fn spare(move c: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    if move c is .Some(old) {
+        std.sys.IoChild.abort(move old)
+        return true
+    }
+    false
+}
+
+/// Leaves megabytes on the tray for `ms`, as the window would. Returns the longest that took, in nanoseconds.
+fn feed(l: Line, megabyte: [u8], ms: u64) -> u64 needs { std.sys.Clock } {
+    let back = std.bytes.Bytes.new()
+    let note = ""
+    let longest: u64 = 0
+    let begun = std.sys.Clock.now()
+    while std.sys.Clock.now() - begun < ms * 1000000 {
+        let before = std.sys.Clock.now()
+        let _ = l.give(megabyte, true)
+        l.ring()
+        let _ = l.take(mut back, mut note)
+        longest = std.num.max<u64>(longest, std.sys.Clock.now() - before)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    longest
+}
+
+test "pipes: what is left on the tray waits there, as much as fits, until it is written" {
+    provide { std.sys.Host } {
+        let line = Line.new()
+        let megabyte: Vec<u8> = Vec.filled(1048576, 'x')
+        assert line.give(megabyte[0..1000], true) == 1000 && line.give(megabyte, true) == HELD - 1000 && line.give(megabyte, true) == 0
+        let back = std.bytes.Bytes.new()
+        let note = "before"
+        let found = line.take(mut back, mut note)
+        assert found.alive && found.held == HELD && found.wrote == 0 && back.is_empty() && note == "before"
+        // Another process, or none, starts from nothing: what was for the one before is not for it.
+        line.with { mut t =>
+            t.back.push_str("answer")
+            t.note = "last words"
+            t.gone = true
+        }
+        assert !spare(line.swap(.None))
+        let after = line.take(mut back, mut note)
+        assert after.alive && after.held == 0 && back.is_empty() && note == "last words"
+        Line.drop(move line)
+    }
+}
+
+/// Whether a process the porter is writing to, which is when it may be held, is ended from the
+/// window: by leaving, if `quit`, or by putting none in its place.
+fn let_go(l: Line, move c: std.sys.IoChild, quit: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = c.pid()
+    let running = pid != 0u32 && (c.try_wait() ?? .None) is .None
+    l.with { mut t => t.busy = pid }
+    let none = if quit { l.quit(); true } else { !spare(l.swap(.None)) }
+    let forgotten = l.with { mut t => t.busy } == 0u32
+    let begun = std.sys.Clock.now()
+    while (c.try_wait() ?? .None) is .None && std.sys.Clock.now() - begun < 2000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    let over = (c.try_wait() ?? .None) is .Some(_)
+    std.sys.IoChild.abort(move c)
+    running && none && forgotten && over
+}
+
+/// Whether a process left on a tray and never taken up goes with the tray.
+fn goes_with_tray(move c: std.sys.IoChild) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = c.pid()
+    let l = Line.new()
+    let first = !spare(l.swap(.Some(move c))) && there(pid)
+    Line.drop(move l)
+    first && left(pid)
+}
+
+test "pipes: a process that is being written to is ended from the window, which lets go whoever writes" {
+    provide { std.sys.Host } {
+        let line = Line.new()
+        defer Line.drop(move line)
+        assert let_go(line, deaf()?, false)
+        assert let_go(line, deaf()?, true)
+        assert goes_with_tray(deaf()?)
+    }
+}
+
+fn two_deaf() -> (std.sys.IoChild, std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = deaf()?
+    let d = deaf() catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move c)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    (c, d)
+}
+
+/// With a thread of its own for the pipes, as on Windows. There, writing to a pipe that is full
+/// waits for the other side to read: it is the thread that waits. On Linux the pipes are made to
+/// behave the same.
+test "pipes: a process that does not read holds its thread, never the window" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let megabyte: Vec<u8> = Vec.filled(1048576, 'x')
+        let (c, d) = two_deaf()?
+        let first = c.pid()
+        let second = d.pid()
+        let waits = (make_wait(first) && make_wait(second)) || std.os.windows()
+        assert waits || !std.os.linux()
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        let leaving: u64 = 0
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !line.refused()
+            assert !spare(line.swap(.Some(move c)))
+            // Megabytes for a pipe that holds sixty-four kilobytes and is never emptied.
+            let longest = feed(line, megabyte, 400)
+            let back = std.bytes.Bytes.new()
+            let note = ""
+            let found = line.take(mut back, mut note)
+            assert longest < 100000000 && found.alive && found.held > HELD - 262144 && found.wrote > 0 && found.wrote <= 262144
+            // Where writing waits, the thread is there now, waiting with it.
+            if waits { assert line.with { mut t => t.busy } == first }
+            // Ended from the window, the thread is free for the next one, and tells nothing of the one before.
+            assert !spare(line.swap(.None))
+            line.ring()
+            assert left(first)
+            assert !spare(line.swap(.Some(move d)))
+            let again = feed(line, megabyte, 400)
+            let next = line.take(mut back, mut note)
+            assert again < 100000000 && next.alive && next.wrote > 0 && next.wrote <= 262144 && there(second)
+            if waits { assert line.with { mut t => t.busy } == second }
+            // Leaving while it waits: no time lost, and nobody left behind.
+            leaving = std.sys.Clock.now()
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        assert std.sys.Clock.now() - leaving < 1000000000 && left(second)
+        Line.drop(move line)
+    }
+}
+
+/// How much of what the process has written waits on the tray a moment after there is `most` of
+/// it, or after five seconds without that much.
+fn piled(l: Line, most: u64) -> u64 needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while (l.with { mut t => t.back.len() }) < most && std.sys.Clock.now() - begun < 5000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    std.sys.Clock.sleep(std.time.millis(100))
+    l.with { mut t => t.back.len() }
+}
+
+test "pipes: what a process writes is not taken faster than the window picks it up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        // It writes without end, as fast as it is read.
+        let c = std.sys.spawn_io(std.sys.Command { program: "yes", args: [], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, std.sys.SpawnOptions.piped())?
+        let pid = c.pid()
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !spare(line.swap(.Some(move c)))
+            line.ring()
+            // The window is busy with something else: once there is a megabyte, no more is taken.
+            let waiting = piled(line, HELD)
+            assert waiting >= HELD && waiting < HELD * 4 && piled(line, 0) == waiting
+            // Picked up, more comes.
+            let back = std.bytes.Bytes.new()
+            let note = ""
+            assert line.take(mut back, mut note).alive && back.len() == waiting
+            line.ring()
+            assert piled(line, 1) > 0
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        assert left(pid)
+        Line.drop(move line)
+    }
+}
