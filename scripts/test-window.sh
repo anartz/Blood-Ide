@@ -109,19 +109,33 @@ if [ "$(uname)" = Darwin ]; then
     other=$(mktemp -d /tmp/ide.XXXX)/project
     cp -R "$(dirname "$0")/example" "$other"
     open "${ide%/Contents/*}"
-    sleep 10
-    pid=$(pgrep -nf "${ide##*/Fleam/}") || fail "it does not start with a double click"
-    photo 6-choose
-    sys 'keystroke "/"'; sleep 1
-    sys 'key code 51'; write "$other"; sleep 1
-    enter; sleep 1; enter
-    for _ in $(seq 40); do
+    windows() { osascript -e "tell application \"System Events\" to get name of windows of (first process whose unix id is $pid)" 2>/dev/null || echo none; }
+    pid=
+    for _ in $(seq 60); do
         sleep 0.5
-        title=$(osascript -e "tell application \"System Events\" to get name of window 1 of (first process whose unix id is $pid)" 2>/dev/null) || true
-        [[ "$title" != project* ]] || break
+        pid=$(pgrep -nf "${ide##*/Fleam/}") || continue
+        [ "$(windows)" = none ] || [ -z "$(windows)" ] || break
+    done
+    [ -n "$pid" ] || fail "it does not start with a double click"
+    sleep 3
+    photo 6-choose
+    # On a slow machine the panel may miss some keys: it is tried again while the folder does not open.
+    title=
+    for attempt in 1 2 3; do
+        front
+        sys 'keystroke "/"'; sleep 1
+        sys 'keystroke "a" using command down'; write "$other"; sleep 1
+        enter; sleep 1; enter
+        for _ in $(seq 20); do
+            sleep 0.5
+            title=$(windows)
+            [[ "$title" != *"project — Fleam"* ]] || break 2
+        done
+        kill -0 "$pid" 2>/dev/null || fail "the IDE closed by itself while choosing a folder"
+        echo "attempt $attempt: windows [$title], in front: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
     photo 7-chosen
-    [[ "$title" == project* ]] || fail "it did not open the chosen folder: $title"
+    [[ "$title" == *"project — Fleam"* ]] || fail "it did not open the chosen folder: [$title]"
     shortcut q
 fi
 echo "window: ok"
