@@ -154,6 +154,7 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
 - `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
 - `patches/win-close.patch`: on Windows 10, the window sometimes hung when a program ended.
+- `patches/win-clipboard.patch`: on Windows, copying failed now and then.
 
 `patches/mac-intel.patch` is applied to the compiler for Intel Macs.
 
