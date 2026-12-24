@@ -3,7 +3,7 @@
 # Copyright (C) 2026 anartz
 # Opens the IDE on Linux or a Mac, types in it as a person would and checks the result.
 # Usage: test-window.sh PROGRAM PHOTO_FOLDER [with-compiler]
-# On Linux it needs xdotool, ImageMagick and a screen (`xvfb-run`).
+# On Linux it needs xdotool, xclip, ImageMagick and a screen (`xvfb-run`).
 set -euo pipefail
 ide=$1
 photos=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -12,8 +12,8 @@ cp -R "$(dirname "$0")/example" "$proj"
 main="$proj/main.blood"
 
 if [ "$(uname)" = Darwin ]; then
-    photo() { screencapture -x "$photos/$1.png"; }
-    sys() { osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
+    shoot() { screencapture -x "$photos/$1.png"; }
+    sys() { there; osascript -e "tell application \"System Events\" to $1" > /dev/null; sleep 0.4; }
     front() { sys "set frontmost of (first process whose unix id is $pid) to true"; }
     write() { sys "keystroke \"$1\""; }
     shortcut() { sys "keystroke \"$1\" using command down"; }
@@ -35,28 +35,45 @@ int main(int n, char **v) {
     }
 }
 C
-    save_with_mouse() {
-        local at
-        at=$(osascript -e "tell application \"System Events\" to get position of window 1 of (first process whose unix id is $pid)")
-        "$mouse" $((${at%%,*} + 160)) $((${at##*, } + 51)); sleep 0.4
+    # A click at a point of the window, counted from its top left corner, or from the opposite side if negative.
+    click() {
+        local x=$1 y=$2 left top wide high
+        there
+        IFS=', ' read -r left top wide high <<< "$(osascript -e "tell application \"System Events\" to get {position, size} of window 1 of (first process whose unix id is $pid)")"
+        [ "$x" -ge 0 ] || x=$((wide + x))
+        [ "$y" -ge 0 ] || y=$((high + y))
+        "$mouse" $((left + x)) $((top + y)); sleep 0.4
     }
+    save_with_mouse() { click 160 51; }
+    clipboard() { pbpaste; }
 else
-    photo() { import -window root "$photos/$1.png"; }
-    key() { xdotool key "$1"; sleep 0.4; }
-    front() { xdotool windowfocus "$(xdotool search --onlyvisible --name 'Fleam' | head -1)"; sleep 0.4; }
-    write() { xdotool type --delay 25 "$1"; sleep 0.4; }
+    shoot() { import -window root "$photos/$1.png"; }
+    key() { there; xdotool key "$1"; sleep 0.4; }
+    front() { there; xdotool windowfocus "$(xdotool search --onlyvisible --name 'Fleam' | head -1)"; sleep 0.4; }
+    write() { there; xdotool type --delay 25 "$1"; sleep 0.4; }
     shortcut() { key "ctrl+$1"; }
     go_end() { key ctrl+End; }
     enter() { key Return; }
     escape() { key Escape; }
     everywhere() { key ctrl+shift+f; }
     run() { key F5; }
-    save_with_mouse() {
-        xdotool mousemove --window "$(xdotool search --onlyvisible --name 'Fleam' | head -1)" 66 23 click 1; sleep 0.4
+    click() {
+        local x=$1 y=$2 id WIDTH HEIGHT
+        there
+        id=$(xdotool search --onlyvisible --name 'Fleam' | head -1)
+        eval "$(xdotool getwindowgeometry --shell "$id" | grep -E '^(WIDTH|HEIGHT)=')"
+        [ "$x" -ge 0 ] || x=$((WIDTH + x))
+        [ "$y" -ge 0 ] || y=$((HEIGHT + y))
+        xdotool mousemove --window "$id" "$x" "$y" click 1; sleep 0.4
     }
+    save_with_mouse() { click 66 23; }
+    clipboard() { xclip -o -selection clipboard; }
 fi
 visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
-fail() { photo failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
+fail() { shoot failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
+# Before every key, click and photo: an IDE that has gone must not pass for one that did nothing.
+there() { kill -0 "$pid" 2>/dev/null || fail "the IDE closed by itself"; }
+photo() { there; shoot "$1"; }
 
 "$ide" "$main" 2> "$photos/errors.txt" &
 pid=$!
@@ -84,7 +101,14 @@ grep -q "// new file" "$extra" || fail "the new file was not created or written"
 shortcut f; write "new"; photo 3-find; escape
 write "old"; shortcut s; sleep 1
 grep -q "// old file" "$extra" || fail "find did not select the text"
-shortcut w; rm "$extra"
+# Closing its tab leaves the window, with the other file in front: what is typed now goes there.
+shortcut w; sleep 1
+kill -0 $pid 2>/dev/null || fail "closing a tab closed the IDE"
+write "//closed"; shortcut s; sleep 1
+grep -q "//closed" "$main" || fail "closing a tab did not leave the other file in front"
+rm "$extra"
+shortcut z; shortcut s; sleep 1
+! grep -q "//closed" "$main" || fail "undo did not take away what was typed after closing a tab"
 
 # What is found in the whole folder opens where it is, selected.
 everywhere; write "The total"; sleep 1; enter; photo 4-everywhere; escape
@@ -94,8 +118,20 @@ shortcut z; shortcut s; sleep 1
 for _ in 1 2 3; do grep -q '"The total is' "$main" || { shortcut z; shortcut s; sleep 1; }; done
 grep -q '"The total is' "$main" || fail "undo did not bring the text back"
 if [ "${3:-}" = with-compiler ]; then
+    # What the example writes has to reach the output, which the Copy button hands over: it is on the
+    # right of the bar over the output, at a fixed height from the bottom of the window.
     run
-    sleep 1
+    said=
+    for _ in $(seq 120); do
+        sleep 1
+        busy=$(pgrep -P $pid || true)
+        click -35 -234
+        said=$(clipboard 2> /dev/null || true)
+        [[ "$said" != *"The total is 42"* ]] || break
+        # Once the compiler has started and gone, what the output says is all there will be.
+        [[ "$said" != *'$ blood'* ]] || [ -n "$busy" ] || break
+    done
+    [[ "$said" == *"The total is 42"* ]] || fail "F5 did not run the example; the output says: $said"
     for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
     sleep 1
 fi
