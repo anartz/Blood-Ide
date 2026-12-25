@@ -172,7 +172,6 @@ repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and appli
 - `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
 - `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
-- `patches/win-close.patch`: on Windows 10, the window sometimes hung when a program ended.
 - `patches/click-keys.patch`: on Linux, clicks did not tell whether Ctrl or Shift were held.
 - `patches/win-clipboard.patch`: on Windows, copying failed if another program was using the clipboard.
 
@@ -197,5 +196,6 @@ distribute it, with or without changes:
 - share your version under this same licence, with its source code;
 - say that you have modified it, if you have.
 
-The packages of Blood that `scripts/library.sh` brings, and `patches/`, keep Blood's MIT licence
+The packages of Blood that `scripts/library.sh` brings, `patches/` and `pty/`, which comes from one of
+them, keep Blood's MIT licence
 (`licenses/blood`).
