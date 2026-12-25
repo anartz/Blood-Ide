@@ -6,14 +6,14 @@
 ///
 /// `ui` marks many of the functions that call these as allocating nothing, and what is allocated
 /// here counts against them: none of these allocates on Blood's heap but `open`, `present_frame`,
-/// `set_title`, `font` and the clipboard, which `ui` calls from places with no such limit.
+/// `set_title` and `font`, which `ui` calls from places with no such limit.
 namespace host.linux
 
 /// What this host can do beyond the basics, as `ui` asks: nothing optional yet.
 const CAPS: u64 = 0
 
 /// Every library of the system this host calls.
-pub bundle Sys = { Xcb, Shm, Xkb, Ft, Hb, Fc, Mem, C }
+pub bundle Sys = { Xcb, Shm, Randr, Xkb, Ft, Hb, Fc, Mem, C }
 
 /// A claim on a window's state, or nothing when there is no such window or its state is already
 /// out: the call came from inside another one on it.
@@ -110,19 +110,21 @@ pub fn ui_set_theme(window: u64, light: u64) -> u64 { let _ = window; let _ = li
 
 @target(os: "linux")
 @export("blood_ui_set_window_level")
-pub fn ui_set_window_level(window: u64, level: u64) -> u64 { let _ = window; let _ = level; 0 }
+pub fn ui_set_window_level(window: u64, level: u64) -> u64 {
+    if level > 4 { return 0 }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let ok = provide { Sys } { set_level(slot.shell[0], level) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    ok
+}
 
 @target(os: "linux")
 @export("blood_ui_set_logical_size")
 pub fn ui_set_logical_size(window: u64, w_pt: u32, h_pt: u32) {
-    if w_pt < 10u32 || h_pt < 10u32 { return }
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
-    if !slot.shell[0].dead {
-        slot.shell[0].w_pt = std.num.min<u32>(w_pt, 16384u32)
-        slot.shell[0].h_pt = std.num.min<u32>(h_pt, 16384u32)
-        provide { Sys } { let _ = Xcb.configure_window(slot.shell[0].conn, slot.shell[0].win, 12u16, [slot.shell[0].w_pt, slot.shell[0].h_pt]) }
-    }
+    provide { Sys } { set_logical_size(mut slot.shell[0], w_pt, h_pt) }
     std.hot.box_restore<Slot>(move lease, move slot)
 }
 
@@ -131,10 +133,9 @@ pub fn ui_set_logical_size(window: u64, w_pt: u32, h_pt: u32) {
 pub fn ui_set_min_size(window: u64, min_w_pt: f32, min_h_pt: f32) -> u64 {
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
-    slot.shell[0].min_w = min_w_pt
-    slot.shell[0].min_h = min_h_pt
+    let ok = provide { Sys } { set_min_size(mut slot.shell[0], min_w_pt, min_h_pt) }
     std.hot.box_restore<Slot>(move lease, move slot)
-    1
+    ok
 }
 
 @target(os: "linux")
@@ -150,7 +151,13 @@ pub fn ui_set_overlay_hits(window: u64, rects: [ui.engine.ClipRect], blocking_le
 
 @target(os: "linux")
 @export("blood_ui_toggle_fullscreen")
-pub fn ui_toggle_fullscreen(window: u64) -> u64 { let _ = window; 0 }
+pub fn ui_toggle_fullscreen(window: u64) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let ok = provide { Sys } { toggle_fullscreen(mut slot.shell[0]) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    ok
+}
 
 @target(os: "linux")
 @export("blood_ui_post_event")
@@ -228,7 +235,7 @@ pub fn ui_gpu_fence(window: u64, token: u64) -> u64 { let _ = window; let _ = to
 @target(os: "linux")
 @export("blood_ui_font")
 pub fn ui_font(window: u64, face: u64, spec: [u8], weight: u64) -> u64 {
-    let name = std.text.from_utf8_slice(spec) catch { std.Malformed { .. } => "" }
+    let name = std.text.from_utf8_lossy(spec)
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
     let ok = provide { std.Unsafe, Sys } { slot.shell[0].text.register(face, name, weight) }
@@ -265,8 +272,7 @@ pub fn ui_font_metrics(window: u64, size_pt: f32, face: u64, mut out: [f32]) -> 
 pub fn ui_clipboard_read(window: u64, mut out: [u8]) -> u64 {
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
-    let n = std.num.min<u64>(slot.shell[0].clipboard.len(), out.len)
-    for i in 0..n { out[i] = slot.shell[0].clipboard[i] }
+    let n = provide { std.Unsafe, Sys } { clip_read(mut slot.shell[0], mut out) }
     std.hot.box_restore<Slot>(move lease, move slot)
     n
 }
@@ -276,10 +282,9 @@ pub fn ui_clipboard_read(window: u64, mut out: [u8]) -> u64 {
 pub fn ui_clipboard_write(window: u64, text: [u8]) -> u64 {
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
-    slot.shell[0].clipboard.clear()
-    for b in text { slot.shell[0].clipboard.push(b) }
+    let ok = provide { std.Unsafe, Sys } { clip_write(mut slot.shell[0], text) }
     std.hot.box_restore<Slot>(move lease, move slot)
-    1
+    ok
 }
 
 @target(os: "linux")
@@ -288,8 +293,10 @@ pub fn ui_window_display(window: u64, mut out: [ui.DisplayMetrics]) -> u64 {
     if out.len < 1 { return 0 }
     let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
     let (lease, slot) = std.hot.box_open<Slot>(move ticket)
-    out[0] = display(slot.shell[0])
+    let m = provide { std.Unsafe, Sys } { display(slot.shell[0]) }
     std.hot.box_restore<Slot>(move lease, move slot)
+    let .Some(d) = m else { return 0 }
+    out[0] = d
     1
 }
 

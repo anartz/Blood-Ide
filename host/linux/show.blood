@@ -1,0 +1,125 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Puts on the window what has changed of the canvas. On the server's own machine frames go through
+/// memory shared with it; to another machine, through the connection.
+namespace host.linux
+
+/// The memory shared with the X server: its segment there, its address here, and its size in pixels.
+@derive(Copy)
+pub struct Shared {
+    /// The event that says that the server has read what it was told to; 0 when the server shares no
+    /// memory, or cannot.
+    event: u8
+    seg: u32
+    at: u64
+    w: u64
+    h: u64
+    /// Frames the server has still to read, and when the last was sent. Until then what it is reading
+    /// is not written over: what changes meanwhile waits, together, in `Shell.owed`.
+    waiting: u64
+    sent_ns: u64
+}
+
+/// A server that says nothing for this long has refused the frame: a word is not waited for for ever.
+const READ_NS: u64 = 250000000
+
+pub const NONE: host.Damage = host.Damage { x0: 0, y0: 0, x1: 0, y1: 0, tiles: 0 }
+
+fn Shared.new(first: Option<u8>) -> Shared { Shared { event: first ?? 0u8, seg: 0u32, at: 0, w: 0, h: 0, waiting: 0, sent_ns: 0 } }
+
+/// The server has read a frame.
+fn Shared.taken(mut m: Shared) { m.waiting = m.waiting.saturating_sub(1) }
+
+fn Shared.drop(mut m: Shared, conn: u64) needs { Shm, C } {
+    if m.at == 0 { return }
+    let _ = Shm.detach(conn, m.seg)
+    let _ = C.shmdt(m.at)
+    m.at = 0
+    m.w = 0
+    m.h = 0
+    m.waiting = 0
+}
+
+/// Has a segment of `w` by `h` pixels. False when there is none to be had: from then on, none is asked for.
+fn Shared.take(mut m: Shared, conn: u64, w: u64, h: u64) -> bool needs { Xcb, Shm, C } {
+    if m.event == 0u8 { return false }
+    if m.at != 0 && m.w == w && m.h == h { return true }
+    m.drop(conn)
+    // A segment only this user can open, gone when both sides have let go of it.
+    let id = C.shmget(0, w * h * 4, 896)
+    if id < 0 { m.event = 0u8; return false }
+    let at = C.shmat(id, 0, 0)
+    if at == std.u64.MAX || at == 0 {
+        let _ = C.shmctl(id, 0, 0)
+        m.event = 0u8
+        return false
+    }
+    // A server on another machine says that it has the extension, and refuses here.
+    let seg = Xcb.generate_id(conn)
+    let refused = Xcb.request_check(conn, Shm.attach(conn, seg, id.to_u32(), 1u8))
+    let _ = C.shmctl(id, 0, 0)
+    if refused != 0 {
+        C.free(refused)
+        let _ = C.shmdt(at)
+        m.event = 0u8
+        return false
+    }
+    m.seg = seg
+    m.at = at
+    m.w = w
+    m.h = h
+    true
+}
+
+/// The smallest rectangle that holds both.
+fn joined(a: host.Damage, b: host.Damage) -> host.Damage {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    host.Damage { x0: std.num.min<u64>(a.x0, b.x0), y0: std.num.min<u64>(a.y0, b.y0), x1: std.num.max<u64>(a.x1, b.x1), y1: std.num.max<u64>(a.y1, b.y1), tiles: a.tiles + b.tiles }
+}
+
+/// The window has lost what it showed in a rectangle, in pixels.
+fn Shell.owe(mut s: Shell, x: u64, y: u64, w: u64, h: u64) { s.owed = joined(s.owed, host.Damage { x0: x, y0: y, x1: x + w, y1: y + h, tiles: 0 }) }
+
+/// Shows what is owed, unless the server is still reading the last frame: it is called again when
+/// the server is done. True when it had to wait for an answer of the server's.
+fn show(mut s: Shell) -> bool needs { Xcb, Shm, Mem, C } {
+    if s.owed.is_empty() || s.dead || !s.visible { return false }
+    if s.shared.waiting > 0 {
+        if now_ns() - s.shared.sent_ns < READ_NS { return false }
+        s.shared.waiting = 0
+    }
+    // The window may be larger than the canvas until the next frame.
+    let (w, h) = (s.canvas.w, s.canvas.h)
+    let d = host.Damage { x0: s.owed.x0, y0: s.owed.y0, x1: std.num.min<u64>(s.owed.x1, w), y1: std.num.min<u64>(s.owed.y1, h), tiles: 0 }
+    s.owed = NONE
+    if d.is_empty() { return false }
+    let before = s.shared.seg
+    let tried = s.shared.event != 0u8
+    if s.shared.take(s.conn, w, h) {
+        let dw = d.x1 - d.x0
+        for y in d.y0..d.y1 {
+            let row = s.canvas.px.view_of()[y * w + d.x0..y * w + d.x1]
+            let _ = Mem.give(s.shared.at + (y * w + d.x0) * 4, row, dw * 4)
+        }
+        let _ = Shm.put_image(s.conn, s.win, s.gc, w.to_u16(), h.to_u16(), d.x0.to_u16(), d.y0.to_u16(), dw.to_u16(), (d.y1 - d.y0).to_u16(), d.x0.to_i16(), d.y0.to_i16(), s.depth, 2u8, 1u8, s.shared.seg, 0u32)
+        s.shared.waiting += 1
+        s.shared.sent_ns = now_ns()
+    } else { put_rows(s, d) }
+    let _ = Xcb.flush(s.conn)
+    tried && (s.shared.event == 0u8 || s.shared.seg != before)
+}
+
+/// Sends the changed rows through the connection, whole, as many at a time as one request holds.
+fn put_rows(s: Shell, d: host.Damage) needs { Xcb } {
+    let w = s.canvas.w
+    let room = (Xcb.max_request(s.conn).to_u64() * 4).saturating_sub(64)
+    let step = std.num.max<u64>(room / (w * 4), 1)
+    let y = d.y0
+    while y < d.y1 {
+        let n = std.num.min<u64>(step, d.y1 - y)
+        let rows = s.canvas.px.view_of()[y * w..(y + n) * w]
+        let _ = Xcb.put_image(s.conn, 2u8, s.win, s.gc, w.to_u16(), n.to_u16(), 0i16, y.to_i16(), 0u8, s.depth, (n * w * 4).to_u32(), rows)
+        y += n
+    }
+}

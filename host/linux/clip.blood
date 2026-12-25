@@ -1,0 +1,312 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The clipboard shared with the other programs of an X server: its `CLIPBOARD` selection. Whoever
+/// copied last owns it, and hands the text over each time another program asks. A text too long for
+/// one request goes in parts (`INCR`), either way.
+///
+/// Texts are kept in memory of the system's, so that nothing here counts against the functions of
+/// `ui` that may not allocate.
+namespace host.linux
+
+/// The most that is taken from another program: `ui` takes less.
+const TAKE_MAX: u64 = 4194304
+/// The most that is offered to the others.
+const OFFER_MAX: u64 = 67108864
+/// What each part holds of a text that goes in parts.
+const PART: u64 = 262144
+/// How long another program may take to answer, or to give each part, and all of it.
+const ANSWER_NS: u64 = 1000000000
+const WHOLE_NS: u64 = 5000000000
+/// How long a text just taken waits for `ui`, which first asks how long it is and then for it.
+const KEPT_NS: u64 = 1000000000
+
+/// A text on its way to another program, in parts: each goes when the one before has been taken.
+@derive(Copy)
+struct Sending { to: u32, property: u32, target: u32, data: u64, len: u64, at: u64, since: u64 }
+
+pub struct Clip {
+    /// What was copied here, and whether the server says that it is what the clipboard has.
+    priv data: u64
+    priv len: u64
+    priv owned: bool
+    /// What was taken from another program, until `ui` picks it up.
+    priv taken: u64
+    priv taken_len: u64
+    priv taken_room: u64
+    priv taken_ns: u64
+    /// A question to another program: in which form, and how it goes.
+    priv asking: bool
+    priv target: u32
+    priv in_parts: bool
+    priv done: bool
+    priv good: bool
+    priv sends: [Sending; 4]
+}
+
+const NOTHING: Sending = Sending { to: 0u32, property: 0u32, target: 0u32, data: 0, len: 0, at: 0, since: 0 }
+
+pub fn Clip.new() -> Clip {
+    Clip {
+        data: 0, len: 0, owned: false, taken: 0, taken_len: 0, taken_room: 0, taken_ns: 0
+        asking: false, target: 0u32, in_parts: false, done: false, good: false, sends: [NOTHING; 4]
+    }
+}
+
+fn let_go(mut p: u64) needs { C } {
+    if p != 0 { C.free(p) }
+    p = 0
+}
+
+fn Clip.forget(mut c: Clip) needs { C } {
+    let_go(mut c.data)
+    c.len = 0
+    c.owned = false
+}
+
+fn Clip.forget_taken(mut c: Clip) needs { C } {
+    let_go(mut c.taken)
+    c.taken_len = 0
+    c.taken_room = 0
+}
+
+pub fn Clip.close(mut c: Clip) needs { C } {
+    c.forget()
+    c.forget_taken()
+    for i in 0..4u64 { let_go(mut c.sends[i].data) }
+}
+
+fn owner(s: Shell) -> u32 needs { Xcb, C, std.Unsafe } {
+    let reply = Xcb.get_selection_owner_reply(s.conn, Xcb.get_selection_owner(s.conn, s.atoms[CLIPBOARD]), 0)
+    if reply == 0 { return 0u32 }
+    let w = u32_at(reply, 8)
+    C.free(reply)
+    w
+}
+
+fn is_text_form(s: Shell, target: u32) -> bool {
+    target != 0u32 && (target == s.atoms[UTF8_STRING] || target == s.atoms[TEXT_UTF8] || target == s.atoms[TEXT_PLAIN] || target == ATOM_STRING)
+}
+
+/// Another program asks for what was copied here: which forms there are, or the text itself.
+fn clip_asked(mut s: Shell, ev: u64) needs { Xcb, Mem, C, std.Unsafe } {
+    let to = u32_at(ev, 12)
+    let selection = u32_at(ev, 16)
+    let target = u32_at(ev, 20)
+    // Old programs name no property: the form's own name is used.
+    let property = if u32_at(ev, 24) != 0u32 { u32_at(ev, 24) } else { target }
+    let answered = false
+    if s.clip.owned && selection == s.atoms[CLIPBOARD] && to != 0u32 && to != s.win {
+        if target != 0u32 && target == s.atoms[TARGETS] {
+            let forms: [u32; 5] = [s.atoms[TARGETS], s.atoms[UTF8_STRING], s.atoms[TEXT_UTF8], s.atoms[TEXT_PLAIN], ATOM_STRING]
+            let _ = Xcb.change_property_atoms(s.conn, 0u8, to, property, ATOM_ATOM, 32u8, 5u32, forms)
+            answered = true
+        } else if is_text_form(s, target) && s.clip.len > 0 {
+            if s.clip.len + 1024 <= Xcb.max_request(s.conn).to_u64() * 4 {
+                let _ = Xcb.change_property_at(s.conn, 0u8, to, property, target, 8u8, s.clip.len.to_u32(), s.clip.data)
+                answered = true
+            } else { answered = send_in_parts(mut s, to, property, target) }
+        }
+    }
+    let note: [u32; 8] = [31u32, u32_at(ev, 4), to, selection, target, if answered { property } else { 0u32 }, 0u32, 0u32]
+    let _ = Xcb.send_event(s.conn, 0u8, to, 0u32, note)
+    let _ = Xcb.flush(s.conn)
+}
+
+/// Announces a text that goes in parts. It is a copy: what is copied here later does not change it.
+fn send_in_parts(mut s: Shell, to: u32, property: u32, target: u32) -> bool needs { Xcb, Mem, C } {
+    if s.atoms[INCR] == 0u32 { return false }
+    let now = now_ns()
+    let slot: Option<u64> = .None
+    for i in 0..4u64 { if s.clip.sends[i].to == 0u32 || now - s.clip.sends[i].since > WHOLE_NS { slot = .Some(i) } }
+    let .Some(i) = slot else { return false }
+    let_go(mut s.clip.sends[i].data)
+    s.clip.sends[i] = NOTHING
+    let data = C.calloc(1, s.clip.len)
+    if data == 0 { return false }
+    let _ = Mem.copy(data, s.clip.data, s.clip.len)
+    s.clip.sends[i] = Sending { to, property, target, data, len: s.clip.len, at: 0, since: now }
+    // The other window says that it has taken a part by removing the property.
+    let _ = Xcb.change_window_attributes(s.conn, to, 2048u32, [PROPERTY_CHANGE])
+    let _ = Xcb.change_property_atoms(s.conn, 0u8, to, property, s.atoms[INCR], 32u8, 1u32, [s.clip.len.to_u32()])
+    true
+}
+
+/// A property has changed, here or in a window that is taking a text in parts.
+fn clip_property(mut s: Shell, ev: u64) needs { Xcb, Mem, C, std.Unsafe } {
+    let window = u32_at(ev, 4)
+    let property = u32_at(ev, 8)
+    if u8_at(ev, 16) == 0u8 {
+        if s.clip.asking && s.clip.in_parts && window == s.win && property == s.atoms[FLEAM_TEXT] { take_part(mut s, property) }
+        return
+    }
+    for i in 0..4u64 {
+        let part = s.clip.sends[i]
+        if part.to != window || part.property != property || part.data == 0 { continue }
+        // After the last part goes an empty one, which says that it is over.
+        let n = std.num.min<u64>(PART, part.len - part.at)
+        let _ = Xcb.change_property_at(s.conn, 0u8, window, property, part.target, 8u8, n.to_u32(), part.data + part.at)
+        if n == 0 {
+            let _ = Xcb.change_window_attributes(s.conn, window, 2048u32, [0u32])
+            let_go(mut s.clip.sends[i].data)
+            s.clip.sends[i] = NOTHING
+        } else {
+            s.clip.sends[i].at += n
+            s.clip.sends[i].since = now_ns()
+        }
+        let _ = Xcb.flush(s.conn)
+        return
+    }
+}
+
+/// Another program has copied something: what was copied here is no longer what the clipboard has.
+/// The notice may be older than the last copy made here, so the server is asked.
+fn clip_lost(mut s: Shell, ev: u64) needs { Xcb, C, std.Unsafe } {
+    if u32_at(ev, 12) != s.atoms[CLIPBOARD] || owner(s) == s.win { return }
+    s.clip.forget()
+    s.clip.forget_taken()
+}
+
+/// The answer to what was asked: the text is in a property of this window, or there is none.
+fn clip_answer(mut s: Shell, ev: u64) needs { Xcb, Mem, C, std.Unsafe } {
+    if !s.clip.asking || u32_at(ev, 8) != s.win || u32_at(ev, 12) != s.atoms[CLIPBOARD] || u32_at(ev, 16) != s.clip.target { return }
+    if u32_at(ev, 20) == 0u32 { s.clip.done = true } else { take_part(mut s, u32_at(ev, 20)) }
+}
+
+/// Takes what the property holds and removes it: all of the text, a part, or the notice of parts.
+fn take_part(mut s: Shell, property: u32) needs { Xcb, Mem, C, std.Unsafe } {
+    let reply = Xcb.get_property_reply(s.conn, Xcb.get_property(s.conn, 1u8, s.win, property, 0u32, 0u32, (TAKE_MAX / 4).to_u32()), 0)
+    if reply == 0 { s.clip.done = true; return }
+    let kind = u32_at(reply, 8)
+    if !s.clip.in_parts && kind != 0u32 && kind == s.atoms[INCR] {
+        s.clip.in_parts = true
+        C.free(reply)
+        let _ = Xcb.flush(s.conn)
+        return
+    }
+    let n = u32_at(reply, 16).to_u64()
+    if s.clip.in_parts && kind == 0u32 {
+        // There is no property: a notice of a part that has already been taken. Only one that is there
+        // and empty says that it is over.
+        C.free(reply)
+        return
+    }
+    if s.clip.in_parts && n == 0 {
+        s.clip.done = true
+        s.clip.good = true
+    } else if u8_at(reply, 1) != 8u8 || u32_at(reply, 12) != 0u32 || !s.clip.append(reply + 32, n) {
+        s.clip.done = true
+    } else if !s.clip.in_parts {
+        s.clip.done = true
+        s.clip.good = true
+    }
+    C.free(reply)
+    let _ = Xcb.flush(s.conn)
+}
+
+fn Clip.append(mut c: Clip, from: u64, n: u64) -> bool needs { Mem, C } {
+    if n > TAKE_MAX - c.taken_len { return false }
+    if c.taken_len + n > c.taken_room {
+        let room = std.num.max<u64>(std.num.max<u64>(c.taken_room * 2, c.taken_len + n), 4096)
+        let p = C.realloc(c.taken, room)
+        if p == 0 { return false }
+        c.taken = p
+        c.taken_room = room
+    }
+    let _ = Mem.copy(c.taken + c.taken_len, from, n)
+    c.taken_len += n
+    true
+}
+
+/// Offers a text to the other programs. An empty one leaves the clipboard with nothing.
+pub fn clip_write(mut s: Shell, text: [u8]) -> u64 needs { Xcb, Mem, C, std.Unsafe } {
+    if s.dead || s.atoms[CLIPBOARD] == 0u32 || text.len > OFFER_MAX { return 0 }
+    let data: u64 = 0
+    if text.len > 0 {
+        data = C.calloc(1, text.len)
+        if data == 0 { return 0 }
+        let _ = Mem.keep(data, text, text.len)
+    }
+    s.clip.forget()
+    s.clip.forget_taken()
+    s.clip.data = data
+    s.clip.len = text.len
+    let _ = Xcb.set_selection_owner(s.conn, if text.len > 0 { s.win } else { 0u32 }, s.atoms[CLIPBOARD], 0u32)
+    s.clip.owned = text.len > 0 && owner(s) == s.win
+    if Xcb.has_error(s.conn) != 0 { die(mut s); return 0 }
+    1
+}
+
+/// Hands a text over: its length when there is no room at all, and nothing when there is too little.
+fn hand(data: u64, len: u64, mut out: [u8]) -> u64 needs { Mem } {
+    if data == 0 || out.len == 0 { return len }
+    if len > out.len { return 0 }
+    let _ = Mem.take(mut out, data, len)
+    len
+}
+
+/// The clipboard's text into `out`. With no room in `out`, how long it is; the text is then kept a
+/// moment, for the call that follows.
+pub fn clip_read(mut s: Shell, mut out: [u8]) -> u64 needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    if s.dead || s.clip.asking { return 0 }
+    pump(mut s)
+    if Xcb.has_error(s.conn) != 0 { die(mut s); return 0 }
+    if s.clip.owned { return hand(s.clip.data, s.clip.len, mut out) }
+    if s.clip.taken != 0 {
+        let fresh = now_ns() - s.clip.taken_ns <= KEPT_NS
+        let n = if fresh { hand(s.clip.taken, s.clip.taken_len, mut out) } else { 0 }
+        if fresh && out.len == 0 { return n }
+        s.clip.forget_taken()
+        if fresh { return n }
+    }
+    let who = owner(s)
+    if who == 0u32 || who == s.win { return hand(s.clip.data, s.clip.len, mut out) }
+    // Another program has it: what was copied here is old, and is never handed over in its place.
+    s.clip.forget()
+    for target in [s.atoms[UTF8_STRING], s.atoms[TEXT_UTF8], ATOM_STRING] {
+        if target == 0u32 { continue }
+        ask(mut s, target)
+        await_answer(mut s)
+        // Whoever does not answer in one form will not in another either.
+        if s.clip.good || !s.clip.done { break }
+    }
+    if !s.clip.good || s.clip.taken_len == 0 { s.clip.forget_taken(); return 0 }
+    s.clip.taken_ns = now_ns()
+    let n = hand(s.clip.taken, s.clip.taken_len, mut out)
+    if out.len > 0 { s.clip.forget_taken() }
+    n
+}
+
+/// Asks the owner for the text in one form. The answer comes among the events.
+fn ask(mut s: Shell, target: u32) needs { Xcb, C } {
+    let _ = Xcb.delete_property(s.conn, s.win, s.atoms[FLEAM_TEXT])
+    s.clip.forget_taken()
+    s.clip.asking = true
+    s.clip.target = target
+    s.clip.in_parts = false
+    s.clip.done = false
+    s.clip.good = false
+    let _ = Xcb.convert_selection(s.conn, s.win, s.atoms[CLIPBOARD], target, s.atoms[FLEAM_TEXT], 0u32)
+    let _ = Xcb.flush(s.conn)
+}
+
+/// Waits for all of the answer.
+fn await_answer(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    let start = now_ns()
+    let sign = start
+    let (had, parts) = (0u64, false)
+    loop {
+        pump(mut s)
+        if Xcb.has_error(s.conn) != 0 { die(mut s) }
+        if s.clip.done || s.dead { break }
+        let now = now_ns()
+        if s.clip.taken_len != had || s.clip.in_parts != parts {
+            sign = now
+            had = s.clip.taken_len
+            parts = s.clip.in_parts
+        }
+        if now - sign > ANSWER_NS || now - start > WHOLE_NS { break }
+        let fds: [PollFd; 1] = [PollFd { fd: Xcb.get_fd(s.conn), events: 1i16, revents: 0i16 }]
+        if C.poll(mut fds, 50) > 0 && (fds[0].revents & 0x38i16) != 0i16 { die(mut s) }
+    }
+    s.clip.asking = false
+}
