@@ -154,6 +154,7 @@ Blood generates the code for the other systems from Linux, and there clang is en
 
 | Script | What it does |
 |---|---|
+| `library.sh` | Brings Blood's own packages that the IDE uses |
 | `generate.sh` | On Linux, generates the IDE's code for Windows and Mac |
 | `finish.sh` | On Windows or a Mac, turns it into a program |
 | `compiler.sh` | The same with the Blood compiler itself, for computers with no official download |
@@ -164,7 +165,8 @@ GitHub does all this with every change (`.github/workflows/build.yml`). When a r
 GitHub, `publish.yml` adds those packages to it. The licences of what they have inside are in
 `licenses/`.
 
-`pkg/` holds copies of packages from Blood 0.0.19 (MIT licence, `pkg/LICENSE`), with these fixes:
+The IDE is written in Blood. It draws its window with Blood's own library, `ui`, which is not in this
+repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and applies these fixes:
 
 - `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
@@ -194,4 +196,5 @@ distribute it, with or without changes:
 - share your version under this same licence, with its source code;
 - say that you have modified it, if you have.
 
-`pkg/` and `patches/` belong to Blood and keep their MIT licence.
+The packages of Blood that `scripts/library.sh` brings, and `patches/`, keep Blood's MIT licence
+(`licenses/blood`).
