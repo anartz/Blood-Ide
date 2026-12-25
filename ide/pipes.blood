@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// El proceso del servidor de lenguaje, y quién atiende sus tuberías.
+/// Un proceso con el que habla el editor, el servidor de lenguaje o el depurador, y quién atiende sus tuberías.
 ///
 /// Una tubería está para probarla y no esperarla nunca. En Windows escribir no es así: lo que no
 /// cabe en la tubería espera a que el otro lado lea, tarde lo que tarde, y un servidor que ha
 /// dejado de leer retendría con él la ventana. Así que en Windows escribe y lee un hilo propio;
 /// en todas partes, la ventana solo deja cosas en una bandeja y recoge lo que le han
-/// dejado en ella.
+/// dejado en ella. Los archivos en los que escribe allí un programa que se depura se leen de la misma
+/// manera: un disco con mucho que hacer puede tardar un rato en dar lo que hay en uno.
 namespace ide
 
 /// Cuánto se espera a un proceso cuyas tuberías se han cerrado, para saber cómo ha terminado.
@@ -40,6 +41,20 @@ struct Tray {
     gone: bool = false
     /// Cómo terminó, cuando se sabe.
     exit: Option<std.sys.Exit> = .None
+    /// Los archivos en los que escribe un programa, para que los lea el porteador: sus nombres, o ninguno si
+    /// ha de soltarlos, y cuáles son.
+    output: str = ""
+    errors: str = ""
+    set: u64 = 0
+    /// Lo que se ha leído de ellos, cuánto hay en ellos, leído o no, y si el porteador puede
+    /// tenerlos abiertos.
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    weight: u64 = 0
+    open: bool = false
+    /// Cuántas veces se ha pedido todo lo que hay en ellos, y cuántas se han contestado:
+    /// se miró después de eso, y no había más.
+    asked: u64 = 0
+    told: u64 = 0
     /// Se espera algo de él pronto: el hilo mira más a menudo.
     eager: bool = false
     /// El hilo tiene que acabar. No se pudo arrancar, si `refused`.
@@ -120,6 +135,50 @@ fn Line.take(l: Line, mut back: std.bytes.Bytes, mut note: str) -> Left {
     }
 }
 
+/// Hace que el porteador lea estos archivos de ahora en adelante.
+fn Line.read_files(l: Line, output: str, errors: str) {
+    l.with { mut t =>
+        t.output = output.clone()
+        t.errors = errors.clone()
+        t.set += 1
+        t.said.clear()
+        t.weight = 0
+        t.asked = 0
+        t.told = 0
+    }
+}
+
+/// Recoge lo que se ha leído de los archivos, y devuelve cuánto hay en ellos. Lo que el programa
+/// escribió antes de que el depurador dijera algo ya está aquí cuando eso se puede recoger: se
+/// llama después de `take`.
+fn Line.said(l: Line, mut into: std.bytes.Bytes) -> u64 {
+    l.with { mut t =>
+        into.push_bytes(t.said.view_of())
+        t.said.clear()
+        t.weight
+    }
+}
+
+/// Pide todo lo que queda en los archivos, cuando ya no escribe nadie en ellos.
+fn Line.ask_rest(l: Line) { l.with { mut t => t.asked += 1 } }
+
+/// Si todo lo que se ha pedido está ya en la bandeja.
+fn Line.all_told(l: Line) -> bool { l.with { mut t => t.told >= t.asked } }
+
+/// Hace que el porteador cierre los archivos, y olvida lo que quedara de ellos.
+fn Line.leave_files(l: Line) {
+    l.with { mut t =>
+        if t.output.is_empty() { return }
+        t.output = ""
+        t.errors = ""
+        t.set += 1
+        t.said.clear()
+    }
+}
+
+/// Si el porteador puede tener aún abiertos los archivos.
+fn Line.has_files(l: Line) -> bool { l.with { mut t => t.open } }
+
 /// Hace que se cierre la entrada del proceso cuando se le haya escrito todo, que es como un servidor
 /// acaba por su cuenta, y le da hasta `ns` para hacerlo.
 fn Line.close_and_wait(l: Line, ns: u64) needs { std.sys.Clock } {
@@ -148,7 +207,7 @@ fn Line.quit(l: Line) needs { std.sys.Process } {
 /// No se pudo tener un hilo: la ventana tiene que atender ella misma las tuberías.
 pub fn Line.refused(l: Line) -> bool { l.with { mut t => t.refused } }
 
-/// Quien tiene el proceso del servidor y mueve lo que haya entre sus tuberías y la bandeja: la propia
+/// Quien tiene el proceso y mueve lo que haya entre sus tuberías y la bandeja: la propia
 /// ventana donde una tubería se puede probar, un hilo donde no.
 struct Porter {
     child: Option<std.sys.IoChild> = .None
@@ -158,11 +217,67 @@ struct Porter {
     piece: std.bytes.Bytes = std.bytes.Bytes.new()
     back: std.bytes.Bytes = std.bytes.Bytes.new()
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Los archivos que se leen y cuáles son, lo que esta mirada ha encontrado en ellos, cuánto
+    /// hay, y qué contesta.
+    files: Files = Files {}
+    set: u64 = 0
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    weight: u64 = 0
+    told: u64 = 0
 }
 
-/// Mueve lo que haya entre el proceso y la bandeja. Solo puede esperar al escribir, y solo en
-/// Windows. Devuelve si se movió algo.
-fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
+/// Lee lo que un programa ha añadido a sus archivos, si hay alguno que leer.
+fn Porter.look(mut p: Porter, l: Line) needs { std.sys.Fs } {
+    let (set, asked, room) = (0u64, 0u64, 0u64)
+    let next = Files {}
+    l.with { mut t =>
+        set = t.set
+        asked = t.asked
+        room = MOST_OUTPUT.saturating_sub(t.said.len())
+        if set != p.set {
+            next.output = t.output.clone()
+            next.errors = t.errors.clone()
+        }
+        // Se dice antes de abrirlos: así la ventana no los da por cerrados entretanto.
+        if !t.output.is_empty() { t.open = true }
+    }
+    if set != p.set {
+        p.set = set
+        std.mem.swap(mut p.files, mut next)
+    }
+    Files.close(move next)
+    p.said.clear()
+    let n = p.files.read(mut p.said, room)
+    p.weight = p.files.weight()
+    p.told = if n == 0 && room > 0 { asked } else { 0 }
+}
+
+/// Deja en la bandeja lo que encontró `look`, si esos archivos siguen siendo los que se quieren.
+fn Porter.leave(p: Porter, mut t: Tray) {
+    if t.set != p.set { return }
+    t.said.push_bytes(p.said.view_of())
+    t.weight = p.weight
+    t.told = std.num.max<u64>(t.told, p.told)
+    t.open = !p.files.output.is_empty()
+}
+
+/// Sin ningún proceso puede haber aún archivos que acabar de leer. Devuelve si había algo en ellos.
+fn Porter.only_files(mut p: Porter, l: Line) -> bool needs { std.sys.Fs } {
+    p.look(l)
+    l.with { mut t => p.leave(mut t) }
+    !p.said.is_empty()
+}
+
+/// Devuelve todo lo que tiene.
+fn Porter.drop(move p: Porter) needs { std.sys.Process, std.sys.Fs } {
+    let Porter { child, files, .. } = move p
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Files.close(move files)
+}
+
+/// Mueve lo que haya entre el proceso y la bandeja, y de los archivos de un programa a ella.
+/// Solo pueden esperar la escritura y los archivos, y solo en Windows. Devuelve si se ha movido algo.
+fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process, std.sys.Fs } {
     // Otro proceso, o ninguno: ocupa el lugar del que había, que se termina.
     let other: Option<std.sys.IoChild> = .None
     let turn = p.turn
@@ -176,8 +291,8 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
         std.mem.swap(mut p.child, mut other)
     }
     if move other is .Some(old) { std.sys.IoChild.abort(move old) }
-    if p.over { return false }
-    let .Some(c) = std.mem.take(mut p.child) else { return false }
+    if p.over { return p.only_files(l) }
+    let .Some(c) = std.mem.take(mut p.child) else { return p.only_files(l) }
     // Se mira antes de leer: una vez que ha acabado, esta lectura se lleva el resto.
     let ended = c.try_wait() ?? .None
     let done = ended is .Some(_)
@@ -230,7 +345,10 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
     p.over = !alive || done
     // Sus tuberías se cierran un momento antes de que se sepa cómo ha terminado: ese momento se espera, una vez.
     if p.over && ended is .None { ended = c.wait_within(LAST_WORD) ?? .None }
+    // Después de lo que dice el depurador y dejado a la vez: lo que el programa escribió antes de una parada llega con ella.
+    p.look(l)
     l.with { mut t =>
+        p.leave(mut t)
         if t.turn == p.turn {
             t.back.push_bytes(p.back.view_of())
             if !note.is_empty() { t.note = note.clone() }
@@ -241,13 +359,13 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
     p.back.clear()
     // Nunca hay otro ahí que terminar, pero no se puede dejar al azar.
     if std.mem.replace(mut p.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
-    moved
+    moved || !p.said.is_empty()
 }
 
 /// Atiende las tuberías hasta que la ventana dice que se va: lo que hace un hilo propio.
 /// `from` es el hilo que lo pidió. Si no se puede tener otro hilo, esto corre en ese mismo, que no
 /// debe quedarse aquí: lo dice y vuelve.
-pub fn mind(move l: Line, from: u64) needs { std.sys.Process } {
+pub fn mind(move l: Line, from: u64) needs { std.sys.Process, std.sys.Fs } {
     if std.perf.thread_id() == from {
         l.with { mut t => t.refused = true }
         Line.drop(move l)
@@ -265,7 +383,6 @@ pub fn mind(move l: Line, from: u64) needs { std.sys.Process } {
         if quit || std.tasks.scope_cancelled() { break }
         if !moved { l.nap(if eager { SHORT_NAP_NS } else { LONG_NAP_NS }) }
     }
-    let Porter { child, .. } = move p
-    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Porter.drop(move p)
     Line.drop(move l)
 }

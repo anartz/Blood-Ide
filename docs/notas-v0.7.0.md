@@ -5,6 +5,7 @@
 - **It needs no graphics card.** The processor draws the window on every system. On Linux, Vulkan is no longer needed.
 - **On Windows it uses about half the memory.** With the example open, 31 MB instead of 59.
 - **On GNOME with Wayland** the window came without a title bar, and the mouse pointer could not be seen over it. Now it has its bar and its buttons, and the pointer is seen.
+- **On Windows, while you debug,** the window no longer waits for the disk to read what your program writes. With a slow disk it could stop for a moment.
 
 The debugger is GDB on Linux and LLDB on Windows and Mac: Fleam talks to them, it does not include them.
 
@@ -39,6 +40,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **No necesita tarjeta gráfica.** En todos los sistemas dibuja la ventana el procesador. En Linux ya no hace falta Vulkan.
 - **En Windows usa la mitad de memoria, más o menos.** Con el ejemplo abierto, 31 MB en vez de 59.
 - **En GNOME con Wayland** la ventana salía sin barra de título, y el puntero del ratón no se veía encima. Ahora tiene su barra y sus botones, y el puntero se ve.
+- **En Windows, mientras depuras,** la ventana ya no espera al disco para leer lo que escribe tu programa. Con un disco lento podía pararse un momento.
 
 El depurador es GDB en Linux y LLDB en Windows y Mac: Fleam habla con ellos, no los incluye.
 

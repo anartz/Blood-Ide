@@ -231,6 +231,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 "#
 
+/// Uno que escribe dos megabytes de una vez y termina: para entonces queda por leer la mayor parte.
+const PARTS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(std.text.repeat("sixteen letters\n", 131072))?
+    std.sys.Stdio.write_out("goodbye\n")?
+}
+"#
+
 /// Crea en `dir` un paquete llamado `probe` con este código, y devuelve la ruta de su único archivo.
 fn project(dir: str, code: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
@@ -423,6 +432,27 @@ fn session(speaks: Speaks, dir: str, stops: Vec<Stops>, apart: bool) -> Option<D
     .Some(move d)
 }
 
+/// Prueba una sesión con un hilo propio que atiende las tuberías del depurador y los archivos del
+/// programa, como la tiene el editor en Windows.
+@inline
+fn with_thread(move d: Debugger, body: (mut Debugger) -> str from { body }) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    let said = "nobody tried it"
+    let _ = watched(move d) { mut d =>
+        said = if d.minded { body(mut d) } else { "there was no thread to be had" }
+        0u8
+    }
+    said
+}
+
+/// Prueba una sesión como la tiene el editor en este sistema: con ese hilo en Windows y sin él en los demás.
+@inline
+fn as_editor(move d: Debugger, body: (mut Debugger) -> str from { body }) -> str needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    if std.os.windows() { return with_thread(move d, body) }
+    let said = body(mut d)
+    Debugger.stop(move d)
+    said
+}
+
 /// Desde un punto de parada a toda clase de valores, un paso y el final, con un depurador.
 fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
@@ -506,13 +536,12 @@ test "debugger: con gdb, desde un punto de parada a toda clase de valores y hast
 }
 
 test "debugger: con lldb, desde un punto de parada a toda clase de valores y hasta el final" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("pro yecto ñ")?, PROBE)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert whole_session(mut d, path) == ""
+        assert as_editor(move d) { mut d => whole_session(mut d, path) } == ""
     }
 }
 
@@ -584,13 +613,12 @@ test "debugger: con gdb, un programa que nunca se para solo se pausa, sigue y se
 }
 
 test "debugger: con lldb, un programa que nunca se para solo se pausa, sigue y se le dice dónde parar" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert pausing(mut d, path) == ""
+        assert as_editor(move d) { mut d => pausing(mut d, path) } == ""
     }
 }
 
@@ -641,29 +669,42 @@ test "debugger: con gdb, un programa lee lo que se escribe para él" {
 }
 
 test "debugger: con lldb, un programa lee lo que se escribe para él, o nada donde eso no se puede" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert reading(mut d) == ""
+        assert as_editor(move d) { mut d => reading(mut d) } == ""
     }
 }
 
 test "debugger: con lldb, un programa al que se le dan archivos en lugar de una terminal escribe en ellos, y lee lo que se le puede dar" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], true)? else { return }
-        defer Debugger.stop(move d)
-        assert reading(mut d) == ""
+        assert as_editor(move d) { mut d => reading(mut d) } == ""
     }
 }
 
+/// Un programa que escribe sin fin, terminado cuando ya es demasiado.
+fn poured(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let dir = d.plan.dir.clone()
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+    // Lo que escribió llegó como lo escribió, y luego se le terminó y se dijo por qué.
+    let w = Wrong {}
+    let text = wrote_text(got)
+    w.unless("what it wrote came: ${text.len()} bytes, ${brief_to(text, 60)}", text.starts_with("line 0 of many") && text.len() > 100000)
+    let words = in_words(got)
+    w.has("why it was ended", words[words.len() - std.num.min<u64>(words.len(), 300)..words.len()], "failed The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files.\n")
+    w.unless("nothing is left: ${d.phase == .Idle} ${d.pid()} ${stamp(dir) is .None}", d.phase == .Idle && d.pid() == 0 && stamp(dir) is .None)
+    w.all
+}
+
 test "debugger: a un programa que llena los archivos que se le dan se le termina antes de que llene el disco" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("pours")?, POURS)?
@@ -672,20 +713,68 @@ test "debugger: a un programa que llena los archivos que se le dan se le termina
         let plan = plan_in(parent(path) ?? "", move with)?
         plan.files = true
         plan.most_written = 300000
-        let dir = plan.dir.clone()
         let d = Debugger.new(.En)
-        defer Debugger.stop(move d)
         d.start(move plan, std.sys.Clock.now())
-        let got: Vec<Report> = []
-        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
-        // Lo que escribió llegó como lo escribió, y luego se le terminó y se dijo por qué.
-        let w = Wrong {}
-        let text = wrote_text(got)
-        w.unless("what it wrote came: ${text.len()} bytes, ${brief_to(text, 60)}", text.starts_with("line 0 of many") && text.len() > 100000)
-        let words = in_words(got)
-        w.has("why it was ended", words[words.len() - std.num.min<u64>(words.len(), 300)..words.len()], "failed The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files.\n")
-        w.unless("nothing is left: ${d.phase == .Idle} ${d.pid()} ${stamp(dir) is .None}", d.phase == .Idle && d.pid() == 0 && stamp(dir) is .None)
-        assert w.all == ""
+        assert as_editor(move d) { mut d => poured(mut d) } == ""
+    }
+}
+
+test "debugger: con un hilo propio, lo que un programa escribe en sus archivos llega entero y en su sitio" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], true)? else { return }
+        assert with_thread(move d) { mut d => reading(mut d) } == ""
+        let path = project(t.join("odd")?, ODD)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], true)? else { return }
+        assert with_thread(move d) { mut d => oddities(mut d) } == ""
+    }
+}
+
+/// Un programa que termina justo después de escribir mucho: todo está ahí antes de decir que ha terminado.
+fn last_words(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+    let text = wrote_text(got)
+    let words = in_words(got)
+    let w = Wrong {}
+    w.unless("what it wrote: ${text.len()} bytes", text.len() == 2097160 && text.starts_with("sixteen letters\n") && text.ends_with("letters\ngoodbye\n"))
+    w.unless("how it ended: ${words[words.len() - std.num.min<u64>(words.len(), 60)..words.len()]}", words.ends_with("ended 0\n"))
+    w.unless("nothing is left", d.phase == .Idle && !d.line.has_files())
+    w.all
+}
+
+test "debugger: con lldb, se enseña todo lo que un programa escribió justo antes de terminar" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("parts")?, PARTS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], true)? else { return }
+        assert with_thread(move d) { mut d => last_words(mut d) } == ""
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], true)? else { return }
+        defer Debugger.stop(move d)
+        assert last_words(mut d) == ""
+    }
+}
+
+test "debugger: con un hilo propio, irse mientras un programa llena sus archivos los cierra y no deja nada" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pours")?, POURS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], true)? else { return }
+        let (dir, pid) = ("", 0u64)
+        let said = with_thread(move d) { mut d =>
+            let got: Vec<Report> = []
+            let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 100000 || is_done(g) }
+            dir = d.plan.dir.clone()
+            pid = d.pid()
+            if d.phase == .Running && d.line.has_files() && stamp(dir) is .Some(_) { "" } else { in_words(got) }
+        }
+        assert said == "" && pid != 0
+        wait_until(5000) { is_over("${pid}") }
+        assert is_over("${pid}") && stamp(dir) is .None
     }
 }
 
@@ -775,13 +864,12 @@ test "debugger: con gdb, los textos y las listas de todas clases se enseñan com
 }
 
 test "debugger: con lldb, los textos y las listas de todas clases se enseñan como son" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("values")?, VALUES)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert every_value(mut d) == ""
+        assert as_editor(move d) { mut d => every_value(mut d) } == ""
     }
 }
 
@@ -839,14 +927,13 @@ test "debugger: con gdb, dos tipos de un mismo nombre se enseñan cada uno como 
 }
 
 test "debugger: con lldb, dos tipos con un mismo nombre no se enseñan nunca el uno como el otro" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = twins_in(t.join("twins")?)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
-        defer Debugger.stop(move d)
         // En Windows `lldb` sí los distingue; en los demás los toma por uno solo, y eso se dice.
-        assert namesakes(mut d, std.os.windows()) == ""
+        assert as_editor(move d) { mut d => namesakes(mut d, std.os.windows()) } == ""
     }
 }
 
@@ -907,13 +994,12 @@ test "debugger: con gdb, los pasos entran en las funciones del programa y no en 
 }
 
 test "debugger: con lldb, los pasos entran en las funciones del programa y no en las de la biblioteca" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("steps")?, PROBE)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert stepping(mut d) == ""
+        assert as_editor(move d) { mut d => stepping(mut d) } == ""
     }
 }
 
@@ -956,14 +1042,13 @@ test "debugger: con gdb, se dice el nombre de la señal que para el programa" {
 }
 
 test "debugger: con lldb, se dice el nombre de la señal que para el programa" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert signalled(mut d) == ""
+        assert as_editor(move d) { mut d => signalled(mut d) } == ""
     }
 }
 
@@ -1052,13 +1137,12 @@ test "debugger: con gdb, el texto escrito, los bytes que no son texto y una aval
 }
 
 test "debugger: con lldb, el texto escrito, los bytes que no son texto y una avalancha llegan, y una trampa se para donde pasó" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("odd")?, ODD)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert oddities(mut d) == ""
+        assert as_editor(move d) { mut d => oddities(mut d) } == ""
     }
 }
 
@@ -1098,14 +1182,13 @@ test "debugger: con gdb, si se termina el depurador el programa no se queda atr�
 }
 
 test "debugger: con lldb, si se termina el depurador el programa no se queda atrás" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert orphaned(mut d) == ""
+        assert as_editor(move d) { mut d => orphaned(mut d) } == ""
     }
 }
 
@@ -1152,13 +1235,12 @@ test "debugger: con gdb, lo que se le dio a una función se lee de donde está" 
 }
 
 test "debugger: con lldb, lo que se le dio a una función se lee de donde está" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("given")?, GIVEN)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert given(mut d) == ""
+        assert as_editor(move d) { mut d => given(mut d) } == ""
     }
 }
 
@@ -1206,13 +1288,12 @@ test "debugger: con gdb, un paso después de una pausa es un paso del código pr
 }
 
 test "debugger: con lldb, un paso después de una pausa es un paso del código propio del programa" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert steps_home(mut d) == ""
+        assert as_editor(move d) { mut d => steps_home(mut d) } == ""
     }
 }
 
@@ -1261,13 +1342,12 @@ test "debugger: con gdb, un punto de parada que se pone con el programa en march
 }
 
 test "debugger: con lldb, un punto de parada que se pone con el programa en marcha se toma sin que se vea, y no se pierde nada de lo escrito" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        defer Debugger.stop(move d)
-        assert marked_unseen(mut d, path) == ""
+        assert as_editor(move d) { mut d => marked_unseen(mut d, path) } == ""
     }
 }
 
@@ -1319,13 +1399,12 @@ test "debugger: con gdb, un paso en marcha no se pierde por un punto de parada q
 }
 
 test "debugger: con lldb, un paso en marcha no se pierde por un punto de parada que se ponga entretanto" {
-    provide { std.sys.Host, std.os.Libc, UnixSys } {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
-        defer Debugger.stop(move d)
-        assert step_kept(mut d, path, true) == ""
+        assert as_editor(move d) { mut d => step_kept(mut d, path, true) } == ""
     }
 }
 
