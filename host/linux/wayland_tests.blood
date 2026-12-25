@@ -1,0 +1,177 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The parts of the Wayland window that need no compositor. With one, `scripts/test-wayland.sh`.
+namespace host.linux
+
+/// A place for notes with little room, as the one a connection has.
+fn notes(room: u64) -> Way needs { C, std.Unsafe } {
+    let w = Way.none()
+    w.pad = C.calloc(1, PAD)
+    std.ffi.MutPtr.from_raw<Pad>(w.pad).write(Pad { notes: C.calloc(room, NOTE), len: 0, room, lost: 0, offer_table: 0 })
+    w
+}
+
+fn throw_away(mut w: Way) needs { C, std.Unsafe } {
+    C.free(u64_at(w.pad, 0))
+    C.free(w.pad)
+    w.pad = 0
+}
+
+@target(os: "linux")
+test "wayland notes: all are kept, in order, but only the last of several moves in a row" {
+    provide { std.Unsafe, Sys } {
+        let w = notes(4)
+        for i in 0..100u64 { on_key(w.pad, 7, i.to_u32(), 0u32, 30u32, (i % 2).to_u32()) }
+        for i in 0..100i32 { on_point_move(w.pad, 9, 0u32, i * 256, 512) }
+        on_button(w.pad, 9, 5u32, 0u32, 0x110u32, 1u32)
+        on_point_move(w.pad, 9, 0u32, 1, 2)
+        assert w.has_notes() && !w.has_lost()
+        for i in 0..100u64 {
+            let n = w.next_note(i) ?? plain(0u32, 0)
+            assert n.kind == N_KEY
+            assert n.u == i.to_u32()
+            assert n.b == (i % 2).to_i32()
+        }
+        let move_1 = w.next_note(100) ?? plain(0u32, 0)
+        assert move_1.kind == N_POINT_MOVE
+        assert move_1.a == 99 * 256
+        let button = w.next_note(101) ?? plain(0u32, 0)
+        assert button.kind == N_BUTTON
+        assert button.a == 1 && button.b == 1
+        let move_2 = w.next_note(102) ?? plain(0u32, 0)
+        assert move_2.a == 1
+        assert w.next_note(103) is .None
+        w.clear_notes()
+        assert !w.has_notes()
+        throw_away(mut w)
+    }
+}
+
+/// How many arguments a signature has: a `?` goes with the letter after it.
+fn arguments(signature: u64) -> u64 needs { std.Unsafe } {
+    let (i, n) = (0u64, 0u64)
+    while u8_at(signature, i) != 0u8 {
+        if u8_at(signature, i) != '?' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+fn check_messages(at: u64, count: i32) needs { std.Unsafe } {
+    for i in 0..count.to_u64() {
+        let m = at + i * 24
+        assert u64_at(m, 0) != 0 && u8_at(u64_at(m, 0), 0) != 0u8
+        // Where a signature names an object there is an interface, or the library would not make it.
+        let (types, signature) = (u64_at(m, 16), u64_at(m, 8))
+        let (k, at_letter) = (0u64, 0u64)
+        for _ in 0..arguments(signature) {
+            if u8_at(signature, at_letter) == '?' { at_letter += 1 }
+            let letter = u8_at(signature, at_letter)
+            let named = letter == 'o' || letter == 'n'
+            assert (u64_at(types, k * 8) != 0) == named
+            at_letter += 1
+            k += 1
+        }
+    }
+}
+
+@target(os: "linux")
+test "wayland protocols: the tables fit in their block, and each message says what its objects are" {
+    provide { std.Unsafe, Sys } {
+        let b = Block.new(BLOCK)
+        let p = protocols(mut b)
+        let t = tables(mut b)
+        assert t.source != 0 && b.used + 256 <= b.size
+        for iface in [p.base, p.surface, p.top, p.deco_manager, p.deco] {
+            assert iface != 0
+            let i = std.ffi.Ptr.from_raw<Iface>(iface).read()
+            check_messages(i.methods, i.method_count)
+            check_messages(i.events, i.event_count)
+        }
+        assert text_is(u64_at(p.top, 0), b"xdg_toplevel")
+        // `set_fullscreen` is the twelfth thing that is asked of a window, and `close` the second it says.
+        assert text_is(u64_at(u64_at(p.top, 16) + 11 * 24, 0), b"set_fullscreen")
+        assert text_is(u64_at(u64_at(p.top, 32) + 24, 0), b"close")
+        C.free(b.at)
+    }
+}
+
+@target(os: "linux")
+test "wayland clipboard: a long text goes through a pipe whole, and a reader that leaves does no harm" {
+    provide { std.Unsafe, Sys } {
+        let w = notes(4)
+        let len: u64 = 300000
+        let text = C.calloc(1, len)
+        for i in 0..len { std.ffi.MutPtr.from_raw<u8>(text + i).write((i % 251).to_u8()) }
+        let ends: [i32; 2] = [-1, -1]
+        assert C.pipe2(mut ends, 0) == 0
+        assert w.start_pouring(ends[1], text, len)
+        let clip = Clip.new()
+        // A pipe holds 64 KB: what is written waits for what is read.
+        let part = C.calloc(1, PART)
+        let turns: u64 = 0
+        while w.pourings[0].fd >= 0 || clip.taken_len < len {
+            w.pour()
+            let n = C.read_at(ends[0], part, 65536)
+            if n <= 0 { break }
+            assert clip.append(part, n.to_u64())
+            turns += 1
+            assert turns < 1000
+        }
+        w.pour()
+        assert clip.taken_len == len
+        let wrong: u64 = 0
+        for i in 0..len { if u8_at(clip.taken, i) != (i % 251).to_u8() { wrong += 1 } }
+        assert wrong == 0
+        assert w.pourings[0].fd == -1
+        let _ = C.close(ends[0])
+
+        assert C.pipe2(mut ends, 0) == 0
+        assert w.start_pouring(ends[1], text, len)
+        w.pour()
+        assert w.pourings[0].at > 0 && w.pourings[0].at < len
+        let _ = C.close(ends[0])
+        // Writing now would end the program with a signal.
+        w.pour()
+        assert w.pourings[0].fd == -1
+        assert w.pourings[0].data == 0
+        clip.close()
+        C.free(part)
+        C.free(text)
+        throw_away(mut w)
+    }
+}
+
+@target(os: "linux")
+test "wayland offers: each is known by its best form, and what nobody has claimed can be found" {
+    let w = Way.none()
+    w.news[0] = Offer { obj: 11, rank: 1 }
+    w.news[1] = Offer { obj: 22, rank: 3 }
+    w.news[2] = Offer { obj: 33, rank: 0 }
+    assert w.expected(22).rank == 3
+    assert w.news[1].obj == 33
+    assert w.news[2].obj == 0
+    assert w.expected(0).obj == 0
+    assert w.expected(44).rank == 0
+    provide { std.Unsafe, Sys } {
+        let b = Block.new(256)
+        assert form_rank(b.text(b"text/plain;charset=utf-8")) == 3
+        assert form_rank(b.text(b"UTF8_STRING")) == 2
+        assert form_rank(b.text(b"text/plain")) == 1
+        assert form_rank(b.text(b"text/plainer")) == 0
+        assert form_rank(b.text(b"image/png")) == 0
+        C.free(b.at)
+    }
+}
+
+@target(os: "linux")
+test "wayland scale: the largest of the screens the window is on, or of all while it is on none" {
+    let w = Way.none()
+    w.outputs[0] = Output { obj: 1, scale: 1, w: 1920, h: 1080, ..NO_OUTPUT }
+    w.outputs[2] = Output { obj: 2, scale: 2, w: 3840, h: 2160, ..NO_OUTPUT }
+    assert w.largest_scale() == 2
+    w.outputs[0].on = true
+    assert w.largest_scale() == 1
+    w.outputs[2].on = true
+    assert w.largest_scale() == 2
+}

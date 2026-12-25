@@ -3,7 +3,8 @@
 # Copyright (C) 2026 anartz
 # Opens the IDE on Linux or a Mac, types in it as a person would and checks the result.
 # Usage: test-window.sh PROGRAM PHOTO_FOLDER [with-compiler]
-# On Linux it needs xdotool, xclip, ImageMagick and a screen (`xvfb-run`).
+# On Linux it needs xdotool, xclip, ImageMagick and a screen (`xvfb-run`); or, on Wayland, wtype,
+# grim, wl-clipboard and a session of sway's (`scripts/linux/with-sway.sh`).
 set -euo pipefail
 ide=$1
 photos=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -72,10 +73,32 @@ else
     save_with_mouse() { click 66 23; }
     clipboard() { xclip -o -selection clipboard; }
 fi
+if [ "$(uname)" != Darwin ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    shoot() { grim "$photos/$1.png"; }
+    key() {
+        local held=() let=() name=$1
+        while [[ "$name" == *+* ]]; do held+=(-M "${name%%+*}"); let+=(-m "${name%%+*}"); name=${name#*+}; done
+        there; wtype "${held[@]}" -k "$name" "${let[@]}"; sleep 0.4
+    }
+    front() { there; }
+    write() { there; wtype -d 25 "$1"; sleep 0.4; }
+    # The window fills the only screen there is, 1280 by 800.
+    click() {
+        local x=$1 y=$2
+        there
+        [ "$x" -ge 0 ] || x=$((1280 + x))
+        [ "$y" -ge 0 ] || y=$((800 + y))
+        swaymsg "seat - cursor set $x $y, seat - cursor press button1, seat - cursor release button1" > /dev/null; sleep 0.4
+    }
+    clipboard() { timeout 5 wl-paste -n; }
+fi
 # The language servers of the IDE, which stay for as long as it does, and what else it has running.
 servers() { for child in $(pgrep -P $pid); do ! ps -o args= -p "$child" | grep -q ' lsp$' || echo "$child"; done; }
 at_work() { for child in $(pgrep -P $pid); do ps -o args= -p "$child" | grep -q ' lsp$' || echo "$child"; done; }
-visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
+visible() {
+    [ "$(uname)" != Darwin ] || return 0
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then swaymsg -t get_tree | grep -q 'Fleam Code Editor'; else xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; fi
+}
 fail() { shoot failure; echo "$1" >&2; cat "$photos/errors.txt" >&2; exit 1; }
 # Before every key, click and photo: an IDE that has gone must not pass for one that did nothing.
 there() { kill -0 "$pid" 2>/dev/null || fail "the IDE closed by itself"; }

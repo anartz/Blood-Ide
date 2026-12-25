@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// A window on X11: its state, what the server says turned into `ui`'s events, and its frames
+/// A window on X11 or Wayland: its state, what the server says turned into `ui`'s events, and its frames
 /// drawn by `host.Canvas` and put on the window.
 ///
 /// The state of a window lives in a box of `std.hot`, and the window's handle is that box's. Every
@@ -54,6 +54,8 @@ pub struct Shell {
     shared: Shared
     /// What the window does not show yet of what the canvas holds.
     owed: host.Damage
+    /// The connection to a Wayland compositor, when it is there that the window is.
+    way: Way
     /// Frames drawn and what they took, for `FLEAM_FRAMES`.
     frames: u64
     shape_ns: u64
@@ -63,6 +65,8 @@ pub struct Shell {
     /// Triangles, strokes, images and icons that frames carried and this host does not draw.
     undrawn: u64
 }
+
+fn Shell.on_wayland(s: Shell) -> bool { s.way.display != 0 }
 
 /// What the box holds: the state behind one pointer, so that lending it moves three words, and
 /// `linear`, so that nothing can copy a window by accident.
@@ -93,8 +97,16 @@ fn clean_title(title: [u8]) -> str {
     std.text.from_utf8_lossy(title[0..n])
 }
 
-/// Opens the window. Nothing when there is no X server to open it on, or no text to draw with.
-pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Xcb, Xkb, Ft, Hb, Fc, C, std.Unsafe } {
+/// Opens the window, on Wayland if this is a session of it and on X11 if not, or if it cannot be.
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Wl, Xcb, Shm, Xkb, Ft, Hb, Fc, Mem, C, std.Unsafe } {
+    let w_pt = if w == 0 { 800u32 } else { std.num.min<u64>(w, 16384).to_u32() }
+    let h_pt = if h == 0 { 600u32 } else { std.num.min<u64>(h, 16384).to_u32() }
+    if C.getenv(c"WAYLAND_DISPLAY") is .Some(_) { if open_on_wayland(w_pt, h_pt, title, (kind & 128) != 0) is .Some(s) { return .Some(move s) } }
+    open_on_x(w_pt, h_pt, title, (kind & 128) != 0)
+}
+
+/// Nothing when there is no X server to open it on, or no text to draw with.
+fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> needs { Xcb, Xkb, Ft, Hb, Fc, C, std.Unsafe } {
     let screen_n = 0i32
     let conn = Xcb.connect(.None, mut screen_n)
     if conn == 0 { return .None }
@@ -113,8 +125,6 @@ pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Xcb
     let black = u32_at(screen, 12)
     let visual = u32_at(screen, 32)
     let depth = u8_at(screen, 38)
-    let w_pt = if w == 0 { 800u32 } else { std.num.min<u64>(w, 16384).to_u32() }
-    let h_pt = if h == 0 { 600u32 } else { std.num.min<u64>(h, 16384).to_u32() }
     let win = Xcb.generate_id(conn)
     // Exposure, structure, properties, keys, focus, buttons and motion.
     let events: u32 = 32768 | 131072 | 4194304 | 1 | 2 | 2097152 | 4 | 8 | 64
@@ -130,13 +140,12 @@ pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Xcb
         Xcb.disconnect(conn)
         return .None
     }
-    let hidden = (kind & 128) != 0
     let s = Shell {
         conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), atoms
         w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
         title: clean_title(title), keys: Keys { ctx, map, state, rel_key: 0u8, rel_time: 0u32, has_rel: false }
         inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
-        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: NONE
+        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: NONE, way: Way.none()
         frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
     }
     put_title(s)
@@ -195,15 +204,17 @@ fn report(s: Shell) needs { C } {
     let _ = C.write(2, line, n)
 }
 
-pub fn close(move s: Shell) needs { Xcb, Shm, Xkb, Ft, Hb, C } {
+pub fn close(move s: Shell) needs { Wl, Xcb, Shm, Xkb, Ft, Hb, C, std.Unsafe } {
     report(s)
     s.shared.drop(s.conn)
     s.clip.close()
+    s.way.close()
     let Shell { conn, win, keys, text, .. } = move s
     Text.close(move text)
     if keys.state != 0 { Xkb.state_unref(keys.state) }
     if keys.map != 0 { Xkb.keymap_unref(keys.map) }
     if keys.ctx != 0 { Xkb.context_unref(keys.ctx) }
+    if conn == 0 { return }
     let _ = Xcb.destroy_window(conn, win)
     let _ = Xcb.flush(conn)
     Xcb.disconnect(conn)
@@ -362,17 +373,26 @@ fn take_events(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
     if exposed && s.visible && !s.dead { s.repaint = true }
 }
 
+/// Takes in what has happened, wherever the window is.
+fn catch_up(mut s: Shell) needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    if s.dead { return }
+    if s.on_wayland() {
+        way_pump(mut s)
+        way_repeat(mut s)
+        return
+    }
+    pump(mut s)
+    if Xcb.has_error(s.conn) != 0 { die(mut s) }
+}
+
 fn ms_until(when: u64, now: u64) -> i32 {
     if when <= now { return 0 }
     std.num.min<u64>((when - now + 999999) / 1000000, 2000).to_i32()
 }
 
 /// Waits up to `wait_ms` for something to tell, and tells it.
-pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
-    if !s.dead {
-        pump(mut s)
-        if Xcb.has_error(s.conn) != 0 { die(mut s) }
-    }
+pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    catch_up(mut s)
     let now = now_ns()
     let repaint = s.repaint && !s.dead && s.visible
     if s.animating && s.next_tick == 0 { s.next_tick = now }
@@ -382,16 +402,16 @@ pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 n
         if s.dead {
             let none: [PollFd; 0] = []
             let _ = C.poll(mut none, timeout)
+        } else if s.on_wayland() {
+            if s.way.repeats_at() is .Some(when) { timeout = std.num.min<i32>(timeout, ms_until(when, now)) }
+            if !way_wait(mut s, timeout) { die(mut s) }
         } else {
             let _ = Xcb.flush(s.conn)
             let fds: [PollFd; 1] = [PollFd { fd: Xcb.get_fd(s.conn), events: 1i16, revents: 0i16 }]
             if C.poll(mut fds, timeout) > 0 && (fds[0].revents & 0x38i16) != 0i16 { die(mut s) }
         }
     }
-    if !s.dead {
-        pump(mut s)
-        if Xcb.has_error(s.conn) != 0 { die(mut s) }
-    }
+    catch_up(mut s)
     now = now_ns()
     if s.animating && now >= s.next_tick {
         let _ = s.inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
@@ -422,7 +442,7 @@ fn die(mut s: Shell) needs { C } {
 }
 
 /// Draws a frame and shows what changed of it. Returns the microseconds it took, never 0 when shown.
-pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], flags: u64, sidebar_w: f32) -> u64 needs { Xcb, Shm, Ft, Hb, Mem, C, std.Unsafe } {
+pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], flags: u64, sidebar_w: f32) -> u64 needs { Wl, Xcb, Shm, Ft, Hb, Mem, C, std.Unsafe } {
     if s.dead { return 0 }
     if (flags & 8) != 0 { return 0 }
     let active = (flags & 1) != 0
@@ -435,6 +455,7 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
     let t0 = now_ns()
     // A new size is taken here and not when it is learnt: that happens inside calls that may not allocate.
     s.canvas.resize(std.f32.round(s.w_pt.to_f32() * s.scale).to_u64(), std.f32.round(s.h_pt.to_f32() * s.scale).to_u64(), s.scale)
+    s.text.set_scale(s.scale)
     s.text.begin_frame()
     s.runs.clear()
     s.glyphs.clear()
@@ -450,7 +471,10 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
     s.canvas.skipped = 0
     let t1 = now_ns()
     s.owed = joined(s.owed, d)
-    let _ = show(mut s)
+    if s.on_wayland() {
+        way_show(mut s)
+        let _ = Wl.flush(s.way.display)
+    } else { let _ = show(mut s) }
     let t2 = now_ns()
     s.frames += 1
     s.shape_ns += ts - t0
@@ -460,15 +484,17 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
     std.num.max<u64>((t2 - t0) / 1000, 1)
 }
 
-pub fn set_title(mut s: Shell, title: [u8]) needs { Xcb, C, std.Unsafe } {
+pub fn set_title(mut s: Shell, title: [u8]) needs { Wl, Xcb, Mem, C, std.Unsafe } {
     s.title = clean_title(title)
+    if s.on_wayland() { if !s.dead { s.way.put_title(s.title) }; return }
     put_title(s)
     let _ = Xcb.flush(s.conn)
 }
 
-pub fn set_visible(mut s: Shell, visible: bool) -> u64 needs { Xcb } {
+pub fn set_visible(mut s: Shell, visible: bool) -> u64 needs { Wl, Xcb, Xkb, Mem, C, std.Unsafe } {
     if s.dead || s.visible == visible { return 0 }
     s.visible = visible
+    if s.on_wayland() { return way_set_visible(mut s) }
     let _ = if visible { Xcb.map_window(s.conn, s.win) } else { Xcb.unmap_window(s.conn, s.win) }
     let _ = Xcb.flush(s.conn)
     1

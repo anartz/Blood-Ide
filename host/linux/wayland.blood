@@ -1,0 +1,911 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The window on a Wayland compositor: its connection, what it is told, and how a frame is shown.
+namespace host.linux
+
+@derive(Copy)
+struct Output { obj: u64, name: u32, x: i32, y: i32, w: i32, h: i32, scale: i32, turned: bool, on: bool }
+
+/// Memory shared with the compositor, the size of a frame. While it is the compositor's it is not written.
+@derive(Copy)
+struct Buffer { obj: u64, at: u64, w: u64, h: u64, busy: bool }
+
+/// A text on its way to another program through the pipe it gave.
+@derive(Copy)
+struct Pouring { fd: i32, data: u64, len: u64, at: u64, since: u64 }
+
+/// Something that another program offers, until it is known what for.
+@derive(Copy)
+struct Offer { obj: u64, rank: i32 }
+
+pub struct Way {
+    /// The connection, or 0 when the window is on an X server.
+    display: u64
+    priv pad: u64
+    priv block: Block
+    priv known: Protocols
+    priv tell: Tables
+    priv registry: u64
+    priv compositor: u64
+    priv shm: u64
+    priv base: u64
+    priv deco_manager: u64
+    priv deco: u64
+    priv data_manager: u64
+    priv surface: u64
+    priv xsurface: u64
+    priv top: u64
+    priv seat: u64
+    priv seat_name: u32
+    priv keyboard: u64
+    priv pointer: u64
+    priv outputs: [Output; 8]
+    /// The size and state the compositor asked for last, and whether it is still to be answered: the
+    /// answer goes with the first frame of that size.
+    priv ask_w: i32
+    priv ask_h: i32
+    priv ask_full: bool
+    priv full: bool
+    priv serial: u32
+    priv due: bool
+    priv configured: bool
+    /// What tells that the last frame has been shown, while it has not.
+    priv frame: u64
+    priv buffers: [Buffer; 3]
+    /// What has changed of the canvas since each of them was written.
+    priv stale: [host.Damage; 3]
+    priv surface_scale: i32
+    priv x: f32
+    priv y: f32
+    priv fine: bool
+    /// A key held down: the compositor tells once, and repeating it is up to each program.
+    priv held: Option<u32>
+    priv held_next: u64
+    priv held_ns: u64
+    priv held_wait_ns: u64
+    /// The last thing the user did here, without which nothing can be copied.
+    priv touch: Option<u32>
+    priv device: u64
+    priv source: u64
+    priv offer: Offer
+    priv drag: u64
+    priv news: [Offer; 8]
+    priv pourings: [Pouring; 4]
+}
+
+const NO_OUTPUT: Output = Output { obj: 0, name: 0u32, x: 0, y: 0, w: 0, h: 0, scale: 1, turned: false, on: false }
+const NO_BUFFER: Buffer = Buffer { obj: 0, at: 0, w: 0, h: 0, busy: false }
+const NO_POURING: Pouring = Pouring { fd: -1, data: 0, len: 0, at: 0, since: 0 }
+const NO_OFFER: Offer = Offer { obj: 0, rank: 0 }
+
+/// Room for the tables of protocols and listeners, which take some 5,300 bytes.
+const BLOCK: u64 = 16384
+const FIRST_NOTES: u64 = 512
+
+/// What a window on an X server has of this.
+pub fn Way.none() -> Way {
+    let no = Protocols { base: 0, surface: 0, top: 0, deco_manager: 0, deco: 0 }
+    Way {
+        display: 0, pad: 0, block: Block { at: 0, used: 0, size: 0 }, known: no
+        tell: Tables { registry: 0, base: 0, surface: 0, xsurface: 0, top: 0, frame: 0, buffer: 0, output: 0, seat: 0, pointer: 0, keyboard: 0, device: 0, source: 0 }
+        registry: 0, compositor: 0, shm: 0, base: 0, deco_manager: 0, deco: 0, data_manager: 0, surface: 0, xsurface: 0, top: 0
+        seat: 0, seat_name: 0u32, keyboard: 0, pointer: 0, outputs: [NO_OUTPUT; 8], ask_w: 0, ask_h: 0, ask_full: false, full: false, serial: 0u32, due: false, configured: false
+        frame: 0, buffers: [NO_BUFFER; 3], stale: [NONE; 3], surface_scale: 1, x: 0.0, y: 0.0, fine: false, held: .None, held_next: 0, held_ns: 40000000, held_wait_ns: 400000000
+        touch: .None, device: 0, source: 0, offer: NO_OFFER, drag: 0, news: [NO_OFFER; 8], pourings: [NO_POURING; 4]
+    }
+}
+
+// Requests, by the place each has in its interface.
+fn tell(p: u64, op: u32) needs { Wl } { let _ = Wl.send(p, op, 0, Wl.version(p), 0u32, 0) }
+
+/// The request that lets go of an object, which is forgotten here too.
+fn let_go_of(mut p: u64, op: u32) needs { Wl } {
+    if p != 0 { let _ = Wl.send(p, op, 0, Wl.version(p), 1u32, 0) }
+    p = 0
+}
+
+/// Forgets an object that has no request for it, or not in its version.
+fn drop_object(mut p: u64) needs { Wl } {
+    if p != 0 { Wl.destroy(p) }
+    p = 0
+}
+
+fn send_text(p: u64, op: u32, text: [u8]) needs { Wl, Mem, C } {
+    // In memory of the system's: `ui` calls from places that may not allocate.
+    let at = C.calloc(1, text.len + 1)
+    if at == 0 { return }
+    let _ = Mem.keep(at, text, text.len)
+    let _ = Wl.send(p, op, 0, Wl.version(p), 0u32, at)
+    C.free(at)
+}
+
+fn errno() -> i32 needs { C, std.Unsafe } { i32_at(C.errno_at(), 0) }
+
+/// Connects and opens the window. False, with everything undone, when it cannot be: there may still
+/// be an X server.
+fn Way.open(mut w: Way, title: str) -> bool needs { Wl, Mem, C, std.Unsafe } {
+    w.display = Wl.connect(.None)
+    if w.display == 0 { return false }
+    w.block = Block.new(BLOCK)
+    w.pad = w.block.take(PAD)
+    let notes = C.calloc(FIRST_NOTES, NOTE)
+    if w.pad == 0 || notes == 0 { return false }
+    w.known = protocols(mut w.block)
+    w.tell = tables(mut w.block)
+    let forms = w.block.table([Wl.at_offer_form()])
+    if forms == 0 || w.block.used + 256 > w.block.size { C.free(notes); return false }
+    std.ffi.MutPtr.from_raw<Pad>(w.pad).write(Pad { notes, len: 0, room: FIRST_NOTES, lost: 0, offer_table: forms })
+    w.registry = Wl.make(w.display, 1u32, Wl.registry_iface().raw(), Wl.version(w.display), 0u32, 0)
+    if w.registry == 0 { return false }
+    let _ = Wl.add_listener(w.registry, w.tell.registry, w.pad)
+    // The first answer brings what there is; the second, what each thing is like.
+    for _ in 0..2u64 {
+        if Wl.roundtrip(w.display) < 0 { return false }
+        w.meet()
+    }
+    if w.compositor == 0 || w.shm == 0 || w.base == 0 { return false }
+    w.surface = Wl.make(w.compositor, 0u32, Wl.surface_iface().raw(), Wl.version(w.compositor), 0u32, 0)
+    if w.surface == 0 { return false }
+    let _ = Wl.add_listener(w.surface, w.tell.surface, w.pad)
+    w.xsurface = Wl.make_for(w.base, 2u32, w.known.surface, Wl.version(w.base), 0u32, 0, w.surface)
+    if w.xsurface == 0 { return false }
+    let _ = Wl.add_listener(w.xsurface, w.tell.xsurface, w.pad)
+    w.top = Wl.make(w.xsurface, 1u32, w.known.top, Wl.version(w.xsurface), 0u32, 0)
+    if w.top == 0 { return false }
+    let _ = Wl.add_listener(w.top, w.tell.top, w.pad)
+    w.present_itself(title)
+    if w.deco_manager != 0 {
+        // A frame and a title drawn by the compositor, where it does.
+        w.deco = Wl.make_for(w.deco_manager, 1u32, w.known.deco, Wl.version(w.deco_manager), 0u32, 0, w.top)
+        if w.deco != 0 {
+            let _ = Wl.add_listener(w.deco, w.block.table([Wl.at_nothing()]), w.pad)
+            let _ = Wl.send_u(w.deco, 1u32, 0, Wl.version(w.deco), 0u32, 2u32)
+        }
+    }
+    tell(w.surface, SURFACE_COMMIT)
+    true
+}
+
+const SURFACE_ATTACH: u32 = 1
+const SURFACE_DAMAGE: u32 = 2
+const SURFACE_FRAME: u32 = 3
+const SURFACE_COMMIT: u32 = 6
+const SURFACE_SCALE: u32 = 8
+const SURFACE_DAMAGE_PIXELS: u32 = 9
+
+fn Way.put_title(w: Way, title: str) needs { Wl, Mem, C } {
+    send_text(w.top, 2u32, std.bytes.of_str(title).view_of())
+    let _ = Wl.flush(w.display)
+}
+
+/// The title, and the name by which the desktop finds the program's icon.
+fn Way.present_itself(w: Way, title: str) needs { Wl, Mem, C } {
+    w.put_title(title)
+    let name: [u8; 256] = [0u8; 256]
+    let n = own_name(mut name)
+    send_text(w.top, 3u32, name[0..n])
+}
+
+/// Opens the window on the compositor. Nothing, and nothing left behind, when it cannot be.
+fn open_on_wayland(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> needs { Wl, Xcb, Shm, Xkb, Ft, Hb, Fc, Mem, C, std.Unsafe } {
+    let way = Way.none()
+    let name = clean_title(title)
+    if !way.open(name) { way.close(); return .None }
+    let .Some(text) = Text.open(1.0) else { way.close(); return .None }
+    let s = Shell {
+        conn: 0, win: 0u32, gc: 0u32, root: 0u32, depth: 0u8, screen_w: 0u32, screen_h: 0u32, atoms: [0u32; 15]
+        w_pt, h_pt, scale: way.scale().to_f32(), min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: !hidden, next_tick: 0
+        title: name, keys: Keys { ctx: Xkb.context_new(0), map: 0, state: 0, rel_key: 0u8, rel_time: 0u32, has_rel: false }
+        inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
+        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: false, shared: Shared.new(.None), owed: NONE, way: move way
+        frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
+    }
+    // Until the compositor has answered there is no window, and nothing may be shown in it.
+    if way_settle(mut s) { return .Some(move s) }
+    close(move s)
+    .None
+}
+
+/// Takes the notes there are about what the compositor has, before there is a window.
+fn Way.meet(mut w: Way) needs { Wl, C, std.Unsafe } {
+    let i: u64 = 0
+    while w.next_note(i) is .Some(n) {
+        i += 1
+        if !w.on_world(n) { w.pass_over(n) }
+    }
+    w.clear_notes()
+}
+
+fn Way.next_note(w: Way, i: u64) -> Option<Note> needs { std.Unsafe } {
+    if i >= u64_at(w.pad, 8) { return .None }
+    .Some(std.ffi.Ptr.from_raw<Note>(u64_at(w.pad, 0) + i * NOTE).read())
+}
+
+fn Way.clear_notes(w: Way) needs { std.Unsafe } { poke(w.pad + 8, 0) }
+/// Whether there was a time without memory for a note: what the compositor said then is not known.
+fn Way.has_lost(w: Way) -> bool needs { std.Unsafe } { u64_at(w.pad, 24) != 0 }
+fn Way.has_notes(w: Way) -> bool needs { std.Unsafe } { u64_at(w.pad, 8) > 0 }
+
+/// A note nobody will read may bring something that has to be closed.
+fn Way.pass_over(w: Way, n: Note) needs { C } {
+    let _ = w
+    if (n.kind == N_KEYMAP || n.kind == N_SOURCE_SEND) && n.a >= 0 { let _ = C.close(n.a) }
+}
+
+fn Way.output_at(w: Way, obj: u64) -> Option<u64> {
+    for i in 0..8u64 { if obj != 0 && w.outputs[i].obj == obj { return .Some(i) } }
+    .None
+}
+
+/// What the notes say of the compositor and its screens, which matters with or without a window.
+/// False when the note is about something else.
+fn Way.on_world(mut w: Way, n: Note) -> bool needs { Wl, std.Unsafe } {
+    if n.kind == N_GLOBAL {
+        w.meet_global(n.obj.to_u32(), n.u, n.a.to_u32())
+    } else if n.kind == N_GLOBAL_REMOVE {
+        for i in 0..8u64 {
+            if w.outputs[i].obj != 0 && w.outputs[i].name == n.u {
+                drop_object(mut w.outputs[i].obj)
+                w.outputs[i] = NO_OUTPUT
+            }
+        }
+        if w.seat != 0 && w.seat_name == n.u {
+            w.leave_seat(0u32)
+            w.leave_device()
+            if Wl.version(w.seat) >= 5u32 { let_go_of(mut w.seat, 3u32) } else { drop_object(mut w.seat) }
+        }
+    } else if n.kind == N_GEOMETRY {
+        if w.output_at(n.obj) is .Some(i) {
+            w.outputs[i].x = n.a
+            w.outputs[i].y = n.b
+            w.outputs[i].turned = (n.c & 1) != 0
+        }
+    } else if n.kind == N_MODE {
+        if w.output_at(n.obj) is .Some(i) { if (n.u & 1u32) != 0u32 || w.outputs[i].w == 0 { w.outputs[i].w = n.a; w.outputs[i].h = n.b } }
+    } else if n.kind == N_SCALE {
+        if w.output_at(n.obj) is .Some(i) { w.outputs[i].scale = std.num.clamp<i32>(n.a, 1, 4) }
+    } else if n.kind == N_SEAT {
+        if n.obj == w.seat { w.take_seat(n.u) }
+    } else { return false }
+    true
+}
+
+fn Way.meet_global(mut w: Way, which: u32, name: u32, version: u32) needs { Wl, std.Unsafe } {
+    if which == G_COMPOSITOR && w.compositor == 0 {
+        w.compositor = w.bind(Wl.compositor_iface().raw(), name, std.num.min<u32>(version, 4u32))
+    } else if which == G_SHM && w.shm == 0 {
+        w.shm = w.bind(Wl.shm_iface().raw(), name, 1u32)
+    } else if which == G_BASE && w.base == 0 {
+        w.base = w.bind(w.known.base, name, std.num.min<u32>(version, 2u32))
+        if w.base != 0 { let _ = Wl.add_listener(w.base, w.tell.base, w.pad) }
+    } else if which == G_DECORATION && w.deco_manager == 0 {
+        w.deco_manager = w.bind(w.known.deco_manager, name, 1u32)
+    } else if which == G_DATA && w.data_manager == 0 {
+        w.data_manager = w.bind(Wl.data_manager_iface().raw(), name, std.num.min<u32>(version, 2u32))
+        w.take_device()
+    } else if which == G_SEAT && w.seat == 0 {
+        w.seat = w.bind(Wl.seat_iface().raw(), name, std.num.min<u32>(version, 5u32))
+        w.seat_name = name
+        if w.seat != 0 { let _ = Wl.add_listener(w.seat, w.tell.seat, w.pad) }
+        w.take_device()
+    } else if which == G_OUTPUT && version >= 2u32 {
+        for i in 0..8u64 {
+            if w.outputs[i].obj != 0 { continue }
+            let obj = w.bind(Wl.output_iface().raw(), name, 2u32)
+            if obj != 0 {
+                w.outputs[i] = Output { obj, name, ..NO_OUTPUT }
+                let _ = Wl.add_listener(obj, w.tell.output, w.pad)
+            }
+            return
+        }
+    }
+}
+
+fn Way.bind(w: Way, iface: u64, name: u32, version: u32) -> u64 needs { Wl, std.Unsafe } { Wl.bind(w.registry, 0u32, iface, version, 0u32, name, u64_at(iface, 0), version, 0) }
+
+/// What copies and pastes, once there are a seat and something to ask for it.
+fn Way.take_device(mut w: Way) needs { Wl } {
+    if w.device != 0 || w.data_manager == 0 || w.seat == 0 { return }
+    w.device = Wl.make_for(w.data_manager, 1u32, Wl.data_device_iface().raw(), Wl.version(w.data_manager), 0u32, 0, w.seat)
+    if w.device != 0 { let _ = Wl.add_listener(w.device, w.tell.device, w.pad) }
+}
+
+fn Way.leave_device(mut w: Way) needs { Wl } { if w.device != 0 && Wl.version(w.device) >= 2u32 { let_go_of(mut w.device, 2u32) } else { drop_object(mut w.device) } }
+
+/// A seat says what it has: 1, a pointer; 2, a keyboard. Either may come and go.
+fn Way.take_seat(mut w: Way, can: u32) needs { Wl } {
+    w.leave_seat(can)
+    if (can & 2u32) != 0u32 && w.keyboard == 0 {
+        w.keyboard = Wl.make(w.seat, 1u32, Wl.keyboard_iface().raw(), Wl.version(w.seat), 0u32, 0)
+        if w.keyboard != 0 { let _ = Wl.add_listener(w.keyboard, w.tell.keyboard, w.pad) }
+    }
+    if (can & 1u32) != 0u32 && w.pointer == 0 {
+        w.pointer = Wl.make(w.seat, 0u32, Wl.pointer_iface().raw(), Wl.version(w.seat), 0u32, 0)
+        if w.pointer != 0 { let _ = Wl.add_listener(w.pointer, w.tell.pointer, w.pad) }
+    }
+}
+
+/// Lets go of what the seat no longer has.
+fn Way.leave_seat(mut w: Way, can: u32) needs { Wl } {
+    let asks = w.seat != 0 && Wl.version(w.seat) >= 3u32
+    if (can & 2u32) == 0u32 && w.keyboard != 0 {
+        if asks { let_go_of(mut w.keyboard, 0u32) } else { drop_object(mut w.keyboard) }
+        w.held = .None
+    }
+    if (can & 1u32) == 0u32 && w.pointer != 0 { if asks { let_go_of(mut w.pointer, 1u32) } else { drop_object(mut w.pointer) } }
+}
+
+/// The scale of the screens the window is on, the largest of them; of all of them while it is on none.
+fn Way.largest_scale(w: Way) -> i32 {
+    let (here, any) = (0i32, 1i32)
+    for i in 0..8u64 {
+        if w.outputs[i].obj == 0 { continue }
+        any = std.num.max<i32>(any, w.outputs[i].scale)
+        if w.outputs[i].on { here = std.num.max<i32>(here, w.outputs[i].scale) }
+    }
+    if here > 0 { here } else { any }
+}
+
+fn Way.scale(w: Way) -> i32 needs { Wl } { if Wl.version(w.compositor) < 3u32 { 1 } else { w.largest_scale() } }
+
+fn Buffer.drop(mut b: Buffer) needs { Wl, C } {
+    // The compositor may still be showing it: it keeps the memory, which nobody writes any more.
+    let_go_of(mut b.obj, 0u32)
+    if b.at != 0 { let _ = C.munmap(b.at, b.w * b.h * 4) }
+    b = NO_BUFFER
+}
+
+/// A buffer of this size that the compositor does not have. Nothing when all are the compositor's:
+/// it will give one back.
+fn Way.free_buffer(mut w: Way, bw: u64, bh: u64) -> Option<u64> needs { Wl, C } {
+    let spare: Option<u64> = .None
+    for i in 0..3u64 {
+        let b = w.buffers[i]
+        if b.obj != 0 && b.w == bw && b.h == bh { if !b.busy { return .Some(i) } } else {
+            // Of another size: from before the window changed.
+            if !b.busy { w.buffers[i].drop() }
+            spare = .Some(i)
+        }
+    }
+    let .Some(i) = spare else { return .None }
+    w.buffers[i].drop()
+    let size = bw * bh * 4
+    if size == 0 || size > 0x7FFFFFFF { return .None }
+    let fd = C.memfd_create(c"fleam", 1u32)
+    if fd < 0 { return .None }
+    let at = if C.ftruncate(fd, size.to_i64()) == 0 { C.mmap(0, size, 3, 1, fd, 0) } else { std.u64.MAX }
+    if at == std.u64.MAX { let _ = C.close(fd); return .None }
+    let pool = Wl.pool(w.shm, 0u32, Wl.shm_pool_iface().raw(), Wl.version(w.shm), 0u32, 0, fd, size.to_i32())
+    let _ = C.close(fd)
+    let obj: u64 = if pool != 0 { Wl.buffer(pool, 0u32, Wl.buffer_iface().raw(), Wl.version(pool), 0u32, 0, 0, bw.to_i32(), bh.to_i32(), (bw * 4).to_i32(), 1u32) } else { 0 }
+    let_go_of(mut pool, 1u32)
+    if obj == 0 { let _ = C.munmap(at, size); return .None }
+    let _ = Wl.add_listener(obj, w.tell.buffer, w.pad)
+    w.buffers[i] = Buffer { obj, at, w: bw, h: bh, busy: false }
+    w.stale[i] = host.Damage { x0: 0, y0: 0, x1: bw, y1: bh, tiles: 0 }
+    .Some(i)
+}
+
+/// Shows what is owed, if the last frame has been shown and there is a buffer to put it in: it is
+/// called again when that changes.
+fn way_show(mut s: Shell) needs { Wl, Mem, C } {
+    if s.dead || !s.visible || !s.way.configured { return }
+    // A frame of another size does not go with what the compositor has asked for: one that does is
+    // on its way.
+    if s.canvas.scale != s.scale || s.canvas.w != in_pixels(s.w_pt, s.scale) || s.canvas.h != in_pixels(s.h_pt, s.scale) { return }
+    let (w, h) = (s.canvas.w, s.canvas.h)
+    let d = host.Damage { x0: s.owed.x0, y0: s.owed.y0, x1: std.num.min<u64>(s.owed.x1, w), y1: std.num.min<u64>(s.owed.y1, h), tiles: 0 }
+    if d.is_empty() {
+        // The compositor has asked for what the window already shows. Before the first frame it shows
+        // nothing, and the answer goes with it.
+        if s.way.due && s.frames > 0 {
+            s.way.answer()
+            tell(s.way.surface, SURFACE_COMMIT)
+        }
+        return
+    }
+    if s.way.frame != 0 && !s.way.due { return }
+    let .Some(i) = s.way.free_buffer(w, h) else { return }
+    s.owed = NONE
+    for k in 0..3u64 { s.way.stale[k] = joined(s.way.stale[k], d) }
+    let c = s.way.stale[i]
+    for y in c.y0..c.y1 {
+        let row = s.canvas.px.view_of()[y * w + c.x0..y * w + c.x1]
+        let _ = Mem.give(s.way.buffers[i].at + (y * w + c.x0) * 4, row, (c.x1 - c.x0) * 4)
+    }
+    s.way.stale[i] = NONE
+    s.way.buffers[i].busy = true
+    let surface = s.way.surface
+    let v = Wl.version(surface)
+    s.way.answer()
+    let scale = s.scale.to_i32()
+    if s.way.surface_scale != scale && v >= 3u32 {
+        let _ = Wl.send_i(surface, SURFACE_SCALE, 0, v, 0u32, scale)
+        s.way.surface_scale = scale
+    }
+    let _ = Wl.send_oii(surface, SURFACE_ATTACH, 0, v, 0u32, s.way.buffers[i].obj, 0, 0)
+    if v >= 4u32 {
+        let _ = Wl.send_iiii(surface, SURFACE_DAMAGE_PIXELS, 0, v, 0u32, d.x0.to_i32(), d.y0.to_i32(), (d.x1 - d.x0).to_i32(), (d.y1 - d.y0).to_i32())
+    } else { let _ = Wl.send_iiii(surface, SURFACE_DAMAGE, 0, v, 0u32, 0, 0, s.w_pt.to_i32(), s.h_pt.to_i32()) }
+    if s.way.frame == 0 {
+        s.way.frame = Wl.make(surface, SURFACE_FRAME, Wl.callback_iface().raw(), v, 0u32, 0)
+        if s.way.frame != 0 { let _ = Wl.add_listener(s.way.frame, s.way.tell.frame, s.way.pad) }
+    }
+    tell(surface, SURFACE_COMMIT)
+}
+
+fn in_pixels(pt: u32, scale: f32) -> u64 { std.f32.round(pt.to_f32() * scale).to_u64() }
+
+/// Tells the compositor that what is shown next is what it asked for.
+fn Way.answer(mut w: Way) needs { Wl } {
+    if !w.due { return }
+    let _ = Wl.send_u(w.xsurface, 4u32, 0, Wl.version(w.xsurface), 0u32, w.serial)
+    w.due = false
+}
+
+/// Waits for the compositor, or for a program that is being given a text, and takes in what there
+/// is. False when the connection is gone.
+fn way_wait(mut s: Shell, timeout: i32) -> bool needs { Wl, C, std.Unsafe } {
+    let display = s.way.display
+    let tries: u64 = 0
+    while Wl.prepare_read(display) != 0 {
+        if Wl.dispatch_pending(display) < 0 { return false }
+        tries += 1
+        if tries > 32 { return true }
+    }
+    let wants: i16 = 1
+    if Wl.flush(display) < 0 {
+        if errno() != EAGAIN { Wl.cancel_read(display); return false }
+        wants = 5i16
+    }
+    let fds: [PollFd; 5] = [PollFd { fd: -1, events: 0i16, revents: 0i16 }; 5]
+    fds[0] = PollFd { fd: Wl.get_fd(display), events: wants, revents: 0i16 }
+    for i in 0..4u64 { if s.way.pourings[i].fd >= 0 { fds[i + 1] = PollFd { fd: s.way.pourings[i].fd, events: 4i16, revents: 0i16 } } }
+    let n = C.poll(mut fds, if s.way.has_notes() { 0 } else { timeout })
+    if n < 0 {
+        let interrupted = errno() == EINTR
+        Wl.cancel_read(display)
+        return interrupted
+    }
+    if (fds[0].revents & 1i16) != 0i16 { return Wl.read_events(display) >= 0 }
+    Wl.cancel_read(display)
+    (fds[0].revents & 0x38i16) == 0i16
+}
+
+const EINTR: i32 = 4
+const EAGAIN: i32 = 11
+
+/// Takes what the compositor has sent, does what it asks and shows what is owed.
+fn way_pump(mut s: Shell) needs { Wl, Xkb, Mem, C, std.Unsafe } {
+    if s.dead { return }
+    if !way_wait(mut s, 0) || Wl.dispatch_pending(s.way.display) < 0 || Wl.get_error(s.way.display) != 0 || s.way.has_lost() { die(mut s); return }
+    take_notes(mut s)
+    s.way.pour()
+    way_show(mut s)
+    if Wl.flush(s.way.display) < 0 && errno() != EAGAIN { die(mut s) }
+}
+
+fn take_notes(mut s: Shell) needs { Wl, Xkb, Mem, C, std.Unsafe } {
+    let i: u64 = 0
+    while s.way.next_note(i) is .Some(n) {
+        i += 1
+        if !s.way.on_world(n) && !on_window(mut s, n) && !on_input(mut s, n) { on_clipboard(mut s, n) }
+    }
+    s.way.clear_notes()
+    let scale = s.way.scale().to_f32()
+    if scale != s.scale {
+        s.scale = scale
+        s.repaint = true
+    }
+}
+
+fn on_window(mut s: Shell, n: Note) -> bool needs { Wl, C } {
+    if n.kind == N_TOP_CONFIGURE {
+        s.way.ask_w = n.a
+        s.way.ask_h = n.b
+        s.way.ask_full = n.c != 0
+    } else if n.kind == N_CONFIGURE {
+        s.way.serial = n.u
+        s.way.due = true
+        s.way.full = s.way.ask_full
+        s.way.configured = true
+        if s.way.ask_w > 0 && s.way.ask_h > 0 { set_size(mut s, s.way.ask_w.to_u32(), s.way.ask_h.to_u32()) }
+    } else if n.kind == N_CLOSE {
+        let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+    } else if n.kind == N_FRAME {
+        if n.obj == s.way.frame { drop_object(mut s.way.frame) }
+    } else if n.kind == N_RELEASE {
+        for i in 0..3u64 { if s.way.buffers[i].obj == n.obj { s.way.buffers[i].busy = false } }
+    } else if n.kind == N_ENTER || n.kind == N_LEAVE {
+        if s.way.output_at(n.obj) is .Some(i) { s.way.outputs[i].on = n.kind == N_ENTER }
+    } else { return false }
+    true
+}
+
+/// A length of the protocol's, in 256ths.
+fn fixed(v: i32) -> f32 { v.to_f32() / 256.0 }
+
+/// The modifiers held, once it is known what the keyboard is like.
+fn held_mods(s: Shell) -> u32 needs { Xkb } { if s.keys.state == 0 { 0u32 } else { key_mods(s.keys.state) } }
+
+fn on_input(mut s: Shell, n: Note) -> bool needs { Wl, Xkb, C, std.Unsafe } {
+    if n.kind == N_POINT_ENTER || n.kind == N_POINT_MOVE {
+        s.way.x = fixed(n.a)
+        s.way.y = fixed(n.b)
+        if n.kind == N_POINT_MOVE { let _ = s.inbox.push(host.event(host.EV_MOVE, held_mods(s), fp16(s.way.x), fp16(s.way.y), now_ns())) }
+    } else if n.kind == N_BUTTON {
+        if n.b != 0 { s.way.touch = .Some(n.u) }
+        // Where it happened goes with it, to tell a click from a drag.
+        if n.a != 0 { let _ = s.inbox.push(host.event(if n.b != 0 { host.EV_DOWN } else { host.EV_UP }, held_mods(s), fp16(s.way.x), fp16(s.way.y), now_ns())) }
+    } else if n.kind == N_AXIS_SOURCE {
+        // A finger, or something else that moves without steps, says how far; a wheel, 10 for each step.
+        s.way.fine = n.u == 1u32 || n.u == 2u32
+    } else if n.kind == N_AXIS {
+        let _ = s.inbox.push(host.event(host.EV_SCROLL, 0u32, 0, fp16(-fixed(n.a) * (if s.way.fine { 1.0 } else { 2.4 })), now_ns()))
+    } else if n.kind == N_KEYMAP {
+        take_keymap(mut s, n.u, n.a, n.b)
+    } else if n.kind == N_KEY_ENTER {
+        s.way.touch = .Some(n.u)
+        way_focus(mut s, true)
+    } else if n.kind == N_KEY_LEAVE {
+        s.way.held = .None
+        way_focus(mut s, false)
+    } else if n.kind == N_KEY {
+        let key = n.a.to_u32() + 8u32
+        if n.b != 0 {
+            s.way.touch = .Some(n.u)
+            key_down(mut s, key, false)
+            if s.way.held_ns > 0 && s.keys.map != 0 && Xkb.key_repeats(s.keys.map, key) != 0 {
+                s.way.held = .Some(key)
+                s.way.held_next = now_ns() + s.way.held_wait_ns
+            }
+        } else if s.way.held is .Some(k) { if k == key { s.way.held = .None } }
+    } else if n.kind == N_MODS {
+        if s.keys.state != 0 {
+            let _ = Xkb.update_mask(s.keys.state, n.a.cast_unsigned(), n.b.cast_unsigned(), n.c.cast_unsigned(), 0u32, 0u32, n.d.cast_unsigned())
+            let _ = s.inbox.push(host.event(host.EV_MODS, held_mods(s), 0, 0, now_ns()))
+        }
+    } else if n.kind == N_REPEAT {
+        s.way.held_ns = if n.a > 0 { 1000000000 / std.num.min<i32>(n.a, 1000).to_u64() } else { 0 }
+        if n.a <= 0 { s.way.held = .None }
+        s.way.held_wait_ns = if n.b > 0 { n.b.to_u64() * 1000000 } else { 400000000 }
+    } else { return n.kind == N_POINT_LEAVE }
+    true
+}
+
+fn way_focus(mut s: Shell, on: bool) needs { C } {
+    if s.focused == on { return }
+    s.focused = on
+    let _ = s.inbox.push(host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now_ns()))
+}
+
+/// The layout of the keyboard, as text in memory shared by the compositor.
+fn take_keymap(mut s: Shell, form: u32, fd: i32, size: i32) needs { Xkb, C, std.Unsafe } {
+    defer { if fd >= 0 { let _ = C.close(fd) } }
+    if form != 1u32 || fd < 0 || size <= 0 || s.keys.ctx == 0 { return }
+    let n = size.to_u64()
+    // The file has to be as long as it is said to be, or reading it would end the program.
+    if C.lseek(fd, 0, 2) < size.to_i64() { return }
+    let at = C.mmap(0, n, 1, 2, fd, 0)
+    if at == std.u64.MAX { return }
+    // The text ends in a zero, or it is not one.
+    let map: u64 = if C.memchr(at, 0, n) != 0 { Xkb.keymap_from_text(s.keys.ctx, at, 1, 0) } else { 0 }
+    let _ = C.munmap(at, n)
+    let state = if map != 0 { Xkb.state_new(map) } else { 0 }
+    if state == 0 { if map != 0 { Xkb.keymap_unref(map) }; return }
+    if s.keys.state != 0 { Xkb.state_unref(s.keys.state) }
+    if s.keys.map != 0 { Xkb.keymap_unref(s.keys.map) }
+    s.keys.map = map
+    s.keys.state = state
+}
+
+/// When the key held down has to be repeated.
+fn Way.repeats_at(w: Way) -> Option<u64> { if w.held is .Some(_) && w.held_ns > 0 { .Some(w.held_next) } else { .None } }
+
+/// The key held down, each time its turn comes.
+fn way_repeat(mut s: Shell) needs { Xkb, C } {
+    let .Some(key) = s.way.held else { return }
+    let now = now_ns()
+    if now < s.way.held_next || s.way.held_ns == 0 { return }
+    key_down(mut s, key, true)
+    s.way.held_next = now + s.way.held_ns
+}
+
+// ---- The clipboard ----
+
+fn on_clipboard(mut s: Shell, n: Note) needs { Wl, Mem, C } {
+    if n.kind == N_OFFER {
+        s.way.expect(n.obj)
+    } else if n.kind == N_OFFER_FORM {
+        for i in 0..8u64 { if s.way.news[i].obj == n.obj { s.way.news[i].rank = std.num.max<i32>(s.way.news[i].rank, n.a) } }
+        if s.way.offer.obj == n.obj { s.way.offer.rank = std.num.max<i32>(s.way.offer.rank, n.a) }
+    } else if n.kind == N_SELECTION {
+        // What the clipboard has now, or nothing.
+        if s.way.offer.obj != n.obj { let_go_of(mut s.way.offer.obj, 2u32) }
+        s.way.offer = s.way.expected(n.obj)
+        s.clip.forget_taken()
+        if !s.clip.owned { s.clip.forget() }
+    } else if n.kind == N_DRAG_ENTER {
+        // Nothing can be dropped here, and the one who drags is told so.
+        if s.way.drag != n.obj { let_go_of(mut s.way.drag, 2u32) }
+        s.way.drag = s.way.expected(n.obj).obj
+        if s.way.drag != 0 { let _ = Wl.send_us(s.way.drag, 0u32, 0, Wl.version(s.way.drag), 0u32, n.u, 0) }
+    } else if n.kind == N_DRAG_LEAVE {
+        let_go_of(mut s.way.drag, 2u32)
+    } else if n.kind == N_SOURCE_SEND {
+        if n.obj == s.way.source && n.b > 0 && s.way.start_pouring(n.a, s.clip.data, s.clip.len) { return }
+        if n.a >= 0 { let _ = C.close(n.a) }
+    } else if n.kind == N_SOURCE_GONE {
+        // Another program has copied something.
+        if n.obj == s.way.source {
+            let_go_of(mut s.way.source, 1u32)
+            s.clip.forget()
+        }
+    }
+}
+
+fn Way.expect(mut w: Way, obj: u64) needs { Wl } {
+    if obj == 0 { return }
+    // The oldest goes when there are too many that nobody has said what they were for.
+    if w.news[0].obj != 0 && w.news[7].obj != 0 {
+        let_go_of(mut w.news[0].obj, 2u32)
+        for i in 0..7u64 { w.news[i] = w.news[i + 1] }
+        w.news[7] = NO_OFFER
+    }
+    for i in 0..8u64 { if w.news[i].obj == 0 { w.news[i] = Offer { obj, rank: 0 }; return } }
+}
+
+fn Way.expected(mut w: Way, obj: u64) -> Offer {
+    if obj == 0 { return NO_OFFER }
+    for i in 0..8u64 {
+        if w.news[i].obj == obj {
+            let o = w.news[i]
+            for k in i..7u64 { w.news[k] = w.news[k + 1] }
+            w.news[7] = NO_OFFER
+            return o
+        }
+    }
+    if w.offer.obj == obj { w.offer } else { Offer { obj, rank: 0 } }
+}
+
+/// Starts to give a text to another program, as fast as it takes it. It is a copy: what is copied
+/// here later does not change it.
+fn Way.start_pouring(mut w: Way, fd: i32, data: u64, len: u64) -> bool needs { Mem, C } {
+    if fd < 0 || data == 0 || len == 0 { return false }
+    for i in 0..4u64 {
+        if w.pourings[i].fd >= 0 { continue }
+        let copy = C.calloc(1, len)
+        if copy == 0 { return false }
+        let _ = Mem.copy(copy, data, len)
+        let _ = C.fcntl(fd, F_SETFL, O_NONBLOCK)
+        w.pourings[i] = Pouring { fd, data: copy, len, at: 0, since: now_ns() }
+        return true
+    }
+    false
+}
+
+const F_SETFL: i32 = 4
+const O_NONBLOCK: i64 = 2048
+
+fn Way.pour(mut w: Way) needs { C, std.Unsafe } {
+    for i in 0..4u64 {
+        if w.pourings[i].fd < 0 { continue }
+        let p = w.pourings[i]
+        let over = false
+        while p.at < p.len {
+            let n = quiet_write(p.fd, p.data + p.at, p.len - p.at)
+            if n > 0 { p.at += n.to_u64(); p.since = now_ns(); continue }
+            let why = errno()
+            if n < 0 && why == EINTR { continue }
+            over = !(n < 0 && why == EAGAIN) || now_ns() - p.since > WHOLE_NS
+            break
+        }
+        w.pourings[i] = p
+        if over || p.at == p.len { w.pourings[i].drop() }
+    }
+}
+
+fn Pouring.drop(mut p: Pouring) needs { C } {
+    if p.fd >= 0 { let _ = C.close(p.fd) }
+    if p.data != 0 { C.free(p.data) }
+    p = NO_POURING
+}
+
+/// `write` to a pipe whose reader may have gone, which would end the program with a signal: it is
+/// kept from arriving, and taken if it is this write's.
+fn quiet_write(fd: i32, from: u64, n: u64) -> i64 needs { C, std.Unsafe } {
+    let pipe: [u64; 16] = [0; 16]
+    pipe[0] = 4096
+    let before: [u64; 16] = [0; 16]
+    let waiting: [u64; 16] = [0; 16]
+    let masked = C.sigmask(0, pipe, mut before) == 0
+    let there = masked && C.sigpending(mut waiting) == 0 && (waiting[0] & 4096) != 0
+    let done = C.write_at(fd, from, n)
+    let why = if done < 0 { errno() } else { 0 }
+    if masked {
+        if why == EPIPE && !there {
+            let at_once = Timespec { sec: 0, nsec: 0 }
+            let _ = C.sigtimedwait(pipe, 0, mut at_once)
+        }
+        let _ = C.sigmask(2, before, mut waiting)
+        if done < 0 { std.ffi.MutPtr.from_raw<i32>(C.errno_at()).write(why) }
+    }
+    done
+}
+
+const EPIPE: i32 = 32
+
+/// Offers a text to the other programs. It needs that the user has done something here: until then
+/// it stays with the window.
+fn way_clip_write(mut s: Shell, text: [u8]) -> u64 needs { Wl, Mem, C, std.Unsafe } {
+    if s.dead || text.len > OFFER_MAX { return 0 }
+    let data: u64 = 0
+    if text.len > 0 {
+        data = C.calloc(1, text.len)
+        if data == 0 { return 0 }
+        let _ = Mem.keep(data, text, text.len)
+    }
+    s.clip.forget()
+    s.clip.forget_taken()
+    s.clip.data = data
+    s.clip.len = text.len
+    let old = s.way.source
+    s.way.source = 0
+    if s.way.touch is .Some(serial) {
+        if s.way.device != 0 && text.len > 0 {
+            s.way.source = Wl.make(s.way.data_manager, 0u32, Wl.data_source_iface().raw(), Wl.version(s.way.data_manager), 0u32, 0)
+            if s.way.source != 0 {
+                let _ = Wl.add_listener(s.way.source, s.way.tell.source, s.way.pad)
+                for form in [c"text/plain;charset=utf-8", c"UTF8_STRING", c"text/plain"] { let _ = Wl.send_s(s.way.source, 0u32, 0, Wl.version(s.way.source), 0u32, form) }
+                s.clip.owned = true
+            }
+        }
+        if s.way.device != 0 { let _ = Wl.send_ou(s.way.device, 1u32, 0, Wl.version(s.way.device), 0u32, s.way.source, serial) }
+    }
+    let_go_of(mut old, 1u32)
+    if Wl.flush(s.way.display) < 0 && errno() != EAGAIN { die(mut s); return 0 }
+    1
+}
+
+fn way_clip_read(mut s: Shell, mut out: [u8]) -> u64 needs { Wl, Xkb, Mem, C, std.Unsafe } {
+    way_pump(mut s)
+    if s.dead { return 0 }
+    if s.clip.data != 0 { return hand(s.clip.data, s.clip.len, mut out) }
+    if s.clip.again(mut out) is .Some(n) { return n }
+    if s.way.offer.obj == 0 || s.way.offer.rank == 0 { return 0 }
+    let ends: [i32; 2] = [-1, -1]
+    if C.pipe2(mut ends, 0x80000) != 0 { return 0 }
+    let form = if s.way.offer.rank == 3 { c"text/plain;charset=utf-8" } else if s.way.offer.rank == 2 { c"UTF8_STRING" } else { c"text/plain" }
+    let _ = Wl.send_sh(s.way.offer.obj, 1u32, 0, Wl.version(s.way.offer.obj), 0u32, form, ends[1])
+    let sent = Wl.flush(s.way.display) >= 0 || errno() == EAGAIN
+    let _ = C.close(ends[1])
+    let good = sent && s.clip.drink(ends[0])
+    let _ = C.close(ends[0])
+    if !sent { die(mut s) }
+    if !good || s.clip.taken_len == 0 { s.clip.forget_taken(); return 0 }
+    s.clip.taken_ns = now_ns()
+    let n = hand(s.clip.taken, s.clip.taken_len, mut out)
+    if out.len > 0 { s.clip.forget_taken() }
+    n
+}
+
+/// Takes all that comes through a pipe. False when it is too much, or whoever writes has stopped.
+fn Clip.drink(mut c: Clip, fd: i32) -> bool needs { Mem, C, std.Unsafe } {
+    c.forget_taken()
+    let start = now_ns()
+    let sign = start
+    let some = C.calloc(1, PART)
+    if some == 0 { return false }
+    defer C.free(some)
+    loop {
+        let now = now_ns()
+        if now - sign > ANSWER_NS || now - start > WHOLE_NS { return false }
+        let fds: [PollFd; 1] = [PollFd { fd, events: 1i16, revents: 0i16 }]
+        if C.poll(mut fds, 50) <= 0 { continue }
+        let n = C.read_at(fd, some, PART)
+        if n == 0 { return true }
+        if n < 0 { if errno() == EINTR { continue }; return false }
+        if !c.append(some, n.to_u64()) { return false }
+        sign = now
+    }
+}
+
+// ---- What `ui` asks of the window ----
+
+/// Goes on asking until the compositor has said what size the window is.
+fn way_settle(mut s: Shell) -> bool needs { Wl, Xkb, Mem, C, std.Unsafe } {
+    for _ in 0..50u64 {
+        if s.way.configured { return true }
+        if Wl.roundtrip(s.way.display) < 0 { return false }
+        take_notes(mut s)
+    }
+    s.way.configured
+}
+
+fn way_set_visible(mut s: Shell) -> u64 needs { Wl, Xkb, Mem, C, std.Unsafe } {
+    if !s.visible {
+        // A surface with nothing in it is not shown.
+        drop_object(mut s.way.frame)
+        let _ = Wl.send_oii(s.way.surface, SURFACE_ATTACH, 0, Wl.version(s.way.surface), 0u32, 0, 0, 0)
+        tell(s.way.surface, SURFACE_COMMIT)
+        s.way.configured = false
+        s.way.due = false
+    } else if !s.way.configured {
+        // It starts again: the compositor has forgotten all that it was told.
+        s.way.present_itself(s.title)
+        way_set_min_size(s)
+        tell(s.way.surface, SURFACE_COMMIT)
+        if !way_settle(mut s) {
+            s.visible = false
+            if Wl.get_error(s.way.display) != 0 { die(mut s) }
+            return 0
+        }
+        if s.frames > 0 { s.owed = host.Damage { x0: 0, y0: 0, x1: s.canvas.w, y1: s.canvas.h, tiles: 0 } }
+    }
+    if s.visible { s.repaint = true }
+    if Wl.flush(s.way.display) < 0 && errno() != EAGAIN { die(mut s); return 0 }
+    1
+}
+
+/// It takes effect with the next frame, or with the answer to what the compositor asked for.
+fn way_set_min_size(s: Shell) needs { Wl } { let _ = Wl.send_ii(s.way.top, 8u32, 0, Wl.version(s.way.top), 0u32, std.f32.round(s.min_w).to_i32(), std.f32.round(s.min_h).to_i32()) }
+
+fn way_toggle_fullscreen(s: Shell) -> u64 needs { Wl } {
+    if s.way.full { tell(s.way.top, 12u32) } else { tell(s.way.top, 11u32) }
+    let _ = Wl.flush(s.way.display)
+    1
+}
+
+/// The screen the window is on. A program is not told what part of it is free.
+fn way_display(s: Shell) -> Option<ui.DisplayMetrics> {
+    let found: Option<u64> = .None
+    for i in 0..8u64 {
+        let o = s.way.outputs[i]
+        if o.obj == 0 || o.w <= 0 || o.h <= 0 { continue }
+        if o.on { found = .Some(i); break }
+        if found is .None { found = .Some(i) }
+    }
+    let .Some(i) = found else { return .None }
+    let o = s.way.outputs[i]
+    let (w, h) = if o.turned { (o.h, o.w) } else { (o.w, o.h) }
+    let k = o.scale.to_f32()
+    let all = std.simd.f32x4.from_array([o.x.to_f32(), o.y.to_f32(), w.to_f32() / k, h.to_f32() / k])
+    .Some(ui.DisplayMetrics {
+        frame: all, visible: all, safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), aux_top_left_w: 0.0, aux_top_right_w: 0.0, scale: k
+        flags: ui.DISPLAY_TOP_LEFT_ORIGIN | (if i == 0 { ui.DISPLAY_IS_PRIMARY } else { 0u32 })
+    })
+}
+
+/// Lets go of everything, in the order the protocols want, and closes the connection.
+fn Way.close(mut w: Way) needs { Wl, C, std.Unsafe } {
+    if w.display == 0 { return }
+    for i in 0..4u64 { w.pourings[i].drop() }
+    let i: u64 = 0
+    while w.pad != 0 && w.next_note(i) is .Some(n) { i += 1; w.pass_over(n) }
+    let_go_of(mut w.source, 1u32)
+    let_go_of(mut w.offer.obj, 2u32)
+    let_go_of(mut w.drag, 2u32)
+    for i in 0..8u64 { let_go_of(mut w.news[i].obj, 2u32) }
+    w.leave_device()
+    let_go_of(mut w.deco, 0u32)
+    let_go_of(mut w.top, 0u32)
+    let_go_of(mut w.xsurface, 0u32)
+    drop_object(mut w.frame)
+    let_go_of(mut w.surface, 0u32)
+    for i in 0..3u64 { w.buffers[i].drop() }
+    w.leave_seat(0u32)
+    if w.seat != 0 && Wl.version(w.seat) >= 5u32 { let_go_of(mut w.seat, 3u32) } else { drop_object(mut w.seat) }
+    for i in 0..8u64 { drop_object(mut w.outputs[i].obj) }
+    let_go_of(mut w.deco_manager, 0u32)
+    let_go_of(mut w.base, 0u32)
+    drop_object(mut w.data_manager)
+    drop_object(mut w.shm)
+    drop_object(mut w.compositor)
+    drop_object(mut w.registry)
+    let _ = Wl.flush(w.display)
+    Wl.disconnect(w.display)
+    w.display = 0
+    if w.pad != 0 { C.free(u64_at(w.pad, 0)) }
+    if w.block.at != 0 { C.free(w.block.at) }
+    w.pad = 0
+}
