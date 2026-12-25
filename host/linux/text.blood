@@ -88,7 +88,6 @@ const LOAD_LIGHT: i32 = 0x10000
 const FACE_SLOTS: u64 = 256
 const FALLBACK: u64 = 256
 const FONT_CACHE: u64 = 96
-const SHAPE_CAP: u64 = 4096
 const MAX_LINES: u64 = 64
 const GLYPH_MAX_PX: u64 = 256
 
@@ -129,10 +128,6 @@ struct Sized {
     used: bool
 }
 
-/// One shaped glyph: its number in its face (the fallback's when `fb`), its advance and offsets in pixels.
-@derive(Copy)
-struct Shaped { glyph: u32, cluster: u32, adv: f32, dx: f32, dy: f32, fb: bool }
-
 pub struct Text {
     ft: u64
     scale: f32
@@ -141,9 +136,8 @@ pub struct Text {
     clock: u64
     atlas: host.Atlas
     buf: u64
-    shaped: Vec<Shaped>
-    /// Widths already measured: the text with its face and size, and its width in points.
-    widths: Map<str, f32>
+    shaped: Vec<host.Shaped>
+    lines: host.Lines
 }
 
 fn fc_weight(w: u64) -> i32 { if w == 0 { 80 } else if w == 1 { 100 } else if w == 2 { 180 } else if w == 5 { 50 } else { 200 } }
@@ -214,7 +208,7 @@ pub fn Text.open(scale: f32) -> Option<Text> needs { Ft, Hb, Fc, std.Unsafe } {
     if !faces[0].set { return .None }
     let fonts: Vec<Sized> = Vec.with_capacity(FONT_CACHE)
     for _ in 0..FONT_CACHE { fonts.push(Sized { key: 0u32, ft: 0, hb: 0, ascent: 0.0, descent: 0.0, line: 0.0, cap: 0.0, last_use: 0, used: false }) }
-    .Some(Text { ft, scale: if scale >= 0.25 { scale } else { 1.0 }, faces, fonts, clock: 0, atlas: host.Atlas.new(), buf, shaped: Vec.with_capacity(SHAPE_CAP), widths: Map.new() })
+    .Some(Text { ft, scale: if scale >= 0.25 { scale } else { 1.0 }, faces, fonts, clock: 0, atlas: host.Atlas.new(), buf, shaped: Vec.with_capacity(host.LONGEST), lines: host.Lines.new() })
 }
 
 fn drop_font(mut f: Sized) needs { Ft, Hb } {
@@ -235,7 +229,7 @@ pub fn Text.set_scale(mut t: Text, scale: f32) needs { Ft, Hb } {
     t.scale = scale
     for i in 0..t.fonts.len() { if t.fonts[i].used { drop_font(mut t.fonts[i]) } }
     t.atlas.full = true
-    t.widths = Map.new()
+    t.lines.clear()
 }
 
 /// Before a frame shapes anything: the atlas starts over when the last frame filled it.
@@ -339,7 +333,7 @@ pub fn Text.register(mut t: Text, face: u64, spec: str, weight: u64) -> bool nee
     }
     for i in 0..t.fonts.len() { if t.fonts[i].used && (t.fonts[i].key >> 16).to_u64() == face { drop_font(mut t.fonts[i]) } }
     t.atlas.full = true
-    t.widths = Map.new()
+    t.lines.clear()
     let ok = found.set
     t.faces[face] = move found
     ok
@@ -388,8 +382,17 @@ fn scalar_at(s: [u8], at: u64) -> u32 {
     0xFFFDu32
 }
 
-/// Shapes `s` into `t.shaped`; a glyph the face lacks comes from the fallback. Returns the whole advance.
+/// Shapes `s` into `t.shaped`, unless it has been shaped before; a glyph the face lacks comes from
+/// the fallback, which goes with the size. Returns the whole advance.
 fn shape(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { Ft, Hb, std.Unsafe } {
+    let font = f.key.to_u64()
+    if t.lines.find(font, s, mut t.shaped) is .Some(w) { return w }
+    let w = shape_anew(mut t, f, fb, s)
+    t.lines.keep(font, s, t.shaped.view_of(), w)
+    w
+}
+
+fn shape_anew(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { Ft, Hb, std.Unsafe } {
     t.shaped.clear()
     Hb.buffer_clear(t.buf)
     let len = std.num.min<u64>(s.len, 0x7FFFFFFF).to_i32()
@@ -399,11 +402,11 @@ fn shape(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { Ft, H
     let count = 0u32
     let info = Hb.infos(t.buf, mut count)
     let pos = Hb.positions(t.buf, mut count)
-    let n = std.num.min<u64>(count.to_u64(), SHAPE_CAP)
+    let n = std.num.min<u64>(count.to_u64(), host.LONGEST)
     let w: f32 = 0.0
     for i in 0..n {
         // `hb_glyph_info_t` and `hb_glyph_position_t` are 20 bytes each.
-        let g = Shaped {
+        let g = host.Shaped {
             glyph: u32_at(info, i * 20), cluster: u32_at(info, i * 20 + 8)
             adv: i32_at(pos, i * 20).to_f32() / 64.0, dx: i32_at(pos, i * 20 + 8).to_f32() / 64.0, dy: i32_at(pos, i * 20 + 12).to_f32() / 64.0, fb: false
         }
@@ -411,7 +414,7 @@ fn shape(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { Ft, H
             if fb is .Some(b) {
                 let fg = Ft.char_index(b.ft, scalar_at(s, g.cluster.to_u64()).to_u64())
                 if fg != 0u32 && Ft.load_glyph(b.ft, fg, LOAD_LIGHT) == 0 {
-                    g = Shaped { glyph: fg, cluster: g.cluster, adv: i64_at(u64_at(b.ft, FACE_GLYPH), SLOT_ADVANCE_X).to_f32() / 64.0, dx: 0.0, dy: 0.0, fb: true }
+                    g = host.Shaped { glyph: fg, cluster: g.cluster, adv: i64_at(u64_at(b.ft, FACE_GLYPH), SLOT_ADVANCE_X).to_f32() / 64.0, dx: 0.0, dy: 0.0, fb: true }
                 }
             }
         }
