@@ -144,7 +144,13 @@ struct TheirCall {
     @std.Json(omit_empty: true) name: str = ""
     line: u64 = 0
     @std.Json(omit_empty: true) source: Option<TheirFile> = .None
+    @std.Json(rename: "instructionPointerReference", omit_empty: true) pc: str = ""
 }
+
+/// Where a program stopped: the function and the line, how deep in calls, and the very
+/// instructions it and its caller were at.
+@derive(Eq)
+struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u64 }
 
 @derive(std.Json)
 struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
@@ -328,6 +334,11 @@ pub struct Talk {
     priv hush: bool = false
     /// A pause the window asked for is on its way.
     priv pausing: bool = false
+    /// The debugger says the program has stopped, and its stack has been asked for: whether the
+    /// window is told depends on where.
+    priv held: bool = false
+    /// Where it was the last time the window was told it had stopped.
+    priv seen: Option<Halted> = .None
     /// Counts the stops: what was asked in one is of no use in the next.
     priv stop: u64 = 0
     priv thread: u64 = 0
@@ -515,7 +526,7 @@ fn Talk.sync(mut t: Talk) {
     }
     let stale = t.sent.any { s => s.stale }
     if !stale { return }
-    if t.status is .Running && t.shy {
+    if t.status is .Running && !t.held && t.shy {
         // It has to be stopped for a moment to be told, and goes on at once.
         if !t.hush && !t.pausing {
             t.hush = true
@@ -563,6 +574,7 @@ pub fn Talk.leave(mut t: Talk) {
 /// It is running again: whatever was known of where it had stopped is of no use.
 fn Talk.resumed(mut t: Talk) {
     let was = t.status
+    t.held = false
     t.status = .Running
     t.stop += 1
     t.nodes.clear()
@@ -944,8 +956,28 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     .Signal(if said.is_empty() { r.reason.clone() } else { move said })
 }
 
-/// The program has stopped and this is its stack: the window is told.
+/// The program has stopped and this is its stack: the window is told, unless it is only further
+/// along the line it was told of last.
+///
+/// `lldb` puts a breakpoint at each stretch of a line's instructions, and a line of Blood is
+/// often in several, with what it calls in between: going on from such a line would stop on it
+/// again and again. `gdb` stops at the first stretch only, and so does this.
 fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
+    t.held = false
+    let here: Option<Halted> = if calls.len() > 0 {
+        let file = if calls[0].source is .Some(s) { s.path.clone() } else { "" }
+        .Some(Halted { name: calls[0].name.clone(), path: move file, line: calls[0].line, depth: calls.len(), pc: address(calls[0].pc) ?? 0, caller: if calls.len() > 1 { address(calls[1].pc) ?? 0 } else { 0 } })
+    } else { .None }
+    if t.reason.reason == "breakpoint" && !t.pausing && here is .Some(h) && t.seen is .Some(s) {
+        let further = h.pc != s.pc && h.pc != 0 && s.pc != 0 && h.line > 0 && Halted { pc: s.pc, ..h.clone() } == s
+        if further {
+            t.body.push_str("{\"threadId\":${t.thread}}")
+            t.ask("continue", .Go)
+            return
+        }
+    }
+    t.seen = move here
+    t.status = .Stopped
     let out: Vec<Call> = []
     let at: Option<u64> = .None
     let first = if calls.len() > 0 { calls[0].name.clone() } else { "" }
@@ -1031,12 +1063,12 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             t.mark(file)
         }
         .Stack { stop } => {
-            if stop != t.stop || !(t.status is .Stopped) { return }
+            if stop != t.stop || !t.held { return }
             let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
             t.stopped((stack ?? TheirStack {}).calls)
         }
         .Threads { stop } => {
-            if stop != t.stop || !(t.status is .Stopped) { return }
+            if stop != t.stop || !t.held { return }
             let threads: Option<TheirThreads> = if m.success { (try std.json.decode<TheirThreads>(m.body)).ok() } else { .None }
             let all = (threads ?? TheirThreads {}).threads
             if all.len() > 0 { t.thread = all[0].id }
@@ -1044,8 +1076,9 @@ fn Talk.answer(mut t: Talk, m: Packet) {
         }
         .Go => {
             // It could not go on: it is still where it was, and the window is told so again.
-            if !m.success && t.status is .Running && m.message != "notStopped" {
-                t.status = .Stopped
+            if !m.success && t.status is .Running && !t.held && m.message != "notStopped" {
+                t.held = true
+                t.seen = .None
                 t.stop += 1
                 t.ask_stack()
             }
@@ -1098,23 +1131,24 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         if t.status is .Over { return }
         t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
         t.begun()
-        t.status = .Stopped
+        // The window is only told once it is known where: until then it is as if it ran.
+        if t.status is .Stopped { t.resumed() }
+        t.held = true
         t.stop += 1
-        t.nodes.clear()
-        t.lists.clear()
         if t.reason.thread != 0 { t.thread = t.reason.thread }
         let quiet = t.hush && (t.reason.reason == "pause" || t.reason.reason == "signal" || t.reason.reason == "exception")
         t.hush = false
         // What was waiting for it to stop is told now.
         t.sync()
         if quiet && !t.pausing {
+            t.held = false
             t.body.push_str("{\"threadId\":${t.thread}}")
             t.ask("continue", .Go)
-            t.status = .Running
             return
         }
         if t.thread == 0 { t.ask("threads", .Threads { stop: t.stop }) } else { t.ask_stack() }
     } else if m.event == "continued" {
+        t.held = false
         if t.status is .Stopped { t.resumed() }
     } else if m.event == "exited" {
         if (try std.json.decode<TheirExit>(m.body)).ok() is .Some(e) { t.code = .Some(e.code) }
