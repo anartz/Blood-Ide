@@ -61,8 +61,7 @@ case "$target" in
         flag=$(tr ' ' '\n' <<< "$CFLAGS" | grep -e '^--target=' | tail -1)
         libs=(-lm)
         if [ "$kind" = window ]; then
-            for f in AppKit Metal QuartzCore CoreText CoreGraphics ImageIO Carbon CoreVideo IOSurface; do libs+=(-framework "$f"); done
-            libs+=(-weak_framework UniformTypeIdentifiers)
+            for f in AppKit QuartzCore CoreText CoreGraphics CoreFoundation IOSurface; do libs+=(-framework "$f"); done
         fi
         "$CC" "$flag" -Wl,-dead_strip -o "$out" @objects.rsp "${libs[@]}"
         ;;

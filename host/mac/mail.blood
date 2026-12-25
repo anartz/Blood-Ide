@@ -1,0 +1,236 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the methods AppKit calls and the rest of the host share. AppKit calls them whenever it
+/// pleases, also from inside a message this host is sending, so what they need is kept apart from
+/// the window's work, in a box of its own: the mail. Nobody keeps the mail open across a message
+/// that may come back.
+namespace host.mac
+
+/// What is known of the window, copied out to look at with the mail closed. Sizes are points.
+@derive(Copy)
+pub struct Facts {
+    win: u64
+    view: u64
+    w: f32
+    h: f32
+    scale: f32
+    min_w: f32
+    min_h: f32
+    cursor: u32
+    /// How many messages of this host's own are changing its size now: `ui` is not told of those.
+    moving: u32
+    visible: bool
+    focused: bool
+    closing: bool
+    /// Its Cmd+W is the program's, to close a tab with.
+    tabbed: bool
+    /// Whether `ui` is drawing, now, something that came in the middle of one of AppKit's own loops.
+    in_live: bool
+}
+
+pub struct Mail {
+    /// The box with the window's work.
+    window: u64
+    inbox: host.Queue
+    facts: Facts
+    /// The function of `ui` that draws a new size at once, and what it is handed; 0 outside `poll_live`.
+    live: u64
+    live_ctx: u64
+    animating: bool
+    /// The screen's own beat, from macOS 14; without it `next_tick` says when.
+    link: u64
+    next_tick: u64
+    /// The time of the last tick or size told: the next is never before it.
+    last_ns: u64
+}
+
+pub linear struct Post { mail: Vec<Mail> }
+
+pub const POST: std.hot.BoxKey<Post> = std.hot.box_key<Post>()
+
+/// The cell of a window is three words that its objects carry: the mail's box, how many times it
+/// could not be opened, which is never, and the application's own two words. Those say whether an
+/// event is being handled by AppKit now, and whether the program sleeps waiting for one.
+const REFUSED: u64 = 1
+const APP: u64 = 2
+const SENDING: u64 = 0
+const RESTING: u64 = 1
+
+/// Puts a window's mail in its box. 0 when it cannot be.
+fn new_mail(w: f32, h: f32, tabbed: bool, app: u64) -> u64 needs { C, std.Unsafe } {
+    let cell = C.calloc(3, 8)
+    if cell == 0 { return 0 }
+    let facts = Facts { win: 0, view: 0, w, h, scale: 1.0, min_w: 0.0, min_h: 0.0, cursor: 0u32, moving: 0u32, visible: false, focused: false, closing: false, tabbed, in_live: false }
+    let one: Vec<Mail> = Vec.with_capacity(1)
+    one.push(Mail { window: 0, inbox: host.Queue.new(), facts, live: 0, live_ctx: 0, animating: false, link: 0, next_tick: 0, last_ns: 0 })
+    match std.hot.try_box_new<Post>(Post { mail: move one }) {
+        .Ok(handle) => set_word(cell, 0, handle)
+        .Err(back) => {
+            let Post { mail } = move back
+            let _ = mail.len()
+            C.free(cell)
+            return 0
+        }
+    }
+    set_word(cell, APP, app)
+    cell
+}
+
+/// A claim on the mail. It is open only for moments, so it is always there while the window is.
+fn ticket(cell: u64) -> Option<std.hot.BoxTicket<Post>> needs { std.Unsafe } {
+    if cell == 0 { return .None }
+    match std.hot.try_box_ticket<Post>(word(cell, 0), POST) {
+        .Claimed(t) => return .Some(move t)
+        .Invalid => ()
+        .Busy => ()
+    }
+    set_word(cell, REFUSED, word(cell, REFUSED) + 1)
+    .None
+}
+
+/// Ends the mail. What AppKit may still say afterwards finds nobody.
+fn end_mail(cell: u64) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    std.hot.box_retire<Post>(move lease)
+    let Post { mail } = move post
+    let _ = mail.len()
+}
+
+fn facts(cell: u64) -> Option<Facts> needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return .None } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let f = post.mail[0].facts
+    std.hot.box_restore<Post>(move lease, move post)
+    .Some(f)
+}
+
+/// Queues an event for `ui`, and ends the sleep of whoever waits for it.
+fn note(cell: u64, ev: ui.engine.HostEvent) -> bool needs { Kit, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return false } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let ok = post.mail[0].inbox.push(ev)
+    std.hot.box_restore<Post>(move lease, move post)
+    rouse(word(cell, APP))
+    ok
+}
+
+/// Most of what AppKit calls here about brings no event with it: without one of ours, the program
+/// would sleep on.
+fn rouse(app: u64) needs { Kit, std.Unsafe } {
+    if app == 0 || word(app, RESTING) == 0 { return }
+    set_word(app, RESTING, 0)
+    if Kit.plain_event(Kit.events(), 15, Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0i16, 0, 0) is .Some(e) { Kit.post(Kit.shared(Kit.apps()), e, false) }
+}
+
+/// What is changed in the mail.
+@derive(Copy)
+enum Change {
+    Win { win: u64, view: u64 }
+    Window { handle: u64 }
+    Link { link: u64 }
+    Scale { scale: f32 }
+    Extent { w: f32, h: f32 }
+    Least { w: f32, h: f32 }
+    Cursor { kind: u32 }
+    Visible { on: bool }
+    Focused { on: bool }
+    Closing
+    Live { f: u64, ctx: u64 }
+    InLive { on: bool }
+    /// A change of size of this host's own begins, or ends.
+    Moving { on: bool }
+    /// The size is no longer any that is waiting to be told.
+    SizeKnown
+}
+
+fn change(cell: u64, what: Change) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    match what {
+        .Win { win, view } => { post.mail[0].facts.win = win; post.mail[0].facts.view = view }
+        .Window { handle } => { post.mail[0].window = handle }
+        .Link { link } => { post.mail[0].link = link }
+        .Scale { scale } => { post.mail[0].facts.scale = scale }
+        .Extent { w, h } => { post.mail[0].facts.w = w; post.mail[0].facts.h = h }
+        .Least { w, h } => { post.mail[0].facts.min_w = w; post.mail[0].facts.min_h = h }
+        .Cursor { kind } => { post.mail[0].facts.cursor = kind }
+        .Visible { on } => { post.mail[0].facts.visible = on }
+        .Focused { on } => { post.mail[0].facts.focused = on }
+        .Closing => { post.mail[0].facts.closing = true }
+        .Live { f, ctx } => { post.mail[0].live = f; post.mail[0].live_ctx = ctx }
+        .InLive { on } => { post.mail[0].facts.in_live = on }
+        .Moving { on } => { post.mail[0].facts.moving = if on { post.mail[0].facts.moving + 1u32 } else { post.mail[0].facts.moving.saturating_sub(1u32) } }
+        .SizeKnown => { post.mail[0].inbox.forget(host.EV_RESIZE) }
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+fn size_event(w: f32, h: f32, ts: u64) -> ui.engine.HostEvent { host.event(host.EV_RESIZE, 0u32, host.fp16(w), host.fp16(h), ts) }
+
+/// Tells `ui` of a size or of a tick. In the middle of one of AppKit's own loops, as when the user
+/// drags an edge, `ui` draws from in here, so that what is inside follows the edge; if not, it waits
+/// its turn.
+fn tell(cell: u64, ev: ui.engine.HostEvent) needs { Kit, Calls, std.Unsafe } {
+    let sending = word(cell, APP) != 0 && word(word(cell, APP), SENDING) != 0
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let e = host.event(ev.kind, ev.mods, ev.a, ev.b, std.num.max<u64>(ev.t_ns, post.mail[0].last_ns))
+    post.mail[0].last_ns = e.t_ns
+    let live = 0u64
+    let ctx = post.mail[0].live_ctx
+    let window = post.mail[0].window
+    if sending && post.mail[0].live != 0 && !post.mail[0].facts.in_live && window != 0 {
+        live = post.mail[0].live
+        post.mail[0].facts.in_live = true
+        if e.kind == host.EV_RESIZE { post.mail[0].inbox.forget(host.EV_RESIZE) }
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+    if live != 0 {
+        let handled = Calls.live(live, window, e, ctx)
+        change(cell, .InLive { on: false })
+        if handled != 0 { return }
+    }
+    let _ = note(cell, e)
+}
+
+/// The view has a new size, in points.
+fn sized(cell: u64, w: f64, h: f64) needs { Kit, C, Calls, std.Unsafe } {
+    if w < 10.0 || h < 10.0 { return }
+    let (nw, nh) = (w.to_f32(), h.to_f32())
+    change(cell, .Extent { w: nw, h: nh })
+    let .Some(f) = facts(cell) else { return }
+    if f.moving == 0u32 { tell(cell, size_event(nw, nh, now_ns())) }
+}
+
+/// The window is on a screen of another density, or its screen has changed.
+fn rescaled(cell: u64) needs { Kit, C, Calls, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    if f.win == 0 { return }
+    let scale = scale_of(obj(f.win))
+    if scale == f.scale { return }
+    change(cell, .Scale { scale })
+    if f.moving == 0u32 { tell(cell, size_event(f.w, f.h, now_ns())) }
+}
+
+/// Pixels to a point: 2 on the screens of today, 1 on those of before.
+fn scale_of(win: Obj) -> f32 needs { Kit } {
+    let s = Kit.scale(win).to_f32()
+    if s < 1.0 { 2.0 } else { s }
+}
+
+/// The screen is about to show another picture: a tick, if something moves.
+fn beat(cell: u64, due: f64) needs { Kit, C, Calls, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let on = post.mail[0].animating
+    std.hot.box_restore<Post>(move lease, move post)
+    if on { tell(cell, host.event(host.EV_TICK, 0u32, 0, 0, shown_at(due, now_ns()))) }
+}
+
+/// When a picture drawn now will be seen, from what the screen says in seconds: a moment ahead, or now.
+fn shown_at(due: f64, now: u64) -> u64 {
+    if !std.f64.is_finite(due) || due <= 0.0 || due > 9000000000.0 { return now }
+    let at = std.f64.round(due * 1000000000.0).to_u64()
+    if at >= now && at - now <= 100000000 { at } else { now }
+}

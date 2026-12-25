@@ -1,0 +1,224 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The classes AppKit calls: the view, which is all there is inside the window, and the window's
+/// delegate. They are made when the program runs, and each of their objects carries its window's cell.
+namespace host.mac
+
+/// How the runtime is told of what a method takes and gives. `BOOL` is another type on Intel.
+const NOTHING: std.ffi.CStr = c"v@:"
+const NOTHING_FROM_ONE: std.ffi.CStr = c"v@:@"
+
+fn yes_no() -> std.ffi.CStr { if std.os.host_cpu() is .X86_64 { c"c@:" } else { c"B@:" } }
+
+fn yes_no_from_one() -> std.ffi.CStr { if std.os.host_cpu() is .X86_64 { c"c@:@" } else { c"B@:@" } }
+
+fn yes_no_from_two() -> std.ffi.CStr { if std.os.host_cpu() is .X86_64 { c"c@:@c" } else { c"B@:@B" } }
+
+/// A class of ours under construction, with its field.
+fn begin(parent: Obj, name: std.ffi.CStr) -> Option<Obj> needs { Rt } {
+    let .Some(class) = Rt.class_pair(parent, name, 0) else { return .None }
+    if Rt.add_field(class, FIELD, 8, 3u8, c"Q") { .Some(class) } else { .None }
+}
+
+fn method(class: Obj, name: std.ffi.CStr, code: std.ffi.CFn<Code>, types: std.ffi.CStr) -> bool needs { Rt } { Rt.add_method(class, Rt.selector(name), code.raw(), types) }
+
+/// Makes the three classes, once for the whole program.
+fn make_classes() -> bool needs { Rt, Ours, Kit } {
+    if Rt.class_named(APP_CLASS) is .Some(_) { return true }
+    make_view() && make_window_delegate() && make_app_delegate()
+}
+
+fn make_view() -> bool needs { Rt, Ours, Kit } {
+    let .Some(c) = begin(Kit.views(), VIEW_CLASS) else { return false }
+    let ok = method(c, c"isFlipped", Ours.yes(), yes_no())
+        && method(c, c"wantsUpdateLayer", Ours.yes(), yes_no())
+        && method(c, c"acceptsFirstResponder", Ours.yes(), yes_no())
+        && method(c, c"acceptsFirstMouse:", Ours.first_mouse(), yes_no_from_one())
+        && method(c, c"mouseDown:", Ours.mouse_down(), NOTHING_FROM_ONE)
+        && method(c, c"mouseExited:", Ours.mouse_exited(), NOTHING_FROM_ONE)
+        && method(c, c"setFrameSize:", Ours.set_size(), c"v@:{CGSize=dd}")
+        && method(c, c"viewDidChangeBackingProperties", Ours.backing(), NOTHING)
+        && method(c, c"resetCursorRects", Ours.cursor_rects(), NOTHING)
+        && method(c, c"cursorUpdate:", Ours.cursor_update(), NOTHING_FROM_ONE)
+    Rt.register(c)
+    ok
+}
+
+fn make_window_delegate() -> bool needs { Rt, Ours, Kit } {
+    let .Some(c) = begin(Kit.objects(), WINDOW_CLASS) else { return false }
+    let _ = Rt.add_protocol(c, Rt.protocol(c"NSWindowDelegate"))
+    let ok = method(c, c"windowDidBecomeKey:", Ours.got_key(), NOTHING_FROM_ONE)
+        && method(c, c"windowDidResignKey:", Ours.lost_key(), NOTHING_FROM_ONE)
+        && method(c, c"windowShouldClose:", Ours.should_close(), yes_no_from_one())
+        && method(c, c"windowWillClose:", Ours.will_close(), NOTHING_FROM_ONE)
+        && method(c, c"fleamTick:", Ours.tick(), NOTHING_FROM_ONE)
+    Rt.register(c)
+    ok
+}
+
+fn make_app_delegate() -> bool needs { Rt, Ours, Kit } {
+    let .Some(c) = begin(Kit.objects(), APP_CLASS) else { return false }
+    let _ = Rt.add_protocol(c, Rt.protocol(c"NSApplicationDelegate"))
+    let ok = method(c, c"applicationShouldTerminate:", Ours.should_end(), c"Q@:@")
+        && method(c, c"fleamQuit:", Ours.quit(), NOTHING_FROM_ONE)
+        && method(c, c"applicationShouldHandleReopen:hasVisibleWindows:", Ours.reopen(), yes_no_from_two())
+    Rt.register(c)
+    ok
+}
+
+/// Our own class, that a message to its parent starts from.
+fn view_class() -> Obj needs { Rt, Kit } { Rt.class_named(VIEW_CLASS) ?? Kit.views() }
+
+/// `- (BOOL)isFlipped`: the first row is the top one. And the other questions whose answer is yes.
+@target(os: "macos")
+@c_fn("fleam_mac_yes")
+pub fn yes(this: u64, sel: u64) -> bool { let _ = this; let _ = sel; true }
+
+/// `- (BOOL)acceptsFirstMouse:(NSEvent *)event`: the click that brings the window to the front counts.
+@target(os: "macos")
+@c_fn("fleam_mac_first_mouse")
+pub fn first_mouse(this: u64, sel: u64, event: u64) -> bool { let _ = this; let _ = sel; let _ = event; true }
+
+/// Where an event happened, in the view and in sixteenths of a point.
+fn spot(view: Obj, e: Obj) -> (i32, i32) needs { Kit } {
+    let p = Kit.from_window(view, Kit.place(e), 0)
+    (sixteenths(p.x), sixteenths(p.y))
+}
+
+/// `- (void)mouseDown:(NSEvent *)event`. A press on an edge of the window or on its buttons never gets
+/// here: AppKit keeps it, and its release.
+@target(os: "macos")
+@c_fn("fleam_mac_mouse_down")
+pub fn mouse_down(this: u64, sel: u64, event: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let (x, y) = spot(obj(this), obj(event))
+        let _ = note(carried(this), host.event(host.EV_DOWN, mods_of(Kit.flags(obj(event))), x, y, now_ns()))
+        Kit.parent_mouse_down(obj(this), view_class(), event)
+    }
+}
+
+/// `- (void)mouseExited:(NSEvent *)event`: the pointer is nowhere, unless it is dragging something.
+@target(os: "macos")
+@c_fn("fleam_mac_mouse_exited")
+pub fn mouse_exited(this: u64, sel: u64, event: u64) {
+    let _ = sel; let _ = event
+    provide { std.Unsafe, Sys } { if (Kit.pressed(Kit.events()) & 1) == 0 { let _ = note(carried(this), host.event(host.EV_MOVE, 0u32, -16, -16, now_ns())) } }
+}
+
+/// `- (void)setFrameSize:(NSSize)size`: AppKit gives the view its size, also while an edge is dragged.
+/// What `ui` draws from here is shown together with the window's new size.
+@target(os: "macos")
+@c_fn("fleam_mac_set_size")
+pub fn set_size(this: u64, sel: u64, move size: Size) {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let (w, h) = (size.w, size.h)
+        Kit.parent_set_size(obj(this), view_class(), size)
+        let cell = carried(this)
+        if cell != 0 { provide { Calls } { sized(cell, w, h) } }
+    }
+}
+
+/// `- (void)viewDidChangeBackingProperties`: the window may be on a screen of another density.
+@target(os: "macos")
+@c_fn("fleam_mac_backing")
+pub fn backing(this: u64, sel: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        Kit.parent_backing(obj(this), view_class())
+        let cell = carried(this)
+        if cell != 0 { provide { Calls } { rescaled(cell) } }
+    }
+}
+
+/// The shape of the pointer that `ui` asked for; nothing for the usual one.
+fn asked_cursor(cell: u64) -> Option<Obj> needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return .None }
+    let all = Kit.cursors()
+    match f.cursor {
+        1u32 => .Some(Kit.hand(all))
+        2u32 => .Some(Kit.beam(all))
+        3u32 => .Some(Kit.sideways(all))
+        4u32 => .Some(Kit.upright(all))
+        _ => .None
+    }
+}
+
+/// `- (void)resetCursorRects`: which pointer goes where.
+@target(os: "macos")
+@c_fn("fleam_mac_cursor_rects")
+pub fn cursor_rects(this: u64, sel: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        Kit.parent_cursor_rects(obj(this), view_class())
+        if asked_cursor(carried(this)) is .Some(c) {
+            let b = Kit.bounds(obj(this))
+            if b.size.w > 0.0 && b.size.h > 0.0 { Kit.add_cursor(obj(this), b, c) }
+        }
+    }
+}
+
+/// `- (void)cursorUpdate:(NSEvent *)event`
+@target(os: "macos")
+@c_fn("fleam_mac_cursor_update")
+pub fn cursor_update(this: u64, sel: u64, event: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } { if asked_cursor(carried(this)) is .Some(c) { Kit.use_cursor(c) } else { Kit.parent_cursor_update(obj(this), view_class(), event) } }
+}
+
+/// `- (void)windowDidBecomeKey:(NSNotification *)notice`
+@target(os: "macos")
+@c_fn("fleam_mac_got_key")
+pub fn got_key(this: u64, sel: u64, notice: u64) {
+    let _ = sel; let _ = notice
+    provide { std.Unsafe, Sys } { focus_moved(carried(this), true) }
+}
+
+/// `- (void)windowDidResignKey:(NSNotification *)notice`
+@target(os: "macos")
+@c_fn("fleam_mac_lost_key")
+pub fn lost_key(this: u64, sel: u64, notice: u64) {
+    let _ = sel; let _ = notice
+    provide { std.Unsafe, Sys } { focus_moved(carried(this), false) }
+}
+
+/// The window has the keyboard now, or has lost it.
+fn focus_moved(cell: u64, on: bool) needs { Rt, Kit, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    change(cell, .Focused { on })
+    let _ = note(cell, host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now_ns()))
+    let app = Kit.shared(Kit.apps())
+    if on { name_close(app, f.tabbed) } else { name_close_for_key(app, f.win) }
+}
+
+/// `- (BOOL)windowShouldClose:(NSWindow *)window`: the red button. `ui` is asked, and it is `ui` who closes.
+@target(os: "macos")
+@c_fn("fleam_mac_should_close")
+pub fn should_close(this: u64, sel: u64, window: u64) -> bool {
+    let _ = sel; let _ = window
+    provide { std.Unsafe, Sys } { !note(carried(this), host.event(host.EV_QUIT, 0u32, 0, 0, now_ns())) }
+}
+
+/// `- (void)windowWillClose:(NSNotification *)notice`: closed by somebody who did not ask.
+@target(os: "macos")
+@c_fn("fleam_mac_will_close")
+pub fn will_close(this: u64, sel: u64, notice: u64) {
+    let _ = sel; let _ = notice
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        let _ = note(cell, host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+        if facts(cell) is .Some(f) { name_close_for_key(Kit.shared(Kit.apps()), f.win) }
+    }
+}
+
+/// `- (void)fleamTick:(CADisplayLink *)link`: the screen is about to show another picture.
+@target(os: "macos")
+@c_fn("fleam_mac_tick")
+pub fn tick(this: u64, sel: u64, link: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        if cell != 0 { provide { Calls } { beat(cell, Kit.due_at(obj(link))) } }
+    }
+}

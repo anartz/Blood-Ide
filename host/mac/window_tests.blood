@@ -1,0 +1,495 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The window against macOS itself: `blood test host` on a Mac. The events are made as macOS makes
+/// them and go by its own queue, and what `ui` would be told is what is looked at.
+namespace host.mac
+
+/// What only the tests ask of macOS.
+pub extern service Try {
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key(class: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: u64, typed: Obj, plain: Obj, again: bool, code: u16) -> Option<Obj>
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse(class: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: u64, n: i64, clicks: i64, pressure: f32) -> Option<Obj>
+    @objc("eventWithCGEvent:") fn from_quartz(class: Obj, event: u64) -> Option<Obj>
+    @objc("windowNumber") fn number(window: Obj) -> i64
+    @objc("performClose:") fn press_close(window: Obj, sender: u64)
+    @objc("terminate:") fn terminate(app: Obj, sender: u64)
+    @objc("contents") fn contents(layer: Obj) -> u64
+    @objc("title") fn title(thing: Obj) -> Obj
+    fn turn(source: u64, units: u32, wheels: u32, down: i32, right: i32, third: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    @c_symbol("fleam_mac_test_live") fn live() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_mac_test_close") fn live_close() -> std.ffi.CFn<Code>
+}
+
+bundle All = { Sys, Try }
+
+/// A window with nothing left to tell.
+fn a_window(w: u64, h: u64, kind: u64) -> (u64, u64) needs { Rt, Ours, Kit, Surf, C, std.Unsafe } {
+    let window = open(w, h, b"test", kind)
+    assert window != 0
+    let cell = cell_of(window) ?? 0
+    assert cell != 0
+    calm(cell)
+    (window, cell)
+}
+
+/// Lets macOS say what it has to say of a window, and forgets it.
+fn calm(cell: u64) needs { Rt, Kit, C, std.Unsafe } {
+    for _ in 0u64..5 { pump(word(cell, APP), 20) }
+    let _ = told(cell)
+}
+
+/// The window's end, as `ui` asks for it.
+fn end(window: u64) -> bool needs { Rt, Kit, Surf, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return false } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    std.hot.box_retire<Slot>(move lease)
+    drop_slot(move slot)
+    true
+}
+
+/// Ends a window, having made sure that its mail was there every time.
+fn shut(window: u64, cell: u64) needs { Rt, Kit, Surf, C, std.Unsafe } {
+    assert word(cell, REFUSED) == 0
+    assert end(window)
+    assert cell_of(window) is .None
+}
+
+/// What there is to tell, but for what the runner's own pointer and other programs may bring.
+fn told(cell: u64) -> Vec<ui.engine.HostEvent> needs { std.Unsafe } {
+    let room: [ui.engine.HostEvent; 256] = [host.event(0u32, 0u32, 0, 0, 0); 256]
+    let n = collect(cell, 0, mut room)
+    let out: Vec<ui.engine.HostEvent> = []
+    for i in 0..n { if room[i].kind != host.EV_FOCUS && room[i].kind != host.EV_BLUR { out.push(room[i]) } }
+    out
+}
+
+fn only(events: Vec<ui.engine.HostEvent>, kind: u32) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    for e in events { if e.kind == kind { out.push(e) } }
+    out
+}
+
+fn is_event(e: ui.engine.HostEvent, kind: u32, mods: u32, a: i32, b: i32) -> bool { e.kind == kind && e.mods == mods && e.a == a && e.b == b }
+
+/// For the log: what a runner's screen or macOS did, when a test does not like it.
+fn say(line: str) needs { C } { let _ = C.write(2, line, line.len()) }
+
+/// A key goes down or up in a window, by macOS' own queue.
+fn key(win: u64, kind: u64, flags: u64, text: [u8], plain: [u8], code: u16) needs { Rt, Kit, Try } {
+    let (Option.Some(a), Option.Some(b)) = (string(text), string(plain)) else { assert false; return }
+    let .Some(e) = Try.key(Kit.events(), kind, Point { x: 0.0, y: 0.0 }, flags, 0.0, Try.number(obj(win)), 0, a, b, false, code) else { assert false; return }
+    Kit.post(Kit.shared(Kit.apps()), e, false)
+}
+
+/// The pointer does something at a place of the window, counted from its top left corner.
+fn point(f: Facts, kind: u64, x: f64, y: f64, flags: u64) needs { Kit, Try } {
+    let at = Point { x, y: f.h.to_f64() - y }
+    let .Some(e) = Try.mouse(Kit.events(), kind, at, flags, 0.0, Try.number(obj(f.win)), 0, 0, 1, 1.0) else { assert false; return }
+    Kit.post(Kit.shared(Kit.apps()), e, false)
+}
+
+/// Another size by the user's hand, or by anybody's but this host's.
+fn stretch(win: u64, w: f64, h: f64) needs { Kit } {
+    let old = Kit.frame(obj(win))
+    Kit.set_frame(obj(win), Kit.outside_of(obj(win), Rect { at: old.at, size: Size { w, h } }), true)
+}
+
+test "the phases of a gesture are the ones ui knows" {
+    let macs: [u64; 7] = [0, 32, 1, 4, 2, 8, 16]
+    for i in 0..7u64 { assert phase_of(macs[i]) == i.to_u32() }
+    assert wheel_mods(COMMAND, 4, 0, true) == (1u32 | (3u32 << 16) | (1u32 << 22))
+    assert wheel_mods(0, 0, 8, false) == (5u32 << 19)
+}
+
+test "a frame is stamped with when it will be seen, if that is soon" {
+    let now: u64 = 5000000000
+    assert shown_at(5.0125, now) == 5012500000
+    assert shown_at(4.9, now) == now
+    assert shown_at(5.2, now) == now
+    assert shown_at(std.f64.NAN, now) == now && shown_at(0.0, now) == now && shown_at(1.0e300, now) == now
+}
+
+@target(os: "macos")
+test "a window has the size it was asked, and says only the sizes it did not ask for" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        assert C.is_main() == 1
+        let (window, cell) = a_window(520, 340, ui.WINDOW_START_HIDDEN)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert f.w == 520.0 && f.h == 340.0 && !f.visible && f.moving == 0u32 && f.scale >= 1.0
+        let top = Kit.frame(obj(f.win)).at.y + Kit.frame(obj(f.win)).size.h
+        // By this host's own hand: nothing to tell, and the top left corner stays.
+        set_logical_size(cell, 600u32, 400u32)
+        let b = Kit.bounds(obj(f.view))
+        assert b.size.w == 600.0 && b.size.h == 400.0
+        assert Kit.frame(obj(f.win)).at.y + Kit.frame(obj(f.win)).size.h == top
+        assert told(cell).len() == 0
+        // It grows to its least size, and does not shrink to it.
+        assert set_min_size(cell, 700.0, 100.5) == 1
+        assert set_min_size(cell, std.f32.NAN, 1.0) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert g.w == 700.0 && g.h == 400.0 && told(cell).len() == 0
+        set_logical_size(cell, 9u32, 400u32)
+        let .Some(same) = facts(cell) else { assert false; return }
+        assert same.w == 700.0
+        // By another's: `ui` is told, once.
+        stretch(f.win, 800.0, 450.0)
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_RESIZE, 0u32, 800 * 16, 450 * 16)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "keys: named ones, chords, text, and those of the menu bar" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        key(f.win, 10, 0, b"\xEF\x9C\x82", b"\xEF\x9C\x82", 123u16)
+        key(f.win, 11, 0, b"\xEF\x9C\x82", b"\xEF\x9C\x82", 123u16)
+        key(f.win, 10, SHIFT, b"\t", b"\t", 48u16)
+        key(f.win, 10, 0, b" ", b" ", 49u16)
+        // Text: a letter, one in two halves, and what is no text.
+        key(f.win, 10, SHIFT, b"\xC3\x91", b"\xC3\x91", 41u16)
+        key(f.win, 10, 0, b"\xF0\x9F\xA9\xB8", b"\xF0\x9F\xA9\xB8", 0u16)
+        key(f.win, 10, 0, b"\x03", b"\x03", 0u16)
+        // Copying is the program's, and so is closing a tab; the letter comes small.
+        key(f.win, 10, COMMAND, b"c", b"c", 8u16)
+        key(f.win, 10, COMMAND, b"w", b"w", 13u16)
+        key(f.win, 10, COMMAND | SHIFT, b"Z", b"Z", 6u16)
+        calm_into(cell)
+        let a = told(cell)
+        for e in a { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert a.len() == 9
+        assert is_event(a[0], host.EV_KEY, 0u32, 0xF702, 123)
+        assert is_event(a[1], host.EV_KEY_UP, 0u32, 0xF702, 123)
+        assert is_event(a[2], host.EV_KEY, host.MOD_SHIFT, 9, 48)
+        assert is_event(a[3], host.EV_KEY, 0u32, 32, 49)
+        assert is_event(a[4], host.EV_TEXT, host.MOD_SHIFT, 0, 0xD1)
+        assert is_event(a[5], host.EV_TEXT, 0u32, 0, 0x1FA78)
+        assert is_event(a[6], host.EV_KEY, host.MOD_CMD, 99, 8)
+        assert is_event(a[7], host.EV_KEY, host.MOD_CMD, 119, 13)
+        assert is_event(a[8], host.EV_KEY, host.MOD_CMD | host.MOD_SHIFT, 122, 6)
+        // Quitting is of the menu bar, and it is `ui` who is asked.
+        key(f.win, 10, COMMAND, b"q", b"q", 12u16)
+        calm_into(cell)
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_QUIT, ui.QUIT_APP, 0, 0)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// Handles what waits, without forgetting it.
+fn calm_into(cell: u64) needs { Rt, Kit, C, std.Unsafe } { for _ in 0u64..5 { pump(word(cell, APP), 10) } }
+
+@target(os: "macos")
+test "the pointer: places, also outside the window, its button and its wheel" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        point(f, 1, 200.0, 150.5, SHIFT)
+        point(f, 6, -8.0, 160.0, 0)
+        point(f, 2, -8.0, 160.25, 0)
+        calm_into(cell)
+        let a = told(cell)
+        for e in a { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        let downs = only(a, host.EV_DOWN)
+        assert downs.len() == 1 && is_event(downs[0], host.EV_DOWN, host.MOD_SHIFT, 200 * 16, 150 * 16 + 8)
+        let ups = only(a, host.EV_UP)
+        assert ups.len() == 1 && is_event(ups[0], host.EV_UP, 0u32, -8 * 16, 160 * 16 + 4)
+        let moves = only(a, host.EV_MOVE)
+        assert moves.len() >= 2 && is_event(moves[0], host.EV_MOVE, 0u32, -8 * 16, 160 * 16)
+        // Let go outside, the pointer is nowhere.
+        assert is_event(moves[1], host.EV_MOVE, 0u32, -16, -16)
+        // A notch of a wheel, and an exact distance.
+        for unit in 0u32..2u32 {
+            let q = Try.turn(0, unit, 2u32, if unit == 0u32 { -24 } else { -1 }, 0, 0)
+            assert q != 0
+            let .Some(e) = Try.from_quartz(Kit.events(), q) else { assert false; return }
+            wheel(cell, obj(f.view), e)
+            Surf.release(q)
+        }
+        let turns = only(told(cell), host.EV_SCROLL)
+        for e in turns { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert turns.len() == 2 && turns[0].b == -24 * 16 && (turns[0].mods >> 22) == 1u32 && turns[1].b < 0 && (turns[1].mods >> 22) == 0u32
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "asked to close or to quit it says so and stays, and its screen is where it says" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_title(cell, b"\xC3\xB1o") == 1 && Kit.length(Try.title(obj(f.win))) == 2
+        assert set_theme(cell, true) == 1 && set_theme(cell, false) == 1 && set_level(cell, 1) == 1 && set_level(cell, 0) == 1
+        assert set_private(cell, true) == 1 && set_private(cell, false) == 1 && set_cursor(cell, 2u32) == 1 && set_cursor(cell, 5u32) == 0
+        Try.press_close(obj(f.win), 0)
+        let a = only(told(cell), host.EV_QUIT)
+        assert a.len() == 1 && a[0].mods == 0u32 && Kit.is_visible(obj(f.win))
+        // From the Dock, or because the session ends.
+        Try.terminate(Kit.shared(Kit.apps()), 0)
+        let b = only(told(cell), host.EV_QUIT)
+        assert b.len() == 1 && b[0].mods == ui.QUIT_APP
+        reopened(Kit.shared(Kit.apps()), true)
+        let c = told(cell)
+        assert c.len() == 1 && is_event(c[0], host.EV_REOPEN, 1u32, 1, 0)
+        let .Some(m) = display(cell) else { assert false; return }
+        let all = std.simd.f32x4.to_array(m.frame)
+        let free = std.simd.f32x4.to_array(m.visible)
+        assert m.scale == f.scale && all[2] >= free[2] && all[3] >= free[3] && free[2] > 0.0 && free[0] >= all[0] && free[1] >= all[1]
+        assert adopt(cell)
+        let d = told(cell)
+        assert d.len() == 1 && is_event(d[0], host.EV_RESIZE, 0u32, 420 * 16, 300 * 16)
+        shut(window, cell)
+        // Gone, everything about it is refused.
+        assert !end(window) && cell_of(window) is .None && frame(window, []) == 0
+        Rt.end_pool(pool)
+    }
+}
+
+fn copied(cell: u64, text: Vec<u8>) -> u64 needs { Rt, Kit, std.Unsafe } { clip_write(cell, text.view_of()) }
+
+@target(os: "macos")
+test "the clipboard keeps any text, and says how long it is" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, ui.WINDOW_START_HIDDEN)
+        let none: [u8; 0] = []
+        for n in [1u64, 5, 70000, 3000000] {
+            let text: Vec<u8> = Vec.with_capacity(n + 7)
+            for i in 0..n { text.push(33u8 + (i % 90).to_u8()) }
+            // And a letter of three bytes, and one of four.
+            for b in b"\xE4\xBD\xA0\xF0\x9F\xA9\xB8" { text.push(b) }
+            assert copied(cell, text) == 1
+            assert clip_read(cell, mut none) == text.len()
+            let back: Vec<u8> = Vec.filled<u8>(text.len() + 10, 0u8)
+            assert clip_read(cell, mut back.slice_mut(0, text.len() + 10)) == text.len()
+            for i in 0..text.len() { assert back[i] == text[i] }
+        }
+        // What is not text leaves it as it was, and no text at all is a text.
+        assert clip_write(cell, b"\xFF\xFE") == 0 && clip_read(cell, mut none) == 3000007
+        assert copied(cell, []) == 1
+        assert clip_read(cell, mut none) == 0
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+fn pane(x: f32, y: f32, w: f32, h: f32, rgb: u32) -> ui.engine.QuadInst {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    let z4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let zero = std.simd.f32x4.to_f16(z4)
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([x, y, w, h]), clip: z4, kind: 0u32, flags: 0u32, radii: zero, border: zero
+        fill: std.simd.f32x4.to_f16(std.simd.f32x4.from_array([c.r, c.g, c.b, 1.0])), second_ink: zero, shadow: zero
+    }
+}
+
+/// Draws a frame of rectangles, as `ui` asks for it.
+fn frame(window: u64, quads: [ui.engine.QuadInst]) -> u64 needs { Kit, Surf, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let us = present(mut slot.shell[0], quads, [], [], [], 0, 0.0)
+    std.hot.box_restore<Slot>(move lease, move slot)
+    us
+}
+
+/// What the picture that the window shows now has at a place, in points, as 0xRRGGBB; all ones for no picture.
+fn shown(f: Facts, x: f32, y: f32) -> u32 needs { Kit, Surf, Try, std.Unsafe } {
+    let .Some(layer) = Kit.layer(obj(f.view)) else { return 0xFFFFFFFFu32 }
+    let s = Try.contents(layer)
+    if s == 0 || Surf.lock(s, 1u32, 0) != 0 { return 0xFFFFFFFFu32 }
+    let (px, py) = (std.f32.floor(x * f.scale).to_u64(), std.f32.floor(y * f.scale).to_u64())
+    let c = std.ffi.Ptr.from_raw<u32>(Surf.base(s) + py * Surf.stride(s) + px * 4).read()
+    let _ = Surf.unlock(s, 1u32, 0)
+    c & 0xFFFFFFu32
+}
+
+@target(os: "macos")
+test "a frame reaches the picture the window shows, and only what changes is copied to the next" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        for i in 0u64..12 {
+            // A red pane that goes from place to place: where it was, the blue behind it is back.
+            let x = 20.0 + (i % 6).to_f32() * 45.0
+            assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32), pane(x, 50.0, 30.0, 30.0, 0xCC2211u32)]) > 0
+            for k in 0u64..6 {
+                let there = shown(f, 35.0 + k.to_f32() * 45.0, 65.0)
+                assert there == (if k == i % 6 { 0xCC2211u32 } else { 0x336699u32 })
+            }
+            assert shown(f, 0.0, 0.0) == 0x336699u32 && shown(f, 319.9, 199.9) == 0x336699u32
+            pump(word(cell, APP), 5)
+        }
+        // Another size, another picture.
+        set_logical_size(cell, 400u32, 260u32)
+        assert frame(window, [pane(0.0, 0.0, 400.0, 260.0, 0x226622u32)]) > 0
+        assert shown(f, 399.9, 259.9) == 0x226622u32 && shown(f, 0.0, 259.9) == 0x226622u32
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// `ui`'s part in a new size: it measures, draws, and answers whether that is all. `ctx` is a count
+/// of its calls, and it also tries what must be refused to it.
+@target(os: "macos")
+@c_fn("fleam_mac_test_live")
+pub fn drawing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    provide { std.Unsafe, All } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        set_word(ctx, 1, ev.a.to_u64())
+        let out: [ui.engine.HostEvent; 4] = [host.event(0u32, 0u32, 0, 0, 0); 4]
+        let cell = cell_of(window) ?? 0
+        if poll(cell, 0, mut out) != 0 { set_word(ctx, 2, 1) }
+        if adopt(cell) { set_word(ctx, 2, 2) }
+        if frame(window, [pane(0.0, 0.0, 2000.0, 2000.0, 0x226622u32)]) == 0 { set_word(ctx, 2, 3) }
+        // A new size from in here waits: there is no drawing inside of a drawing.
+        if word(ctx, 3) != 0 {
+            let win = word(ctx, 3)
+            set_word(ctx, 3, 0)
+            stretch(win, 640.0, 480.0)
+        }
+        word(ctx, 4)
+    }
+}
+
+@target(os: "macos")
+@c_fn("fleam_mac_test_close")
+pub fn closing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    let _ = ev.kind
+    provide { std.Unsafe, All } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        if end(window) { 1 } else { 0 }
+    }
+}
+
+@target(os: "macos")
+test "while an edge is dragged, ui draws each size inside AppKit's own loop" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let ctx = C.calloc(8, 8)
+        let words = word(cell, APP)
+        set_word(ctx, 4, 1)
+        change(cell, .Live { f: Try.live().raw(), ctx })
+        // Outside of any loop of AppKit's a size waits its turn.
+        stretch(f.win, 480.0, 390.0)
+        assert word(ctx, 0) == 0 && only(told(cell), host.EV_RESIZE).len() == 1
+        // Inside of one, as while an edge is dragged, it is drawn at once.
+        set_word(words, SENDING, 1)
+        stretch(f.win, 500.0, 400.0)
+        assert word(ctx, 0) == 1 && word(ctx, 1) == 500 * 16 && word(ctx, 2) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert !g.in_live && shown(g, 499.0, 399.0) == 0x226622u32
+        // Drawn already, it is not told again.
+        assert only(told(cell), host.EV_RESIZE).len() == 0
+        // One size inside of another is told afterwards.
+        set_word(ctx, 3, f.win)
+        stretch(f.win, 520.0, 420.0)
+        assert word(ctx, 0) == 2 && word(ctx, 2) == 0
+        let later = only(told(cell), host.EV_RESIZE)
+        assert later.len() == 1 && is_event(later[0], host.EV_RESIZE, 0u32, 640 * 16, 480 * 16)
+        // `ui` may decline, and is told.
+        set_word(ctx, 4, 0)
+        stretch(f.win, 540.0, 440.0)
+        assert only(told(cell), host.EV_RESIZE).len() == 1
+        assert word(cell, REFUSED) == 0
+        // It may even close the window from in there.
+        change(cell, .Live { f: Try.live_close().raw(), ctx })
+        set_word(ctx, 0, 0)
+        stretch(f.win, 560.0, 460.0)
+        assert word(ctx, 0) == 1
+        assert cell_of(window) is .None
+        set_word(words, SENDING, 0)
+        pump(words, 20)
+        C.free(ctx)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "a wait ends when it should, and ticks come with the screen" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        // Nobody says anything: it lasts what it was asked to, or some event of macOS ends it before.
+        let slept = false
+        for _ in 0u64..50 {
+            let t0 = now_ns()
+            let n = poll(cell, 60, mut out)
+            let took = now_ns() - t0
+            assert took < 2000000000
+            slept = n == 0 && took >= 40000000
+            if slept { break }
+        }
+        assert slept
+        // Something to tell already: there is no wait.
+        assert note(cell, host.event(host.EV_MODS, 0u32, 0, 0, 0))
+        let t1 = now_ns()
+        assert poll(cell, 5000, mut out) == 1 && now_ns() - t1 < 1000000000
+        animate(cell, true, now_ns())
+        let ticks: u64 = 0
+        let last: u64 = 0
+        let t2 = now_ns()
+        while ticks < 12 && now_ns() - t2 < 5000000000 {
+            for i in 0..poll(cell, 500, mut out) { if out[i].kind == host.EV_TICK {
+                assert out[i].t_ns >= last
+                last = out[i].t_ns
+                ticks += 1
+            } }
+        }
+        let took = now_ns() - t2
+        say("12 ticks in ${took / 1000} us\n")
+        assert ticks == 12 && took >= 80000000
+        animate(cell, false, 0)
+        calm(cell)
+        assert only(told(cell), host.EV_TICK).len() == 0
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "full screen, and back to the size it had" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(520, 340, 0)
+        let .Some(m) = display(cell) else { assert false; return }
+        let all = std.simd.f32x4.to_array(m.frame)
+        assert toggle_full(cell) == 1
+        let t0 = now_ns()
+        let filled = false
+        while !filled && now_ns() - t0 < 20000000000 {
+            pump(word(cell, APP), 100)
+            if facts(cell) is .Some(f) { filled = f.w == all[2] && f.h > all[3] * 0.9 }
+        }
+        say("full screen in ${(now_ns() - t0) / 1000000} ms\n")
+        assert filled
+        // While it goes, macOS pays no attention to being asked to come back.
+        for _ in 0u64..20 { pump(word(cell, APP), 100) }
+        let _ = told(cell)
+        assert toggle_full(cell) == 1
+        let t1 = now_ns()
+        let back = false
+        while !back && now_ns() - t1 < 20000000000 {
+            pump(word(cell, APP), 100)
+            if facts(cell) is .Some(f) { back = f.w == 520.0 && f.h == 340.0 }
+        }
+        say("and back in ${(now_ns() - t1) / 1000000} ms\n")
+        assert back
+        assert only(told(cell), host.EV_RESIZE).len() >= 1
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
