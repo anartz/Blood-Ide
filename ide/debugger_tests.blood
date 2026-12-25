@@ -759,3 +759,117 @@ test "debugger: with lldb, two types of one name are said to be more than it can
         assert namesakes(mut d, false) == ""
     }
 }
+
+/// The names of the calls in the last stop there is in these reports, the innermost first.
+fn names_in(reports: Vec<Report>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in reports { if r is .Stopped { calls, .. } { out = [c.name.clone() for c in calls] } }
+    out
+}
+
+/// One step of a kind, and where it leaves the program: the line and the calls that are going on.
+fn stepped(mut d: Debugger, how: Step) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    d.step(how)
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    let words = in_words(got)
+    let from = words.find("stopped ") ?? words.len()
+    words[from..words.len()].trim().clone()
+}
+
+/// Into a function of the program, out of it, and over a line that calls the library: a step
+/// into such a line does not go into the library, whose code is not the program's to see.
+fn stepping(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("the stop", in_words(got), "stopped breakpoint at main.blood:46 in probe.main")
+    let inside = stepped(mut d, .Into)
+    w.unless("into a function of the program: ${inside}", inside.starts_with("stopped step at main.blood:2") && inside.contains(" in probe.down probe.main"))
+    let again = stepped(mut d, .Into)
+    w.unless("and on inside it: ${again}", again.starts_with("stopped step at main.blood:2") && again.contains(" in probe.down "))
+    // Out, as many times as it went in, until it is back where it was called from.
+    let back = stepped(mut d, .Out)
+    for _ in 0..8 { if back.contains(" in probe.down ") { back = stepped(mut d, .Out) } }
+    w.unless("out of it: ${back}", back.starts_with("stopped step at main.blood:4") && back.contains(" in probe.main"))
+    // On to the line that writes, which is all calls to the library.
+    let at = back.clone()
+    for _ in 0..4 { if !at.starts_with("stopped step at main.blood:47 ") { at = stepped(mut d, .Over) } }
+    w.unless("over to the next line: ${at}", at.starts_with("stopped step at main.blood:47 in probe.main"))
+    let into = stepped(mut d, .Into)
+    w.unless("a step into a line of calls to the library stays in the program: ${into}", into.starts_with("stopped step at main.blood:4") && into.contains(" in probe.main"))
+    d.halt(std.sys.Clock.now())
+    got.clear()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.all
+}
+
+test "debugger: with gdb, stepping goes into the program's functions and not into the library's" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("steps")?, PROBE)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert stepping(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, stepping goes into the program's functions and not into the library's" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("steps")?, PROBE)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert stepping(mut d) == ""
+    }
+}
+
+/// A signal from outside stops the program, and it is said which one; sent on, the program
+/// takes it and ends.
+fn signalled(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    let pid = d.pid()
+    w.unless("it runs: ${in_words(got)}", d.phase == .Running && pid != 0)
+    if pid == 0 { return w.all }
+    got.clear()
+    // The first of the two the system leaves to programs: its number is not the same everywhere.
+    let _ = UnixSys.signal(pid.to_i32(), if std.os.macos() { 30 } else { 10 })
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    let words = in_words(got)
+    w.unless("stopped by it, and it is named: ${words}", words.starts_with("stopped signal signal SIGUSR1") && words.contains(" probe.main"))
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_done(g) }
+    w.unless("it takes the signal and ends: ${in_words(got)}", in_words(got).starts_with("running\n") && in_words(got).contains("ended "))
+    w.unless("nothing is left", d.phase == .Idle && is_over("${pid}"))
+    w.all
+}
+
+test "debugger: with gdb, a signal that stops the program is named" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert signalled(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, a signal that stops the program is named" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert signalled(mut d) == ""
+    }
+}
