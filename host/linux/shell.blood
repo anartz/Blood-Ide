@@ -7,7 +7,6 @@
 /// function below is handed the state for the length of the call and nothing keeps it in between.
 namespace host.linux
 
-const TICK_NS: u64 = 8333333
 
 pub struct Shell {
     conn: u64
@@ -48,13 +47,7 @@ pub struct Shell {
     /// Its frame, where the compositor draws none.
     trim: Trim
     /// Frames drawn and what they took, for `FLEAM_FRAMES`.
-    frames: u64
-    shape_ns: u64
-    paint_ns: u64
-    show_ns: u64
-    tiles: u64
-    /// Triangles, strokes, images and icons that frames carried and this host does not draw.
-    undrawn: u64
+    tally: host.Tally
 }
 
 fn Shell.on_wayland(s: Shell) -> bool { s.way.display != 0 }
@@ -69,23 +62,6 @@ pub fn now_ns() -> u64 needs { C } {
     let ts = Timespec { sec: 0, nsec: 0 }
     let _ = C.clock_gettime(1, mut ts)
     ts.sec.to_u64() * 1000000000 + ts.nsec.to_u64()
-}
-
-/// A title as the window takes it: up to 255 bytes, up to its first zero, and whole letters only.
-fn clean_title(title: [u8]) -> str {
-    let n = std.num.min<u64>(title.len, 255)
-    for i in 0..n { if title[i] == 0u8 { n = i; break } }
-    if n < title.len {
-        // The cut may fall inside a letter: back to where the last one starts, and past it if it is whole.
-        let from = n
-        while from > 0 && (title[from - 1] & 0xC0u8) == 0x80u8 { from -= 1 }
-        if from > 0 {
-            let first = title[from - 1]
-            let size: u64 = if first >= 0xF0u8 { 4 } else if first >= 0xE0u8 { 3 } else if first >= 0xC0u8 { 2 } else { 1 }
-            if from - 1 + size > n { n = from - 1 }
-        }
-    }
-    std.text.from_utf8_lossy(title[0..n])
 }
 
 /// Opens the window, on Wayland if this is a session of it and on X11 if not, or if it cannot be.
@@ -131,10 +107,10 @@ fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> n
     let s = Shell {
         conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), atoms
         w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
-        title: clean_title(title), keys: Keys.open(conn, root), trim: Trim.new()
+        title: host.clean_title(title), keys: Keys.open(conn, root), trim: Trim.new()
         inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
-        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: NONE, way: Way.none()
-        frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
+        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: host.NO_DAMAGE, way: Way.none()
+        tally: host.Tally.new()
     }
     put_title(s)
     put_identity(s)
@@ -143,53 +119,12 @@ fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> n
     .Some(move s)
 }
 
-/// Writes a number in decimal at `at` and returns where it ends.
-fn put_number(mut line: [u8; 200], at: u64, n: u64) -> u64 {
-    let digits: [u8; 20] = [0u8; 20]
-    let k: u64 = 0
-    let v = n
-    loop {
-        digits[k] = 48u8 + (v % 10).to_u8()
-        k += 1
-        v = v / 10
-        if v == 0 { break }
-    }
-    let end = at
-    while k > 0 && end < 199 {
-        k -= 1
-        line[end] = digits[k]
-        end += 1
-    }
-    end
-}
-
-fn put_text(mut line: [u8; 200], at: u64, text: [u8]) -> u64 {
-    let end = at
-    for b in text { if end < 199 { line[end] = b; end += 1 } }
-    end
-}
-
-/// With `FLEAM_FRAMES` set, says what the frames cost. `ui` closes a window from a function that
-/// may not allocate, so the line is put together in place.
+/// With `FLEAM_FRAMES` set, says what the frames cost.
 fn report(s: Shell) needs { C } {
-    if C.getenv(c"FLEAM_FRAMES") is .None || s.frames == 0 { return }
+    if C.getenv(c"FLEAM_FRAMES") is .None { return }
     let line: [u8; 200] = [0u8; 200]
-    let n = put_text(mut line, 0, b"host: ")
-    n = put_number(mut line, n, s.frames)
-    n = put_text(mut line, n, b" frames; each took ")
-    n = put_number(mut line, n, s.shape_ns / s.frames / 1000)
-    n = put_text(mut line, n, b" us to shape, ")
-    n = put_number(mut line, n, s.paint_ns / s.frames / 1000)
-    n = put_text(mut line, n, b" us to draw and ")
-    n = put_number(mut line, n, s.show_ns / s.frames / 1000)
-    n = put_text(mut line, n, b" us to show, over ")
-    n = put_number(mut line, n, s.tiles / s.frames)
-    n = put_text(mut line, n, b" tiles of ")
-    n = put_number(mut line, n, s.canvas.cols * s.canvas.rows)
-    n = put_text(mut line, n, b"; not drawn: ")
-    n = put_number(mut line, n, s.undrawn + s.canvas.skipped)
-    n = put_text(mut line, n, b"\n")
-    let _ = C.write(2, line, n)
+    let n = s.tally.line(s.canvas.cols * s.canvas.rows, mut line)
+    if n > 0 { let _ = C.write(2, line, n) }
 }
 
 pub fn close(move s: Shell) needs { Wl, Xcb, Shm, Xkb, Ft, Hb, C, std.Unsafe } {
@@ -221,11 +156,6 @@ fn set_size(mut s: Shell, w: u32, h: u32) needs { C } {
 fn point_mods(state: u16) -> u32 {
     (if (state & 4u16) != 0u16 { host.MOD_CMD } else { 0u32 }) | (if (state & 1u16) != 0u16 { host.MOD_SHIFT } else { 0u32 })
         | (if (state & 8u16) != 0u16 { host.MOD_ALT } else { 0u32 }) | (if (state & 64u16) != 0u16 { host.MOD_CTRL } else { 0u32 })
-}
-
-fn fp16(v: f32) -> i32 {
-    if !std.f32.is_finite(v) { return 0 }
-    std.f32.round(std.f32.clamp(v * 16.0, -160000000.0, 160000000.0)).to_i32()
 }
 
 /// Takes what the server has sent, queues it as `ui`'s events, and shows what is owed. An answer
@@ -269,17 +199,17 @@ fn take_events(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
                 }
             }
         } else if kind == 6u8 {
-            let _ = s.inbox.push(host.event(host.EV_MOVE, point_mods(u16_at(ev, 28)), fp16(i16_at(ev, 24).to_f32() / s.scale), fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+            let _ = s.inbox.push(host.event(host.EV_MOVE, point_mods(u16_at(ev, 28)), host.fp16(i16_at(ev, 24).to_f32() / s.scale), host.fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
         } else if kind == 4u8 || kind == 5u8 {
             let button = u8_at(ev, 1)
             if button == 1u8 {
-                let _ = s.inbox.push(host.event(if kind == 4u8 { host.EV_DOWN } else { host.EV_UP }, point_mods(u16_at(ev, 28)), fp16(i16_at(ev, 24).to_f32() / s.scale), fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+                let _ = s.inbox.push(host.event(if kind == 4u8 { host.EV_DOWN } else { host.EV_UP }, point_mods(u16_at(ev, 28)), host.fp16(i16_at(ev, 24).to_f32() / s.scale), host.fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
             } else if kind == 4u8 && (button == 4u8 || button == 5u8) {
                 let _ = s.inbox.push(host.event(host.EV_SCROLL, 0u32, 0, (if button == 4u8 { 24 } else { -24 }) * 16, now_ns()))
             }
         } else if kind == 12u8 {
             // The canvas holds what the window has to show, unless nothing has been drawn yet.
-            if s.frames == 0 { exposed = true } else { s.owe(u16_at(ev, 8).to_u64(), u16_at(ev, 10).to_u64(), u16_at(ev, 12).to_u64(), u16_at(ev, 14).to_u64()) }
+            if s.tally.frames == 0 { exposed = true } else { s.owe(u16_at(ev, 8).to_u64(), u16_at(ev, 10).to_u64(), u16_at(ev, 12).to_u64(), u16_at(ev, 14).to_u64()) }
         } else if kind == 19u8 {
             if u32_at(ev, 8) == s.win { exposed = true }
         } else if kind == 17u8 {
@@ -316,11 +246,6 @@ fn catch_up(mut s: Shell) needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
     }
 }
 
-fn ms_until(when: u64, now: u64) -> i32 {
-    if when <= now { return 0 }
-    std.num.min<u64>((when - now + 999999) / 1000000, 2000).to_i32()
-}
-
 /// Waits up to `wait_ms` for something to tell, and tells it.
 pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
     catch_up(mut s)
@@ -329,12 +254,12 @@ pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 n
     if s.animating && s.next_tick == 0 { s.next_tick = now }
     if s.inbox.is_empty() && !repaint {
         let timeout = std.num.min<u64>(wait_ms, 2000).to_i32()
-        if s.animating { timeout = std.num.min<i32>(timeout, ms_until(s.next_tick, now)) }
+        if s.animating { timeout = std.num.min<i32>(timeout, host.ms_until(s.next_tick, now)) }
         if s.dead {
             let none: [PollFd; 0] = []
             let _ = C.poll(mut none, timeout)
         } else if s.on_wayland() {
-            if s.way.repeats_at() is .Some(when) { timeout = std.num.min<i32>(timeout, ms_until(when, now)) }
+            if s.way.repeats_at() is .Some(when) { timeout = std.num.min<i32>(timeout, host.ms_until(when, now)) }
             if !way_wait(mut s, timeout) { die(mut s) }
         } else {
             let _ = Xcb.flush(s.conn)
@@ -346,7 +271,7 @@ pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 n
     now = now_ns()
     if s.animating && now >= s.next_tick {
         let _ = s.inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
-        s.next_tick = now + TICK_NS
+        s.next_tick = now + host.TICK_NS
     }
     let n = s.inbox.drain(mut out)
     // The window was uncovered, or its frame has changed: what it shows is asked for again, as a
@@ -384,7 +309,7 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
         if !active { s.animating = false }
         return 0
     }
-    if active && !s.animating { s.next_tick = now_ns() + TICK_NS }
+    if active && !s.animating { s.next_tick = now_ns() + host.TICK_NS }
     s.animating = active
     let t0 = now_ns()
     // A new size is taken here and not when it is learnt: that happens inside calls that may not allocate.
@@ -398,27 +323,27 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
     let ts = now_ns()
     let d = s.canvas.paint(quads, clips, s.runs.view_of(), s.glyphs.view_of(), s.text.atlas.px.view_of(), sidebar_w)
     // What a frame asked for and was not drawn is added up for the whole life of the window.
-    s.undrawn += s.canvas.skipped
+    s.tally.undrawn += s.canvas.skipped
     s.canvas.skipped = 0
     let t1 = now_ns()
-    s.owed = joined(s.owed, d)
+    s.owed = host.joined(s.owed, d)
     if s.on_wayland() {
         way_trim(mut s)
         way_show(mut s)
         let _ = Wl.flush(s.way.display)
     } else { let _ = show(mut s) }
     let t2 = now_ns()
-    s.frames += 1
-    s.shape_ns += ts - t0
-    s.paint_ns += t1 - ts
-    s.show_ns += t2 - t1
-    s.tiles += d.tiles
+    s.tally.frames += 1
+    s.tally.shape_ns += ts - t0
+    s.tally.paint_ns += t1 - ts
+    s.tally.show_ns += t2 - t1
+    s.tally.tiles += d.tiles
     std.num.max<u64>((t2 - t0) / 1000, 1)
 }
 
 pub fn set_title(mut s: Shell, title: [u8]) needs { Wl, Xcb, Mem, C, std.Unsafe } {
-    s.title = clean_title(title)
-    if s.on_wayland() { if !s.dead { s.way.put_title(s.title); s.trim.retitle() }; return }
+    s.title = host.clean_title(title)
+    if s.on_wayland() { if !s.dead { s.way.put_title(s.title); s.trim.titles += 1; trim_changed(mut s) }; return }
     put_title(s)
     let _ = Xcb.flush(s.conn)
 }
