@@ -11,6 +11,9 @@ namespace ide
 
 /// How long the debugger is given to end by itself once it is told to.
 const LEAVE_NS: u64 = 300000000
+/// How long a program is given to go with its debugger on a Mac, before it is ended from here:
+/// see `Debugger.strays`.
+const GONE_NS: u64 = 500000000
 /// How long it may take to answer the greeting before it is taken for stuck.
 const GREET_NS: u64 = 30000000000
 /// How long `gdb` is given to say the program is there before it is told again that this is all:
@@ -336,6 +339,10 @@ pub struct Debugger {
     /// Since when a pause is waited for, and how many times it has been asked for again.
     priv pressed: u64 = 0
     priv presses: u64 = 0
+    /// A program whose debugger went, or was ended, without saying that it had ended it, and
+    /// until when it is given to go by itself: see `Debugger.strays`.
+    priv stray: u64 = 0
+    priv stray_by: u64 = 0
     /// Which of the debuggers is being tried, and why the first could not be used.
     priv which: u64 = 0
     priv first: Option<Trouble> = .None
@@ -668,6 +675,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     d.asked = 0
     d.pressed = 0
     d.presses = 0
+    d.stray = 0
     d.note = ""
     d.phase = .Starting
     // The greeting goes out in the next turn: without asking for one, nobody would say it until a key was touched.
@@ -826,8 +834,7 @@ fn Debugger.gone(mut d: Debugger, left: Left, now: u64) needs { std.sys.Fs, std.
     }
     // With `gdb` the program ends with the debugger that was watching it; `lldb` lets it go and
     // it runs on by itself. If it is still there and is still that program, it is ended.
-    let pid = d.talk.pid
-    if pid != 0 && is_program(pid, real_path(d.plan.program)) { end_group(pid) }
+    d.part(now)
     if d.last is .None {
         d.fail(Trouble {
             en: "The debugger ended unexpectedly${exit_text(left.exit, .En)}${said}. The program has ended with it."
@@ -838,22 +845,64 @@ fn Debugger.gone(mut d: Debugger, left: Left, now: u64) needs { std.sys.Fs, std.
     d.until = now
 }
 
+/// What becomes of the program when its debugger goes, or is about to be ended. Called once,
+/// while the debugger's process is still the session's.
+///
+/// If the debugger has answered that it ended the program, the program is gone, and what it
+/// started and left in its group is ended. If it has not, the program is ended from here. How
+/// depends on the system. On Windows a number is known to be the program's only while its
+/// debugger lives, so it is ended at once if the debugger does. Elsewhere it is left to
+/// `strays`, after the debugger.
+fn Debugger.part(mut d: Debugger, now: u64) needs { std.sys.Process, UnixSys } {
+    let pid = d.talk.pid
+    if pid == 0 || d.stray != 0 { return }
+    if d.talk.parted() {
+        end_rest(pid)
+    } else if std.os.windows() {
+        if !d.line.gone() { end_group(pid) }
+    } else {
+        d.stray = pid
+        d.stray_by = now + (if std.os.macos() { GONE_NS } else { 0 })
+    }
+}
+
+/// Sees to a program whose debugger went without ending it, once the debugger is gone. Returns
+/// whether that is settled.
+///
+/// On Linux a program that is still there is ended at once: `gdb` takes its program with it,
+/// `lldb` lets it run on. On a Mac what holds the program is a helper of the debugger's, which
+/// ends it when it loses the debugger, and only that takes the program away cleanly: a program
+/// ended from here while the helper has it stays stopped for two seconds and leaves its dead
+/// entry behind for good. So there the program is given `GONE_NS` to go with its debugger, and
+/// is ended from here only if it is still there after that.
+fn Debugger.strays(mut d: Debugger, now: u64) -> bool needs { std.sys.Fs, std.sys.Process, UnixSys } {
+    if d.stray == 0 { return true }
+    let there = is_program(d.stray, real_path(d.plan.program))
+    if there && now < d.stray_by { return false }
+    if there { end_group(d.stray) } else { end_rest(d.stray) }
+    d.stray = 0
+    true
+}
+
 /// Ends at once whatever is left of the session and clears it away. What the program wrote last
 /// is read first, as long as there is any and the time has not run out.
 fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     if d.live {
-        // The debugger may be ending by itself: it is given until `until`.
+        // The debugger may be ending the program, and itself: it is given until `until`. Once it
+        // has answered that the program is ended, its own process is not waited for.
         d.debugging(now)
-        let gone = d.line.gone()
-        if !gone && now < d.until {
+        if !d.line.gone() && !d.talk.parted() && now < d.until {
             d.next = .Some(std.num.min<u64>(d.until, now + 5000000))
             return
         }
-        // While its debugger is alive the number is still the program's own.
-        if !gone && d.talk.pid != 0 { end_group(d.talk.pid) }
+        d.part(now)
         d.put(.None)
         d.live = false
         d.until = now + DRAIN_NS
+    }
+    if !d.strays(now) {
+        d.next = .Some(now + 5000000)
+        return
     }
     if std.mem.take(mut d.build) is .Some(c) { std.sys.IoChild.abort(move c) }
     if std.mem.take(mut d.tool) is .Some(c) { std.sys.IoChild.abort(move c) }
@@ -908,9 +957,32 @@ pub fn Debugger.poll(mut d: Debugger, now: u64) -> Vec<Report> needs { std.sys.F
     std.mem.take(mut d.reports)
 }
 
-/// Ends whatever there is, now, and gives everything back: for when the editor leaves.
-pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
-    if d.live && !d.line.gone() && d.talk.pid != 0 { end_group(d.talk.pid) }
+/// Ends whatever there is and gives everything back: for when the editor leaves.
+///
+/// A program that is being debugged is ended as at the end of any session: its debugger is told
+/// to end it and is given a moment to answer that it has, `LEAVE_NS` at most. Only its debugger
+/// can take a program away cleanly. If it does not answer, it is ended and the program after
+/// it, as `part` and `strays` say: that waits `GONE_NS` at most, and only on a Mac.
+pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    if d.live && !d.line.gone() && d.talk.pid != 0 {
+        d.talk.leave()
+        let begun = std.sys.Clock.now()
+        loop {
+            let n = d.line.give(d.talk.pending(HELD), true)
+            d.talk.wrote(n)
+            if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
+            let left = d.line.take(mut d.talk.back, mut d.note)
+            let _ = d.talk.read()
+            if d.talk.parted() || !left.alive || d.line.gone() || std.sys.Clock.now().saturating_sub(begun) > LEAVE_NS { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    if d.live {
+        d.part(std.sys.Clock.now())
+        d.put(.None)
+        d.live = false
+    }
+    while !d.strays(std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.millis(2)) }
     // What is open in the folder is closed before the folder goes.
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
@@ -932,7 +1004,7 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.
 /// and the thread after it: on Windows, writing to a pipe waits for the other side to read. With
 /// no thread to be had, the window looks after them itself.
 @inline
-pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
     let line = d.line.share()
     let from = std.perf.thread_id()
     let code = scope {
