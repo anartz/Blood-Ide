@@ -1,0 +1,472 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a screen reader is told of a window. `ui` describes what the window holds, a thing at a
+/// time and later only what changes, and here that is kept as a tree: who is inside whom and in what
+/// order, their texts, who has the keyboard, and what has changed that listeners are still to be
+/// told. The hosts of Windows and of the Mac answer from it through objects of their systems.
+///
+/// A reader's question may come at any moment and, on Windows, on any thread, and an object of the
+/// system may outlive the window. So the tree is in no box and in nobody's hands: it is memory of
+/// the C library's, which a host reaches by its address, behind a lock where it needs one. A host
+/// begins its own memory with the words named here, and goes on from `TREE_WORDS` with its own.
+namespace host
+
+/// The C library's memory.
+pub extern service Heap {
+    fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    fn free(at: u64) = "free"
+}
+
+/// How many pieces of memory hang from the tree: the tests see that none is left behind.
+pub const TREE_PIECES: u64 = 0
+// The things in the window: where their list is, how many they are, and how many fit in it.
+const TREE_LIST: u64 = 1
+pub const TREE_LEN: u64 = 2
+const TREE_ROOM: u64 = 3
+// Where each id is in the list: a table of places of 32 bits, and how many it has, a power of two.
+const TREE_INDEX: u64 = 4
+const TREE_SLOTS: u64 = 5
+// The first and the last of the things that are inside no other, each a place in the list plus one.
+pub const TREE_FIRST: u64 = 6
+pub const TREE_LAST: u64 = 7
+/// The id of the thing that has the keyboard, 0 for none.
+pub const TREE_FOCUS: u64 = 8
+pub const TREE_WORDS: u64 = 9
+
+// The things, one after another in the list. Each takes this many bytes: what `ui` says of it,
+// 64 of them, then its texts, then its family.
+const THING: u64 = 160
+const TEXTS_AT: u64 = 64
+const KIN_AT: u64 = 96
+
+/// The two texts of a thing, in UTF-16 in pieces of the tree's memory: where, and how many units.
+@repr(C) @derive(Copy)
+pub struct Texts { label: u64, label_len: u64, value: u64, value_len: u64 }
+
+const NO_TEXTS: Texts = Texts { label: 0, label_len: 0, value: 0, value_len: 0 }
+
+/// The family of a thing: who holds it, the first and the last that it holds, and who is before and
+/// after it there. Each is a place in the list plus one, so that 0 is nobody. And what has changed
+/// of the thing that listeners have not been told yet, `NEW_NAME` and the like; what the host keeps
+/// of its own for the thing; and, while an update is taken, whether it came in it.
+@repr(C) @derive(Copy)
+pub struct Kin { parent: u64, first: u64, last: u64, before: u64, after: u64, news: u64, own: u64, came: u64 }
+
+const NO_KIN: Kin = Kin { parent: 0, first: 0, last: 0, before: 0, after: 0, news: 0, own: 0, came: 0 }
+
+pub const NEW_NAME: u64 = 1
+pub const NEW_VALUE: u64 = 2
+/// A switch is another way than it was, or another thing has got its mark or lost it.
+pub const NEW_STATE: u64 = 4
+
+fn word_at(at: u64, n: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(at + n * 8).read() }
+
+fn put_word(at: u64, n: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at + n * 8).write(v) }
+
+fn unit_at(at: u64, i: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read_at(i) }
+
+/// A piece of memory for the tree, all zeros; 0 if there is none.
+pub fn piece(t: u64, bytes: u64) -> u64 needs { Heap, std.Unsafe } {
+    let at = Heap.calloc(bytes, 1)
+    if at != 0 { put_word(t, TREE_PIECES, word_at(t, TREE_PIECES) + 1) }
+    at
+}
+
+pub fn unpiece(t: u64, at: u64) needs { Heap, std.Unsafe } {
+    if at == 0 { return }
+    Heap.free(at)
+    put_word(t, TREE_PIECES, word_at(t, TREE_PIECES) - 1)
+}
+
+/// What `ui` says of the thing at a place of the list.
+pub fn node_at(t: u64, i: u64) -> ui.engine.A11yNode needs { std.Unsafe } { std.ffi.Ptr.from_raw<ui.engine.A11yNode>(word_at(t, TREE_LIST) + i * THING).read() }
+
+pub fn texts_at(t: u64, i: u64) -> Texts needs { std.Unsafe } { std.ffi.Ptr.from_raw<Texts>(word_at(t, TREE_LIST) + i * THING + TEXTS_AT).read() }
+
+pub fn kin_at(t: u64, i: u64) -> Kin needs { std.Unsafe } { std.ffi.Ptr.from_raw<Kin>(word_at(t, TREE_LIST) + i * THING + KIN_AT).read() }
+
+pub fn set_kin(t: u64, i: u64, k: Kin) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<Kin>(word_at(t, TREE_LIST) + i * THING + KIN_AT).write(k) }
+
+/// Writes a thing in the list with its texts.
+fn set_thing(t: u64, i: u64, n: ui.engine.A11yNode, x: Texts, k: Kin) needs { std.Unsafe } {
+    let at = word_at(t, TREE_LIST) + i * THING
+    std.ffi.MutPtr.from_raw<ui.engine.A11yNode>(at).write(n)
+    std.ffi.MutPtr.from_raw<Texts>(at + TEXTS_AT).write(x)
+    set_kin(t, i, k)
+}
+
+/// Copies the thing at a place of one list to a place of another, or of the same.
+fn copy_thing(from: u64, i: u64, to: u64, k: u64) needs { std.Unsafe } { for w in 0..THING / 8 { put_word(to, k * THING / 8 + w, word_at(from, i * THING / 8 + w)) } }
+
+/// The id of the thing at a place plus one; 0 for nobody.
+pub fn id_at(t: u64, place: u64) -> u64 needs { std.Unsafe } { if place == 0 { 0 } else { node_at(t, place - 1).id } }
+
+/// Where an id falls in a table of `slots` places.
+@overflow(wrap)
+fn fall(id: u64, slots: u64) -> u64 {
+    let h = (id ^ (id >> 33)) * 0xFF51AFD7ED558CCD
+    (h ^ (h >> 33)) & (slots - 1)
+}
+
+fn slot(t: u64, i: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(word_at(t, TREE_INDEX)).read_at(i).to_u64() }
+
+fn set_slot(t: u64, i: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(word_at(t, TREE_INDEX)).write_at(i, v.to_u32()) }
+
+/// The place in the list of the thing called `id`, if it is there.
+pub fn place_of(t: u64, id: u64) -> Option<u64> needs { std.Unsafe } {
+    let slots = word_at(t, TREE_SLOTS)
+    if id == 0 || slots == 0 { return .None }
+    let at = fall(id, slots)
+    for _ in 0..slots {
+        let place = slot(t, at)
+        if place == 0 { return .None }
+        if node_at(t, place - 1).id == id { return .Some(place - 1) }
+        at = (at + 1) & (slots - 1)
+    }
+    .None
+}
+
+/// Notes in the table where a thing is. The table is never more than half full.
+fn index(t: u64, id: u64, place: u64) needs { std.Unsafe } {
+    let slots = word_at(t, TREE_SLOTS)
+    let at = fall(id, slots)
+    while slot(t, at) != 0 { at = (at + 1) & (slots - 1) }
+    set_slot(t, at, place + 1)
+}
+
+/// Makes the table anew from the list, with room for `things`. False if a larger one was needed and there is no memory.
+fn index_all(t: u64, things: u64) -> bool needs { Heap, std.Unsafe } {
+    let slots: u64 = 64
+    while slots < things * 2 + 1 { slots *= 2 }
+    if slots > word_at(t, TREE_SLOTS) {
+        let table = piece(t, slots * 4)
+        if table == 0 { return false }
+        unpiece(t, word_at(t, TREE_INDEX))
+        put_word(t, TREE_INDEX, table)
+        put_word(t, TREE_SLOTS, slots)
+    } else {
+        for i in 0..word_at(t, TREE_SLOTS) { set_slot(t, i, 0) }
+    }
+    for i in 0..word_at(t, TREE_LEN) {
+        let id = node_at(t, i).id
+        if id != 0 { index(t, id, i) }
+    }
+    true
+}
+
+/// Makes sure that one more thing fits, in the list and in the table.
+fn room_for_one(t: u64) -> bool needs { Heap, std.Unsafe } {
+    let len = word_at(t, TREE_LEN)
+    if len == word_at(t, TREE_ROOM) {
+        let room = if len == 0 { 32 } else { len * 2 }
+        let list = piece(t, room * THING)
+        if list == 0 { return false }
+        for i in 0..len { copy_thing(word_at(t, TREE_LIST), i, list, i) }
+        unpiece(t, word_at(t, TREE_LIST))
+        put_word(t, TREE_LIST, list)
+        put_word(t, TREE_ROOM, room)
+    }
+    (len + 1) * 2 < word_at(t, TREE_SLOTS) || index_all(t, len + 1)
+}
+
+/// Hangs the thing at `i` last among those inside `parent`, a place plus one, or inside the window itself for 0.
+fn hang(t: u64, i: u64, parent: u64) needs { std.Unsafe } {
+    let last = if parent == 0 { word_at(t, TREE_LAST) } else { kin_at(t, parent - 1).last }
+    set_kin(t, i, Kin { parent, before: last, ..kin_at(t, i) })
+    if last != 0 { set_kin(t, last - 1, Kin { after: i + 1, ..kin_at(t, last - 1) }) }
+    if parent == 0 {
+        if last == 0 { put_word(t, TREE_FIRST, i + 1) }
+        put_word(t, TREE_LAST, i + 1)
+    } else {
+        let p = kin_at(t, parent - 1)
+        set_kin(t, parent - 1, Kin { first: if last == 0 { i + 1 } else { p.first }, last: i + 1, ..p })
+    }
+}
+
+/// Works out who is inside whom, from the parent each thing names; brothers stay in the order of the
+/// list. A thing that names nobody, or somebody who is not there, or itself, or one of those inside
+/// itself, goes in the window itself: so no walk up or down ever goes round.
+fn relate(t: u64) needs { std.Unsafe } {
+    let len = word_at(t, TREE_LEN)
+    put_word(t, TREE_FIRST, 0)
+    put_word(t, TREE_LAST, 0)
+    for i in 0..len { set_kin(t, i, Kin { news: kin_at(t, i).news, own: kin_at(t, i).own, ..NO_KIN }) }
+    for i in 0..len {
+        let parent: u64 = 0
+        if place_of(t, node_at(t, i).parent) is .Some(p) {
+            // Up from the parent, by what is linked already: to come upon this thing would close a ring.
+            let up = p + 1
+            let steps: u64 = 0
+            while up != 0 && up != i + 1 && steps < len {
+                up = kin_at(t, up - 1).parent
+                steps += 1
+            }
+            if up == 0 { parent = p + 1 }
+        }
+        hang(t, i, parent)
+    }
+}
+
+/// How many bytes follow the first one of a letter in UTF-8; 4 if no letter begins so.
+fn followers(first: u8) -> u64 {
+    if first < 0x80u8 { 0 } else if first >= 0xC2u8 && first <= 0xDFu8 { 1 } else if first >= 0xE0u8 && first <= 0xEFu8 { 2 } else if first >= 0xF0u8 && first <= 0xF4u8 { 3 } else { 4 }
+}
+
+/// Writes at `out` the UTF-16 of the good UTF-8 that `bytes` begins with, up to a zero if it has one,
+/// and returns how many units that is. There is room: no letter takes more units than bytes.
+fn spell(bytes: [u8], out: u64) -> u64 needs { std.Unsafe } {
+    let to = std.ffi.MutPtr.from_raw<u16>(out)
+    let least: [u32; 4] = [0u32, 0x80u32, 0x800u32, 0x10000u32]
+    let units: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let more = followers(bytes[i])
+        if bytes[i] == 0u8 || more > 3 || bytes.len - i <= more { break }
+        let c = if more == 0 { bytes[i].to_u32() } else { (bytes[i] & (0x3Fu8 >> more.to_u8())).to_u32() }
+        let whole = true
+        for k in 1..=more {
+            if (bytes[i + k] & 0xC0u8) != 0x80u8 { whole = false }
+            c = (c << 6) | (bytes[i + k] & 0x3Fu8).to_u32()
+        }
+        // Nor a letter written longer than it needs, half of a pair, or one past the last there is.
+        if !whole || c < least[more] || (c >= 0xD800u32 && c <= 0xDFFFu32) || c > 0x10FFFFu32 { break }
+        if c < 0x10000u32 {
+            to.write_at(units, c.to_u16())
+            units += 1
+        } else {
+            to.write_at(units, (0xD800u32 + ((c - 0x10000u32) >> 10)).to_u16())
+            to.write_at(units + 1, (0xDC00u32 + ((c - 0x10000u32) & 0x3FFu32)).to_u16())
+            units += 2
+        }
+        i += more + 1
+    }
+    units
+}
+
+/// A stretch of the text that came with an update, as UTF-16 in a piece of the tree's memory, and
+/// its length. Nothing for no text, and for a stretch that is not all inside what came.
+fn text_from(t: u64, bytes: [u8], at: u32, len: u32) -> (u64, u64) needs { Heap, std.Unsafe } {
+    let (from, n) = (at.to_u64(), len.to_u64())
+    if n == 0 || from > bytes.len || n > bytes.len - from { return (0, 0) }
+    let out = piece(t, n * 2)
+    if out == 0 { return (0, 0) }
+    let units = spell(bytes[from..from + n], out)
+    if units == 0 {
+        unpiece(t, out)
+        return (0, 0)
+    }
+    (out, units)
+}
+
+pub fn same_text(a: u64, a_len: u64, b: u64, b_len: u64) -> bool needs { std.Unsafe } {
+    if a_len != b_len { return false }
+    for i in 0..a_len { if unit_at(a, i) != unit_at(b, i) { return false } }
+    true
+}
+
+pub fn is_role(n: ui.engine.A11yNode, role: ui.engine.Role) -> bool { n.role == role.raw() }
+
+/// Whether a switch is off (0), on (1), or neither (2): for that `ui` says "mixed" as its value.
+pub fn switched(n: ui.engine.A11yNode, x: Texts) -> i32 needs { std.Unsafe } {
+    if (n.flags & ui.CHECKED) != 0u8 { return 1 }
+    let mixed = b"mixed"
+    if x.value_len != mixed.len { return 0 }
+    for i in 0..mixed.len { if unit_at(x.value, i) != mixed[i].to_u16() { return 0 } }
+    2
+}
+
+/// What a listener would be told of the thing at `i` if it became `n` with the texts `x`.
+fn news_of(t: u64, i: u64, n: ui.engine.A11yNode, x: Texts) -> u64 needs { std.Unsafe } {
+    let (was, had) = (node_at(t, i), texts_at(t, i))
+    let news: u64 = 0
+    if !same_text(had.label, had.label_len, x.label, x.label_len) { news = news | NEW_NAME }
+    if !same_text(had.value, had.value_len, x.value, x.value_len) { news = news | NEW_VALUE }
+    let switches = is_role(was, .Switch) && is_role(n, .Switch) && switched(was, had) != switched(n, x)
+    if switches || ((was.flags ^ n.flags) & ui.CHECKED) != 0u8 { news = news | NEW_STATE }
+    news
+}
+
+/// What an update leaves to tell: whether it was taken at all; whether things came, went or changed
+/// places, or their sizes or where they are; whether the keyboard has gone from one thing to
+/// another, and to which: 0 for none.
+@derive(Copy)
+pub struct Told { taken: bool, shape: bool, moved: bool, focused: bool, focus: u64 }
+
+/// Takes out the things in `removed`. The rest close ranks, in the order they were in. Whether any was there.
+fn take_out(t: u64, removed: [u64]) -> bool needs { Heap, std.Unsafe } {
+    let gone = false
+    for id in removed {
+        if place_of(t, id) is .Some(i) {
+            let had = texts_at(t, i)
+            unpiece(t, had.label)
+            unpiece(t, had.value)
+            set_thing(t, i, ui.engine.A11yNode { id: 0, ..node_at(t, i) }, NO_TEXTS, NO_KIN)
+            gone = true
+        }
+        if word_at(t, TREE_FOCUS) == id { put_word(t, TREE_FOCUS, 0) }
+    }
+    if !gone { return false }
+    let (list, kept) = (word_at(t, TREE_LIST), 0u64)
+    for i in 0..word_at(t, TREE_LEN) {
+        if node_at(t, i).id != 0 {
+            if kept != i { copy_thing(list, i, list, kept) }
+            kept += 1
+        }
+    }
+    put_word(t, TREE_LEN, kept)
+    let _ = index_all(t, kept)
+    true
+}
+
+/// Puts the list in the order the things came in, when it was not that of the list. Those that were
+/// there share out the places they had, in the order they came; a new one goes just before the next
+/// that was there, or last; and the rest stay where they are. So a row that opens in the middle of a
+/// list is read there. `old` says how many were there; the new ones are after them, as they came.
+fn put_in_order(t: u64, nodes: [ui.engine.A11yNode], old: u64) needs { Heap, std.Unsafe } {
+    let len = word_at(t, TREE_LEN)
+    // For each place, who goes there, plus one; and for each thing, the first of the new ones that go before it, and how many.
+    let plan = piece(t, len * 3 * 8)
+    let list = piece(t, word_at(t, TREE_ROOM) * THING)
+    if plan == 0 || list == 0 {
+        // With no memory for it the order is left as it is.
+        unpiece(t, plan)
+        unpiece(t, list)
+        return
+    }
+    for i in 0..old { if kin_at(t, i).came == 0 { put_word(plan, i, i + 1) } }
+    let (free, waiting, seen) = (0u64, old, old)
+    for n in nodes {
+        let .Some(i) = place_of(t, n.id) else { continue }
+        if i >= old {
+            if i == seen { seen += 1 }
+            continue
+        }
+        let k = kin_at(t, i)
+        if k.came == 0 { continue }
+        set_kin(t, i, Kin { came: 0, ..k })
+        while word_at(plan, free) != 0 { free += 1 }
+        put_word(plan, free, i + 1)
+        put_word(plan, len + i, waiting)
+        put_word(plan, len * 2 + i, seen - waiting)
+        waiting = seen
+    }
+    let (from, to) = (word_at(t, TREE_LIST), 0u64)
+    for place in 0..old {
+        let i = word_at(plan, place) - 1
+        for k in 0..word_at(plan, len * 2 + i) {
+            copy_thing(from, word_at(plan, len + i) + k, list, to)
+            to += 1
+        }
+        copy_thing(from, i, list, to)
+        to += 1
+    }
+    for i in waiting..len {
+        copy_thing(from, i, list, to)
+        to += 1
+    }
+    put_word(t, TREE_LIST, list)
+    unpiece(t, from)
+    unpiece(t, plan)
+    let _ = index_all(t, len)
+}
+
+/// Takes what `ui` says has changed: the things in `removed` are no more, those in `nodes` are new
+/// or are now as they come, and `focus` is the one with the keyboard, if `ui` says which. `heard`
+/// says whether anybody listens: only then is it noted what has changed of each thing, to be told
+/// afterwards. A host that keeps something of its own for a thing lets go of it before it is removed.
+pub fn renew(t: u64, nodes: [ui.engine.A11yNode], removed: [u64], text: [u8], focus: Option<u64>, heard: bool) -> Told needs { Heap, std.Unsafe } {
+    let told = Told { taken: false, shape: false, moved: false, focused: false, focus: 0 }
+    let had_focus = word_at(t, TREE_FOCUS)
+    told.shape = take_out(t, removed)
+    let old = word_at(t, TREE_LEN)
+    let (before, ordered) = (0u64, true)
+    for n in nodes {
+        if n.id == 0 { continue }
+        let at = place_of(t, n.id)
+        if at is .None && !room_for_one(t) {
+            relate(t)
+            return told
+        }
+        let (label, label_len) = text_from(t, text, n.label_at, n.label_len)
+        let (value, value_len) = text_from(t, text, n.value_at, n.value_len)
+        let x = Texts { label, label_len, value, value_len }
+        let place = at ?? word_at(t, TREE_LEN)
+        if at is .Some(i) {
+            let (was, had, k) = (node_at(t, i), texts_at(t, i), kin_at(t, i))
+            if was.parent != n.parent || was.role != n.role { told.shape = true }
+            if was.x != n.x || was.y != n.y || was.w != n.w || was.h != n.h { told.moved = true }
+            let news = if heard { k.news | news_of(t, i, n, x) } else { 0 }
+            unpiece(t, had.label)
+            unpiece(t, had.value)
+            set_thing(t, i, n, x, Kin { news, came: 1, ..k })
+        } else {
+            set_thing(t, place, n, x, Kin { came: 1, ..NO_KIN })
+            put_word(t, TREE_LEN, place + 1)
+            index(t, n.id, place)
+            told.shape = true
+        }
+        if place < before { ordered = false }
+        before = place
+    }
+    if !ordered {
+        put_in_order(t, nodes, old)
+        told.shape = true
+    }
+    relate(t)
+    if focus is .Some(id) { put_word(t, TREE_FOCUS, if place_of(t, id) is .Some(_) { id } else { 0 }) }
+    told.focus = word_at(t, TREE_FOCUS)
+    told.focused = told.focus != had_focus
+    told.taken = true
+    told
+}
+
+/// Empties the tree and lets go of its memory, all but what the host has of its own.
+pub fn empty(t: u64) needs { Heap, std.Unsafe } {
+    for i in 0..word_at(t, TREE_LEN) {
+        unpiece(t, texts_at(t, i).label)
+        unpiece(t, texts_at(t, i).value)
+    }
+    unpiece(t, word_at(t, TREE_LIST))
+    unpiece(t, word_at(t, TREE_INDEX))
+    for at in TREE_LIST..TREE_WORDS { put_word(t, at, 0) }
+}
+
+/// Where a thing is, in points from the corner of the window. `ui` says where each is inside the
+/// one that holds it; a size that is none is nothing.
+@derive(Copy)
+pub struct Place { x: f64, y: f64, w: f64, h: f64 }
+
+fn side(v: f32) -> f64 { if std.f32.is_finite(v) && v > 0.0 { v.to_f64() } else { 0.0 } }
+
+pub fn whereabouts(t: u64, i: u64) -> Place needs { std.Unsafe } {
+    let own = node_at(t, i)
+    let (x, y) = (0.0f64, 0.0f64)
+    let at = i + 1
+    while at != 0 {
+        let n = node_at(t, at - 1)
+        if std.f32.is_finite(n.x) { x += n.x.to_f64() }
+        if std.f32.is_finite(n.y) { y += n.y.to_f64() }
+        at = kin_at(t, at - 1).parent
+    }
+    Place { x, y, w: side(own.w), h: side(own.h) }
+}
+
+/// The last thing inside of the last inside of it, and so on down; places plus one.
+fn innermost(t: u64, place: u64) -> u64 needs { std.Unsafe } {
+    let at = place
+    while at != 0 && kin_at(t, at - 1).last != 0 { at = kin_at(t, at - 1).last }
+    at
+}
+
+/// The id of the thing seen at a point of the window: what comes later is drawn over what comes
+/// before, and what is inside a thing over it. 0 for none.
+pub fn thing_at(t: u64, x: f64, y: f64) -> u64 needs { std.Unsafe } {
+    let at = innermost(t, word_at(t, TREE_LAST))
+    while at != 0 {
+        let p = whereabouts(t, at - 1)
+        if x >= p.x && x < p.x + p.w && y >= p.y && y < p.y + p.h { return id_at(t, at) }
+        let k = kin_at(t, at - 1)
+        at = if k.before != 0 { innermost(t, k.before) } else { k.parent }
+    }
+    0
+}

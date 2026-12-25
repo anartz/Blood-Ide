@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The tree a screen reader is told of, with `ui`'s part played here.
+namespace host
+
+/// What `ui` says of a window, as it comes: the things, and the text of them all in one stretch.
+struct Update { nodes: Vec<ui.engine.A11yNode>, text: Vec<u8> }
+
+fn Update.new() -> Update { Update { nodes: [], text: [] } }
+
+fn Update.add(mut d: Update, id: u64, parent: u64, role: ui.engine.Role, label: str, value: str, flags: u8) {
+    let label_at = d.text.len().to_u32()
+    for i in 0..label.len() { d.text.push(label.byte(i)) }
+    let value_at = d.text.len().to_u32()
+    for i in 0..value.len() { d.text.push(value.byte(i)) }
+    d.nodes.push(ui.engine.A11yNode {
+        id, parent, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label_at, label_len: label.len().to_u32(), value_at, value_len: value.len().to_u32()
+        pos_in_set: 0u32, set_size: 0u32, role: role.raw(), flags, reserved: 0u16, pad: 0u32
+    })
+}
+
+/// Puts the last thing added where it is inside its parent, in points.
+fn Update.place(mut d: Update, x: f32, y: f32, w: f32, h: f32) {
+    let last = d.nodes.len() - 1
+    d.nodes[last] = ui.engine.A11yNode { x, y, w, h, ..d.nodes[last] }
+}
+
+/// Rows with no more than a name, inside the window itself.
+fn rows(ids: [u64]) -> Update {
+    let d = Update.new()
+    for id in ids { d.add(id, 0, .ListItem, "row ${id}", "", 0u8) }
+    d
+}
+
+fn Update.tell(d: Update, t: u64, removed: [u64], focus: Option<u64>) -> Told needs { Heap, std.Unsafe } {
+    renew(t, d.nodes.view_of(), removed, d.text.view_of(), focus, true)
+}
+
+fn a_tree() -> u64 needs { Heap } { Heap.calloc(TREE_WORDS, 8) }
+
+/// Ends a tree, and says whether nothing of it was left behind.
+fn let_go(t: u64) -> bool needs { Heap, std.Unsafe } {
+    empty(t)
+    let clean = word_at(t, TREE_PIECES) == 0
+    Heap.free(t)
+    clean
+}
+
+/// The ids of the things inside another, or inside the window itself for 0, from the first to the
+/// last; none if from the last to the first they are not the same.
+fn inside(t: u64, id: u64) -> Vec<u64> needs { std.Unsafe } {
+    let (first, last) = if id == 0 { (word_at(t, TREE_FIRST), word_at(t, TREE_LAST)) } else {
+        let .Some(i) = place_of(t, id) else { return [] }
+        (kin_at(t, i).first, kin_at(t, i).last)
+    }
+    let out: Vec<u64> = []
+    let at = first
+    while at != 0 {
+        out.push(id_at(t, at))
+        at = kin_at(t, at - 1).after
+    }
+    let back = last
+    for k in 0..out.len() {
+        if back == 0 || id_at(t, back) != out[out.len() - 1 - k] { return [] }
+        back = kin_at(t, back - 1).before
+    }
+    if back == 0 { out } else { [] }
+}
+
+fn are(got: Vec<u64>, want: [u64]) -> bool {
+    if got.len() != want.len { return false }
+    for i in 0..want.len { if got[i] != want[i] { return false } }
+    true
+}
+
+fn reads(units: u64, len: u64, want: str) -> bool needs { std.Unsafe } {
+    if len != want.len() { return false }
+    for i in 0..len { if unit_at(units, i) != want.byte(i).to_u16() { return false } }
+    true
+}
+
+fn label_is(t: u64, id: u64, want: str) -> bool needs { std.Unsafe } {
+    let .Some(i) = place_of(t, id) else { return false }
+    reads(texts_at(t, i).label, texts_at(t, i).label_len, want)
+}
+
+fn news_for(t: u64, id: u64) -> u64 needs { std.Unsafe } {
+    let .Some(i) = place_of(t, id) else { return 99 }
+    kin_at(t, i).news
+}
+
+test "tree: who is inside whom, and what is taken out goes with its texts" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let d = Update.new()
+        d.add(1, 0, .Group, "Tools", "", 0u8)
+        d.add(7, 1, .Button, "Run", "", 0u8)
+        d.add(8, 1, .TextField, "Find", "needle", 0u8)
+        d.add(9, 0, .List, "Files", "", 0u8)
+        d.add(10, 9, .ListItem, "main.blood", "", 0u8)
+        let told = d.tell(t, [], .Some(8))
+        assert told.taken && told.shape && told.focused && told.focus == 8
+        assert are(inside(t, 0), [1, 9]) && are(inside(t, 1), [7, 8]) && are(inside(t, 9), [10]) && are(inside(t, 7), [])
+        assert label_is(t, 10, "main.blood") && label_is(t, 8, "Find")
+        // Two pieces for the list and the table, and one for each text.
+        assert word_at(t, TREE_PIECES) == 2 + 6
+        let less = Update.new().tell(t, [8, 9, 404], .None)
+        // Who was inside the list is now in the window itself, until `ui` says otherwise; and nothing has the keyboard.
+        assert less.taken && less.shape && less.focused && less.focus == 0
+        assert are(inside(t, 0), [1, 10]) && are(inside(t, 1), [7]) && place_of(t, 8) is .None && place_of(t, 9) is .None
+        assert word_at(t, TREE_LEN) == 3 && word_at(t, TREE_PIECES) == 2 + 3
+        // A thing that names itself, or one of those inside itself, or nobody there, does not make a ring.
+        let odd = Update.new()
+        odd.add(1, 7, .Group, "", "", 0u8)
+        odd.add(20, 20, .Group, "", "", 0u8)
+        odd.add(21, 404, .Group, "", "", 0u8)
+        odd.add(0, 0, .Group, "no id", "", 0u8)
+        assert odd.tell(t, [], .Some(404)).taken
+        assert word_at(t, TREE_LEN) == 5 && word_at(t, TREE_FOCUS) == 0
+        let (tops, all) = (inside(t, 0), 0u64)
+        for id in tops { all += 1 + inside(t, id).len() }
+        assert all == 5
+        // Its parent comes later, and takes it.
+        let late = Update.new()
+        late.add(404, 0, .Group, "", "", 0u8)
+        assert late.tell(t, [], .None).taken && are(inside(t, 404), [21])
+        assert let_go(t)
+    }
+}
+
+test "tree: things are read in the order they came, wherever they open" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let _ = rows([1, 2, 3, 4, 5]).tell(t, [], .None)
+        assert are(inside(t, 0), [1, 2, 3, 4, 5])
+        // A folder opens after the second: the rows below move, so they come again.
+        let opened = rows([20, 21, 3, 4, 5]).tell(t, [], .None)
+        assert opened.shape && are(inside(t, 0), [1, 2, 20, 21, 3, 4, 5])
+        assert label_is(t, 20, "row 20") && label_is(t, 3, "row 3") && label_is(t, 5, "row 5")
+        // One that comes last stays last, and one that comes again where it was moves nothing.
+        assert rows([4, 6]).tell(t, [], .None).shape && are(inside(t, 0), [1, 2, 20, 21, 3, 4, 5, 6])
+        assert !rows([2, 21, 6]).tell(t, [], .None).shape && are(inside(t, 0), [1, 2, 20, 21, 3, 4, 5, 6])
+        // Two change places; and those not named keep theirs.
+        assert rows([5, 1]).tell(t, [], .None).shape && are(inside(t, 0), [5, 2, 20, 21, 3, 4, 1, 6])
+        // All of them in another order, with new ones among them, at the beginning and at the end.
+        let _ = rows([30, 6, 5, 31, 32, 4, 3, 21, 20, 2, 1, 33]).tell(t, [], .None)
+        assert are(inside(t, 0), [30, 6, 5, 31, 32, 4, 3, 21, 20, 2, 1, 33])
+        // The same thing twice in one update.
+        let _ = rows([34, 6, 34, 30, 6]).tell(t, [], .None)
+        assert are(inside(t, 0), [34, 6, 30, 5, 31, 32, 4, 3, 21, 20, 2, 1, 33])
+        // Taken out and put in at once.
+        let _ = rows([40, 33]).tell(t, [1, 34], .None)
+        assert are(inside(t, 0), [6, 30, 5, 31, 32, 4, 3, 21, 20, 2, 40, 33])
+        assert let_go(t)
+    }
+}
+
+/// The order `renew` promises, worked out another way: by taking things out of a list and putting them in, one at a time.
+fn expected(was: Vec<u64>, came: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for id in came { if has(was, id) { queue.push(id) } }
+    let next: u64 = 0
+    let last: u64 = 0
+    for id in was {
+        if !has(came, id) { out.push(id); continue }
+        let mine = queue[next]
+        next += 1
+        // The new ones that came since the one before it.
+        let at = place_in(came, mine)
+        let from = at
+        while from > 0 && !has(was, came[from - 1]) { from -= 1 }
+        for k in from..at { out.push(came[k]) }
+        out.push(mine)
+        last = at + 1
+    }
+    for k in last..came.len() { out.push(came[k]) }
+    out
+}
+
+fn has(v: Vec<u64>, id: u64) -> bool { for x in v { if x == id { return true } }; false }
+
+fn place_in(v: Vec<u64>, id: u64) -> u64 { for i in 0..v.len() { if v[i] == id { return i } }; 0 }
+
+test "tree: after a thousand updates at random it is what it should be" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let v: u32 = 11
+        let order: Vec<u64> = []
+        for turn in 0..1000u64 {
+            let (came, removed): (Vec<u64>, Vec<u64>) = ([], [])
+            for _ in 0..12u64 {
+                v = v.wrapping_mul(1103515245u32).wrapping_add(12345u32)
+                let id = 1 + ((v >> 16) % 60u32).to_u64()
+                v = v.wrapping_mul(1103515245u32).wrapping_add(12345u32)
+                if (v >> 16) % 3u32 == 0u32 { if !has(removed, id) && !has(came, id) { removed.push(id) } } else if !has(came, id) && !has(removed, id) { came.push(id) }
+            }
+            assert rows(came.view_of()).tell(t, removed.view_of(), .Some(came[0])).focus == came[0]
+            let left: Vec<u64> = []
+            for id in order { if !has(removed, id) { left.push(id) } }
+            order = expected(left, came)
+            assert are(inside(t, 0), order.view_of())
+            if turn % 50 == 0 { for id in order { assert label_is(t, id, "row ${id}") } }
+            // A list, a table, and a text for each.
+            assert word_at(t, TREE_PIECES) == 2 + order.len()
+        }
+        assert let_go(t)
+    }
+}
+
+test "tree: what has changed of each thing is noted, and only for who listens" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let d = Update.new()
+        d.add(1, 0, .Button, "Run", "", 0u8)
+        d.add(2, 0, .TextField, "Find", "a", 0u8)
+        d.add(3, 0, .Switch, "Wrap", "", 0u8)
+        d.add(4, 0, .Label, "Line 1", "", 0u8)
+        let _ = d.tell(t, [], .None)
+        for id in 1..5u64 { assert news_for(t, id) == 0 }
+        let e = Update.new()
+        e.add(1, 0, .Button, "Stop", "", 0u8)
+        e.add(2, 0, .TextField, "Find", "ab", 0u8)
+        e.add(3, 0, .Switch, "Wrap", "mixed", 0u8)
+        e.add(4, 0, .Label, "Line 1", "", ui.CHECKED)
+        let told = e.tell(t, [], .None)
+        assert !told.shape && !told.moved && !told.focused
+        assert news_for(t, 1) == NEW_NAME && news_for(t, 2) == NEW_VALUE && news_for(t, 3) == NEW_VALUE | NEW_STATE && news_for(t, 4) == NEW_STATE
+        // What is owed is not forgotten by an update that changes nothing; the host's own word stays with the thing.
+        let .Some(i) = place_of(t, 1) else { assert false; return }
+        set_kin(t, i, Kin { own: 77, ..kin_at(t, i) })
+        let again = Update.new()
+        again.add(50, 0, .Group, "", "", 0u8)
+        again.add(1, 0, .Button, "Stop", "", 0u8)
+        again.place(3.0, 4.0, 5.0, 6.0)
+        let moved = again.tell(t, [], .None)
+        assert moved.moved && moved.shape && news_for(t, 1) == NEW_NAME
+        let .Some(j) = place_of(t, 1) else { assert false; return }
+        assert j == i + 1 && kin_at(t, j).own == 77
+        // With nobody listening nothing is noted.
+        let f = Update.new()
+        f.add(1, 0, .Button, "Run", "", 0u8)
+        assert renew(t, f.nodes.view_of(), [], f.text.view_of(), .None, false).taken && news_for(t, 1) == 0
+        assert let_go(t)
+    }
+}
+
+test "tree: a thing is where those that hold it put it, and what is on top is what is seen" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let d = Update.new()
+        d.add(1, 0, .Group, "Tools", "", 0u8)
+        d.place(10.0, 20.0, 200.0, 100.0)
+        d.add(7, 1, .Button, "Run", "", 0u8)
+        d.place(5.0, 6.0, 60.0, 24.0)
+        d.add(8, 1, .Label, "outside of who holds it", "", 0u8)
+        d.place(300.0, 0.0, 10.0, 10.0)
+        d.add(9, 0, .Dialog, "Sure?", "", 0u8)
+        d.place(50.0, 40.0, 40.0, 40.0)
+        d.add(5, 0, .Group, "no size", "", 0u8)
+        d.place(0.0, 0.0, -5.0, std.f32.NAN)
+        let _ = d.tell(t, [], .None)
+        let .Some(i) = place_of(t, 7) else { assert false; return }
+        let p = whereabouts(t, i)
+        assert p.x == 15.0 && p.y == 26.0 && p.w == 60.0 && p.h == 24.0
+        // The button, its group, the dialog over both, what sticks out, and nothing.
+        assert thing_at(t, 15.0, 26.0) == 7 && thing_at(t, 49.0, 49.9) == 7 && thing_at(t, 14.9, 26.0) == 1
+        assert thing_at(t, 50.0, 45.0) == 9 && thing_at(t, 90.0, 45.0) == 1 && thing_at(t, 310.0, 20.0) == 8
+        assert thing_at(t, 320.0, 20.0) == 0 && thing_at(t, 0.0, 0.0) == 0 && thing_at(t, std.f64.NAN, 1.0) == 0
+        assert let_go(t)
+    }
+}
+
+test "tree: texts are the letters `ui` sent, up to the first that is none" {
+    provide { std.Unsafe, Heap } {
+        let t = a_tree()
+        let text = std.bytes.of_str("año 日😀x")
+        let node = ui.engine.A11yNode {
+            id: 1, parent: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label_at: 0u32, label_len: text.len().to_u32(), value_at: 9u32, value_len: 9u32
+            pos_in_set: 0u32, set_size: 0u32, role: ui.engine.Role.Label.raw(), flags: 0u8, reserved: 0u16, pad: 0u32
+        }
+        assert renew(t, [node], [], text.view_of(), .None, false).taken
+        let x = texts_at(t, 0)
+        let want = [0x61u16, 0xF1u16, 0x6Fu16, 0x20u16, 0x65E5u16, 0xD83Du16, 0xDE00u16, 0x78u16]
+        assert x.label_len == want.len()
+        for i in 0..want.len() { assert unit_at(x.label, i) == want[i] }
+        // A stretch that is not all inside what came is no text.
+        assert x.value == 0 && x.value_len == 0
+        // Broken letters, half of a pair, one too long for what it says, a zero: what goes before them stays.
+        let bads: [[u8]; 7] = [b"ab\xFFcd", b"ab\xC3", b"ab\xED\xA0\x80", b"ab\xC0\x80", b"ab\xF4\x90\x80\x80", b"ab\x00cd", b"ab\xE2\x82"]
+        for bad in bads {
+            assert renew(t, [ui.engine.A11yNode { label_len: bad.len.to_u32(), value_len: 0u32, ..node }], [], bad, .None, false).taken
+            assert reads(texts_at(t, 0).label, texts_at(t, 0).label_len, "ab")
+        }
+        assert let_go(t)
+    }
+}
+
+test "tree: an update takes nothing from Blood's heap, and little time" {
+    provide { std.Unsafe, Heap, std.sys.Clock.Live } {
+        let t = a_tree()
+        let d = Update.new()
+        for i in 0..2000u64 {
+            d.add(i + 1, if i % 20 == 0 { 0 } else { i - i % 20 + 1 }, .ListItem, "row ${i} of a long list", "", 0u8)
+            d.place(0.0, i.to_f32() * 20.0, 300.0, 20.0)
+        }
+        let one = Update.new()
+        one.add(1000, 981, .ListItem, "another name", "", 0u8)
+        let before = std.perf.heap_allocs()
+        let t0 = std.sys.Clock.now()
+        let _ = d.tell(t, [], .None)
+        let t1 = std.sys.Clock.now()
+        for _ in 0..100u64 { let _ = one.tell(t, [], .Some(1000)) }
+        let t2 = std.sys.Clock.now()
+        assert std.perf.heap_allocs() == before
+        std.sys.Stdio.println("tree: 2000 things in ${(t1 - t0) / 1000} us, and one of them changed in ${(t2 - t1) / 100000} us")
+        assert let_go(t)
+    }
+}

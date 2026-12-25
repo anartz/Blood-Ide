@@ -1,0 +1,543 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a screen reader is told, against Windows itself: `ui`'s part is played here, and the
+/// reader's too, which calls the objects by the places of their methods as any program would.
+namespace host.windows
+
+/// What only these tests ask of Windows.
+pub extern service Reader {
+    fn thread(security: u64, stack: u64, start: u64, job: u64, flags: u32, id: u64) -> u64 = "CreateThread"
+    fn make(class: Named, outer: u64, place: u32, kind: Named, mut out: u64) -> i32 = "CoCreateInstance"
+    fn thread_id() -> u32 = "GetCurrentThreadId"
+    fn text_len(text: u64) -> u32 = "SysStringLen"
+    fn end_numbers(list: u64) -> i32 = "SafeArrayDestroy"
+    @c_symbol("fleam_win_test_reader") fn reader() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_test_heard_shape") fn heard_shape() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_test_heard_property") fn heard_property() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_test_heard_event") fn heard_event() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_test_listening") fn listening() -> std.ffi.CFn<Code>
+}
+
+/// The name of a kind of object, in two halves as it lies in memory.
+@repr(C) @derive(Copy)
+pub struct Named { a: u64, b: u64 }
+
+/// The methods of an object, called at their addresses with what a reader gives them.
+pub extern service Client {
+    @indirect fn alone(m: u64, this: u64) -> i32
+    @indirect fn one(m: u64, this: u64, a: u64) -> i32
+    @indirect fn two(m: u64, this: u64, a: u64, b: u64) -> i32
+    @indirect fn point(m: u64, this: u64, x: f64, y: f64, out: u64) -> i32
+}
+
+/// Calls the method at the place `n` of the table of an object.
+fn call(this: u64, n: u64) -> i32 needs { Client, std.Unsafe } { Client.alone(word(word(this, 0), n), this) }
+
+fn call_one(this: u64, n: u64, a: u64) -> i32 needs { Client, std.Unsafe } { Client.one(word(word(this, 0), n), this, a) }
+
+fn call_two(this: u64, n: u64, a: u64, b: u64) -> i32 needs { Client, std.Unsafe } { Client.two(word(word(this, 0), n), this, a, b) }
+
+/// What `ui` says of a window, as it comes: the things, and the text of them all in one stretch.
+struct Described { nodes: Vec<ui.engine.A11yNode>, text: Vec<u8> }
+
+fn Described.add(mut d: Described, id: u64, parent: u64, role: ui.engine.Role, label: str, value: str, flags: u8) {
+    let label_at = d.text.len().to_u32()
+    for i in 0..label.len() { d.text.push(label.byte(i)) }
+    let value_at = d.text.len().to_u32()
+    for i in 0..value.len() { d.text.push(value.byte(i)) }
+    d.nodes.push(ui.engine.A11yNode {
+        id, parent, x: 0.0, y: 0.0, w: 0.0, h: 0.0, label_at, label_len: label.len().to_u32(), value_at, value_len: value.len().to_u32()
+        pos_in_set: 0u32, set_size: 0u32, role: role.raw(), flags, reserved: 0u16, pad: 0u32
+    })
+}
+
+/// Puts the last thing added where it is inside its parent, in points.
+fn Described.place(mut d: Described, x: f32, y: f32, w: f32, h: f32) {
+    let last = d.nodes.len() - 1
+    d.nodes[last] = ui.engine.A11yNode { x, y, w, h, ..d.nodes[last] }
+}
+
+/// Tells the window, as `ui` does.
+fn Described.tell(d: Described, cell: u64, removed: [u64], focus: Option<u64>) -> bool needs { Access, Uia, host.Heap, std.Unsafe } {
+    tree_update(cell, d.nodes.view_of(), removed, d.text.view_of(), focus)
+}
+
+/// A toolbar with a button, a field that has the keyboard and a switch; and a list of three files.
+fn a_desk() -> Described {
+    let d = Described { nodes: [], text: [] }
+    d.add(1, 0, .Group, "Tools", "", 0u8)
+    d.place(10.0, 20.0, 300.0, 40.0)
+    d.add(0x100000007, 1, .Button, "Run", "F5", 0u8)
+    d.place(5.0, 6.0, 60.0, 24.0)
+    d.add(8, 1, .TextField, "Find", "needle", 0u8)
+    d.place(70.0, 6.0, 100.0, 24.0)
+    d.add(9, 1, .Switch, "Wrap", "", ui.CHECKED)
+    d.place(180.0, 6.0, 40.0, 24.0)
+    d.add(2, 0, .List, "Files", "", 0u8)
+    d.place(10.0, 70.0, 200.0, 60.0)
+    for i in 0..3u64 {
+        d.add(20 + i, 2, .ListItem, "file ${i}", "", if i == 2 { ui.DISABLED } else { 0u8 })
+        d.place(0.0, i.to_f32() * 20.0, 200.0, 20.0)
+        let last = d.nodes.len() - 1
+        d.nodes[last] = ui.engine.A11yNode { pos_in_set: (i + 1).to_u32(), set_size: 3u32, ..d.nodes[last] }
+    }
+    d
+}
+
+/// The letters of a text a reader was given, which is freed; "none" with no text.
+fn letters(text: u64) -> str needs { Access, Reader, std.Unsafe } {
+    if text == 0 { return "none" }
+    let out: Vec<u8> = []
+    for i in 0..Reader.text_len(text).to_u64() { out.push(std.num.min<u16>(u16_at(text, i * 2), 127u16).to_u8()) }
+    Access.free_text(text)
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// A property of an object as it answers, in words: nothing for one it does not say.
+fn says(o: u64, property: i32) -> str needs { Access, Reader, Client, C, std.Unsafe } {
+    let out = C.calloc(3, 8)
+    let said = call_two(o, 5, property.to_u64(), out)
+    let (kind, value) = ((word(out, 0) & 0xFFFF).to_u16(), word(out, 1))
+    C.free(out)
+    if said != 0 { return "refused ${said}" }
+    if kind == 0u16 { "" } else if kind == A_TEXT { "'${letters(value)}'" } else if kind == A_YES_NO { if (value & 0xFFFF) == 0xFFFF { "yes" } else { "no" } } else { "${value & 0xFFFFFFFF}" }
+}
+
+/// What an object answers at `out` through a method with one number and a place for the answer.
+fn given(o: u64, method: u64, a: u64) -> u64 needs { Client, C, std.Unsafe } {
+    let out = C.calloc(1, 8)
+    assert call_two(o, method, a, out) == 0
+    let got = word(out, 0)
+    C.free(out)
+    got
+}
+
+fn drop(o: u64) needs { Client, std.Unsafe } { if o != 0 { let _ = call(o, 2) } }
+
+/// The neighbour of an object, and its name; the object is let go of.
+fn next_name(o: u64, way: u64) -> str needs { Access, Reader, Client, C, std.Unsafe } {
+    let next = given(o + FRAGMENT * 16, 3, way)
+    if next == 0 { return "nobody" }
+    let name = says(next - FRAGMENT * 16, NAME_TEXT)
+    drop(next)
+    name
+}
+
+@target(os: "windows")
+test "reader: the window and each thing in it say what they are" {
+    provide { std.Unsafe, All, Access, Reader, host.Heap } { provide { Dw, Uia, Client } {
+        let (window, cell) = a_window(400, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert a_desk().tell(cell, [], .Some(8))
+        let t = tree_of(cell, f.win)
+        assert t != 0 && word(t, TREE_HOLDERS) == 1
+        let pieces = word(t, host.TREE_PIECES)
+        let o = object_now(t, 0)
+        assert o != 0 && word(t, TREE_HOLDERS) == 2
+        assert says(o, NAME_TEXT) == "'test'" && says(o, CONTROL_TYPE) == "50032" && says(o, HAS_FOCUS) == "no" && says(o, HELP_TEXT) == ""
+        assert next_name(o, 3) == "'Tools'" && next_name(o, 4) == "'Files'" && next_name(o, 0) == "nobody" && next_name(o, 1) == "nobody"
+        let run = object_now(t, 0x100000007)
+        assert says(run, NAME_TEXT) == "'Run'" && says(run, CONTROL_TYPE) == "50000" && says(run, HELP_TEXT) == "'F5'" && says(run, TAKES_FOCUS) == "yes"
+        assert says(run, HAS_FOCUS) == "no" && says(run, IS_ENABLED) == "yes" && says(run, VALUE_IS_READ_ONLY) == "" && says(run, TOGGLE_STATE) == ""
+        assert next_name(run, 0) == "'Tools'" && next_name(run, 1) == "'Find'" && next_name(run, 2) == "nobody" && next_name(run, 3) == "nobody"
+        let find = object_now(t, 8)
+        assert says(find, CONTROL_TYPE) == "50004" && says(find, VALUE_TEXT) == "'needle'" && says(find, VALUE_IS_READ_ONLY) == "yes" && says(find, HELP_TEXT) == ""
+        assert says(find, HAS_FOCUS) == "yes" && next_name(find, 2) == "'Run'" && next_name(find, 1) == "'Wrap'"
+        let wrap = object_now(t, 9)
+        assert says(wrap, CONTROL_TYPE) == "50002" && says(wrap, TOGGLE_STATE) == "1" && next_name(wrap, 1) == "nobody"
+        let file = object_now(t, 22)
+        assert says(file, CONTROL_TYPE) == "50007" && says(file, POSITION_IN_SET) == "3" && says(file, SIZE_OF_SET) == "3" && says(file, IS_ENABLED) == "no" && says(file, TAKES_FOCUS) == "no"
+        // The three ways a thing can be used, and which it has: pressed, read and switched.
+        for (thing, press, read, switch) in [(run, true, false, false), (find, false, true, false), (wrap, true, false, true), (file, true, false, false), (o, false, false, false)] {
+            let (a, b, c) = (given(thing, 4, 10000), given(thing, 4, 10002), given(thing, 4, 10015))
+            assert (a != 0) == press && (b != 0) == read && (c != 0) == switch && given(thing, 4, 10001) == 0
+            for way in [a, b, c] { drop(way) }
+        }
+        // What is at a point of the screen, where nothing is, and what has the keyboard.
+        let (out, whole) = (C.calloc(1, 8), o + WHOLE * 16)
+        for (x, y, name) in [(100.0f32, 40.0f32, "'Find'"), (30.0, 100.0, "'file 1'"), (300.0, 25.0, "'Tools'"), (350.0, 180.0, "'test'")] {
+            let spot = Spot { x: std.f32.round(x * f.scale).to_i32(), y: std.f32.round(y * f.scale).to_i32() }
+            let _ = Access.to_screen(f.win, mut spot)
+            assert Client.point(word(word(whole, 0), 3), whole, spot.x.to_f64(), spot.y.to_f64(), out) == 0
+            let there = word(out, 0) - FRAGMENT * 16
+            assert says(there, NAME_TEXT) == name
+            drop(there)
+        }
+        assert call_one(whole, 4, out) == 0
+        let focused = word(out, 0) - FRAGMENT * 16
+        assert says(focused, NAME_TEXT) == "'Find'"
+        drop(focused)
+        // From a thing to the top.
+        assert call_one(run + FRAGMENT * 16, 8, out) == 0
+        let top = word(out, 0) - WHOLE * 16
+        assert says(top, NAME_TEXT) == "'test'"
+        drop(top)
+        C.free(out)
+        // Who holds nothing leaves nothing.
+        for thing in [run, find, wrap, file, o] { drop(thing) }
+        assert word(t, TREE_HOLDERS) == 1 && word(t, host.TREE_PIECES) == pieces
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "reader: what is pressed, switched or given the keyboard is told to ui" {
+    provide { std.Unsafe, All, Access, Reader, host.Heap } { provide { Dw, Uia, Client } {
+        let (window, cell) = a_window(400, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert a_desk().tell(cell, [], .None)
+        let _ = told(cell)
+        let t = tree_of(cell, f.win)
+        let (run, find, wrap, file) = (object_now(t, 0x100000007), object_now(t, 8), object_now(t, 9), object_now(t, 22))
+        let press = given(run, 4, 10000)
+        assert call(press, 3) == 0
+        pump()
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, 7, 1)
+        // The field takes the keyboard, and cannot be written in.
+        assert call(find + FRAGMENT * 16, 7) == 0
+        pump()
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_A11Y_ACTION, ui.engine.A11Y_ACT_FOCUS, 8, 0)
+        let read = given(find, 4, 10002)
+        let out = C.calloc(4, 8)
+        assert call_one(read, 4, out) == 0 && letters(word(out, 0)) == "needle"
+        assert call_one(read, 5, out) == 0 && (word(out, 0) & 0xFFFFFFFF) == 1
+        assert call_one(read, 3, out) == NOT_NOW && call_one(read, 3, 0) == NO_TEXT
+        let switch = given(wrap, 4, 10015)
+        assert call(switch, 3) == 0 && call_one(switch, 4, out) == 0 && (word(out, 0) & 0xFFFFFFFF) == 1
+        pump()
+        assert told(cell).len() == 1
+        // One that cannot be used says so, and nothing is told.
+        let off = given(file, 4, 10000)
+        assert call(off, 3) == DISABLED
+        pump()
+        assert told(cell).len() == 0
+        // Three numbers tell a thing from any other: the first says that the other two are the window's to choose.
+        assert call_one(run + FRAGMENT * 16, 4, out) == 0
+        let list = word(out, 0)
+        let numbers = word(list, 2)
+        assert i32_at(numbers, 0) == 3 && i32_at(numbers, 4) == 7 && i32_at(numbers, 8) == 1
+        assert Reader.end_numbers(list) == 0
+        C.free(out)
+        for o in [press, read, switch, off, run, find, wrap, file] { drop(o) }
+        assert word(t, TREE_HOLDERS) == 1
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "reader: an object may outlive its thing and its window, and then nothing is there" {
+    provide { std.Unsafe, All, Access, Reader, host.Heap } { provide { Dw, Uia, Client } {
+        let (window, cell) = a_window(400, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert a_desk().tell(cell, [], .Some(8))
+        let t = tree_of(cell, f.win)
+        let (o, run, find) = (object_now(t, 0), object_now(t, 0x100000007), object_now(t, 8))
+        let press = given(run, 4, 10000)
+        assert Described { nodes: [], text: [] }.tell(cell, [0x100000007], .None)
+        assert says(run, NAME_TEXT) == "refused ${GONE}" && call(press, 3) == GONE && says(find, NAME_TEXT) == "'Find'"
+        shut(window, cell)
+        for thing in [o, run, find] { assert says(thing, NAME_TEXT) == "refused ${GONE}" }
+        let out = C.calloc(4, 8)
+        assert call_one(find + FRAGMENT * 16, 5, out) == GONE && call_one(o + FRAGMENT * 16, 5, out) == GONE && call(find + FRAGMENT * 16, 7) == GONE
+        assert call_two(o + FRAGMENT * 16, 3, 3, out) == GONE && word(out, 0) == 0
+        // It is still an object, which can be asked what it is and let go of; the window is gone with all it held.
+        let any = C.calloc(2, 8)
+        set_word(any, 1, 0x46000000000000C0)
+        assert call_two(find, 0, any, out) == 0 && word(out, 0) == find
+        drop(find)
+        assert word(t, TREE_WIN) == 0 && word(t, host.TREE_PIECES) == 3 && word(t, TREE_HOLDERS) == 3
+        C.free(any)
+        C.free(out)
+        // The last one takes the tree with it, and must not be asked for anything after.
+        for thing in [press, run, find] { drop(thing) }
+        assert word(t, host.TREE_PIECES) == 1
+        drop(o)
+    } }
+}
+
+// What a listener is told goes to a block of memory, whose address is for this test in the place of
+// the function that gives Windows' own object: how many times things came or went, how many
+// properties changed, how many times the keyboard moved, after how many properties the window is to
+// end and its cell, and then for each property told its number, its kind, and a letter or a number of its value.
+const HEARD_SHAPES: u64 = 0
+const HEARD_PROPERTIES: u64 = 1
+const HEARD_EVENTS: u64 = 2
+const END_AFTER: u64 = 3
+const END_CELL: u64 = 4
+const HEARD: u64 = 5
+
+fn heard_by(object: u64) -> u64 needs { std.Unsafe } { word(word(object, OBJECT_TREE), UIA_HOST) }
+
+@target(os: "windows")
+@c_fn("fleam_win_test_listening")
+pub fn listening() -> i32 { 1 }
+
+@target(os: "windows")
+@c_fn("fleam_win_test_heard_shape")
+pub fn heard_shape(object: u64, how: i32, id: u64, len: i32) -> i32 {
+    provide { std.Unsafe } {
+        let b = heard_by(object)
+        if how == 2 && id == 0 && len == 0 && word(object, OBJECT_ID) == 0 { set_word(b, HEARD_SHAPES, word(b, HEARD_SHAPES) + 1) }
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_test_heard_event")
+pub fn heard_event(object: u64, event: i32) -> i32 {
+    provide { std.Unsafe } {
+        let b = heard_by(object)
+        if event == 20005 { set_word(b, HEARD_EVENTS, word(b, HEARD_EVENTS) + word(object, OBJECT_ID)) }
+        0
+    }
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_test_heard_property")
+pub fn heard_property(object: u64, property: i32, move was: Variant, move now: Variant) -> i32 {
+    provide { std.Unsafe, Access, host.Heap } {
+        let b = heard_by(object)
+        let n = word(b, HEARD_PROPERTIES)
+        set_word(b, HEARD_PROPERTIES, n + 1)
+        set_word(b, HEARD + n * 4, word(object, OBJECT_ID))
+        set_word(b, HEARD + n * 4 + 1, property.to_u64())
+        set_word(b, HEARD + n * 4 + 2, now.kind.to_u64() * 100 + was.kind.to_u64())
+        set_word(b, HEARD + n * 4 + 3, if now.kind == A_TEXT { u16_at(now.value, 0).to_u64() } else { now.value })
+        // A listener may do anything, such as end the window.
+        if word(b, END_AFTER) == n + 1 { provide { Uia } { tree_end(word(b, END_CELL), NO_TREE) } }
+        0
+    }
+}
+
+/// Puts these listeners in the place of Windows'.
+fn listen(t: u64, b: u64) needs { Reader, std.Unsafe } {
+    set_word(t, UIA_HOST, b)
+    set_word(t, UIA_LISTENING, Reader.listening().raw())
+    set_word(t, UIA_RAISE_SHAPE, Reader.heard_shape().raw())
+    set_word(t, UIA_RAISE_PROPERTY, Reader.heard_property().raw())
+    set_word(t, UIA_RAISE, Reader.heard_event().raw())
+}
+
+fn was_told(b: u64, n: u64, id: u64, property: i32, kind: u64, value: u64) -> bool needs { std.Unsafe } {
+    word(b, HEARD + n * 4) == id && word(b, HEARD + n * 4 + 1) == property.to_u64() && word(b, HEARD + n * 4 + 2) == kind * 100 && word(b, HEARD + n * 4 + 3) == value
+}
+
+@target(os: "windows")
+test "reader: who listens is told what changes, once, and no more when the window ends in the middle" {
+    provide { std.Unsafe, All, Access, Reader, host.Heap } { provide { Dw, Uia, Client } {
+        let (window, cell) = a_window(400, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let t = tree_of(cell, f.win)
+        let b = C.calloc(200, 8)
+        listen(t, b)
+        assert a_desk().tell(cell, [], .Some(8))
+        assert word(b, HEARD_SHAPES) == 1 && word(b, HEARD_PROPERTIES) == 0 && word(b, HEARD_EVENTS) == 8
+        // The same again: nothing to tell.
+        assert a_desk().tell(cell, [], .Some(8))
+        assert word(b, HEARD_SHAPES) == 1 && word(b, HEARD_PROPERTIES) == 0 && word(b, HEARD_EVENTS) == 8
+        let d = Described { nodes: [], text: [] }
+        d.add(0x100000007, 1, .Button, "Stop", "F5", 0u8)
+        d.add(8, 1, .TextField, "Find", "", 0u8)
+        d.add(9, 1, .Switch, "Wrap", "mixed", 0u8)
+        assert d.tell(cell, [], .Some(9))
+        assert word(b, HEARD_SHAPES) == 1 && word(b, HEARD_PROPERTIES) == 4 && word(b, HEARD_EVENTS) == 17
+        assert was_told(b, 0, 0x100000007, NAME_TEXT, 8, 0x53) && was_told(b, 1, 8, VALUE_TEXT, 8, 0)
+        assert was_told(b, 2, 9, VALUE_TEXT, 8, 0x6D) && was_told(b, 3, 9, TOGGLE_STATE, 3, 2)
+        // A listener ends the window while it is told the second of four: it hears no more, and nothing breaks.
+        set_word(b, END_AFTER, 6)
+        set_word(b, END_CELL, cell)
+        let o = object_now(t, 0)
+        assert a_desk().tell(cell, [], .Some(8))
+        assert word(b, HEARD_PROPERTIES) == 6 && word(b, HEARD_EVENTS) == 17
+        // Only the object is left, and holds the tree.
+        assert word(t, TREE_HOLDERS) == 1 && word(t, host.TREE_PIECES) == 1 && tree_of(cell, f.win) == 0
+        drop(o)
+        C.free(b)
+        shut(window, cell)
+    } }
+}
+
+// A reader of Windows' own, UI Automation, on a thread of its own -------------------------------
+
+// The words of the reader's job: the window, where to write what it finds and how many bytes it has
+// written, a point of the screen, and whether it has ended.
+const JOB_WIN: u64 = 0
+const JOB_TEXT: u64 = 1
+const JOB_LEN: u64 = 2
+const JOB_POINT: u64 = 3
+const JOB_DONE: u64 = 4
+const JOB_ROOM: u64 = 16000
+
+fn note_down(job: u64, line: str) needs { std.Unsafe } {
+    let at = word(job, JOB_LEN)
+    if at + line.len() > JOB_ROOM { return }
+    for i in 0..line.len() { std.ffi.MutPtr.from_raw<u8>(word(job, JOB_TEXT)).write_at(at + i, line.byte(i)) }
+    set_word(job, JOB_LEN, at + line.len())
+}
+
+/// An element as the reader sees it: its name, its kind, and where it is on the screen.
+fn seen(el: u64) -> str needs { Access, Reader, Client, C, std.Unsafe } {
+    let out = C.calloc(4, 8)
+    let named = call_one(el, 23, out)
+    let name = if named == 0 { letters(word(out, 0)) } else { "error ${named}" }
+    set_word(out, 0, 0)
+    let _ = call_one(el, 21, out)
+    let kind = word(out, 0) & 0xFFFFFFFF
+    let _ = call_one(el, 43, out)
+    let place = "${i32_at(out, 0)} ${i32_at(out, 4)} ${i32_at(out, 8)} ${i32_at(out, 12)}"
+    C.free(out)
+    "${name} ${kind} at ${place}"
+}
+
+/// Notes down an element and all that is inside of it, by where the reader's walker takes it.
+fn walk(job: u64, walker: u64, el: u64, depth: u64) needs { Access, Reader, Client, C, std.Unsafe } {
+    note_down(job, "${depth} ${seen(el)}\n")
+    let out = C.calloc(1, 8)
+    let _ = call_two(walker, 4, el, out)
+    let child = word(out, 0)
+    while child != 0 && depth < 20 {
+        walk(job, walker, child, depth + 1)
+        set_word(out, 0, 0)
+        let _ = call_two(walker, 6, child, out)
+        drop(child)
+        child = word(out, 0)
+    }
+    C.free(out)
+}
+
+/// The first element called `name` among those inside `el`; 0 if there is none.
+fn find_it(walker: u64, el: u64, name: str) -> u64 needs { Access, Reader, Client, C, std.Unsafe } {
+    let (out, found) = (C.calloc(1, 8), 0u64)
+    let _ = call_two(walker, 4, el, out)
+    let child = word(out, 0)
+    while child != 0 {
+        if found == 0 {
+            set_word(out, 0, 0)
+            if call_one(child, 23, out) == 0 && letters(word(out, 0)) == name {
+                let _ = call(child, 1)
+                found = child
+            } else { found = find_it(walker, child, name) }
+        }
+        set_word(out, 0, 0)
+        let _ = call_two(walker, 6, child, out)
+        drop(child)
+        child = word(out, 0)
+    }
+    C.free(out)
+    found
+}
+
+/// Presses an element, as a reader does: what each of the two steps answers.
+fn pressing(el: u64) -> str needs { Client, C, std.Unsafe } {
+    let out = C.calloc(1, 8)
+    let asked = call_two(el, 16, 10000, out)
+    let press = word(out, 0)
+    C.free(out)
+    if asked != 0 || press == 0 { return "error ${asked}" }
+    let done = call(press, 3)
+    drop(press)
+    "${done}"
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_test_reader")
+pub fn reading(job: u64) -> u32 {
+    provide { std.Unsafe, Win, C, Access, Reader } {
+        provide { Client } {
+            let started = Win.com_open(0, 0u32)
+            let auto = 0u64
+            let made = Reader.make(Named { a: 0x420160EFFF48DBA4, b: 0x4E59EF3E105487AA }, 0, 1u32, Named { a: 0x452AD9D030CBE57D, b: 0xEE2548ACC57A13AB }, mut auto)
+            if made >= 0 && auto != 0 {
+                let el = given(auto, 6, word(job, JOB_WIN))
+                let out = C.calloc(1, 8)
+                let _ = call_one(auto, 21, out)
+                let every = word(out, 0)
+                let walker = given(auto, 13, every)
+                walk(job, walker, el, 0)
+                let run = find_it(walker, el, "Run")
+                note_down(job, if run != 0 { "pressed: ${pressing(run)}\n" } else { "no button\n" })
+                set_word(out, 0, 0)
+                let asked = call_two(auto, 7, word(job, JOB_POINT), out)
+                note_down(job, if asked == 0 { "there ${seen(word(out, 0))}\n" } else { "there: error ${asked}\n" })
+                for o in [word(out, 0), run, walker, every, el, auto] { drop(o) }
+                C.free(out)
+            } else { note_down(job, "no UI Automation: ${made}\n") }
+            if started >= 0 { Win.com_close() }
+            set_word(job, JOB_DONE, 1)
+            0u32
+        }
+    }
+}
+
+/// How the reader is to see a thing of these measures, in points, in this window.
+fn line_of(f: Facts, name: str, kind: u64, x: f32, y: f32, w: f32, h: f32) -> str needs { Access } {
+    let corner = Spot { x: std.f32.round(x * f.scale).to_i32(), y: std.f32.round(y * f.scale).to_i32() }
+    let _ = Access.to_screen(f.win, mut corner)
+    "${name} ${kind} at ${corner.x} ${corner.y} ${corner.x + std.f32.round(w * f.scale).to_i32()} ${corner.y + std.f32.round(h * f.scale).to_i32()}\n"
+}
+
+@target(os: "windows")
+test "reader: UI Automation finds all of it from another thread, and presses a button" {
+    provide { std.Unsafe, All, Access, Reader, host.Heap } { provide { Dw, Uia, Client } {
+        let (window, cell) = a_window(400, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_visible(cell, true) == 1
+        assert a_desk().tell(cell, [], .Some(8))
+        pump()
+        let _ = told(cell)
+        let job = C.calloc(8, 8)
+        set_word(job, JOB_WIN, f.win)
+        set_word(job, JOB_TEXT, C.calloc(JOB_ROOM, 1))
+        // A point in the second file.
+        let spot = Spot { x: std.f32.round(30.0 * f.scale).to_i32(), y: std.f32.round(100.0 * f.scale).to_i32() }
+        let _ = Access.to_screen(f.win, mut spot)
+        set_word(job, JOB_POINT, (spot.x.cast_unsigned().to_u64()) | (spot.y.cast_unsigned().to_u64() << 32))
+        let handles = C.calloc(1, 8)
+        set_word(handles, 0, Reader.thread(0, 0, Reader.reader().raw(), job, 0u32, 0))
+        assert word(handles, 0) != 0
+        // Until the thread ends, or 40 seconds: 0 says that it has, 1 that there are messages.
+        let start = now_ns()
+        while now_ns() - start < 40000000000 && Win.wait(1u32, handles, 20000u32, 0x04FFu32, 4u32) == 1u32 { pump() }
+        assert word(job, JOB_DONE) == 1
+        let found: Vec<u8> = []
+        for i in 0..word(job, JOB_LEN) { found.push(std.ffi.Ptr.from_raw<u8>(word(job, JOB_TEXT)).read_at(i)) }
+        let text = std.text.from_utf8_lossy(found.view_of())
+        let wanted = [
+            "1 ${line_of(f, "Tools", 50026, 10.0, 20.0, 300.0, 40.0)}", "2 ${line_of(f, "Run", 50000, 15.0, 26.0, 60.0, 24.0)}", "2 ${line_of(f, "Find", 50004, 80.0, 26.0, 100.0, 24.0)}"
+            "2 ${line_of(f, "Wrap", 50002, 190.0, 26.0, 40.0, 24.0)}", "1 ${line_of(f, "Files", 50008, 10.0, 70.0, 200.0, 60.0)}", "2 ${line_of(f, "file 0", 50007, 10.0, 70.0, 200.0, 20.0)}"
+            "2 ${line_of(f, "file 2", 50007, 10.0, 110.0, 200.0, 20.0)}"
+        ]
+        let missing: u64 = 0
+        for line in wanted {
+            if !text.contains(line) {
+                missing += 1
+                write_out("not found: ${line}")
+            }
+        }
+        // Wine has not made these two, and says so; Windows has.
+        let there = "there ${line_of(f, "file 1", 50007, 10.0, 90.0, 200.0, 20.0)}"
+        let (no_press, no_point) = (text.contains("pressed: error -2147467263\n"), text.contains("there: error -2147467263\n"))
+        if no_press || no_point { write_out("this Windows does not let its readers press or point\n") }
+        if missing != 0 || !(no_press || text.contains("pressed: 0\n")) || !(no_point || text.contains(there)) {
+            write_out("${text}wanted: ${there}")
+            missing += 1
+        }
+        assert missing == 0
+        // The press came as an event, from the reader's thread to `ui`'s.
+        pump()
+        let pressed: u64 = 0
+        for e in told(cell) { if is_event(e, host.EV_A11Y_ACTION, ui.engine.A11Y_ACT_PRESS, 7, 1) { pressed += 1 } }
+        assert pressed == (if no_press { 0 } else { 1 })
+        let _ = Access.close(word(handles, 0))
+        for at in [handles, word(job, JOB_TEXT), job] { C.free(at) }
+        shut(window, cell)
+    } }
+}
+
+fn write_out(text: str) needs { Win } {
+    let done = 0u32
+    let b: [u8] = text
+    let _ = Win.write_file(Win.std_handle(4294967284u32), b, b.len.to_u32(), mut done, 0)
+}
