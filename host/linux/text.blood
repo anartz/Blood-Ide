@@ -235,14 +235,6 @@ pub fn Text.set_scale(mut t: Text, scale: f32) needs { Ft, Hb } {
 /// Before a frame shapes anything: the atlas starts over when the last frame filled it.
 pub fn Text.begin_frame(mut t: Text) { if t.atlas.full { t.atlas.reset() } }
 
-/// The size in points times 16 that `ui` writes in a run; 0 for a size that is no size.
-fn size_milli(size_pt: f32) -> u16 {
-    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u16 }
-    if size_pt >= 4095.9375 { return 65535u16 }
-    let sm = std.f64.round(size_pt.to_f64() * 16.0).to_i64()
-    if sm < 1 { 1u16 } else { sm.to_u16() }
-}
-
 fn quarter_px(milli: u16, scale: f32) -> u32 {
     let pt = std.f32.max(milli.to_f32() / 16.0, 6.0)
     let q4 = std.f32.round(pt * scale * 4.0)
@@ -424,48 +416,31 @@ fn shape_anew(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { 
     w
 }
 
-/// What a run adds to every glyph it places.
-@derive(Copy)
-struct Emit { shift_x: f32, shift_y: f32, loose: f32 }
-
-fn emit_glyph(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, glyph: u32, gx: f32, base: f32, dy: f32) needs { Ft, Mem, std.Unsafe } {
-    if !std.f32.is_finite(gx) || !std.f32.is_finite(base) || !std.f32.is_finite(dy) { return }
-    let fl = std.f32.floor(gx)
-    let bin = std.f32.floor((gx - fl) * 4.0).to_u32() & 3u32
-    let .Some(cell) = raster(mut t, f, glyph, bin) else { return }
-    if cell.w == 0u16 || cell.h == 0u16 { return }
-    // At rest a glyph is the raster of its quarter-pixel position on a whole pixel, its baseline on
-    // a whole pixel. A run in motion is that same raster moved by its shift, between pixels.
-    let snap_y = std.f32.round(base - dy)
-    let x = fl + cell.left.to_f32()
-    let y = snap_y - cell.top.to_f32()
-    if em.shift_x != 0.0 || em.shift_y != 0.0 || em.loose != 0.0 {
-        x = x + em.shift_x + em.loose * (gx - fl - 0.25 * bin.to_f32())
-        y = y + em.shift_y + em.loose * (base - dy - snap_y)
-    }
-    out.push(host.Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+fn emit_glyph(mut t: Text, mut out: Vec<host.Glyph>, m: host.Motion, f: Sized, glyph: u32, gx: f32, gy: f32) needs { Ft, Mem, std.Unsafe } {
+    let .Some(at) = host.Spot.at(gx, gy) else { return }
+    if raster(mut t, f, glyph, at.bin) is .Some(cell) { m.put(mut out, at, cell) }
 }
 
-fn emit_range(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, i0: u64, i1: u64, x: f32, base: f32) needs { Ft, Mem, std.Unsafe } {
+fn emit_range(mut t: Text, mut out: Vec<host.Glyph>, m: host.Motion, f: Sized, fb: Option<Sized>, i0: u64, i1: u64, x: f32, base: f32) needs { Ft, Mem, std.Unsafe } {
     let pen = x
     for i in i0..i1 {
         let g = t.shaped[i]
         let face = if g.fb { fb ?? f } else { f }
-        emit_glyph(mut t, mut out, em, face, g.glyph, pen + g.dx, base, g.dy)
+        emit_glyph(mut t, mut out, m, face, g.glyph, pen + g.dx, base - g.dy)
         pen += g.adv
     }
 }
 
-fn emit_line(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, s: [u8], tr: ui.engine.TextRun) needs { Ft, Hb, Mem, std.Unsafe } {
+fn emit_line(mut t: Text, mut out: Vec<host.Glyph>, l: host.Laid, f: Sized, fb: Option<Sized>, s: [u8], align: u8) needs { Ft, Hb, Mem, std.Unsafe } {
     let sc = t.scale
-    let rect = std.simd.f32x4.to_array(tr.rect)
+    let rect = l.rect
     let box_x = rect[0] * sc
     let box_w = rect[2] * sc
     let tw = shape(mut t, f, fb, s)
     let n = t.shaped.len()
     let keep = n
     let ell = 0u32
-    if tw > (rect[2] + 1.0) * sc && rect[2] > 20.0 {
+    if !l.scrolled && tw > (rect[2] + 1.0) * sc && rect[2] > 20.0 {
         // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
         let ell_adv: f32 = 0.0
         ell = Ft.char_index(f.ft, 0x2026)
@@ -479,25 +454,25 @@ fn emit_line(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Opti
         tw = w + ell_adv
     }
     let ox = box_x
-    let al = tr.align & 3u8
+    let al = align & 3u8
     if al == 1u8 && tw < box_w { ox += (box_w - tw) * 0.5 } else if al == 2u8 && tw < box_w { ox += box_w - tw }
-    let base: f32 = if (tr.align & 4u8) != 0u8 && f.cap > 0.0 {
+    let base: f32 = if (align & 4u8) != 0u8 && f.cap > 0.0 {
         rect[1] * sc + (rect[3] * sc + f.cap) * 0.5
     } else {
         rect[1] * sc + (rect[3] * sc + f.ascent - f.descent) * 0.5
     }
-    emit_range(mut t, mut out, em, f, fb, 0, keep, ox, base)
+    emit_range(mut t, mut out, l.motion, f, fb, 0, keep, ox, base)
     if keep < n && ell != 0u32 {
         let pen = ox
         for i in 0..keep { pen += t.shaped[i].adv }
-        emit_glyph(mut t, mut out, em, f, ell, pen, base, 0.0)
+        emit_glyph(mut t, mut out, l.motion, f, ell, pen, base)
     }
 }
 
 /// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
-fn emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, s: [u8], tr: ui.engine.TextRun) needs { Ft, Hb, Mem, std.Unsafe } {
+fn emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, l: host.Laid, f: Sized, fb: Option<Sized>, s: [u8]) needs { Ft, Hb, Mem, std.Unsafe } {
     let sc = t.scale
-    let rect = std.simd.f32x4.to_array(tr.rect)
+    let rect = l.rect
     let box_x = rect[0] * sc
     let box_w = rect[2] * sc
     let bottom = (rect[1] + rect[3]) * sc
@@ -533,7 +508,7 @@ fn emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: O
                     if b > start { end = b; next = b + 1 }
                 }
             }
-            emit_range(mut t, mut out, em, f, fb, start, end, box_x, base)
+            emit_range(mut t, mut out, l.motion, f, fb, start, end, box_x, base)
             lines += 1
             base += pitch
             start = next
@@ -544,66 +519,11 @@ fn emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: O
     }
 }
 
-fn lin(c: u8) -> f32 {
-    let s = c.to_f32() / 255.0
-    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
-}
-
-/// What `ui` rounds a colour to on its way to the graphics card: 16-bit floating point.
-fn half(x: f32) -> f32 { x.to_f16().to_f32() }
-
-fn bits_u32(x: f32) -> u32 { x.to_bits() }
-
-/// Shapes the runs of a frame into glyphs, each run with its ink and its clip. `frame_clips` are
-/// the clips `ui` sent, which a run may name.
-pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], frame_clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Ft, Hb, Mem, std.Unsafe } {
+/// Shapes the runs of a frame into glyphs, each run with its ink and its clip. `clips` are the clips
+/// `ui` sent, which a run may name.
+pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Ft, Hb, Mem, std.Unsafe } {
     for tr in runs {
-        if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.byte_off.to_u64() + tr.byte_len.to_u64() > text.len { continue }
-        let rect = std.simd.f32x4.to_array(tr.rect)
-        if !std.f32.is_finite(rect[0]) || !std.f32.is_finite(rect[1]) || !std.f32.is_finite(rect[2]) || !std.f32.is_finite(rect[3]) { continue }
-        if !(rect[2] > 1.0) || !(rect[3] > 1.0) || tr.rgba[3] == 0u8 { continue }
-        let shift = std.simd.f32x2.to_array(tr.shift)
-        let sx: f32 = if std.f32.is_finite(shift[0]) { shift[0] } else { 0.0 }
-        let sy: f32 = if std.f32.is_finite(shift[1]) { shift[1] } else { 0.0 }
-        let em = Emit { shift_x: sx * t.scale, shift_y: sy * t.scale, loose: if std.f32.is_finite(tr.loose) { std.f32.clamp(tr.loose, 0.0, 1.0) } else { 0.0 } }
-        let by_slot = (tr.align & 64u8) != 0u8
-        let banded = (tr.align & 72u8) == 72u8
-        let clip = std.simd.f32x4.to_array(tr.clip)
-        let zero4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
-        let ref_clip = ui.engine.ClipRect { rect: zero4, radii: zero4 }
-        let has_ref = false
-        let band: u8 = 0
-        // Glyphs are clipped to the run's rectangle, where it is drawn, cut by its clip when it has one.
-        let cx = rect[0] + sx
-        let cy = rect[1] + sy
-        let cw = rect[2]
-        let ch = rect[3]
-        if by_slot {
-            let slot = bits_u32(clip[0])
-            if banded { band = (bits_u32(clip[1]) & 255u32).to_u8() }
-            if !(banded && slot == 0xFFFFFFFFu32) {
-                if slot.to_u64() >= frame_clips.len { continue }
-                ref_clip = frame_clips[slot.to_u64()]
-                let rc = std.simd.f32x4.to_array(ref_clip.rect)
-                if !std.f32.is_finite(rc[0]) || !std.f32.is_finite(rc[1]) || !std.f32.is_finite(rc[2]) || !std.f32.is_finite(rc[3]) { continue }
-                if rc[0] != 0.0 || rc[1] != 0.0 || rc[2] != 0.0 || rc[3] != 0.0 {
-                    let x0 = std.f32.max(cx, rc[0])
-                    let y0 = std.f32.max(cy, rc[1])
-                    let x1 = std.f32.min(cx + cw, rc[0] + rc[2])
-                    let y1 = std.f32.min(cy + ch, rc[1] + rc[3])
-                    cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
-                    has_ref = true
-                }
-            }
-        } else if clip[0] != 0.0 || clip[1] != 0.0 || clip[2] != 0.0 || clip[3] != 0.0 {
-            if !std.f32.is_finite(clip[0]) || !std.f32.is_finite(clip[1]) || !std.f32.is_finite(clip[2]) || !std.f32.is_finite(clip[3]) { continue }
-            let x0 = std.f32.max(cx, clip[0])
-            let y0 = std.f32.max(cy, clip[1])
-            let x1 = std.f32.min(cx + cw, clip[0] + clip[2])
-            let y1 = std.f32.min(cy + ch, clip[1] + clip[3])
-            cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
-        }
-        if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || !(cw > 0.5) || !(ch > 0.5) { continue }
+        let .Some(l) = host.laid(tr, text.len, clips, t.scale) else { continue }
         let fbi = font_at(mut t, FALLBACK, tr.size_milli)
         let .Some(fi) = font_at(mut t, tr.face.to_u64(), tr.size_milli) else { continue }
         let f = t.fonts[fi]
@@ -611,37 +531,18 @@ pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], frame
             .Some(i) => if t.fonts[i].used && t.fonts[i].ft != f.ft { .Some(t.fonts[i]) } else { .None }
             .None => .None
         }
-        let clip_y = cy
-        let clip_h = ch
-        let feather = 0u32
-        let rc = std.simd.f32x4.to_array(ref_clip.rect)
-        let has_fade_rect = if by_slot { has_ref && rc[2] > 0.0 && rc[3] > 0.0 } else { clip[2] > 0.0 && clip[3] > 0.0 }
-        if std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0 && has_fade_rect {
-            feather = std.f32.round(std.f32.min(255.0, tr.fade_y) * 64.0).to_u32() & 0x3FFFu32
-            clip_y = if by_slot { rc[1] } else { clip[1] }
-            clip_h = if by_slot { rc[3] } else { clip[3] }
-        }
-        // A rounded clip of `ui`'s keeps its corners; they are not shrunk to the run's part of it.
-        let run_clip = ui.engine.ClipRect { rect: std.simd.f32x4.from_array([cx, clip_y, cw, clip_h]), radii: if has_ref { ref_clip.radii } else { zero4 } }
-        let pol: u8 = if (tr.align & 16u8) != 0u8 { 1u8 } else if (tr.align & 32u8) != 0u8 { 2u8 } else { 0u8 }
-        let a = tr.rgba[3].to_f32() / 255.0
         let first = out.len()
         let s = text[tr.byte_off.to_u64()..tr.byte_off.to_u64() + tr.byte_len.to_u64()]
         let size_pt = tr.size_milli.to_f32() / 16.0
-        if (tr.align & 4u8) == 0u8 && rect[3] > size_pt * 2.2 { emit_wrapped(mut t, mut out, em, f, fb, s, tr) } else { emit_line(mut t, mut out, em, f, fb, s, tr) }
-        if out.len() == first { continue }
-        out_runs.push(host.Run {
-            first: first.to_u32(), count: (out.len() - first).to_u32()
-            r: half(lin(tr.rgba[0]) * a), g: half(lin(tr.rgba[1]) * a), b: half(lin(tr.rgba[2]) * a), a: half(a)
-            pol, band, overlay: (tr.align & 128u8) != 0u8, clip: run_clip, feather
-        })
+        if (tr.align & 4u8) == 0u8 && l.rect[3] > size_pt * 2.2 { emit_wrapped(mut t, mut out, l, f, fb, s) } else { emit_line(mut t, mut out, l, f, fb, s, tr.align) }
+        l.end(first, out.len(), mut out_runs)
     }
 }
 
 /// The width of one line of text in points, by HarfBuzz's advances, drawing nothing.
 pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 needs { Ft, Hb, std.Unsafe } {
     if text.len == 0 || text.len > 1048576 || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 0.0 }
-    let milli = size_milli(size_pt)
+    let milli = host.size_milli(size_pt)
     if milli == 0u16 { return 0.0 }
     let slot = if face < FACE_SLOTS { face } else { 0 }
     let fbi = font_at(mut t, FALLBACK, milli)
@@ -657,7 +558,7 @@ pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 nee
 
 /// Ascent, descent (positive), leading and cap height of a slot at a size, in points.
 pub fn Text.metrics(mut t: Text, size_pt: f32, face: u64) -> Option<[f32; 4]> needs { Ft, Hb, std.Unsafe } {
-    let milli = size_milli(size_pt)
+    let milli = host.size_milli(size_pt)
     if milli == 0u16 { return .None }
     let .Some(fi) = font_at(mut t, if face < FACE_SLOTS { face } else { 0 }, milli) else { return .None }
     let f = t.fonts[fi]

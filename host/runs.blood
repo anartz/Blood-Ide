@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a run of text comes to before its letters are known: whether it is drawn at all, with what
+/// ink, inside what clip, and how far from its place when it is in motion. It is the same whichever
+/// engine makes the letters, and each engine then says which they are and where they go.
+namespace host
+
+/// The bits of a run's `align`, over the two that say to which side the text goes.
+const ON_LIGHT: u8 = 16
+const ON_DARK: u8 = 32
+const CLIP_BY_SLOT: u8 = 64
+const BANDED: u8 = 72
+const RUN_OVERLAY: u8 = 128
+
+/// A run in motion: how far from its rest it is drawn, in pixels, and how much of the rounding of a
+/// text at rest it has let go of.
+@derive(Copy)
+pub struct Motion { shift_x: f32, shift_y: f32, loose: f32 }
+
+/// A run whose letters are wanted.
+pub struct Laid {
+    /// Where the text goes when it is at rest, in points.
+    rect: [f32; 4]
+    motion: Motion
+    /// It is scrolled inside a clip of its own: what does not fit is there to be scrolled to, and is not cut short.
+    scrolled: bool
+    /// All that its letters share; which they are is for the engine to say.
+    run: Run
+}
+
+/// Where a letter is asked for, in pixels, and the drawing that goes there: which of the four within
+/// the pixel, and on which whole pixel.
+@derive(Copy)
+pub struct Spot { gx: f32, gy: f32, x: f32, bin: u32 }
+
+/// A letter at one of the four positions within its pixel; none for a place that is no number.
+pub fn Spot.at(gx: f32, gy: f32) -> Option<Spot> {
+    if !std.f32.is_finite(gx) || !std.f32.is_finite(gy) { return .None }
+    let x = std.f32.floor(gx)
+    .Some(Spot { gx, gy, x, bin: std.f32.floor((gx - x) * 4.0).to_u32() & 3u32 })
+}
+
+/// A letter on the nearest whole pixel, for those so large that a quarter of one is not seen.
+pub fn Spot.whole(gx: f32, gy: f32) -> Option<Spot> { if std.f32.is_finite(gx) && std.f32.is_finite(gy) { .Some(Spot { gx, gy, x: std.f32.round(gx), bin: 0u32 }) } else { .None } }
+
+/// Adds a letter to those of the frame, if it has anything to draw.
+pub fn Motion.put(m: Motion, mut out: Vec<Glyph>, at: Spot, cell: Cell) {
+    if cell.w == 0u16 || cell.h == 0u16 { return }
+    // At rest a letter is the drawing of its quarter-pixel position on a whole pixel, its baseline on
+    // a whole pixel. A run in motion is that same drawing moved by its shift, between pixels.
+    let snap_y = std.f32.round(at.gy)
+    let x = at.x + cell.left.to_f32()
+    let y = snap_y - cell.top.to_f32()
+    if m.shift_x != 0.0 || m.shift_y != 0.0 || m.loose != 0.0 {
+        x = x + m.shift_x + m.loose * (at.gx - at.x - 0.25 * at.bin.to_f32())
+        y = y + m.shift_y + m.loose * (at.gy - snap_y)
+    }
+    out.push(Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+}
+
+/// The size in points times 16 that `ui` writes in a run; 0 for a size that is no size.
+pub fn size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u16 }
+    if size_pt >= 4095.9375 { return 65535u16 }
+    let sm = std.f64.round(size_pt.to_f64() * 16.0).to_i64()
+    if sm < 1 { 1u16 } else { sm.to_u16() }
+}
+
+/// What `ui` rounds a colour to on its way to the graphics card: 16-bit floating point.
+fn half(x: f32) -> f32 { x.to_f16().to_f32() }
+
+fn finite(v: [f32; 4]) -> bool { std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3]) }
+
+fn is_zero(v: [f32; 4]) -> bool { v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0 && v[3] == 0.0 }
+
+fn or_zero(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+/// How much of a rounded corner of radius `r` is left where a rectangle begins `dx` and `dy` inside it.
+fn corner(r: f32, dx: f32, dy: f32) -> f32 {
+    if !(r > 0.01 && r < 1e9) || dx >= r || dy >= r { return 0.0 }
+    let (rx, ry) = (r - dx, r - dy)
+    if rx * rx + ry * ry <= r * r { return 0.0 }
+    let d = std.f32.max(dx, dy)
+    if r > d { r - d } else { 0.0 }
+}
+
+/// The part of a clip of `ui`'s that a rectangle inside it leaves, with what the rectangle keeps of
+/// the clip's rounded corners: `ui_clip_intersect_aabb`, for a clip that has an area.
+fn clipped(parent: ui.engine.ClipRect, x: f32, y: f32, w: f32, h: f32) -> ui.engine.ClipRect {
+    let p = std.simd.f32x4.to_array(parent.rect)
+    let x0 = std.f32.max(p[0], x)
+    let y0 = std.f32.max(p[1], y)
+    let (right, below) = (p[0].to_f64() + p[2].to_f64(), p[1].to_f64() + p[3].to_f64())
+    let cw = (std.f64.min(right, x.to_f64() + w.to_f64()) - x0.to_f64()).to_f32()
+    let ch = (std.f64.min(below, y.to_f64() + h.to_f64()) - y0.to_f64()).to_f32()
+    let rect = std.simd.f32x4.from_array([x0, y0, cw, ch])
+    let r = std.simd.f32x4.to_array(parent.radii)
+    let (left, top) = (std.f32.max(x0 - p[0], 0.0), std.f32.max(y0 - p[1], 0.0))
+    let from_right = std.f64.max(right - (x0.to_f64() + cw.to_f64()), 0.0).to_f32()
+    let from_below = std.f64.max(below - (y0.to_f64() + ch.to_f64()), 0.0).to_f32()
+    let radii: [f32; 4] = if cw < 1e9 && ch < 1e9 { [corner(r[0], left, top), corner(r[1], from_right, top), corner(r[2], from_right, from_below), corner(r[3], left, from_below)] } else { [0.0, 0.0, 0.0, 0.0] }
+    ui.engine.ClipRect { rect, radii: std.simd.f32x4.from_array(radii) }
+}
+
+/// What a run is to be drawn with, or nothing when nothing of it is: it has no text, no size, no ink,
+/// no room, or its clip leaves none of it or is not one. `text_len` is how many bytes of text the
+/// frame has and `clips` are its clips, one of which a run may name.
+pub fn laid(tr: ui.engine.TextRun, text_len: u64, clips: [ui.engine.ClipRect], scale: f32) -> Option<Laid> {
+    if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.byte_off.to_u64() + tr.byte_len.to_u64() > text_len || tr.rgba[3] == 0u8 { return .None }
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    if !finite(rect) || !(rect[2] > 1.0) || !(rect[3] > 1.0) { return .None }
+    let shift = std.simd.f32x2.to_array(tr.shift)
+    let (sx, sy) = (or_zero(shift[0]), or_zero(shift[1]))
+    let nothing = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    // The clip that cuts it: its own, one of the frame's, with its corners, or none.
+    let own = std.simd.f32x4.to_array(tr.clip)
+    let cut = ui.engine.ClipRect { rect: tr.clip, radii: nothing }
+    let band: u8 = 0
+    let by_slot = (tr.align & CLIP_BY_SLOT) != 0u8
+    if by_slot {
+        let banded = (tr.align & BANDED) == BANDED
+        let named = own[0].to_bits()
+        if banded { band = (own[1].to_bits() & 255u32).to_u8() }
+        if banded && named == 0xFFFFFFFFu32 { cut = ui.engine.ClipRect { rect: nothing, radii: nothing } } else {
+            if named.to_u64() >= clips.len { return .None }
+            cut = clips[named.to_u64()]
+        }
+    }
+    let c = std.simd.f32x4.to_array(cut.rect)
+    if !finite(c) { return .None }
+    let has_cut = !is_zero(c)
+    // Letters are clipped to the run's rectangle, where it is drawn, which reaches as far as it was scrolled.
+    let scrolled = sx < 0.0 && c[2] > 0.0 && c[3] > 0.0 && c[0] >= rect[0] - 0.5 && c[0] + c[2] <= rect[0] + rect[2] + 0.5
+    let (x, y, w, h) = (rect[0] + sx, rect[1] + sy, if scrolled { rect[2] - sx } else { rect[2] }, rect[3])
+    if has_cut {
+        let x1 = std.f32.min(x + w, c[0] + c[2])
+        let y1 = std.f32.min(y + h, c[1] + c[3])
+        x = std.f32.max(x, c[0])
+        y = std.f32.max(y, c[1])
+        w = std.f32.max(0.0, x1 - x)
+        h = std.f32.max(0.0, y1 - y)
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !(w > 0.5) || !(h > 0.5) { return .None }
+    // Letters that fade at the edges fade at the clip's, which stay still.
+    let feather = 0u32
+    if std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0 && c[2] > 0.0 && c[3] > 0.0 {
+        feather = std.f32.round_ties_even(std.f32.min(255.0, tr.fade_y) * 64.0).to_u32() & 0x3FFFu32
+        y = c[1]
+        h = c[3]
+    }
+    let clip = if by_slot && has_cut { clipped(cut, x, y, w, h) } else { ui.engine.ClipRect { rect: std.simd.f32x4.from_array([x, y, w, h]), radii: nothing } }
+    let a = tr.rgba[3].to_f32() / 255.0
+    .Some(Laid {
+        rect, scrolled
+        motion: Motion { shift_x: sx * scale, shift_y: sy * scale, loose: std.f32.clamp(or_zero(tr.loose), 0.0, 1.0) }
+        run: Run {
+            first: 0u32, count: 0u32
+            r: half(srgb_decode(tr.rgba[0].to_f32() / 255.0) * a), g: half(srgb_decode(tr.rgba[1].to_f32() / 255.0) * a), b: half(srgb_decode(tr.rgba[2].to_f32() / 255.0) * a), a: half(a)
+            pol: if (tr.align & ON_LIGHT) != 0u8 { 1u8 } else if (tr.align & ON_DARK) != 0u8 { 2u8 } else { 0u8 }
+            band, overlay: (tr.align & RUN_OVERLAY) != 0u8, clip, feather
+        }
+    })
+}
+
+/// Adds the run to those of the frame, if its engine gave it any letter from `first` on.
+pub fn Laid.end(l: Laid, first: u64, glyphs: u64, mut out: Vec<Run>) { if glyphs > first { out.push(Run { first: first.to_u32(), count: (glyphs - first).to_u32(), ..l.run }) } }
