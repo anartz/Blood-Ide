@@ -1,0 +1,371 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The language of a program's debug information: only Blood's number is ever replaced, and a file
+/// that says anything at all does no harm.
+namespace ide
+
+/// A number in `size` bytes, eight at most, the lowest first.
+fn put_number(mut out: Vec<u8>, n: u64, size: u64) { for k in 0..size { out.push(((n >> (8 * k)) & 255).to_u8()) } }
+
+fn pad(mut out: Vec<u8>, size: u64) { for _ in 0..size { out.push(0u8) } }
+
+fn put_leb(mut out: Vec<u8>, n: u64) {
+    let rest = n
+    loop {
+        let low = (rest & 127).to_u8()
+        rest = rest >> 7
+        if rest == 0 { out.push(low); break }
+        out.push(low | 128u8)
+    }
+}
+
+fn put_text(mut out: Vec<u8>, text: str, size: u64) {
+    for i in 0..size { out.push(if i < text.len() { text.byte(i) } else { 0u8 }) }
+}
+
+/// A table of forms with one form: producer (a text elsewhere), then the language in `form`, then a name.
+fn forms_with(form: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [1u64, 0x11, 1, 0x25, 0x0e, 0x13, form, 0x03, 0x08, 0, 0, 0] { put_leb(mut out, n) }
+    out
+}
+
+/// A unit that says its language is `lang`, written in `size` bytes after a text elsewhere.
+fn unit(version: u64, lang: u64, size: u64, name: str) -> Vec<u8> {
+    let body: Vec<u8> = []
+    put_number(mut body, version, 2)
+    if version >= 5 {
+        body.push(1u8)
+        body.push(8u8)
+        put_number(mut body, 0, 4)
+    } else {
+        put_number(mut body, 0, 4)
+        body.push(8u8)
+    }
+    put_leb(mut body, 1)
+    put_number(mut body, 0x1234, 4)
+    put_number(mut body, lang, size)
+    put_text(mut body, name, name.len() + 1)
+    body.push(0u8)
+    let out: Vec<u8> = []
+    put_number(mut out, body.len(), 4)
+    out.append_move(move body)
+    out
+}
+
+/// Where the language is in a unit made by `unit`.
+fn lang_at(version: u64) -> u64 { if version >= 5 { 17 } else { 16 } }
+
+test "dwarf: a unit that says Blood is told to say C, and no other" {
+    let forms = forms_with(0x05)
+    for version in [2u64, 3, 4, 5] {
+        let blood = unit(version, 0xb100, 2, "main.blood")
+        assert unit_at(blood, forms, true) == .Change { len: blood.len(), at: lang_at(version), size: 2, to: 0x0c }
+        // C, Rust or anything else is left alone.
+        for other in [0x0cu64, 0x1c, 0x01, 0xb101, 0x00b1, 0xffff] {
+            let u = unit(version, other, 2, "x.c")
+            assert unit_at(u, forms, true) == .Pass { len: u.len() }
+        }
+    }
+    // Written in four or eight bytes, or seven bits at a time.
+    let four = unit(4, 0xb100, 4, "a")
+    assert unit_at(four, forms_with(0x06), true) == .Change { len: four.len(), at: 16, size: 4, to: 0x0c }
+    let eight = unit(4, 0xb100, 8, "a")
+    assert unit_at(eight, forms_with(0x07), true) == .Change { len: eight.len(), at: 16, size: 8, to: 0x0c }
+    let leb: Vec<u8> = [128u8, 226u8, 2u8]
+    let packed = unit(4, 0, 0, "a")
+    let with_leb: Vec<u8> = []
+    for i in 0..16 { with_leb.push(packed[i]) }
+    with_leb.append_copy(leb)
+    for i in 16..packed.len() { with_leb.push(packed[i]) }
+    with_leb[0] = with_leb[0] + 3u8
+    // 0x8c 0x80 0x00 is twelve in three bytes.
+    assert unit_at(with_leb, forms_with(0x0f), true) == .Change { len: with_leb.len(), at: 16, size: 3, to: 0x808c }
+    // In one byte it cannot be Blood's number, and is not touched whatever it says.
+    let one = unit(4, 0xb1, 1, "a")
+    assert unit_at(one, forms_with(0x0b), true) == .Pass { len: one.len() }
+}
+
+test "dwarf: a unit that is cut asks for more, and one that cannot be followed stops it all" {
+    let forms = forms_with(0x05)
+    let u = unit(4, 0xb100, 2, "main.blood")
+    for n in 0..18 { assert unit_at(u[0..n], forms, false) == .More && unit_at(u[0..n], forms, true) == .Lost }
+    assert unit_at(u[0..18], forms, false) == .Change { len: u.len(), at: 16, size: 2, to: 0x0c }
+    // A length of 64 bits, a version from the future, a form that is not in the table, a table
+    // that ends early, a number that never ends.
+    let wide = u.clone()
+    for i in 0..4 { wide[i] = 255u8 }
+    assert unit_at(wide, forms, true) == .Lost
+    let future = unit(6, 0xb100, 2, "a")
+    assert unit_at(future, forms, true) == .Lost && unit_at(unit(1, 0xb100, 2, "a"), forms, true) == .Lost
+    let other = u.clone()
+    other[11] = 9u8
+    assert unit_at(other, forms, true) == .Lost && unit_at(u, forms[0..5], true) == .Lost && unit_at(u, [], true) == .Lost
+    let endless: Vec<u8> = Vec.filled(64, 255u8)
+    assert unit_at(u, endless, true) == .Lost
+    // A unit whose table is past the end of the table, or shorter than its own start.
+    let far = u.clone()
+    far[6] = 200u8
+    assert unit_at(far, forms, true) == .Lost
+    let short = u.clone()
+    short[0] = 5u8
+    assert unit_at(short, forms, true) == .Lost
+    // With no description at all, or a first one that says nothing: passed over.
+    let empty: Vec<u8> = []
+    put_number(mut empty, 7, 4)
+    put_number(mut empty, 4, 2)
+    put_number(mut empty, 0, 4)
+    empty.push(8u8)
+    assert unit_at(empty, forms, true) == .Pass { len: 11 }
+    let null = u.clone()
+    null[11] = 0u8
+    assert unit_at(null, forms, true) == .Pass { len: u.len() }
+    // Units of types say no language at the top.
+    let types = unit(5, 0xb100, 2, "a")
+    types[6] = 2u8
+    assert unit_at(types, forms, true) == .Pass { len: types.len() }
+}
+
+test "dwarf: the values before the language are passed over, whatever their form" {
+    // Forms of every size, then the language: a text with its zero, counted bytes, numbers of seven bits.
+    let forms: Vec<u8> = []
+    for n in [1u64, 0x11, 1, 0x03, 0x08, 0x10, 0x01, 0x51, 0x0a, 0x52, 0x09, 0x53, 0x0d, 0x54, 0x19, 0x55, 0x1e, 0x56, 0x21, 5, 0x13, 0x05, 0, 0, 0] { put_leb(mut forms, n) }
+    let body: Vec<u8> = []
+    put_number(mut body, 4, 2)
+    put_number(mut body, 0, 4)
+    body.push(8u8)
+    put_leb(mut body, 1)
+    put_text(mut body, "blood", 6)
+    put_number(mut body, 0x1122334455667788, 8)
+    body.push(3u8)
+    for b in [1u8, 2u8, 3u8] { body.push(b) }
+    put_leb(mut body, 2)
+    body.push(9u8)
+    body.push(9u8)
+    put_leb(mut body, 300)
+    for _ in 0..16 { body.push(7u8) }
+    let at = body.len() + 4
+    put_number(mut body, 0xb100, 2)
+    let u: Vec<u8> = []
+    put_number(mut u, body.len(), 4)
+    u.append_move(move body)
+    assert unit_at(u, forms, true) == .Change { len: u.len(), at, size: 2, to: 0x0c }
+    // Cut inside any of those values, it is not known yet.
+    for n in 11..at + 1 { assert unit_at(u[0..n], forms, false) == .More }
+    // A form this does not know, before the language: nothing is touched.
+    let odd: Vec<u8> = []
+    for n in [1u64, 0x11, 1, 0x03, 0x16, 0x13, 0x05, 0, 0, 0] { put_leb(mut odd, n) }
+    assert unit_at(u, odd, true) == .Lost
+}
+
+/// A Linux program with nothing but its debug information: the table of forms and these units.
+fn elf_with(forms: Vec<u8>, units: Vec<u8>, flags: u64) -> Vec<u8> {
+    let names: Vec<u8> = [0u8]
+    for name in [".debug_info", ".debug_abbrev", ".shstrtab"] { put_text(mut names, name, name.len() + 1) }
+    let out: Vec<u8> = []
+    for b in [127u8, 'E', 'L', 'F', 2u8, 1u8, 1u8, 0u8] { out.push(b) }
+    put_number(mut out, 0, 8)
+    put_number(mut out, 3, 2)
+    put_number(mut out, 62, 2)
+    put_number(mut out, 1, 4)
+    put_number(mut out, 0, 8)
+    put_number(mut out, 0, 8)
+    let table_at = 64 + forms.len() + units.len() + names.len()
+    put_number(mut out, table_at, 8)
+    put_number(mut out, 0, 4)
+    put_number(mut out, 64, 2)
+    put_number(mut out, 0, 2)
+    put_number(mut out, 0, 2)
+    put_number(mut out, 64, 2)
+    put_number(mut out, 4, 2)
+    put_number(mut out, 3, 2)
+    let forms_at = out.len()
+    out.append_copy(forms)
+    let units_at = out.len()
+    out.append_copy(units)
+    let names_at = out.len()
+    out.append_copy(names)
+    pad(mut out, 64)
+    let rows: Vec<[u64; 4]> = [[1, units_at, units.len(), flags], [13, forms_at, forms.len(), 0], [27, names_at, names.len(), 0]]
+    for row in rows {
+        put_number(mut out, row[0], 4)
+        put_number(mut out, 1, 4)
+        put_number(mut out, row[3], 8)
+        put_number(mut out, 0, 8)
+        put_number(mut out, row[1], 8)
+        put_number(mut out, row[2], 8)
+        pad(mut out, 24)
+    }
+    out
+}
+
+/// The same for a Mac: the file `dsymutil` leaves in a `.dSYM`.
+fn mac_with(forms: Vec<u8>, units: Vec<u8>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    put_number(mut out, 0xfeedfacf, 4)
+    put_number(mut out, 0x0100000c, 4)
+    put_number(mut out, 0, 4)
+    put_number(mut out, 10, 4)
+    put_number(mut out, 2, 4)
+    // A command of another kind first, then the segment with its two sections.
+    put_number(mut out, 24 + 72 + 160, 4)
+    put_number(mut out, 0, 8)
+    put_number(mut out, 0x1b, 4)
+    put_number(mut out, 24, 4)
+    pad(mut out, 16)
+    let data = 32 + 24 + 72 + 160
+    put_number(mut out, 0x19, 4)
+    put_number(mut out, 72 + 160, 4)
+    put_text(mut out, "__DWARF", 16)
+    put_number(mut out, 0, 8)
+    put_number(mut out, 0, 8)
+    put_number(mut out, data, 8)
+    put_number(mut out, forms.len() + units.len(), 8)
+    put_number(mut out, 7, 4)
+    put_number(mut out, 3, 4)
+    put_number(mut out, 2, 4)
+    put_number(mut out, 0, 4)
+    let rows: Vec<[u64; 2]> = [[data, forms.len()], [data + forms.len(), units.len()]]
+    for i in 0..2 {
+        put_text(mut out, if i == 0 { "__debug_abbrev" } else { "__debug_info" }, 16)
+        put_text(mut out, "__DWARF", 16)
+        put_number(mut out, 0, 8)
+        put_number(mut out, rows[i][1], 8)
+        put_number(mut out, rows[i][0], 4)
+        pad(mut out, 28)
+    }
+    out.append_copy(forms)
+    out.append_copy(units)
+    out
+}
+
+/// Three units: Blood, C and Blood again.
+fn three() -> Vec<u8> {
+    let out = unit(4, 0xb100, 2, "main.blood")
+    out.append_move(unit(4, 0x0c, 2, "host.c"))
+    out.append_move(unit(5, 0xb100, 2, "std/os.blood"))
+    out
+}
+
+/// Changes the language of a file with these bytes and returns what it has afterwards, with what was counted.
+fn relabelled(bytes: Vec<u8>, most: u64) -> (Vec<u8>, u64, u64, bool) needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move t)?
+    let path = t.join("program")?
+    std.sys.Fs.write(path, bytes)?
+    let opened = try Relabel.open(path)
+    let (units, changed, lost) = match move opened {
+        .Ok(r) => {
+            let turns: u64 = 0
+            while !r.step(most) && turns < 100000 { turns += 1 }
+            let got = (r.units, r.changed, r.lost || !r.done)
+            Relabel.close(move r)
+            got
+        }
+        .Err(_) => (0u64, 0u64, true)
+    }
+    (std.sys.Fs.read(path)?, units, changed, lost)
+}
+
+/// Where two files of the same size differ.
+fn differences(a: Vec<u8>, b: Vec<u8>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..std.num.min<u64>(a.len(), b.len()) { if a[i] != b[i] { out.push(i) } }
+    out
+}
+
+test "dwarf: in a file, only the units that say Blood change, and only those two bytes" {
+    provide { std.sys.Host, std.os.Libc } {
+        let forms = forms_with(0x05)
+        let first = unit(4, 0xb100, 2, "main.blood").len()
+        let second = unit(4, 0x0c, 2, "host.c").len()
+        for mac in [false, true] {
+            let before = if mac { mac_with(forms, three()) } else { elf_with(forms, three(), 0) }
+            let units_at = if mac { 32 + 24 + 72 + 160 + forms.len() } else { 64 + forms.len() }
+            // A unit at a time, or all at once: the same.
+            for most in [1u64, 1000] {
+                let (after, units, changed, lost) = relabelled(before, most)?
+                assert units == 3 && changed == 2 && !lost && after.len() == before.len()
+                assert differences(before, after) == [units_at + 16, units_at + 17, units_at + first + second + 17, units_at + first + second + 18]
+                assert after[units_at + 16] == 12u8 && after[units_at + 17] == 0u8
+                // Done again, there is nothing left to change.
+                let (again, _, none, _) = relabelled(after, most)?
+                assert none == 0 && again == after
+            }
+        }
+    }
+}
+
+test "dwarf: a file that is not understood is left exactly as it was" {
+    provide { std.sys.Host, std.os.Libc } {
+        let forms = forms_with(0x05)
+        let good = elf_with(forms, three(), 0)
+        let cases: Vec<Vec<u8>> = []
+        // Not a program, or too short to be one.
+        cases.push(std.bytes.of_str("#!/bin/sh\necho no\n"))
+        cases.push([])
+        cases.push(good[0..63].to_vec())
+        // For a machine that counts the other way round, or of 32 bits.
+        let big = good.clone()
+        big[5] = 2u8
+        cases.push(move big)
+        let small = good.clone()
+        small[4] = 1u8
+        cases.push(move small)
+        // Its descriptions are compressed, or are part of what runs.
+        cases.push(elf_with(forms, three(), 0x800))
+        cases.push(elf_with(forms, three(), 2))
+        // A Mac file for two machines at once, and a 32-bit one.
+        let fat = mac_with(forms, three())
+        let both: Vec<u8> = [0xcau8, 0xfeu8, 0xbau8, 0xbeu8]
+        for i in 0..4 { fat[i] = both[i] }
+        cases.push(move fat)
+        let old = mac_with(forms, three())
+        old[0] = 0xceu8
+        cases.push(move old)
+        // The table of sections is said to be past the end.
+        let far = good.clone()
+        far[41] = 255u8
+        cases.push(move far)
+        for before in cases {
+            let (after, _, changed, lost) = relabelled(before, 1000)?
+            assert lost && changed == 0 && after == before
+        }
+        // It stops at a unit it cannot follow: those before it have changed, and nothing else.
+        let broken = three()
+        let first = unit(4, 0xb100, 2, "main.blood").len()
+        broken[first + 4] = 9u8
+        let before = elf_with(forms, broken, 0)
+        let (after, units, changed, lost) = relabelled(before, 1000)?
+        assert lost && units == 1 && changed == 1 && differences(before, after) == [64 + forms.len() + 16, 64 + forms.len() + 17]
+    }
+}
+
+test "dwarf: whatever a file says, nothing but Blood's number is ever replaced" (seed: u64) {
+    provide { std.sys.Host, std.os.Libc } {
+        let forms = forms_with(0x05)
+        let failed = false
+        verify.property(seed: seed, trials: 60) { mut t =>
+            let before = if t.pick(2) == 0 { elf_with(forms, three(), 0) } else { mac_with(forms, three()) }
+            // Some bytes anywhere are other bytes, and it may be cut short.
+            for _ in 0..t.pick(6) { before[t.pick(before.len())] = [0u8, 1u8, 2u8, 5u8, 12u8, 19u8, 127u8, 128u8, 177u8, 255u8][t.pick(10)] }
+            if t.pick(5) == 0 { before = before[0..t.pick(before.len() + 1)].to_vec() }
+            let got = try relabelled(before, 1 + t.pick(3))
+            if got is .Ok((after, _, changed, _)) {
+                let at = differences(before, after)
+                // Two bytes for each unit changed: `00 b1` before, `0c 00` after.
+                let fine = after.len() == before.len() && at.len() == 2 * changed
+                for k in 0..changed {
+                    if !fine { break }
+                    let i = at[2 * k]
+                    fine = at[2 * k + 1] == i + 1 && before[i] == 0u8 && before[i + 1] == 177u8 && after[i] == 12u8 && after[i + 1] == 0u8
+                }
+                fine
+            } else {
+                failed = true
+                true
+            }
+        }
+        assert !failed
+    }
+}

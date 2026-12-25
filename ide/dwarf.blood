@@ -1,0 +1,392 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The language a program says it is written in, changed in a copy of its debug information.
+///
+/// Blood writes its own number there, and `lldb` shows no variable of a language it has no name
+/// for. With C's number in its place it shows them all. Only that number is ever written, over
+/// Blood's and nothing else, in a file the editor itself has just built: never in one of the
+/// project's. A file that is not understood all the way is left as it was.
+namespace ide
+
+/// What Blood writes as its language, and what C99 is called.
+const BLOOD: u64 = 0xb100
+const C99: u64 = 0x0c
+/// The attribute that holds it.
+const LANGUAGE: u64 = 0x13
+/// How much of the file is read at a time, and the most that is looked at of one unit.
+const CHUNK: u64 = 1048576
+const MOST_HEAD: u64 = 65536
+/// A table of forms larger than this, or a form further into it, is not looked for.
+const MOST_FORMS: u64 = 16 * 1048576
+const MOST_SCAN: u64 = 65536
+
+fn byte_at(b: [u8], i: u64) -> Option<u64> { if i < b.len() { .Some(b[i].to_u64()) } else { .None } }
+
+/// A number of `size` bytes, the lowest first.
+fn number_at(b: [u8], i: u64, size: u64) -> Option<u64> {
+    if size > 8 || i > b.len() || b.len() - i < size { return .None }
+    let n: u64 = 0
+    for k in 0..size { n = n | (b[i + k].to_u64() << (8 * k)) }
+    .Some(n)
+}
+
+/// A number written seven bits at a time. `at` goes past it.
+fn leb_at(b: [u8], mut at: u64) -> Option<u64> {
+    let n: u64 = 0
+    for k in 0..10 {
+        let byte = byte_at(b, at)?
+        at += 1
+        // The tenth byte only has room for one bit.
+        if k == 9 && byte > 1 { return .None }
+        n = n | ((byte & 127) << (7 * k))
+        if byte < 128 { return .Some(n) }
+    }
+    .None
+}
+
+/// A stretch of a file.
+@derive(Copy, Eq, Show)
+pub struct Span { at: u64, len: u64 }
+
+/// Where the descriptions and the table of their forms are in a file.
+@derive(Copy, Eq, Show)
+pub struct Parts { info: Span, forms: Span }
+
+fn name_at(b: [u8], at: u64, name: str) -> bool {
+    if at > b.len() || b.len() - at <= name.len() { return false }
+    for i in 0..name.len() { if b[at + i] != name.byte(i) { return false } }
+    b[at + name.len()] == 0u8
+}
+
+/// A name of at most sixteen bytes, filled with zeros.
+fn tag_at(b: [u8], at: u64, name: str) -> bool {
+    if at > b.len() || b.len() - at < 16 { return false }
+    for i in 0..16 {
+        let want = if i < name.len() { name.byte(i) } else { 0u8 }
+        if b[at + i] != want { return false }
+    }
+    true
+}
+
+/// Where a Linux program says its table of sections is: place, how many, and which has their names.
+@derive(Copy, Eq, Show)
+pub struct Table { at: u64, count: u64, names: u64 }
+
+/// A 64-bit Linux program, with the lowest byte first.
+pub fn elf_table(head: [u8]) -> Option<Table> {
+    if head.len() < 64 || head[0] != 127u8 || head[1] != 'E' || head[2] != 'L' || head[3] != 'F' || head[4] != 2u8 || head[5] != 1u8 { return .None }
+    if number_at(head, 58, 2)? != 64 { return .None }
+    let t = Table { at: number_at(head, 40, 8)?, count: number_at(head, 60, 2)?, names: number_at(head, 62, 2)? }
+    if t.count == 0 || t.names >= t.count { return .None }
+    .Some(t)
+}
+
+/// Where the names of the sections are, from the table.
+pub fn elf_names(table: [u8], t: Table) -> Option<Span> {
+    let row = t.names * 64
+    .Some(Span { at: number_at(table, row + 24, 8)?, len: number_at(table, row + 32, 8)? })
+}
+
+/// The two parts, from the table of sections and their names. One that is compressed, or that the
+/// program loads into memory when it runs, is not taken.
+pub fn elf_parts(table: [u8], names: [u8], t: Table) -> Option<Parts> {
+    let info: Option<Span> = .None
+    let forms: Option<Span> = .None
+    for i in 0..t.count {
+        let row = i * 64
+        let name = number_at(table, row, 4)?
+        let found = Span { at: number_at(table, row + 24, 8)?, len: number_at(table, row + 32, 8)? }
+        let plain = (number_at(table, row + 8, 8)? & 0x802) == 0
+        if name_at(names, name, ".debug_info") { info = if plain && info is .None { .Some(found) } else { return .None } }
+        if name_at(names, name, ".debug_abbrev") { forms = if plain && forms is .None { .Some(found) } else { return .None } }
+    }
+    .Some(Parts { info: info?, forms: forms? })
+}
+
+/// How long the commands of a 64-bit Mac file are, with the lowest byte first. They follow its
+/// first 32 bytes.
+pub fn mac_commands(head: [u8]) -> Option<u64> {
+    if number_at(head, 0, 4)? != 0xfeedfacf { return .None }
+    number_at(head, 20, 4)
+}
+
+/// The two parts, from the commands.
+pub fn mac_parts(commands: [u8]) -> Option<Parts> {
+    let info: Option<Span> = .None
+    let forms: Option<Span> = .None
+    let at: u64 = 0
+    while at < commands.len() {
+        let kind = number_at(commands, at, 4)?
+        let size = number_at(commands, at + 4, 4)?
+        if size < 8 || size > commands.len() - at { return .None }
+        if kind == 0x19 {
+            let count = number_at(commands, at + 64, 4)?
+            if size < 72 || count > (size - 72) / 80 { return .None }
+            for i in 0..count {
+                let row = at + 72 + i * 80
+                if !tag_at(commands, row + 16, "__DWARF") { continue }
+                let found = Span { at: number_at(commands, row + 48, 4)?, len: number_at(commands, row + 40, 8)? }
+                if tag_at(commands, row, "__debug_info") { info = if info is .None { .Some(found) } else { return .None } }
+                if tag_at(commands, row, "__debug_abbrev") { forms = if forms is .None { .Some(found) } else { return .None } }
+            }
+        }
+        at += size
+    }
+    .Some(Parts { info: info?, forms: forms? })
+}
+
+/// Goes past a value written in `form`. Nothing if the form is not known, or the value goes on
+/// past the bytes there are.
+fn skip_value(b: [u8], mut at: u64, form: u64, wide_address: u64, version: u64) -> Option<()> {
+    let fixed: u64 = match form {
+        0x01 => wide_address
+        0x0b | 0x0c | 0x11 | 0x25 | 0x29 => 1
+        0x05 | 0x12 | 0x26 | 0x2a => 2
+        0x27 | 0x2b => 3
+        0x06 | 0x0e | 0x13 | 0x17 | 0x1c | 0x1d | 0x1f | 0x28 | 0x2c => 4
+        0x10 => if version <= 2 { wide_address } else { 4 }
+        0x07 | 0x14 | 0x20 | 0x24 => 8
+        0x1e => 16
+        0x19 | 0x21 => 0
+        0x0d | 0x0f | 0x15 | 0x1a | 0x1b | 0x22 | 0x23 => { let _ = leb_at(b, mut at)?; 0 }
+        // A text, up to its zero.
+        0x08 => {
+            while byte_at(b, at)? != 0 { at += 1 }
+            1
+        }
+        // So many bytes, the count first.
+        0x0a => byte_at(b, at)? + 1
+        0x03 => number_at(b, at, 2)? + 2
+        0x04 => number_at(b, at, 4)? + 4
+        0x09 | 0x18 => leb_at(b, mut at)?
+        _ => return .None
+    }
+    if at > b.len() || b.len() - at < fixed { return .None }
+    at += fixed
+    .Some(())
+}
+
+/// What to do with a unit of the descriptions.
+@derive(Copy, Eq, Show)
+pub enum Unit {
+    /// It is this long in all, and has nothing to change.
+    Pass { len: u64 }
+    /// It says it is Blood: these bytes, so far from where it begins, say C instead.
+    Change { len: u64, at: u64, size: u64, to: u64 }
+    /// More of it has to be seen to tell.
+    More
+    /// The descriptions are not written in a way this follows: nothing more is done.
+    Lost
+}
+
+/// The same number, in as many bytes as it took before.
+fn padded(size: u64) -> Option<u64> {
+    match size {
+        1 => .Some(C99)
+        2 => .Some(C99 | 0x80 | (0x00 << 8))
+        3 => .Some(C99 | 0x80 | (0x80 << 8))
+        _ => .None
+    }
+}
+
+/// Looks at the unit that begins `bytes`, with the whole table of forms. `whole` says that these
+/// are all the bytes there are left, so that a unit that needs more is lost.
+pub fn unit_at(bytes: [u8], forms: [u8], whole: bool) -> Unit {
+    let more: Unit = if whole || bytes.len() >= MOST_HEAD { .Lost } else { .More }
+    let .Some(size) = number_at(bytes, 0, 4) else { return more }
+    // Lengths of 64 bits are written another way.
+    if size >= 0xfffffff0 { return .Lost }
+    let len = size + 4
+    let .Some(version) = number_at(bytes, 4, 2) else { return more }
+    if version < 2 || version > 5 { return .Lost }
+    let old = version < 5
+    let .Some(kind) = (if old { Option.Some(1u64) } else { byte_at(bytes, 6) }) else { return more }
+    let .Some(table) = number_at(bytes, if old { 6 } else { 8 }, 4) else { return more }
+    let .Some(wide) = byte_at(bytes, if old { 10 } else { 7 }) else { return more }
+    let at: u64 = if old { 11 } else { 12 }
+    if len < at { return .Lost }
+    // Only whole units and parts of one say a language at the top.
+    if !(kind == 1 || kind == 3) || len == at { return .Pass { len } }
+    let .Some(code) = leb_at(bytes, mut at) else { return more }
+    if code == 0 { return .Pass { len } }
+    // The form with that number, in the unit's table.
+    let f = table
+    if f >= forms.len() { return .Lost }
+    let end = std.num.min<u64>(forms.len(), f + MOST_SCAN)
+    loop {
+        let .Some(c) = leb_at(forms[0..end], mut f) else { return .Lost }
+        if c == 0 { return .Lost }
+        let .Some(_) = leb_at(forms[0..end], mut f) else { return .Lost }
+        f += 1
+        if c == code { break }
+        loop {
+            let .Some(name) = leb_at(forms[0..end], mut f) else { return .Lost }
+            let .Some(form) = leb_at(forms[0..end], mut f) else { return .Lost }
+            if form == 0x21 { let .Some(_) = leb_at(forms[0..end], mut f) else { return .Lost } }
+            if name == 0 && form == 0 { break }
+        }
+    }
+    // Its values, in the order the form gives, as far as the language.
+    loop {
+        let .Some(name) = leb_at(forms[0..end], mut f) else { return .Lost }
+        let .Some(form) = leb_at(forms[0..end], mut f) else { return .Lost }
+        if form == 0x21 { let .Some(_) = leb_at(forms[0..end], mut f) else { return .Lost } }
+        if name == 0 && form == 0 { return .Pass { len } }
+        if at >= len { return .Lost }
+        if name != LANGUAGE {
+            // If this fails, either the value goes on past what was read or its form is not known.
+            if skip_value(bytes, mut at, form, wide, version) is .None { return if skip_known(form) { more } else { .Lost } }
+            continue
+        }
+        // Blood writes it in two bytes; the other sizes are for whoever writes it some other way.
+        let fixed: u64 = match form { 0x05 => 2, 0x06 => 4, 0x07 => 8, _ => 0 }
+        if fixed > 0 {
+            let .Some(now) = number_at(bytes, at, fixed) else { return more }
+            return if now == BLOOD && at + fixed <= len { .Change { len, at, size: fixed, to: C99 } } else { .Pass { len } }
+        }
+        if form != 0x0f { return .Pass { len } }
+        let from = at
+        let .Some(now) = leb_at(bytes, mut at) else { return more }
+        let .Some(to) = padded(at - from) else { return .Pass { len } }
+        return if now == BLOOD && at <= len { .Change { len, at: from, size: at - from, to } } else { .Pass { len } }
+    }
+}
+
+/// Whether `skip_value` knows the form: then, when it fails, there were too few bytes.
+fn skip_known(form: u64) -> bool { (form >= 0x01 && form <= 0x15 && form != 0x02) || (form >= 0x17 && form <= 0x2c) }
+
+/// Why the language could not be changed.
+@derive(Copy, Eq, Show)
+pub enum Unread {
+    /// The file cannot be read or written: the system's number says why.
+    System(i32)
+    /// It is not a program of this system with its debug information as Blood writes it.
+    Shape
+}
+
+/// A file whose language is being changed, a little at a time. It has to be handed back to `close`.
+pub struct Relabel {
+    priv fd: std.os.Fd
+    priv parts: Parts
+    priv forms: std.bytes.Bytes
+    /// How far into the descriptions it has got, and the piece of them in memory with its place.
+    priv at: u64 = 0
+    priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv piece_at: u64 = 0
+    /// How many units it has seen, and how many said Blood and now say C.
+    units: u64 = 0
+    changed: u64 = 0
+    /// It has got to the end, or to something it does not follow: `lost` says which.
+    done: bool = false
+    lost: bool = false
+}
+
+fn read_at(fd: std.os.Fd, at: u64, len: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { Unread } {
+    let out = std.bytes.Bytes.zeroed(len)
+    let got: u64 = 0
+    while got < len {
+        let n = fd.pread(mut out.slice_mut(got, len), at + got) catch { std.os.Errno { code } => fail .System(code) }
+        if n == 0 { fail .Shape }
+        got += n
+    }
+    out
+}
+
+/// Finds the two parts of the file open in `fd`, which has `size` bytes.
+fn parts_of(fd: std.os.Fd, size: u64) -> Parts needs { std.os.Libc } fails { Unread } {
+    if size < 64 { fail .Shape }
+    let head = read_at(fd, 0, 64)?
+    let parts = if elf_table(head.view_of()) is .Some(t) {
+        if t.at > size || (size - t.at) / 64 < t.count { fail .Shape }
+        let table = read_at(fd, t.at, t.count * 64)?
+        let names = elf_names(table.view_of(), t) ?? fail .Shape
+        if names.at > size || size - names.at < names.len || names.len > MOST_FORMS { fail .Shape }
+        elf_parts(table.view_of(), read_at(fd, names.at, names.len)?.view_of(), t) ?? fail .Shape
+    } else {
+        let len = mac_commands(head.view_of()) ?? fail .Shape
+        if len > MOST_FORMS || size - 32 < len { fail .Shape }
+        mac_parts(read_at(fd, 32, len)?.view_of()) ?? fail .Shape
+    }
+    for s in [parts.info, parts.forms] { if s.at > size || size - s.at < s.len { fail .Shape } }
+    if parts.forms.len > MOST_FORMS { fail .Shape }
+    parts
+}
+
+/// Opens a file to change its language. Nothing is written yet.
+pub fn Relabel.open(path: str) -> Relabel needs { std.os.Libc, std.sys.Fs } fails { Unread } {
+    let size = (follow(path) catch { std.sys.IoError { .. } => fail .Shape }).len
+    let fd = std.os.open(path, std.os.O_RDWR, 0) catch { std.os.Errno { code } => fail .System(code) }
+    let found = try parts_of(fd, size)
+    let parts = match move found {
+        .Ok(p) => p
+        .Err(why) => { std.os.close_quiet(move fd); fail why }
+    }
+    let read = try read_at(fd, parts.forms.at, parts.forms.len)
+    let forms = match move read {
+        .Ok(bytes) => bytes
+        .Err(why) => { std.os.close_quiet(move fd); fail why }
+    }
+    Relabel { fd: move fd, parts, forms: move forms }
+}
+
+/// Goes on for at most `most` units. Returns whether it has finished.
+pub fn Relabel.step(mut r: Relabel, most: u64) -> bool needs { std.os.Libc } {
+    for _ in 0..most {
+        if r.done { break }
+        if r.at >= r.parts.info.len { r.done = true; break }
+        let left = r.parts.info.len - r.at
+        // The piece in memory starts at the unit, or is read again from it.
+        let have = if r.at >= r.piece_at && r.at - r.piece_at < r.piece.len() { r.piece.len() - (r.at - r.piece_at) } else { 0 }
+        if have < std.num.min<u64>(left, 64) { r.load(std.num.min<u64>(left, CHUNK)) }
+        if r.done { break }
+        let from = r.at - r.piece_at
+        let unit = unit_at(r.piece.view_range(from, r.piece.len()), r.forms.view_of(), r.piece.len() - from >= left)
+        match unit {
+            .Pass { len } => r.next(len, left)
+            .Change { len, at, size, to } => {
+                // Only inside a unit that is all there, which is inside the descriptions.
+                if len > left { r.give_up(); break }
+                let bytes: Vec<u8> = []
+                for k in 0..size { bytes.push(((to >> (8 * k)) & 255).to_u8()) }
+                let wrote = try r.fd.pwrite(bytes, r.parts.info.at + r.at + at)
+                if wrote.ok() != .Some(size) { r.give_up() } else {
+                    r.changed += 1
+                    r.next(len, left)
+                }
+            }
+            .More => {
+                // More of this unit than the piece has: it is read from where the unit begins.
+                if r.piece_at == r.at && r.piece.len() >= std.num.min<u64>(left, MOST_HEAD) { r.give_up() } else { r.load(std.num.min<u64>(left, MOST_HEAD)) }
+            }
+            .Lost => r.give_up()
+        }
+    }
+    r.done
+}
+
+fn Relabel.next(mut r: Relabel, len: u64, left: u64) {
+    if len > left { r.give_up(); return }
+    r.units += 1
+    r.at += len
+}
+
+fn Relabel.give_up(mut r: Relabel) {
+    r.done = true
+    r.lost = true
+}
+
+fn Relabel.load(mut r: Relabel, len: u64) needs { std.os.Libc } {
+    let read = try read_at(r.fd, r.parts.info.at + r.at, len)
+    match move read {
+        .Ok(bytes) => {
+            r.piece = move bytes
+            r.piece_at = r.at
+        }
+        .Err(_) => r.give_up()
+    }
+}
+
+pub fn Relabel.close(move r: Relabel) needs { std.os.Libc } {
+    let Relabel { fd, .. } = move r
+    std.os.close_quiet(move fd)
+}
