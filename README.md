@@ -145,6 +145,7 @@ El código del IDE está en `ide/`:
 | `search.blood` | Buscar en todos los archivos de la carpeta |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
+| `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |
 | `cards.blood` | El recuadro sobre lo que hay bajo el puntero |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |

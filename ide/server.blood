@@ -11,6 +11,8 @@ pub const PAUSE_NS: u64 = 400000000
 const STUCK_NS: u64 = 120000000000
 /// Cuántas veces seguidas puede acabar mal antes de dejarlo apagado.
 const TRIES: u64 = 3
+/// Cuánto se le da al que no está haciendo nada para acabar por su cuenta cuando el editor se va.
+const GOODBYE_NS: u64 = 150000000
 /// El servidor se para con un mensaje de más de 16 MiB.
 const MAX_SEND: u64 = 16000000
 /// Un mensaje suyo mayor que esto se salta sin guardarlo.
@@ -40,7 +42,8 @@ pub enum Why {
 pub enum State { Off(Why), Starting, Ready, Busy }
 
 /// Un sitio de un documento por el que preguntar al servidor: qué es (`hover`), o dónde se define.
-pub struct Query { hover: bool, path: str, at: Pos, rev: u64 }
+/// `theirs` es ese sitio como lo cuenta el servidor, donde no es como lo cuenta el editor.
+pub struct Query { hover: bool, path: str, at: Pos, rev: u64, theirs: Option<Pos> = .None }
 
 /// Todo lo que el servidor ve mal en un documento, con el texto que tenía en `rev`: nada, si está bien.
 pub struct Check { path: str, rev: u64, marks: Vec<Mark> }
@@ -223,6 +226,9 @@ pub fn Client.free(c: Client) -> bool { c.ready && c.ping == 0 && !c.broken }
 /// cualquiera de los dos lo pone a trabajar, y lo de detrás esperaría en una tubería en la que cabe poco.
 fn Client.roomy(c: Client) -> bool { c.free() && !c.loaded && c.closing.is_empty() }
 
+/// Si lo que el servidor hace, o está a punto de hacer, es juzgar un texto que se le ha dado.
+fn Client.judging(c: Client) -> bool { !c.silent.is_empty() }
+
 /// Lo que falta por escribir al servidor, `most` bytes como mucho.
 pub fn Client.pending(c: Client, most: u64) -> [u8] { c.out.view_range(c.gone, std.num.min<u64>(c.out.len(), c.gone.saturating_add(most))) }
 
@@ -314,6 +320,17 @@ pub fn Client.keep(mut c: Client, open: str -> bool from { open }) {
     }
 }
 
+/// Los archivos ya no son lo que eran, y el servidor solo los mira otra vez cuando se le da un
+/// texto: uno que ya tiene va a él una vez más, tal como está.
+pub fn Client.reread(mut c: Client) {
+    for i in 0..c.told.len() {
+        if c.told[i].sent {
+            c.told[i].fresh = true
+            return
+        }
+    }
+}
+
 /// Pregunta por un sitio. La respuesta llega como un suceso, cuando el servidor tiene el texto de `rev`.
 /// Una pregunta más nueva de la misma clase ocupa el lugar de la que aún no ha salido.
 pub fn Client.ask(mut c: Client, move q: Query) {
@@ -348,7 +365,8 @@ pub fn Client.settle(mut c: Client, now: u64 = 0) -> bool {
         c.open(.Some(id), if q.hover { "textDocument/hover" } else { "textDocument/definition" })
         c.body.push_str(",\"params\":{\"textDocument\":{\"uri\":")
         quote(mut c.body, c.told[i].uri)
-        c.body.push_str("},\"position\":{\"line\":${q.at.line},\"character\":${q.at.col}}}}")
+        let at = q.theirs ?? q.at
+        c.body.push_str("},\"position\":{\"line\":${at.line},\"character\":${at.col}}}}")
         c.post()
         c.asked.push(Asked { id, query: move q })
         c.wrote = true
@@ -485,8 +503,8 @@ fn answer(q: Query, result: str) -> Event {
 
 /// El proceso del servidor, y la conversación con él. Hay que devolverlo a `Server.stop`.
 ///
-/// Sus tuberías solo se prueban, nunca se esperan: un servidor ocupado, atascado o ido no le cuesta
-/// nada a la ventana. Si acaba, se arranca otra vez, unas pocas veces; después se deja apagado.
+/// Sus tuberías nunca se esperan desde aquí: un servidor ocupado, atascado o ido no le cuesta nada a la
+/// ventana. Si acaba, se arranca otra vez, unas pocas veces; después se deja apagado.
 pub struct Server {
     /// Dónde puede estar `blood`, por orden, y el entorno en el que se arranca.
     programs: Vec<str>
@@ -498,36 +516,51 @@ pub struct Server {
     why: Option<Why> = .Some(.Idle)
     /// La última línea que escribió en su salida de errores: por qué no hace nada, cuando lo dice.
     note: str = ""
-    priv child: Option<std.sys.IoChild> = .None
-    /// Su tubería admitió algo la última vez.
+    /// No pudo leer el proyecto para juzgar el último texto que se le dio, y `note` es lo que dijo en
+    /// su lugar: está en marcha, y no se sabe qué está mal en el código.
+    blind: bool = false
+    /// Ha dicho eso desde la última vez que se le dio algo que hacer.
+    priv complained: bool = false
+    /// La bandeja que comparte con quien atiende el proceso: `porter` aquí, salvo que lo haga un hilo
+    /// propio (`minded`).
+    priv line: Line
+    priv porter: Porter = Porter {}
+    priv minded: bool = false
+    /// Hay un proceso.
+    priv running: bool = false
+    /// Su tubería admitió algo la última vez; cuánto ha admitido, y cuánto espera aún.
     priv moving: bool = false
+    priv wrote: u64 = 0
+    priv held: u64 = 0
     /// Cuántas veces seguidas ha acabado mal, y cuándo arrancarlo otra vez.
     priv fails: u64 = 0
     priv again: u64 = 0
     priv born: u64 = 0
     /// Cuándo tiene que volver el bucle sin que lo llamen, tal como lo dejó el último `poll`.
     priv next: Option<u64> = .None
-    priv errors: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
-/// El entorno del editor con una cosa cambiada. Un proyecto puede decir qué versión de Blood quiere,
-/// y `blood` iría a descargarla: para el servidor no, que arranca sin que nadie lo pida en cuanto se
-/// abre una carpeta. Lo hace una orden, cuando se ejecuta.
+/// El entorno del editor con dos cosas cambiadas. Un proyecto puede decir qué versión de Blood
+/// quiere, y `blood` iría a descargarla: para el servidor no, que arranca sin que nadie lo pida en
+/// cuanto se abre una carpeta. Lo hace una orden, cuando se ejecuta. Y no se busca nada en las
+/// carpetas del propio proyecto.
 fn surroundings() -> Vec<str> needs { std.sys.Env } {
     let out: Vec<str> = ["BLOOD_TOOLCHAIN_AUTO=0"]
     for e in std.sys.Env.vars_bytes() {
         let key = std.text.from_utf8_slice(e.key.view_of()) catch { std.Malformed { .. } => continue }
         let value = std.text.from_utf8_slice(e.value.view_of()) catch { std.Malformed { .. } => continue }
-        if key != "BLOOD_TOOLCHAIN_AUTO" { out.push("${key}=${value}") }
+        if key == "BLOOD_TOOLCHAIN_AUTO" { continue }
+        // Windows la llama `Path`.
+        out.push(if std.text.eq_ignore_ascii_case(key, "PATH") { "${key}=${whole(value)}" } else { "${key}=${value}" })
     }
     out
 }
 
-pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings() } }
+pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), line: Line.new() } }
 
 pub fn Server.state(s: Server) -> State {
     if s.why is .Some(w) { return .Off(w) }
-    if s.child is .None || !s.client.ready { return .Starting }
+    if !s.running || !s.client.ready { return .Starting }
     if s.client.free() { .Ready } else { .Busy }
 }
 
@@ -555,15 +588,17 @@ pub fn Server.revive(mut s: Server) {
     }
 }
 
-pub fn Server.wants(mut s: Server, path: str, rev: u64, now: u64) -> bool { s.child is .Some(_) && s.client.wants(path, rev, now) }
+pub fn Server.wants(mut s: Server, path: str, rev: u64, now: u64) -> bool { s.running && s.client.wants(path, rev, now) }
 
-pub fn Server.tell(mut s: Server, path: str, text: str, rev: u64) { if s.child is .Some(_) { s.client.tell(path, text, rev) } }
+pub fn Server.tell(mut s: Server, path: str, text: str, rev: u64) { if s.running { s.client.tell(path, text, rev) } }
 
 pub fn Server.forget(mut s: Server, path: str) { s.client.forget(path) }
 
 pub fn Server.keep(mut s: Server, open: str -> bool from { open }) { s.client.keep(open) }
 
-pub fn Server.ask(mut s: Server, move q: Query) { if s.child is .Some(_) { s.client.ask(move q) } }
+pub fn Server.ask(mut s: Server, move q: Query) { if s.running { s.client.ask(move q) } }
+
+pub fn Server.reread(mut s: Server) { s.client.reread() }
 
 fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
     for program in programs {
@@ -575,7 +610,10 @@ fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs 
 
 /// Termina el proceso en el acto, si lo hay.
 fn Server.halt(mut s: Server) needs { std.sys.Process } {
-    if std.mem.take(mut s.child) is .Some(c) { std.sys.IoChild.abort(move c) }
+    if s.running { s.put(.None) }
+    s.running = false
+    s.blind = false
+    s.complained = false
     s.client = Client { root: "" }
     s.next = .None
 }
@@ -593,47 +631,30 @@ fn Server.failed(mut s: Server, now: u64) needs { std.sys.Process } {
     s.again = now + (1000000000 << (2 * (s.fails - 1)))
 }
 
-/// Mueve lo que haya entre el proceso y la conversación, sin esperar a ninguno de los dos.
-/// Devuelve falso si el proceso ya no está.
+/// Mueve lo que haya entre la conversación y la bandeja, donde se atienden las tuberías del proceso,
+/// sin esperar a nada. Devuelve falso si el proceso ya no está.
 fn Server.carry(mut s: Server) -> bool needs { std.sys.Process } {
-    let .Some(c) = std.mem.take(mut s.child) else { return false }
-    // Se mira antes de leer: una vez que ha acabado, esta lectura se lleva el resto.
-    let done = (c.try_wait() ?? .None) is .Some(_)
-    let alive = true
-    // Un megabyte como mucho cada vez, para que un texto largo no retenga la ventana.
-    let room: u64 = 1048576
-    s.moving = false
-    while room > 0 && s.client.pending(room).len() > 0 {
-        let n = c.write_some(s.client.pending(room)) catch {
-            std.sys.IoError { kind: .WouldBlock, .. } => 0
-            std.sys.IoError { .. } => { alive = false; 0 }
-        }
-        if n == 0 { break }
-        s.client.wrote(n)
-        s.moving = true
-        room -= std.num.min<u64>(n, room)
-    }
-    for _ in 0..32 {
-        let n = c.read_stdout_within(mut s.client.back, 0) catch {
-            std.sys.IoError { kind: .TimedOut, .. } => break
-            std.sys.IoError { .. } => { alive = false; break }
-        }
-        if n == 0 { alive = false; break }
-    }
-    // Se retiran sus quejas para que nunca llenen su tubería; solo se guarda la última línea.
-    for _ in 0..32 {
-        s.errors.clear()
-        if (c.read_stderr_within(mut s.errors, 0) ?? 0) == 0 { break }
-        let lines = std.text.from_utf8_lossy(s.errors.view_of()).trim().split("\n")
-        if lines.len() > 0 { s.note = brief_to(lines[lines.len() - 1], 200) }
-    }
-    s.hold(move c)
-    alive && !done
+    if !s.running { return false }
+    // Se dice con ello si se espera algo del servidor pronto.
+    let n = s.line.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
+    s.client.wrote(n)
+    if !s.minded { let _ = s.porter.carry(s.line) } else if n > 0 { s.line.ring() }
+    let left = s.line.take(mut s.client.back, mut s.note)
+    // Lo que dice cuando no puede leer el proyecto: el manifiesto está mal, o falta un paquete.
+    if left.said && s.note.starts_with("blood lsp: discover failed") { s.complained = true }
+    s.moving = left.wrote != s.wrote
+    s.wrote = left.wrote
+    s.held = left.held
+    left.alive
 }
 
-/// Guarda el proceso. Nunca hay otro ahí que terminar, pero no se puede dejar al azar.
-fn Server.hold(mut s: Server, move c: std.sys.IoChild) needs { std.sys.Process } {
-    if std.mem.replace(mut s.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+/// Deja un proceso que atender, o ninguno, en lugar del que había, que se termina.
+fn Server.put(mut s: Server, move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if s.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
+    s.wrote = 0
+    s.held = 0
+    // Donde la ventana atiende ella misma el proceso, el que había se termina ahora.
+    if !s.minded { let _ = s.porter.carry(s.line) } else { s.line.ring() }
 }
 
 /// Arranca el servidor si tiene que estar en marcha, le da lo que hay listo para él y devuelve lo que ha dicho.
@@ -641,7 +662,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     s.next = .None
     if s.why is .Some(_) { return [] }
     let .Some(root) = s.root else { return [] }
-    if s.child is .None {
+    if !s.running {
         if now >= s.again {
             s.client = Client.new(root)
             s.born = now
@@ -652,7 +673,8 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
                     return []
                 }
             }
-            s.hold(move c)
+            s.put(.Some(move c))
+            s.running = true
         } else {
             s.next = .Some(s.again)
             return []
@@ -660,13 +682,22 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     }
     let busy = !s.client.free()
     let asked = s.client.ping != 0
-    let _ = s.client.settle(now)
+    let judging = s.client.judging()
+    if s.client.settle(now) { s.complained = false }
     let alive = s.carry()
     let events = s.client.read()
-    // Ha hecho lo que se le pidió: lo que fuera mal antes ya pasó.
-    if asked && s.client.ping == 0 { s.fails = 0 }
+    if asked && s.client.ping == 0 {
+        // Ha hecho lo que se le pidió: lo que fuera mal antes ya pasó.
+        s.fails = 0
+        // Salvo que se le diera un texto y haya dicho que no podía juzgarlo. Entonces, que no encuentre
+        // nada mal no significa nada. Con una pregunta o una pestaña cerrada no lee el proyecto.
+        if judging {
+            s.blind = s.complained
+            if s.blind { events.retain { e => !(e is .Marks(c) && c.marks.is_empty()) } } else { s.note = "" }
+        }
+    }
     // Lo que esperaba a que estuviera libre, y cualquier respuesta que se le deba, sale en el acto.
-    let _ = s.client.settle(now)
+    if s.client.settle(now) { s.complained = false }
     if s.client.out.len() > 0 { let _ = s.carry() }
     let waited = now.saturating_sub(if s.client.ready { s.client.sent_at } else { s.born })
     if s.client.old {
@@ -675,7 +706,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     } else if !alive || s.client.broken || (!s.client.free() && waited > STUCK_NS) {
         s.failed(now)
         if s.why is .None { s.next = .Some(s.again) }
-    } else if s.client.out.len() > 0 {
+    } else if s.client.out.len() > 0 || s.held > 0 {
         // Hay más que enviar de lo que cabe en su tubería: el resto va tan rápido como lea, si está leyendo.
         s.next = .Some(now + (if s.moving { 2000000 } else { 30000000 }))
     } else if !s.client.free() {
@@ -694,14 +725,41 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
 /// Termina el servidor. Al que no está haciendo nada se le cierra primero la entrada, que es como
 /// acaba por su cuenta y recoge lo suyo, y se le da un momento para ello. Uno ocupado tardaría lo que
 /// dure su comprobación: no se le espera.
-pub fn Server.stop(move s: Server) needs { std.sys.Process } {
-    let Server { child, client, .. } = move s
-    let .Some(c) = move child else { return }
-    if client.free() {
-        c.close_stdin()
-        let _ = c.wait_within(150000000) ?? .None
+pub fn Server.stop(move s: Server) needs { std.sys.Process, std.sys.Clock } {
+    let Server { line, porter, minded, running, client, .. } = move s
+    let Porter { child, .. } = move porter
+    if minded {
+        // El hilo cierra su entrada, lo ve irse y, cuando se le dice que se vaya, termina lo que quede.
+        if running && client.free() { line.close_and_wait(GOODBYE_NS) }
+        line.quit()
     }
-    std.sys.IoChild.abort(move c)
+    if move child is .Some(c) {
+        if client.free() {
+            c.close_stdin()
+            let _ = c.wait_within(GOODBYE_NS) ?? .None
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    Line.drop(move line)
+}
+
+/// Ejecuta `body` con un hilo propio que atiende las tuberías del servidor, y después termina el
+/// servidor y el hilo. Si no se puede tener un hilo, las atiende la propia ventana.
+@inline
+pub fn minded(move s: Server, body: (mut Server) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Clock } {
+    let line = s.line.share()
+    let from = std.perf.thread_id()
+    let code = scope {
+        let minder = fork { mind(move line.share(), from) }
+        s.minded = !line.refused()
+        let code = body(mut s)
+        Server.stop(move s)
+        // Cancelado, hasta una tubería de la que no podía salir lo suelta.
+        std.tasks.Task.cancel(move minder)
+        code
+    }
+    Line.drop(move line)
+    code
 }
 
 /// Lo que la ventana sabe del servidor, y lo que tiene para él. Lo que el servidor dice de un texto va
@@ -714,12 +772,17 @@ pub struct Insight {
     state: State = .Off(.Idle)
     /// La última línea de las quejas del servidor: por qué no hace nada, cuando lo dice.
     note: str = ""
+    /// Está en marcha y no puede leer el proyecto: `note` dice por qué.
+    blind: bool = false
     /// El proyecto del servidor, si tiene uno.
     root: Option<str> = .None
     /// Lo siguiente que preguntar: el bucle lo recoge de aquí.
     queries: Vec<Query> = []
     /// Documentos que se cerraron: uno que se abra después con el mismo nombre es otro.
     gone: Vec<str> = []
+    /// Los archivos pueden no ser los que leyó el servidor, y no se ha escrito nada: lo que dijo del
+    /// código puede no valer ya, y tiene que leerlos otra vez.
+    reread: bool = false
     /// Cuándo tiene que volver el bucle para escuchar al servidor.
     wake: Option<u64> = .None
     /// La carpeta y el archivo para los que se buscó el proyecto por última vez.
@@ -735,6 +798,10 @@ pub fn Insight.ask(mut n: Insight, move q: Query) {
 
 /// Al servidor se le habla del documento de `path`.
 pub fn Insight.reaches(n: Insight, path: str) -> bool { n.root is .Some(root) && checked(path, root) }
+
+/// Lo que se dice cuando el servidor está en marcha y no puede leer el proyecto. La orden dice por qué
+/// entero, que aquí no cabe.
+pub fn unread(l: Lang) -> str { l.say("Blood cannot read this project. Press F7 to see why.", "Blood no puede leer este proyecto. Pulsa F7 para ver por qué.") }
 
 /// Por qué no se puede preguntar nada.
 pub fn no_answer(l: Lang, why: Why, note: str) -> str {

@@ -247,7 +247,25 @@ pub fn mark_faults(mut app: App) {
         app.console.note(app.lang.say("This project was last checked by another version of Blood. Press F7 once and try again.", "Este proyecto se comprobó por última vez con otra versión de Blood. Pulsa F7 una vez y repite."))
     }
     app.faults = faults(app.console.lines, app.cwd)
+    let before = if app.docs.len() > 0 { picture(app.docs[app.active].buf.flags) } else { "" }
     for i in 0..app.docs.len() { flag_doc(mut app, i) }
+    if app.docs.len() > 0 { marks_changed(mut app, app.active, before) }
+}
+
+/// Qué dicen las marcas de un documento y dónde, para saber si siguen siendo las mismas.
+fn picture(flags: Vec<Flag>) -> str {
+    let out = ""
+    for f in flags { out.push("${f.line}:${f.col ?? std.u64.MAX}:${f.end ?? std.u64.MAX}:${f.advice} ${f.text}\n") }
+    out
+}
+
+/// Se han puesto otra vez las marcas de un documento, y antes eran como dice `before`. Si ahora
+/// son otras, el documento es el que se ve y una ficha hablaba de sus marcas, la ficha se va:
+/// seguiría hablando de las que había.
+fn marks_changed(mut app: App, i: u64, before: str) {
+    if i != app.active || picture(app.docs[i].buf.flags) == before { return }
+    let telling = if app.card is .Some(c) { c.lines.any { l => l.look is .Error | .Advice } } else { false }
+    if telling { forget_card(mut app) }
 }
 
 /// Recoge lo que el servidor ve mal en un documento. De una versión anterior del texto las marcas
@@ -257,9 +275,11 @@ pub fn reported(mut app: App, move c: Check) -> bool {
     if app.docs[i].buf.rev != c.rev { return false }
     let found: Vec<Fault> = []
     let flags: Vec<Flag> = []
+    let shown = picture(app.docs[i].buf.flags)
+    let returns = app.docs[i].buf.returns()
     for m in c.marks {
-        let from = app.docs[i].buf.clamp(m.from)
-        let to = app.docs[i].buf.clamp(m.to)
+        let from = app.docs[i].buf.clamp(from_server(returns, m.from))
+        let to = app.docs[i].buf.clamp(from_server(returns, m.to))
         // La que sigue en otras líneas se marca hasta el final de la primera.
         let end = if to.line > from.line { app.docs[i].buf.lines[from.line].len() } else { std.num.max<u64>(from.col, to.col) }
         let text = if m.text.starts_with("rejected ") { m.text[9..m.text.len()].clone() } else { m.text.clone() }
@@ -278,6 +298,7 @@ pub fn reported(mut app: App, move c: Check) -> bool {
     for f in move before { if !(f.checked && f.path == c.path) { kept.push(move f) } }
     if !app.docs[i].buf.dirty() { for f in move found { kept.push(move f) } }
     app.faults = move kept
+    marks_changed(mut app, i, shown)
     true
 }
 
@@ -294,7 +315,7 @@ fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
     // De `fn` o `needs` el servidor hablaría de la función en la que están.
     if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return false }
     if !app.insight.reaches(app.docs[i].path) { return false }
-    let q = Query { hover, path: app.docs[i].path.clone(), at, rev: app.docs[i].buf.rev }
+    let q = Query { hover, path: app.docs[i].path.clone(), at, rev: app.docs[i].buf.rev, theirs: .Some(to_server(app.docs[i].buf.returns(), at)) }
     app.asked = area
     app.insight.ask(q.clone())
     if hover { app.about = .Some(move q) } else { app.seeking = .Some(move q) }
@@ -369,20 +390,22 @@ pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
         return true
     }
     let area = app.asked
-    if !go_to(mut app, Bookmark { path: path.clone(), at }, area) { return true }
+    if !go_to(mut app, Bookmark { path: path.clone(), at }, area, true) { return true }
     if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return true }
     app.trail.push(Bookmark { path: p.path.clone(), at: p.at })
     true
 }
 
-fn go_to(mut app: App, to: Bookmark, area: Area) -> bool needs { std.sys.Fs } {
+/// Va a un sitio de un archivo. `theirs` dice que está contado como lo cuenta el servidor.
+fn go_to(mut app: App, to: Bookmark, area: Area, theirs: bool) -> bool needs { std.sys.Fs } {
     forget_card(mut app)
     let before = app.active
     if !open_file(mut app, to.path) { return false }
     let i = app.active
     app.picked = app.docs[i].path.clone()
     app.docs[i].menu = .None
-    app.docs[i].buf.place(app.docs[i].buf.clamp(to.at), false)
+    let at = if theirs { from_server(app.docs[i].buf.returns(), to.at) } else { to.at }
+    app.docs[i].buf.place(app.docs[i].buf.clamp(at), false)
     app.docs[i].show(area)
     if before != i { app.find.stale = true }
     app.docs[i].prime()
@@ -419,6 +442,8 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
     app.docs[i].buf.mark_saved()
     app.docs[i].stamp = stamp(path)
     if extension(path) == "blood" { app.index.put(path, app.docs[i].buf.text()) }
+    // Al servidor no se le dan los manifiestos, y lo que dicen cambia lo que significa el código.
+    if named(path, "package.blood") || named(path, "workspace.blood") { app.insight.reread = true }
     drop_faults(mut app, path)
     true
 }
@@ -473,12 +498,25 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
 
 /// Recoge lo que otros programas hayan cambiado. Un documento con cambios sin guardar no se toca.
 pub fn resync(mut app: App) needs { std.sys.Fs } {
+    let before = app.tree.listed()
     app.tree.refresh()
+    // Un servidor que no pudo leer el proyecto lo intenta otra vez: puede haberse arreglado entretanto.
+    if app.tree.listed() != before || app.insight.blind { app.insight.reread = true }
     for i in 0..app.docs.len() {
         let now = stamp(app.docs[i].path)
         if now is .Some(_) && now != app.docs[i].stamp && !app.docs[i].buf.dirty() { reload(mut app, i) }
     }
     look_again(mut app)
+}
+
+/// Una orden ha acabado. Se recoge lo que dejó en el disco, con lo que encontró mal; y puede haber
+/// cambiado lo que el servidor leyó para juzgar el código, que lo lee otra vez.
+pub fn command_over(mut app: App) needs { std.sys.Fs } {
+    app.running = false
+    app.stop = false
+    resync(mut app)
+    mark_faults(mut app)
+    app.insight.reread = true
 }
 
 /// Hace que lo resaltado en el archivo abierto sea lo que se busca en él tal como está ahora.
@@ -544,6 +582,7 @@ fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
         app.tree.unfold(n.at)
         if n.act is .File { let _ = open_file(mut app, done) }
     }
+    app.insight.reread = true
     app.picked = move done
     app.tree.refresh()
     if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
@@ -559,6 +598,7 @@ fn follow_rename(mut app: App, from: str, to: str) {
         app.docs[i].path = move next
     }
     for i in 0..app.faults.len() { if moved(app.faults[i].path, from, to) is .Some(next) { app.faults[i].path = move next } }
+    for i in 0..app.trail.len() { if moved(app.trail[i].path, from, to) is .Some(next) { app.trail[i].path = move next } }
     app.tree.renamed(from, to)
     app.index.renamed(from, .Some(to.clone()))
     app.find.stale = true
@@ -578,6 +618,7 @@ fn finish_erase(mut app: App, path: str) needs { std.sys.Fs } {
     try { erase(path)? } catch { Trouble { en, es } => { app.notice = app.lang.say(en, es) } }
     app.tree.refresh()
     if std.sys.Fs.exists(path) ?? false { return }
+    app.insight.reread = true
     let i = app.docs.len()
     while i > 0 {
         i -= 1
@@ -720,7 +761,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .GoBack { area } => {
             let to = app.trail.pop() catch { NotFound {} => return }
-            if go_to(mut app, to, area) { focus_editor(mut app, mut cmds) }
+            if go_to(mut app, to, area, false) { focus_editor(mut app, mut cmds) }
         }
         .Open(path) => {
             app.notice = ""
@@ -1339,16 +1380,21 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// Lo que se dice de los errores que salen al escribir.
+fn live_state(l: Lang, n: Insight) -> str {
+    if !n.wanted { return l.say("off", "apagados") }
+    match n.state {
+        // En marcha, pero ha dicho que no puede leer el proyecto.
+        .Ready => if n.blind { l.say("not available", "no disponibles") } else { l.say("on", "encendidos") }
+        .Busy => l.say("checking…", "comprobando…")
+        .Off(.Missing) | .Off(.Old) | .Off(.Failing) => l.say("not available", "no disponibles")
+        _ => l.say("starting…", "arrancando…")
+    }
+}
+
 /// Si los errores salen al escribir. Al pulsarlo se activan o se desactivan.
 fn draw_live(mut v: ui.View<Msg>, l: Lang, n: Insight, blocked: bool) {
-    let state = if !n.wanted { l.say("off", "apagados") } else {
-        match n.state {
-            .Ready => l.say("on", "encendidos")
-            .Busy => l.say("checking…", "comprobando…")
-            .Off(.Missing) | .Off(.Old) | .Off(.Failing) => l.say("not available", "no disponibles")
-            _ => l.say("starting…", "arrancando…")
-        }
-    }
+    let state = live_state(l, n)
     v.row("live", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
         let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
         v.text("state", "${l.say("Live errors:", "Errores al momento:")} ${state}", quiet)

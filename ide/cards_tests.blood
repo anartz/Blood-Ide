@@ -288,3 +288,112 @@ test "definiciones: fuera de un proyecto, o sin nadie a quien preguntar, dice po
         assert no_answer(.En, .Old, "no lsp here") == "Blood: no lsp here"
     }
 }
+
+test "seguridad: tras un retorno de carro suelto, lo que dice el servidor sigue siendo del mismo sitio" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // Para el servidor `one` y `two` están cada uno en su propia línea: sus líneas 1 y 2.
+        let app = opened("fn main() {}\nfn one() {}\rfn two() { other() }\nfn other() {}\n")
+        let c = Check { path: a_blood(), rev: 0, marks: [Mark { from: Pos { line: 2, col: 11 }, to: Pos { line: 2, col: 16 }, text: "m" }, Mark { from: Pos { line: 3, col: 3 }, to: Pos { line: 3, col: 8 }, text: "n" }] }
+        assert reported(mut app, move c) && marks(app.docs[0]) == "1:23-28 m\n2:3-8 n\n"
+        // Diga lo que diga, acaba dentro del texto.
+        let far = Check { path: a_blood(), rev: 0, marks: [Mark { from: Pos { line: 2, col: std.u64.MAX }, to: Pos { line: std.u64.MAX, col: std.u64.MAX }, text: "far" }] }
+        assert reported(mut app, move far) && marks(app.docs[0]) == "1:32-32 far\n"
+        // Una pregunta por `other` sale como la cuenta el servidor, y vuelve como la cuenta el editor.
+        app.docs[0].buf.place(Pos { line: 1, col: 25 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let q = app.insight.queries.pop()?
+        assert q.at == Pos { line: 1, col: 25 } && q.theirs == .Some(Pos { line: 2, col: 13 })
+        // La respuesta también es un sitio del servidor: `two`, en su línea 2, que aquí es el resto de la línea 1.
+        assert defined(mut app, leads(q, .Some((a_blood(), Pos { line: 2, col: 3 })))) && app.docs[0].buf.caret == Pos { line: 1, col: 15 }
+        // Volver es a un sitio del editor.
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[0].buf.caret == Pos { line: 1, col: 25 }
+    }
+}
+
+test "definiciones: el camino de vuelta sigue a un archivo que cambia de nombre" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let deep = t.join("src/c.blood")?
+        std.sys.write_text(a, "fn main() { other() }\n")?
+        std.sys.write_text(b, "\n\nfn other() { third() }\n")?
+        std.sys.write_text(deep, "fn third() {}\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, insight: Insight { root: .Some(t.path().clone()) } }
+        app.tree.refresh()
+        // De `a` a `b`, y de ahí a un archivo dentro de una carpeta.
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let q = app.insight.queries.pop()?
+        assert defined(mut app, leads(q, .Some((b.clone(), Pos { line: 2, col: 3 })))) && app.docs[app.active].path == b
+        app.docs[app.active].buf.place(Pos { line: 2, col: 16 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let r = app.insight.queries.pop()?
+        assert defined(mut app, leads(r, .Some((deep.clone(), Pos { line: 0, col: 3 })))) && app.docs[app.active].path == deep
+        // Y de ahí otra vez a `a`, con lo que hay tres sitios a los que volver.
+        app.docs[app.active].buf.place(Pos { line: 0, col: 4 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let s = app.insight.queries.pop()?
+        assert defined(mut app, leads(s, .Some((a.clone(), Pos {})))) && app.docs[app.active].path == a && app.trail.len() == 3
+        // Uno de ellos cambia de nombre, y también la carpeta de otro.
+        let _ = send(mut app, .Pick(1))
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "other.blood")
+        let _ = send(mut app, .NameDone)
+        let other = t.join("other.blood")?
+        let _ = send(mut app, .Fold(t.join("src")?))
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "lib")
+        let _ = send(mut app, .NameDone)
+        let moved = t.join("lib/c.blood")?
+        assert app.docs[1].path == other && app.docs[2].path == moved && app.naming is .None
+        // Vuelta por los tres, con los nombres que tienen ahora.
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.notice.is_empty() && app.docs[app.active].path == moved && app.docs[app.active].buf.caret == Pos { line: 0, col: 4 }
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.notice.is_empty() && app.docs[app.active].path == other && app.docs[app.active].buf.caret == Pos { line: 2, col: 16 }
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[app.active].path == a && app.docs[app.active].buf.caret == Pos { line: 0, col: 14 } && app.trail.is_empty()
+    }
+}
+
+test "fichas: lo que una ficha cuenta de un fallo no dura más que su marca" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let b: u8 = \"x\"\nlet c = 1\n")
+        assert say(mut app, 0, [problem(0, 12, 15, "type_mismatch: expected `u8`")])
+        // Se escribe algo en otra línea. Hasta que se comprueba otra vez el texto la marca se queda, y
+        // el puntero descansa sobre ella.
+        app.docs[0].buf.place(Pos { line: 1, col: 9 }, false)
+        let _ = send(mut app, .Type { text: "0", area: AREA })
+        let _ = send(mut app, point(0, 13))
+        let _ = send(mut app, .Rest)
+        assert app.card is .Some(c) && texts(c.lines) == "e:type_mismatch: expected `u8`\n"
+        // Comprobado otra vez, era la otra línea la que lo arreglaba: la marca se va, y su ficha.
+        assert say(mut app, app.docs[0].buf.rev, []) && app.docs[0].buf.flags.is_empty()
+        assert app.card is .None
+        // Una ficha que solo cuenta qué es un nombre se queda: nada de lo que dice ha cambiado.
+        let _ = send(mut app, point(1, 4))
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        assert explained(mut app, tells(q, "```blood\nlet c: u64\n```")) && app.card is .Some(_)
+        assert say(mut app, app.docs[0].buf.rev, [problem(0, 12, 15, "type_mismatch: again")]) && app.card is .Some(_)
+        // Las mismas marcas puestas otra vez dejan la ficha, que sigue siendo cierta: al servidor se le
+        // hace leer otra vez los archivos sin que se escriba nada, y una orden puede no encontrar nada nuevo.
+        let _ = send(mut app, point(0, 13))
+        let _ = send(mut app, .Rest)
+        assert app.card is .Some(e) && texts(e.lines) == "e:type_mismatch: again\n"
+        assert say(mut app, app.docs[0].buf.rev, [problem(0, 12, 15, "type_mismatch: again")]) && app.card is .Some(_)
+        mark_faults(mut app)
+        assert app.card is .Some(_)
+        // Lo que encuentra una orden al acabar también cambia las marcas. Corre sobre lo que está guardado.
+        app.cwd = normalize("/p")
+        app.docs[0].buf.mark_saved()
+        app.console.feed(std.bytes.of_str("blood failure: assert failed in t at a.blood:2:1\n1 != 2\n"))
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 2 && app.card is .None
+    }
+}

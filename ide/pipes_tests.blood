@@ -1,0 +1,213 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las tuberías del servidor: un proceso que no lee retiene a quien le escribe, nunca a la ventana.
+namespace ide
+
+/// Un proceso que nunca lee lo que se le envía, y que no acaba solo en un buen rato.
+fn deaf() -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let program = if std.os.windows() { "ping" } else { "sleep" }
+    let args: Vec<str> = if std.os.windows() { ["-n", "120", "127.0.0.1"] } else { ["120"] }
+    std.sys.spawn_io(std.sys.Command { program, args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, std.sys.SpawnOptions.piped())?
+}
+
+/// Hace que escribir a un proceso espere a que lea cuando su tubería está llena, como pasa siempre en
+/// Windows: se le dice al archivo de este programa que es el otro extremo de su entrada.
+/// Falso donde eso no se puede averiguar, que es en todas partes menos en Linux.
+fn make_wait(pid: u32) -> bool needs { std.sys.Fs, std.os.Libc } {
+    let theirs = std.sys.Fs.read_link("/proc/${pid}/fd/0") catch { std.sys.IoError { .. } => return false }
+    let entries = std.sys.Fs.list("/proc/self/fd") catch { std.sys.IoError { .. } => return false }
+    let found = false
+    for e in entries {
+        if (std.sys.Fs.read_link("/proc/self/fd/${e.name}") ?? "") != theirs { continue }
+        let fd = std.num.parse_i64(e.name) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        std.os.fcntl_nonblocking(fd.to_i32(), false) catch { std.os.Errno { .. } => continue }
+        found = true
+    }
+    found
+}
+
+/// El proceso con este número sigue ahí.
+fn there(pid: u32) -> bool needs { std.sys.Process } { (try std.sys.Process.kill(pid.to_u64(), 0)).is_ok() }
+
+/// Espera a que el proceso con este número ya no esté, dos segundos como mucho. Devuelve si ya no está.
+fn left(pid: u32) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while there(pid) && std.sys.Clock.now() - begun < 2000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    !there(pid)
+}
+
+/// Termina un proceso que se dejó en la bandeja y nadie recogió, si lo hay. Devuelve si lo había.
+fn spare(move c: Option<std.sys.IoChild>) -> bool needs { std.sys.Process } {
+    if move c is .Some(old) {
+        std.sys.IoChild.abort(move old)
+        return true
+    }
+    false
+}
+
+/// Deja megabytes en la bandeja durante `ms`, como haría la ventana. Devuelve lo que más tardó, en nanosegundos.
+fn feed(l: Line, megabyte: [u8], ms: u64) -> u64 needs { std.sys.Clock } {
+    let back = std.bytes.Bytes.new()
+    let note = ""
+    let longest: u64 = 0
+    let begun = std.sys.Clock.now()
+    while std.sys.Clock.now() - begun < ms * 1000000 {
+        let before = std.sys.Clock.now()
+        let _ = l.give(megabyte, true)
+        l.ring()
+        let _ = l.take(mut back, mut note)
+        longest = std.num.max<u64>(longest, std.sys.Clock.now() - before)
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    longest
+}
+
+test "tuberías: lo que se deja en la bandeja espera ahí, hasta donde cabe, a que se escriba" {
+    provide { std.sys.Host } {
+        let line = Line.new()
+        let megabyte: Vec<u8> = Vec.filled(1048576, 'x')
+        assert line.give(megabyte[0..1000], true) == 1000 && line.give(megabyte, true) == HELD - 1000 && line.give(megabyte, true) == 0
+        let back = std.bytes.Bytes.new()
+        let note = "before"
+        let found = line.take(mut back, mut note)
+        assert found.alive && found.held == HELD && found.wrote == 0 && back.is_empty() && note == "before"
+        // Otro proceso, o ninguno, empieza de cero: lo que era para el anterior no es para él.
+        line.with { mut t =>
+            t.back.push_str("answer")
+            t.note = "last words"
+            t.gone = true
+        }
+        assert !spare(line.swap(.None))
+        let after = line.take(mut back, mut note)
+        assert after.alive && after.held == 0 && back.is_empty() && note == "last words"
+        Line.drop(move line)
+    }
+}
+
+/// Si un proceso al que escribe el portador, que es cuando puede quedar retenido, se termina desde la
+/// ventana: al irse, si `quit`, o al no poner ninguno en su lugar.
+fn let_go(l: Line, move c: std.sys.IoChild, quit: bool) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = c.pid()
+    let running = pid != 0u32 && (c.try_wait() ?? .None) is .None
+    l.with { mut t => t.busy = pid }
+    let none = if quit { l.quit(); true } else { !spare(l.swap(.None)) }
+    let forgotten = l.with { mut t => t.busy } == 0u32
+    let begun = std.sys.Clock.now()
+    while (c.try_wait() ?? .None) is .None && std.sys.Clock.now() - begun < 2000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    let over = (c.try_wait() ?? .None) is .Some(_)
+    std.sys.IoChild.abort(move c)
+    running && none && forgotten && over
+}
+
+/// Si un proceso que se dejó en una bandeja y nadie recogió se va con la bandeja.
+fn goes_with_tray(move c: std.sys.IoChild) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let pid = c.pid()
+    let l = Line.new()
+    let first = !spare(l.swap(.Some(move c))) && there(pid)
+    Line.drop(move l)
+    first && left(pid)
+}
+
+test "tuberías: un proceso al que se está escribiendo se termina desde la ventana, y suelta a quien escribe" {
+    provide { std.sys.Host } {
+        let line = Line.new()
+        defer Line.drop(move line)
+        assert let_go(line, deaf()?, false)
+        assert let_go(line, deaf()?, true)
+        assert goes_with_tray(deaf()?)
+    }
+}
+
+fn two_deaf() -> (std.sys.IoChild, std.sys.IoChild) needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = deaf()?
+    let d = deaf() catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.IoChild.abort(move c)
+            fail std.sys.IoError { kind, path }
+        }
+    }
+    (c, d)
+}
+
+/// Con un hilo propio para las tuberías, como en Windows. Allí, escribir en una tubería llena espera
+/// a que el otro lado lea: el que espera es el hilo. En Linux se hace que las tuberías se
+/// comporten igual.
+test "tuberías: un proceso que no lee retiene a su hilo, nunca a la ventana" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let megabyte: Vec<u8> = Vec.filled(1048576, 'x')
+        let (c, d) = two_deaf()?
+        let first = c.pid()
+        let second = d.pid()
+        let waits = (make_wait(first) && make_wait(second)) || std.os.windows()
+        assert waits || !std.os.linux()
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        let leaving: u64 = 0
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !line.refused()
+            assert !spare(line.swap(.Some(move c)))
+            // Megabytes para una tubería en la que caben sesenta y cuatro kilobytes y que nadie vacía.
+            let longest = feed(line, megabyte, 400)
+            let back = std.bytes.Bytes.new()
+            let note = ""
+            let found = line.take(mut back, mut note)
+            assert longest < 100000000 && found.alive && found.held > HELD - 262144 && found.wrote > 0 && found.wrote <= 262144
+            // Donde escribir espera, el hilo está ahora ahí, esperando con ella.
+            if waits { assert line.with { mut t => t.busy } == first }
+            // Terminado desde la ventana, el hilo queda libre para el siguiente, y no cuenta nada del anterior.
+            assert !spare(line.swap(.None))
+            line.ring()
+            assert left(first)
+            assert !spare(line.swap(.Some(move d)))
+            let again = feed(line, megabyte, 400)
+            let next = line.take(mut back, mut note)
+            assert again < 100000000 && next.alive && next.wrote > 0 && next.wrote <= 262144 && there(second)
+            if waits { assert line.with { mut t => t.busy } == second }
+            // Irse mientras espera: ni se pierde tiempo ni queda nadie atrás.
+            leaving = std.sys.Clock.now()
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        assert std.sys.Clock.now() - leaving < 1000000000 && left(second)
+        Line.drop(move line)
+    }
+}
+
+/// Cuánto de lo que ha escrito el proceso espera en la bandeja un momento después de que haya `most`,
+/// o tras cinco segundos sin tanto.
+fn piled(l: Line, most: u64) -> u64 needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while (l.with { mut t => t.back.len() }) < most && std.sys.Clock.now() - begun < 5000000000 { std.sys.Clock.sleep(std.time.millis(5)) }
+    std.sys.Clock.sleep(std.time.millis(100))
+    l.with { mut t => t.back.len() }
+}
+
+test "tuberías: lo que escribe un proceso no se recoge más deprisa de lo que lo retira la ventana" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        // Escribe sin fin, tan deprisa como se le lee.
+        let c = std.sys.spawn_io(std.sys.Command { program: "yes", args: [], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }, std.sys.SpawnOptions.piped())?
+        let pid = c.pid()
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !spare(line.swap(.Some(move c)))
+            line.ring()
+            // La ventana está ocupada con otra cosa: cuando hay un megabyte, no se recoge más.
+            let waiting = piled(line, HELD)
+            assert waiting >= HELD && waiting < HELD * 4 && piled(line, 0) == waiting
+            // Al retirarlo, llega más.
+            let back = std.bytes.Bytes.new()
+            let note = ""
+            assert line.take(mut back, mut note).alive && back.len() == waiting
+            line.ring()
+            assert piled(line, 1) > 0
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        assert left(pid)
+        Line.drop(move line)
+    }
+}

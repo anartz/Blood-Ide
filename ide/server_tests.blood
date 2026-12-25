@@ -693,6 +693,36 @@ test "servidor: arranca en el entorno del editor, con el aviso de no ir a buscar
     }
 }
 
+test "seguridad: el compilador nunca se busca en la carpeta del proyecto" {
+    provide { std.sys.Host } {
+        // Del PATH, solo las carpetas que se dan enteras.
+        assert in_path("bin:.::/usr/bin:../x:/opt/b l", "blood", false) == ["/usr/bin/blood", "/opt/b l/blood"]
+        assert in_path("bin;.;;C:\\Tools;..\\x;\\\\host\\share\\b;D:rel;\"C:\\q r\";\"rel\"", "blood.exe", true) == ["C:\\Tools\\blood.exe", "\\\\host\\share\\b\\blood.exe", "C:\\q r\\blood.exe"]
+        assert in_path("", "blood", false).is_empty() && in_path(".", "blood", false).is_empty()
+        // Y al servidor, que trabaja en esa carpeta, tampoco se le dan las otras para buscar.
+        assert whole(".:/usr/bin::bin:/opt/x", false) == "/usr/bin:/opt/x" && whole("", false) == "" && whole("bin;C:\\a;.;\"D:\\b\"", true) == "C:\\a;D:\\b"
+        for e in surroundings() { assert !e.starts_with("PATH=") || e == "PATH=${whole(std.sys.Env.var("PATH") ?? "")}" }
+        if std.os.windows() { return }
+        // Un proyecto que trae su propio `blood`, con un PATH que mira primero en la carpeta
+        // actual. Lo que trae dejaría ahí un archivo llamado `lsp`.
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let path = std.sys.Env.var("PATH") ?? ""
+        let touch = ""
+        for file in in_path(path, "touch") { if touch.is_empty() && stamp(file) is .Some(_) { touch = file.clone() } }
+        if touch.is_empty() { return }
+        std.sys.Fs.symlink(touch, join(root, "blood"))?
+        let s = Server.new(in_path(".:${path}", "blood"))
+        s.aim(.Some(root.clone()))
+        let events: Vec<Event> = []
+        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() != .Starting }
+        let state = s.state()
+        Server.stop(move s)
+        assert state != .Starting && stamp(join(root, "lsp")) is .None
+    }
+}
+
 test "servidor: el que no deja de acabar se arranca unas pocas veces más, cada una más tarde, y luego se deja apagado" {
     provide { std.sys.Host } {
         if std.os.windows() { return }
@@ -724,40 +754,69 @@ test "servidor: el que no deja de acabar se arranca unas pocas veces más, cada 
     }
 }
 
+/// Un servidor que saluda y luego ni lee ni contesta: no le cuesta nada a la ventana, se termina a
+/// los dos minutos y se arranca otro. Devuelve el número de ese, que también queda atascado.
+/// Donde un hilo atiende sus tuberías (`minded`) es el hilo quien lo termina, un momento después,
+/// y se hace que escribir en la tubería espere como en Windows, donde se puede.
+fn check_stuck(mut s: Server, starts: str, path: str, minded: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } {
+    let events: Vec<Event> = []
+    let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+    assert s.state() == .Ready
+    if minded { assert make_wait((std.num.parse_u64(lines_of(starts)[0]) ?? 0).to_u32()) || !std.os.linux() }
+    // Ocho megabytes para una tubería en la que caben sesenta y cuatro kilobytes y que nadie vacía.
+    let text = std.text.repeat("let x = \"0123456789\"\n", 400000)
+    assert !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS)
+    s.tell(path, text, 0)
+    let longest = drive(mut s, 300, 0, mut events) { _s => false }
+    let held = s.client.out.len()
+    assert s.state() == .Busy && longest < 50 && held > 8000000
+    // Se sigue escribiendo y no se acumula nada: lo que no se puede enviar ni siquiera se pide.
+    assert !s.wants(path, 1, 0) && !s.wants(path, 1, PAUSE_NS * 2) && s.client.out.len() == held
+    let pid = lines_of(starts)[0].clone()
+    assert lives(pid)
+    // Dos minutos sin respuesta: se termina, y se arranca otro más tarde.
+    let slow = drive(mut s, 2000, STUCK_NS + 1000000000, mut events) { s => s.state() == .Starting && !(minded && lives(pid)) }
+    assert s.state() == .Starting && !lives(pid) && slow < 100
+    // El nuevo también está atascado.
+    let _ = drive(mut s, 5000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Ready }
+    s.tell(path, "x", 1)
+    let _ = drive(mut s, 1000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Busy }
+    let next = lines_of(starts)
+    assert next.len() == 2 && lives(next[1]) && s.state() == .Busy
+    next[1].clone()
+}
+
 test "servidor: el que ni lee ni contesta no cuesta nada, y no sobrevive al editor" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.os.Libc } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let starts = t.join("starts")?
         let s = fake(t, "${greeting()}exec sleep 60\n")?
-        let events: Vec<Event> = []
-        let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
-        assert s.state() == .Ready
-        // Ocho megabytes para una tubería en la que caben sesenta y cuatro kilobytes y que nadie vacía.
-        let text = std.text.repeat("let x = \"0123456789\"\n", 400000)
-        let path = "${t.path()}/a.blood"
-        assert !s.wants(path, 0, 0) && s.wants(path, 0, PAUSE_NS)
-        s.tell(path, text, 0)
-        let longest = drive(mut s, 300, 0, mut events) { _s => false }
-        let held = s.client.out.len()
-        assert s.state() == .Busy && longest < 50 && held > 8000000
-        // Se sigue escribiendo y no se acumula nada: lo que no se puede enviar ni siquiera se pide.
-        assert !s.wants(path, 1, 0) && !s.wants(path, 1, PAUSE_NS * 2) && s.client.out.len() == held
-        let pid = lines_of(starts)[0].clone()
-        assert lives(pid)
-        // Dos minutos sin respuesta: se termina, y se arranca otro más tarde.
-        let slow = drive(mut s, 2000, STUCK_NS + 1000000000, mut events) { s => s.state() == .Starting }
-        assert s.state() == .Starting && !lives(pid) && slow < 100
-        // Salir con el nuevo también atascado: ni se pierde tiempo ni queda nadie atrás.
-        let _ = drive(mut s, 5000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Ready }
-        s.tell(path, "x", 1)
-        let _ = drive(mut s, 1000, STUCK_NS + 3000000000, mut events) { s => s.state() == .Busy }
-        let next = lines_of(starts)
-        assert next.len() == 2 && lives(next[1]) && s.state() == .Busy
+        let last = check_stuck(mut s, starts, "${t.path()}/a.blood", false)
+        // Irse mientras está atascado: ni se pierde tiempo ni queda nadie atrás.
         let before = std.sys.Clock.now()
         Server.stop(move s)
-        assert std.sys.Clock.now() - before < 100000000 && !lives(next[1])
+        assert std.sys.Clock.now() - before < 100000000 && !lives(last)
+    }
+}
+
+test "servidor: con un hilo para sus tuberías, el que ni lee ni contesta cuesta lo mismo" {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let starts = t.join("starts")?
+        let path = "${t.path()}/a.blood"
+        let s = fake(t, "${greeting()}exec sleep 60\n")?
+        let last = ""
+        let before: u64 = 0
+        let _ = minded(move s) { mut s =>
+            last = check_stuck(mut s, starts, path, true)
+            before = std.sys.Clock.now()
+            0u8
+        }
+        assert std.sys.Clock.now() - before < 100000000 && !lives(last)
     }
 }
 
@@ -854,50 +913,99 @@ test "servidor: si lo matan desde fuera, vuelve y se le cuenta todo otra vez" {
     }
 }
 
+test "servidor: con un hilo para sus tuberías, un texto largo le llega entero" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let got = t.join("got")?
+        let s = fake(t, "${greeting()}cat > got\n")?
+        let text = std.text.repeat("let ñ = \"0123456789\"\n\t// €\n", 280000)
+        let path = "${t.path()}/a.blood"
+        let twin = Client.new(t.path())
+        let _ = hear(mut twin, HELLO)
+        twin.tell(path, text, 3)
+        let _ = twin.settle()
+        let want = twin.out.len()
+        let _ = minded(move s) { mut s =>
+            let events: Vec<Event> = []
+            let _ = drive(mut s, 5000, 0, mut events) { s => s.state() == .Ready }
+            assert s.state() == .Ready
+            s.tell(path, text, 3)
+            let longest = drive(mut s, 30000, 0, mut events) { s => s.client.out.len() == 0 }
+            assert s.client.out.len() == 0 && s.state() == .Busy && longest < 50
+            let _ = drive(mut s, 30000, 0, mut events) { _s => if stamp(got) is .Some(st) { st.len >= want } else { false } }
+            0u8
+        }
+        let arrived = std.sys.Fs.read(got) ?? []
+        assert arrived.len() > 9000000 && arrived.len() == twin.out.len() && std.bytes.cmp(arrived, twin.out.view_of()) is .Equal
+    }
+}
+
 /// El servidor de verdad, si hay un `blood` que ejecutar: un fallo se marca donde está, se va cuando
 /// se corrige, y se puede preguntar por un nombre. En una carpeta cuyo nombre pide cuidado.
+fn check_real(mut s: Server, root: str) needs { std.sys.Clock, std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(root)?
+    std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+    let path = join(root, "p.blood")
+    let good = "namespace p\n\n/// Two times `n`.\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn answer() -> u64 {\n    twice(21)\n}\n"
+    let bad = good.replace("twice(21)", "twice(\"ñ\")")
+    std.sys.write_text(path, good)?
+    s.aim(.Some(root.clone()))
+    let events: Vec<Event> = []
+    let _ = drive(mut s, 60000, 0, mut events) { s => s.state() != .Starting }
+    // Aquí no hay compilador: nada que probar.
+    if s.state() != .Ready { return }
+    // El texto del editor no es el que hay en el disco.
+    assert !s.wants(path, 4, 0) && s.wants(path, 4, PAUSE_NS)
+    s.tell(path, bad, 4)
+    let slow = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert heard(events).starts_with("marks ${path}@4: 6:10-6:14 type_mismatch ") && events.len() == 1 && slow < 100
+    events.clear()
+    s.tell(path, good, 5)
+    s.ask(Query { hover: true, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+    s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    let got = heard(events)
+    assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
+    assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
+    // Una pregunta sola se contesta en el acto.
+    events.clear()
+    s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
+    let before = std.sys.Clock.now()
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert heard(events) == "place ${path}@5 3:30 -> ${path} 3:13|" && std.sys.Clock.now() - before < 1000000000
+    // Cerrado, y no se dice nada más de él.
+    events.clear()
+    s.keep { _p => false }
+    let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
+    assert events.len() == 0 && s.note.is_empty()
+}
+
 test "servidor: con el de verdad, de un fallo a su sitio y vuelta" {
     provide { std.sys.Host } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let root = t.join("pro yecto ñ %41")?
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
-        let path = join(root, "p.blood")
-        let good = "namespace p\n\n/// Two times `n`.\npub fn twice(n: u64) -> u64 { n * 2 }\n\npub fn answer() -> u64 {\n    twice(21)\n}\n"
-        let bad = good.replace("twice(21)", "twice(\"ñ\")")
-        std.sys.write_text(path, good)?
         let s = Server.new(["blood"])
         defer Server.stop(move s)
-        s.aim(.Some(root.clone()))
-        let events: Vec<Event> = []
-        let _ = drive(mut s, 60000, 0, mut events) { s => s.state() != .Starting }
-        // Aquí no hay compilador: nada que probar.
-        if s.state() != .Ready { return }
-        // El texto del editor no es el que hay en el disco.
-        assert !s.wants(path, 4, 0) && s.wants(path, 4, PAUSE_NS)
-        s.tell(path, bad, 4)
-        let slow = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert heard(events).starts_with("marks ${path}@4: 6:10-6:14 type_mismatch ") && events.len() == 1 && slow < 100
-        events.clear()
-        s.tell(path, good, 5)
-        s.ask(Query { hover: true, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
-        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        let got = heard(events)
-        assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
-        assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
-        // Una pregunta sola se contesta en el acto.
-        events.clear()
-        s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
-        let before = std.sys.Clock.now()
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert heard(events) == "place ${path}@5 3:30 -> ${path} 3:13|" && std.sys.Clock.now() - before < 1000000000
-        // Cerrado, y no se dice nada más de él.
-        events.clear()
-        s.keep { _p => false }
-        let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
-        assert events.len() == 0 && s.note.is_empty()
+        check_real(mut s, root)?
+    }
+}
+
+/// Lo mismo con un hilo propio que atiende las tuberías, como en Windows.
+test "servidor: con el de verdad y un hilo para sus tuberías, de un fallo a su sitio y vuelta" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("pro yecto ñ %41")?
+        let s = Server.new(["blood"])
+        let failed = false
+        let _ = minded(move s) { mut s =>
+            check_real(mut s, root) catch { std.sys.IoError { .. } => failed = true }
+            0u8
+        }
+        assert !failed
     }
 }
 
@@ -1125,5 +1233,277 @@ test "servidor: de la ventana a las marcas y vuelta" {
         let _ = send(mut app, .Reply(.Discard))
         let _ = serve(mut app, mut server, std.sys.Clock.now() + skew)
         assert app.docs.is_empty() && server.client.find(b) is .None
+    }
+}
+
+/// Con el servidor de verdad, si lo hay: un retorno de carro suelto acaba una línea para él y no para
+/// el editor, y lo que cada uno dice de un sitio sigue siendo del mismo sitio.
+test "servidor: una marca, un nombre y una definición después de un retorno de carro suelto" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+        let a = join(root, "p.blood")
+        std.sys.write_text(a, "namespace p\n// a\r/// Five.\rpub fn five() -> u64 { 5 }\npub fn six() -> u64 { five() + \"x\" }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        assert app.docs[0].buf.lines.len() == 4 && app.docs[0].buf.lines[2] == "pub fn six() -> u64 { five() + \"x\" }"
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged is .Some(_) || app.insight.state is .Off(_) }
+        // Aquí no hay compilador: nada que probar.
+        if app.insight.state is .Off(_) { return }
+        // El fallo está aquí en la tercera línea, y para el servidor en la quinta.
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[0].buf.flags[0].line == 2
+        assert app.docs[0].buf.flags[0].reach(app.docs[0].buf.lines[2]) == (22, 34)
+        // El nombre que se usa ahí, y dónde se define: tras dos retornos de la segunda línea.
+        app.docs[0].buf.place(Pos { line: 2, col: 23 }, false)
+        let _ = send(mut app, .Explain { area: AREA })
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.about is .None }
+        let said = ""
+        if app.card is .Some(card) { for l in card.lines { said.push("${l.text}|") } }
+        assert said.starts_with("type_mismatch: ") && said.ends_with("|fn p.five||Five.|")
+        let _ = send(mut app, .Define { area: AREA })
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.seeking is .None }
+        assert app.docs[0].buf.caret == Pos { line: 1, col: 5 } && app.docs[0].buf.lines[1][5..14] == "/// Five."
+    }
+}
+
+test "servidor: cuando un archivo llega, se va o cambia de nombre, se le da otra vez un texto que tiene" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // El servidor mira otra vez los archivos cuando se le da un texto: uno que tiene va tal como está.
+        let c = greeted("/p")
+        c.reread()
+        assert !c.wants("/p/a.blood", 3, 0) && c.wants("/p/a.blood", 3, PAUSE_NS)
+        c.tell("/p/a.blood", "one", 3)
+        assert c.settle() && sent(mut c)[0].contains("textDocument/didOpen")
+        let _ = finish(mut c)
+        assert !c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        c.reread()
+        assert c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        c.tell("/p/a.blood", "one", 3)
+        assert c.settle() && !c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        let again = sent(mut c)
+        assert again.len() == 2 && again[0].contains("textDocument/didChange") && again[0].contains("\"version\":2") && again[0].contains("[{\"text\":\"one\"}]")
+        // La ventana lo pide cuando los archivos cambian sin que se escriba nada.
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, "one\n")?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let server = Server.new(["${t.path()}/no-such-blood"])
+        defer Server.stop(move server)
+        let _ = send(mut app, .Open(a.clone()))
+        // Mirar otra vez la ventana, o dentro de una carpeta, no es un cambio.
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        let _ = send(mut app, .Fold(t.join("src")?))
+        assert !app.insight.reread
+        // Un archivo nuevo en esa carpeta, otro nombre para él, su final, y lo que deja ahí otro programa.
+        let _ = send(mut app, .Name(.File))
+        write_name(mut app, "b.blood")
+        let _ = send(mut app, .NameDone)
+        assert std.mem.take(mut app.insight.reread) && app.docs.len() == 2
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "c.blood")
+        let _ = send(mut app, .NameDone)
+        assert std.mem.take(mut app.insight.reread) && app.docs[1].path == join(t.join("src")?, "c.blood")
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert std.mem.take(mut app.insight.reread) && app.docs.len() == 1
+        std.sys.write_text(t.join("d.blood")?, "two\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.insight.reread
+        // Se le cuenta al servidor, y no se le pide dos veces.
+        let _ = serve(mut app, mut server, 1)
+        assert !app.insight.reread
+        // Guardar el código no cambia nada para él, que ya tiene ese texto. Guardar un manifiesto, sí.
+        let _ = send(mut app, .Pick(0))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Save)
+        assert !app.insight.reread && !app.docs[0].buf.dirty()
+        let manifest = t.join("package.blood")?
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Open(manifest.clone()))
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let _ = send(mut app, .Save)
+        assert std.mem.take(mut app.insight.reread) && !app.docs[app.active].buf.dirty()
+        // Una orden puede dejar cualquier cosa: cuando acaba, los archivos se leen otra vez.
+        app.running = true
+        command_over(mut app)
+        assert std.mem.take(mut app.insight.reread) && !app.running
+        // Y mientras el servidor no pueda leer el proyecto, cada vez que se vuelve a mirar la ventana.
+        app.insight.blind = true
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.insight.reread
+    }
+}
+
+/// Con el servidor de verdad, si lo hay: solo mira otra vez los archivos cuando se le da un texto,
+/// así que si uno se crea, cambia de nombre o se borra sin que se escriba nada hay que contárselo.
+test "servidor: un archivo borrado, renombrado o creado bajo el código a la vista se nota sin escribir" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+        let a = join(root, "a.blood")
+        let b = join(root, "b.blood")
+        std.sys.write_text(a, "namespace p\n\npub fn twice(n: u64) -> u64 { n * 2 }\n")?
+        std.sys.write_text(b, "namespace p\n\npub fn four() -> u64 { twice(2) }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(b.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged is .Some(_) || app.insight.state is .Off(_) }
+        // Aquí no hay compilador: nada que probar.
+        if app.insight.state is .Off(_) { return }
+        assert app.docs[0].buf.flags.is_empty()
+        // El archivo con lo que usa `b` se borra de la lista. No se escribe nada.
+        app.picked = a.clone()
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert stamp(a) is .None
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.len() == 1 }
+        assert app.docs[0].buf.flags[0].line == 2 && app.docs[0].buf.flags[0].text.contains("twice")
+        // Otro programa lo devuelve, y se vuelve a mirar la ventana.
+        std.sys.write_text(a, "namespace p\n\npub fn twice(n: u64) -> u64 { n * 2 }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.is_empty() }
+        // Cambia de nombre, y con él se sigue encontrando; y un archivo nuevo dice lo mismo otra vez.
+        app.picked = a.clone()
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "c.blood")
+        let _ = send(mut app, .NameDone)
+        assert stamp(a) is .None && app.docs[0].path == b
+        let _ = serve(mut app, mut server, std.sys.Clock.now())
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready }
+        assert app.docs[0].buf.flags.is_empty()
+        // Otro programa cambia lo que hay dentro, y la lista de archivos es la misma que antes:
+        // eso se nota cuando acaba una orden, que lee lo que hay.
+        let c = join(root, "c.blood")
+        std.sys.write_text(c, "namespace p\n\npub fn thrice(n: u64) -> u64 { n * 3 }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert !app.insight.reread
+        command_over(mut app)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.len() == 1 }
+        assert app.docs[0].buf.flags[0].text.contains("twice")
+    }
+}
+
+/// Lo que el servidor dejaría en la bandeja: algo en su salida, y una línea de quejas.
+fn leave(mut s: Server, body: str, note: str) {
+    s.line.with { mut t =>
+        if !body.is_empty() { t.back.push_str(framed(body)) }
+        if !note.is_empty() { t.note = note.clone() }
+    }
+}
+
+test "servidor: el que dice que no puede hacer lo que se le da no ha encontrado bien el código" {
+    provide { std.sys.Host } {
+        // Un servidor cuyo proceso es cosa de otro: solo se mira la bandeja.
+        let s = Server.new(["no-such-blood"])
+        s.aim(.Some("/p"))
+        s.minded = true
+        s.running = true
+        s.client = greeted("/p")
+        let path = "/p/a.blood"
+        let refusal = "\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+        // El primer texto tiene un fallo, y dice cuál.
+        assert !s.wants(path, 1, 0) && s.wants(path, 1, PAUSE_NS)
+        s.tell(path, "one", 1)
+        assert s.poll(PAUSE_NS).len() == 0 && s.state() == .Busy
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 3, "bad")), "")
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert heard(s.poll(PAUSE_NS + 1)) == "marks /p/a.blood@1: 0:0-0:3 type_mismatch bad;|" && s.state() == .Ready && !s.blind
+        // El siguiente no lo puede comprobar, y lo dice: de ese texto no se sabe nada.
+        s.tell(path, "one ", 2)
+        assert s.poll(PAUSE_NS + 2).len() == 0 && s.state() == .Busy
+        leave(mut s, "", "blood lsp: discover failed: package.blood: no")
+        assert s.poll(PAUSE_NS + 3).len() == 0 && !s.blind
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Ready && s.blind && s.note == "blood lsp: discover failed: package.blood: no"
+        assert unread(.En).contains("F7") && unread(.Es).contains("F7") && unread(.En) != unread(.Es)
+        // Una pregunta que contesta, o una pestaña que se cierra, no es leer el proyecto: sigue sin poder.
+        s.ask(Query { hover: true, path: path.clone(), at: Pos {}, rev: 2 })
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Busy
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Ready && s.blind && !s.note.is_empty()
+        // Lo que dice de otra cosa mientras sí comprueba no es eso.
+        s.tell(path, "one  ", 3)
+        assert s.poll(PAUSE_NS + 5).len() == 0
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "warning: something else")
+        assert heard(s.poll(PAUSE_NS + 6)) == "marks /p/a.blood@3:|" && !s.blind && s.note.is_empty()
+        Server.stop(move s)
+    }
+}
+
+/// Con el servidor de verdad, si lo hay. Cuando no puede leer el proyecto lo dice en su salida de
+/// errores y no encuentra nada mal, que no es lo mismo que estar bien el código.
+test "servidor: un proyecto que no se puede leer no pasa por uno sin fallos" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let manifest = join(root, "package.blood")
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let a = join(root, "a.blood")
+        std.sys.write_text(a, "namespace p\n\npub fn four() -> u64 { \"x\" }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged is .Some(_) || app.insight.state is .Off(_) }
+        // Aquí no hay compilador: nada que probar.
+        if app.insight.state is .Off(_) { return }
+        assert app.docs[0].buf.flags.len() == 1 && app.insight.note.is_empty() && live_state(.En, app.insight) == "on"
+        // El manifiesto pide un paquete que no está, y se escribe algo en el código.
+        std.sys.write_text(manifest, "Package { name: \"p\", deps: [Dep { name: \"nothere\" }] }\n")?
+        app.docs[0].buf.place(Pos { line: 1, col: 0 }, false)
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let rev = app.docs[0].buf.rev
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Busy }
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready }
+        // Se dice, y el fallo que estaba marcado no se da por corregido.
+        assert app.insight.note.contains("nothere") && app.notice == unread(app.lang) && live_state(.En, app.insight) == "not available"
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[0].judged != .Some(rev)
+        // Arreglado otra vez: el siguiente texto se comprueba, y no queda nada de lo que dijo.
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let next = app.docs[0].buf.rev
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged == .Some(next) }
+        assert app.docs[0].buf.flags.len() == 1 && app.insight.note.is_empty() && live_state(.En, app.insight) == "on" && app.notice.is_empty()
+        // Lo mismo desde el editor: se abre el manifiesto, se rompe y se guarda, y el código no se toca.
+        let _ = send(mut app, .Open(manifest.clone()))
+        app.docs[1].buf.place(Pos { line: 0, col: 19 }, false)
+        let _ = send(mut app, .Type { text: ", deps: [Dep { name: \"nothere\" }]", area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind }
+        assert live_state(.En, app.insight) == "not available" && app.notice == unread(app.lang)
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
+        assert live_state(.En, app.insight) == "on" && app.docs[0].buf.flags.len() == 1
+        // Roto una vez más y con su pestaña cerrada, y ahora es otro programa el que lo arregla:
+        // cuando se vuelve a mirar la ventana el servidor lo intenta, sin que se escriba nada.
+        let _ = send(mut app, .Do { cmd: .Redo, area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind }
+        let _ = send(mut app, .Close(1))
+        assert app.docs.len() == 1 && get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready } && app.insight.blind
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
+        assert live_state(.En, app.insight) == "on" && app.docs[0].buf.flags.len() == 1 && app.notice.is_empty()
     }
 }

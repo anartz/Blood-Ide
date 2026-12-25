@@ -19,7 +19,7 @@ fn pointer(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<(f32, f32)> {
     .Some(at)
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
     app.host = r.window_handle(ui.app.MAIN)
     // No se espera ni al servidor de lenguaje ni a una orden en marcha: el bucle vuelve
     // solo a mirar si hay algo de ellos. Lo hace sin mensaje, para que no se dibuje nada
@@ -45,6 +45,8 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
     if !open { return false }
     let now = ui.WindowHost.now_ns()
     let gone = if app.over is .Some(_) && pointer(mut r) is .Some((x, y)) { track(mut app, x, y, now) } else { false }
+    // Al intentarlo otra vez, el compilador puede estar donde antes no estaba.
+    if app.insight.retry { server.programs = compilers() }
     if serve(mut app, mut server, now) || gone { r.invalidate(ui.app.MAIN) }
     true
 }
@@ -97,6 +99,7 @@ pub fn serve(mut app: App, mut server: Server, now: u64) -> bool needs { std.sys
     for path in gone { server.forget(path) }
     let at = root ?? ""
     server.keep { path => checked(path, at) && find_doc(app, path) is .Some(_) }
+    if std.mem.take(mut app.insight.reread) { server.reread() }
     // Lo que se pregunta mientras arranca lo espera aquí.
     if server.state() is .Ready | .Busy {
         let queries = std.mem.take(mut app.insight.queries)
@@ -119,6 +122,12 @@ pub fn serve(mut app: App, mut server: Server, now: u64) -> bool needs { std.sys
     if state != app.insight.state { news = true }
     app.insight.state = state
     if app.insight.note != server.note { app.insight.note = server.note.clone() }
+    if app.insight.blind != server.blind {
+        app.insight.blind = server.blind
+        // Se dice cuando pasa, y se retira cuando acaba si no se ha dicho otra cosa desde entonces.
+        if server.blind { app.notice = unread(app.lang) } else if app.notice == unread(app.lang) { app.notice = "" }
+        news = true
+    }
     if state is .Off(why) {
         app.insight.queries.clear()
         app.about = .None
@@ -184,11 +193,9 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Serv
             break
         }
     }
-    app.running = false
-    app.stop = false
-    resync(mut app)
-    mark_faults(mut app)
-    // Una orden puede haber arreglado lo que dejaba apagado al servidor de lenguaje.
+    command_over(mut app)
+    // Una orden puede haber arreglado lo que dejaba apagado al servidor de lenguaje, o traído el compilador.
+    server.programs = compilers()
     server.revive()
     r.invalidate(ui.app.MAIN)
     true
@@ -227,6 +234,27 @@ fn start_app(arg: Option<str>) -> App needs { Native, std.sys.Fs, std.sys.FsSys,
     app
 }
 
+/// La ventana, desde que se abre hasta que se cierra. Devuelve con qué acaba el programa.
+fn window(mut app: App, mut server: Server) -> u8 needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, pty.PtySys, std.os.Libc } {
+    let r = ui.app.Runner.open<ui.app.Main, Msg>()
+    defer r.close()
+    while turn(mut r, mut app, mut server) && r.open_error_count() == 0 {
+        if app.picking {
+            app.picking = false
+            if pick_folder() is .Some(path) { open_folder(mut app, path) }
+            r.invalidate(ui.app.MAIN)
+        }
+        if std.mem.take(mut app.job) is .Some(job) {
+            if !attend(mut r, mut app, mut server, move job) { break }
+        }
+    }
+    if r.open_error_count() > 0 {
+        Native.alert(no_window(app.lang))
+        return 1u8
+    }
+    0u8
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.sys.FsSys, std.os.Libc, pty.PtySys, ui.WindowHost, Native } {
         let args = std.os.args()
@@ -238,25 +266,15 @@ pub fn main() -> u8 {
         }
         // `FLEAM_SERVER=0` deja apagado el servidor de lenguaje.
         app.insight.wanted = std.sys.Env.var("FLEAM_SERVER") != .Some("0")
-        // Se termina el último, con la ventana ya cerrada.
         let server = Server.new(compilers())
-        defer Server.stop(move server)
-        let r = ui.app.Runner.open<ui.app.Main, Msg>()
-        defer r.close()
-        while turn(mut r, mut app, mut server) && r.open_error_count() == 0 {
-            if app.picking {
-                app.picking = false
-                if pick_folder() is .Some(path) { open_folder(mut app, path) }
-                r.invalidate(ui.app.MAIN)
-            }
-            if std.mem.take(mut app.job) is .Some(job) {
-                if !attend(mut r, mut app, mut server, move job) { break }
-            }
+        if !std.os.windows() {
+            let code = window(mut app, mut server)
+            // Se termina el último, con la ventana ya cerrada.
+            Server.stop(move server)
+            return code
         }
-        if r.open_error_count() > 0 {
-            Native.alert(no_window(app.lang))
-            return 1u8
-        }
-        0u8
+        // En Windows, escribir en una tubería espera a que el otro lado lea: un hilo propio atiende las
+        // del servidor, para que un servidor que ha dejado de leer no pueda retener la ventana.
+        provide { std.tasks.PoolTasks } { minded(move server) { mut server => window(mut app, mut server) } }
     }
 }
