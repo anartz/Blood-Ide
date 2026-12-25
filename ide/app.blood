@@ -98,6 +98,8 @@ pub enum Msg {
     HitScroll(u64)
     /// Shows what the search found, or the output of the commands.
     Panel { hits: bool }
+    /// Something about the debugger.
+    Bug(Bug)
 }
 
 pub struct App {
@@ -159,6 +161,7 @@ pub struct App {
     asked: Area = Area {}
     /// The debugger, as far as the window knows.
     watch: Watch = Watch {}
+    sight: Sight = Sight {}
 }
 
 /// The search in the folder has not finished.
@@ -728,14 +731,14 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // After clicking a button you keep typing where you were.
-    let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
+    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
     // The suggestions only stay while the writing goes on. The mouse going by does not end it.
     if open && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
     if !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
@@ -966,6 +969,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.find.swapped = if all { .Some(app.find.swap_all(mut app.docs[now])) } else { .None }
             if !all { app.find.swap_one(mut app.docs[now], area) }
         }
+        .Bug(what) => on_bug(mut app, move what)
         .Quit => {
             app.naming = .None
             app.doomed = .None
@@ -1006,8 +1010,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let w = v.width()
     let open = app.docs.len() > 0
     let finding = app.find.open && (open || app.find.everywhere)
-    let find_h = if !finding { 0.0 } else if app.find.swap && !app.find.everywhere { FIND * 2.0 } else { FIND }
-    let edit_h = std.f32.max(v.height() - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0 - find_h, LINE * 2.0)
+    let edit_h = app.code_height(v.height())
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
     let area = Area { w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), cell) } else { 0.0 }), h: edit_h, cell }
     let ctrl = ui.Mods { cmd: true }
@@ -1033,16 +1036,16 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             // On a Mac ⌥← moves by words.
             if std.os.macos() { v.key(.Char { ch: 45u32 }, ui.Mods { ctrl: true }, .GoBack { area }) }
                 else { v.key(.Left, ui.Mods { opt: true }, .GoBack { area }) }
-            v.key(.F { n: 5u8 }, ui.Mods {}, .Start(.Run))
+            v.key(.F { n: 5u8 }, ui.Mods {}, if app.debugging() { .Bug(.Drive(.None)) } else { .Start(.Run) })
             v.key(.F { n: 5u8 }, ui.Mods { shift: true }, .Stop)
-            v.key(.F { n: 9u8 }, ui.Mods {}, .Breakpoint { y: .None })
+            drive_keys(app, mut v)
             v.key(.F { n: 7u8 }, ui.Mods {}, .Start(.Check))
             v.key(.F { n: 8u8 }, ui.Mods {}, .Start(.Test))
             if TITLE > 0.0 { v.spacer("title", .Fill, .Fixed { pt: TITLE }) }
             draw_bar(app, mut v)
             ui.kit.divider_h(mut v, "d1", .Dark)
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                draw_tree(app, mut v)
+                draw_side(app, mut v, cell)
                 ui.kit.divider_v(mut v, "d2", .Dark)
                 v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                     draw_tabs(app, mut v)
@@ -1054,7 +1057,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                             dragging: app.dragging
                             blocked: app.busy()
                             over: if app.over is .Some(o) { o.frame } else { .None }
-                        })
+                        }, app.signs(app.active), app.lang)
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)
                     draw_console(app, mut v, main_w, area)
@@ -1066,6 +1069,31 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         draw_ask(app, mut v)
         if app.naming is .Some(n) { draw_naming(mut v, n, app.tree.root, app.lang) }
         if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
+        draw_tip(app, mut v, cell)
+    }
+}
+
+/// How tall the code is in a window that tall. The bar to find takes some of it.
+pub fn App.code_height(app: App, window: f32) -> f32 {
+    let find_h = if !app.find.open || (app.docs.is_empty() && !app.find.everywhere) { 0.0 } else if app.find.swap && !app.find.everywhere { FIND * 2.0 } else { FIND }
+    std.f32.max(window - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0 - find_h, LINE * 2.0)
+}
+
+/// The column on the left: the files or, while a program is being debugged, what it is doing.
+fn draw_side(app: App, mut v: ui.View<Msg>, cell: f32) {
+    let l = app.lang
+    let watching = app.sight.shown && app.debugging()
+    let h = v.height() - TITLE - BAR - STATUS - 2.0 - TABS
+    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
+        v.row("side-head", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, style: v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) }) { mut v =>
+            let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
+            v.text_box("name", short(app.tree.root), .Fill, .Fill, head)
+            if app.debugging() {
+                tool(mut v, "files", l.say("Files", "Archivos"), !watching, .Bug(.Side { shown: false }))
+                tool(mut v, "watch", l.say("Debug", "Depurar"), watching, .Bug(.Side { shown: true }))
+            }
+        }
+        if watching { draw_watch(app, mut v, h, cell) } else { draw_tree(app, mut v) }
     }
 }
 
@@ -1082,9 +1110,12 @@ fn draw_bar(app: App, mut v: ui.View<Msg>) {
         if PICKER { ui.kit.button(mut v, "folder", "${l.say("Open folder", "Abrir carpeta")}  ${CTRL}O", idle, .Dark, .PickFolder) }
         ui.kit.button(mut v, "save", "${l.say("Save", "Guardar")}  ${CTRL}S", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, .Dark, .Save)
         v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-        ui.kit.button(mut v, "check", l.say("Check  F7", "Comprobar  F7"), idle, .Dark, .Start(.Check))
-        ui.kit.button(mut v, "test", l.say("Test  F8", "Probar  F8"), idle, .Dark, .Start(.Test))
-        ui.kit.button(mut v, "run", l.say("Run  F5", "Ejecutar  F5"), ui.kit.ButtonStyle { kind: .Primary, ..idle }, .Dark, .Start(.Run))
+        if app.debugging() { draw_drive(app, mut v) } else {
+            ui.kit.button(mut v, "check", l.say("Check  F7", "Comprobar  F7"), idle, .Dark, .Start(.Check))
+            ui.kit.button(mut v, "test", l.say("Test  F8", "Probar  F8"), idle, .Dark, .Start(.Test))
+            ui.kit.button(mut v, "run", l.say("Run  F5", "Ejecutar  F5"), ui.kit.ButtonStyle { kind: .Primary, ..idle }, .Dark, .Start(.Run))
+            ui.kit.button(mut v, "debug", l.say("Debug  F6", "Depurar  F6"), idle, .Dark, .Bug(.Debug))
+        }
         ui.kit.button(mut v, "stop", "${l.say("Stop", "Detener")}  ${shift}F5", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !app.running }, .Dark, .Stop)
         v.space()
     }
@@ -1099,9 +1130,10 @@ fn tool(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
     v.button_styled(key, label, st, move msg)
 }
 
-fn input_style(mut v: ui.View<Msg>, id: ui.Id) -> ui.StyleId {
+/// How a field to write in looks. An empty one says in it what it is for, not as loud as what is written.
+fn input_style(mut v: ui.View<Msg>, id: ui.Id, empty: bool) -> ui.StyleId {
     v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, focus_for: id, bg: .Some(rgb(0x111113u32)), color: .Some(rgb(0xe4e4e7u32))
+        pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, focus_for: id, bg: .Some(rgb(0x111113u32)), color: .Some(rgb(if empty { 0x77777fu32 } else { 0xe4e4e7u32 }))
         border_w: 1.0, border: .Some(rgb(0x3f3f46u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
     })
 }
@@ -1115,7 +1147,7 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
     let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
     v.col("find", ui.Box { w: .Fill, h: .Fixed { pt: if swap { FIND * 2.0 } else { FIND } } }) { mut v =>
         v.row("first", row) { mut v =>
-            let st = input_style(mut v, v.scope_id().child("what"))
+            let st = input_style(mut v, v.scope_id().child("what"), f.what.value.is_empty())
             v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
             v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
             v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
@@ -1136,7 +1168,7 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
         }
         if swap {
             v.row("second", row) { mut v =>
-                let st = input_style(mut v, v.scope_id().child("with"))
+                let st = input_style(mut v, v.scope_id().child("with"), f.with.value.is_empty())
                 v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
                 v.on_key(.Enter, ui.Mods {}, .Swap { all: false, area })
                 v.on_key(.Escape, ui.Mods {}, .FindClose)
@@ -1162,7 +1194,7 @@ fn draw_name(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
         let st = label_style(mut v, 0x8b8b95u32, 12.0)
         v.text("where", l.say("In ${where}", "En ${where}"), st)
     }
-    let st = input_style(mut v, v.scope_id().child("field"))
+    let st = input_style(mut v, v.scope_id().child("field"), n.field.value.is_empty())
     v.text_field("field", l.say("Name", "Nombre"), n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
     v.on_key(.Enter, ui.Mods {}, .NameDone)
     if !n.trouble.is_empty() {
@@ -1199,9 +1231,7 @@ fn draw_tree(app: App, mut v: ui.View<Msg>) {
     // What the buttons work on stands out the most, so that it is clear before pressing them.
     let on = target(app)
     let l = app.lang
-    v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
-        let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
-        v.text_box("name", short(app.tree.root), .Fill, .Fixed { pt: TABS }, head)
+    v.col("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: TOOLS }, align: .Center, gap: 1.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
             tool(mut v, "file", l.say("+ File", "+ Archivo"), false, .Name(.File))
             tool(mut v, "folder", l.say("+ Folder", "+ Carpeta"), false, .Name(.Folder))
@@ -1345,7 +1375,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
     let cell = area.cell
     v.row("out-bar", ui.Box { w: .Fill, h: .Fixed { pt: OUT_HEAD }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
-        let title = if app.running { app.lang.say("Output — running…", "Salida — en marcha…") } else { app.lang.say("Output", "Salida") }
+        let title = if app.watch.phase is .Stopped { app.lang.say("Output — the program is stopped", "Salida — el programa está detenido") } else if app.running { app.lang.say("Output — running…", "Salida — en marcha…") } else { app.lang.say("Output", "Salida") }
         if app.search is .Some(s) {
             tool(mut v, "output", title, !app.show_hits, .Panel { hits: false })
             tool(mut v, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
@@ -1361,11 +1391,14 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
     // The last line is empty until something is written to it.
     let last = rows[rows.len() - 1]
     let count = if last.from == last.to { rows.len() - 1 } else { rows.len() }
-    let fit = fit_rows()
+    // The line to type for the program takes its place from what it writes.
+    let typing = app.can_type()
+    let body = if typing { OUT_BODY - TYPED } else { OUT_BODY }
+    let fit = ((body - 6.0) / OUT_LINE).to_u64()
     let max = count.saturating_sub(fit)
     let top = if app.out_follow { max } else { std.num.min<u64>(app.out_top, max) }
     let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
-    v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: OUT_BODY } }) { mut v =>
+    v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: body } }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             for i in top..std.num.min<u64>(top + fit + 1, count) {
                 let p = rows[i]
@@ -1390,6 +1423,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
             _ => .Pass
         }
     }
+    if typing { draw_typed(app, mut v) }
 }
 
 fn paint_row(mut v: ui.View<Msg>, line: str, p: Piece, y: f32, s: Slot, color: ui.Color) -> u64 {
@@ -1410,6 +1444,7 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
         if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+            else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, 0xe6c66cu32, 11.5) }) }
             else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
             else if flag is .Some(i) { v.text("fault", brief_to(app.docs[app.active].buf.flags[i].text, 110), loud) }
             else { v.text("credit", CREDIT, quiet) }

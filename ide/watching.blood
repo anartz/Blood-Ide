@@ -1,0 +1,497 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// How the debugger looks in the window. While a program is being debugged, the column on the left
+/// can show the functions that are running and what they have, instead of the files; the buttons to
+/// check, test and run give their place to those that make the program go on; and the code shows
+/// where it is stopped.
+namespace ide
+
+/// The height of a row of the lists, and of their titles.
+const ROW: f32 = 20.0
+const HEAD: f32 = 26.0
+/// How many of the functions that are running are in view at once.
+const CALL_ROWS: u64 = 5
+/// How deep what is inside of what is followed, and how many rows there can be: a debugger that says
+/// that something is inside itself goes no further.
+const MOST_DEPTH: u64 = 24
+const MOST_ROWS: u64 = 5000
+/// The height of the line to type for the program.
+const TYPED: f32 = 34.0
+
+/// What a row of the variables shows. `path` is how it was got to, by names, so that what is
+/// unfolded stays so while the program goes from line to line.
+pub struct VarRow { depth: u64, name: str, text: str, kind: str = "", ref: u64 = 0, open: bool = false, known: bool = true, path: str = "" }
+
+/// The row under the pointer: which one, at what height of the window, and since when.
+@derive(Copy, Eq)
+pub struct Tip { row: u64, y: f32, since: u64 = 0, told: bool = false }
+
+/// How a breakpoint is shown: as it was put; as the ring it leaves where it was asked for, when the
+/// debugger has moved it; or as one that the program has no code for.
+@derive(Copy, Eq, Show)
+pub enum Sign { Full, Ring, Empty }
+
+/// What the margin and the code of a document show of the debugger.
+pub struct Signs {
+    stops: Vec<(u64, Sign)> = []
+    /// The line where the program is stopped, if it is in this document, and the line of the
+    /// function in view, if it is another one.
+    here: Option<u64> = .None
+    outer: Option<u64> = .None
+}
+
+/// What can be done with the debugger in the window.
+pub enum Bug {
+    /// Starts debugging or, if the program is running, pauses it.
+    Debug
+    /// Makes the program go on: until it stops by itself, or a step.
+    Drive(Option<Step>)
+    /// Shows the debugger in the column on the left, or the files.
+    Side { shown: bool }
+    CallPick(u64)
+    CallScroll(u64)
+    /// Unfolds a variable, or folds it.
+    VarPick(u64)
+    VarScroll(u64)
+    /// The pointer got to a variable, with where its row ends, or is gone; and has rested on it.
+    VarOver { row: Option<u64>, y: f32 }
+    TipRest
+    /// What is typed for the program: a change to it, sending it, and saying that there is no more.
+    TypedEdit(ui.FieldChange)
+    TypedSend
+    TypedEnd
+}
+
+/// What the window keeps of the debugger for itself.
+pub struct Sight {
+    /// The column on the left shows the debugger instead of the files.
+    shown: bool = false
+    /// Which of the two has been chosen by hand, if any.
+    chosen: Option<bool> = .None
+    /// What `Watch.turns` was when this was last brought up to date, and the function that was in view.
+    turns: u64 = 0
+    of: str = ""
+    /// What is unfolded.
+    unfolded: Vec<str> = []
+    /// What has been asked for since the program stopped.
+    asked: Vec<u64> = []
+    calls_top: u64 = 0
+    vars_top: u64 = 0
+    tip: Option<Tip> = .None
+    /// What is being typed for the program.
+    typed: ui.TextField = ui.TextField {}
+    /// The text of each document when the program was built, by its version.
+    built: Vec<(str, u64)> = []
+}
+
+/// Whether a program is being debugged.
+pub fn App.debugging(app: App) -> bool { !(app.watch.phase is .Idle) }
+
+/// Whether there is a program that can be typed to. On Windows the debugger gives it no terminal.
+pub fn App.can_type(app: App) -> bool { !std.os.windows() && app.watch.phase is .Running | .Stopped }
+
+/// Adds what is under a number, and under it what is unfolded.
+fn add_rows(mut out: Vec<VarRow>, w: Watch, s: Sight, l: Lang, of: u64, depth: u64, path: str) {
+    let .Some(i) = w.level(of) else {
+        out.push(VarRow { depth, name: "", text: "…", known: false })
+        return
+    }
+    let level = w.levels[i]
+    if level.vars.is_empty() { out.push(VarRow { depth, name: "", text: l.say("(nothing)", "(nada)"), known: false }) }
+    for k in 0..level.vars.len() {
+        if out.len() >= MOST_ROWS { return }
+        let v = level.vars[k]
+        // Two may have the same name: a variable and another of an inner block.
+        let twin: u64 = 0
+        for j in 0..k { if level.vars[j].name == v.name { twin += 1 } }
+        let at = "${path}\n${v.name}${if twin > 0 { "\t${twin}" } else { "" }}"
+        let open = v.ref != 0 && depth < MOST_DEPTH && s.unfolded.contains(at)
+        out.push(VarRow { depth, name: v.name.clone(), text: one_line(v.text), kind: v.kind.clone(), ref: v.ref, open, known: v.known, path: at.clone() })
+        if open { add_rows(mut out, w, s, l, v.ref, depth + 1, at) }
+    }
+    if level.more { out.push(VarRow { depth, name: "", text: l.say("Only the first ${level.vars.len()} are listed", "Solo se listan los ${level.vars.len()} primeros"), known: false }) }
+}
+
+fn one_line(text: str) -> str { if text.contains("\n") { std.text.replace(text, "\n", " ") } else { text.clone() } }
+
+/// The rows of what the function in view has.
+pub fn App.rows(app: App) -> Vec<VarRow> {
+    let out: Vec<VarRow> = []
+    let .Some(i) = app.watch.at else { return out }
+    if i >= app.watch.calls.len() { return out }
+    let c = app.watch.calls[i]
+    if c.ref != 0 { add_rows(mut out, app.watch, app.sight, app.lang, c.ref, 0, c.name) }
+    out
+}
+
+/// Asks for what is unfolded and has not been asked for since the program stopped.
+pub fn ask_open(mut app: App) {
+    if !(app.watch.phase is .Stopped) { return }
+    let .Some(i) = app.watch.at else { return }
+    if i >= app.watch.calls.len() { return }
+    let wanted: Vec<u64> = [app.watch.calls[i].ref]
+    for r in app.rows() { if r.open { wanted.push(r.ref) } }
+    for ref in wanted {
+        if ref == 0 || app.watch.level(ref) is .Some(_) || app.sight.asked.contains(ref) { continue }
+        app.sight.asked.push(ref)
+        app.watch.ask(.Open(ref))
+    }
+}
+
+/// Lets the debugger do its work and brings what is seen of it up to date. Returns whether the window
+/// has to be drawn again. `room` is how tall the code is in the window.
+pub fn watch_over(mut app: App, mut bug: Debugger, room: f32, now: u64) -> bool needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let before = app.debugging()
+    app.watch.stops = app.breakpoints()
+    app.watch.room = room
+    let said = debug(mut app, mut bug, now)
+    keep_up(mut app, before)
+    said
+}
+
+/// Brings what is seen of the debugger up to how it stands now. `before` says whether it was in use.
+pub fn keep_up(mut app: App, before: bool) {
+    if !app.debugging() {
+        if before { app.sight = Sight { turns: app.watch.turns } }
+        return
+    }
+    if !before {
+        app.sight = Sight { turns: app.watch.turns }
+        for d in app.docs { app.sight.built.push((d.path.clone(), d.buf.rev)) }
+    }
+    if app.watch.turns != app.sight.turns {
+        app.sight.turns = app.watch.turns
+        app.sight.asked.clear()
+        app.sight.tip = .None
+        if app.watch.phase is .Stopped {
+            app.sight.shown = app.sight.chosen ?? true
+            app.sight.calls_top = 0
+            let name = if app.watch.at is .Some(i) && i < app.watch.calls.len() { app.watch.calls[i].name.clone() } else { "" }
+            if name != app.sight.of {
+                app.sight.vars_top = 0
+                app.sight.of = move name
+            }
+            // What the function in view has has been asked for already.
+            if app.watch.at is .Some(i) && i < app.watch.calls.len() { app.sight.asked.push(app.watch.calls[i].ref) }
+        }
+    }
+    ask_open(mut app)
+}
+
+/// All the breakpoints there are, by file. Those of a text that is not the one the program was built
+/// from stay as they were: its lines are others now.
+pub fn App.breakpoints(app: App) -> Vec<Stops> {
+    let out: Vec<Stops> = []
+    for d in app.docs {
+        let changed = app.debugging() && app.sight.built.any { b => b.0 == d.path && b.1 != d.buf.rev }
+        if !changed {
+            if !d.buf.stops.is_empty() { out.push(Stops { path: d.path.clone(), lines: d.buf.stops.clone() }) }
+            continue
+        }
+        for s in app.watch.stops { if s.path == d.path { out.push(s.clone()) } }
+    }
+    for s in app.stops { out.push(s.clone()) }
+    out
+}
+
+/// What a document shows of the debugger.
+pub fn App.signs(app: App, i: u64) -> Signs {
+    let d = app.docs[i]
+    let out = Signs {}
+    let put: Option<u64> = if app.debugging() { for k in 0..app.watch.marked.len() { if app.watch.marked[k].path == d.path { break .Some(k) } } else { .None } } else { .None }
+    for line in d.buf.stops {
+        // Until the debugger has spoken of it, nothing is known of it.
+        let sign: Sign = .Full
+        if put is .Some(k) {
+            for p in app.watch.marked[k].lines {
+                if p.asked != line { continue }
+                match p.line {
+                    .None => { sign = .Empty }
+                    .Some(real) => if real != line {
+                        sign = .Ring
+                        out.stops.push((real, .Full))
+                    }
+                }
+            }
+        }
+        out.stops.push((line, sign))
+    }
+    if app.watch.phase is .Stopped && app.watch.at is .Some(at) {
+        let calls = app.watch.calls
+        if calls.len() > 0 && calls[0].path is .Some(p) && p == d.path { out.here = .Some(calls[0].line) }
+        if at > 0 && at < calls.len() && calls[at].path is .Some(p) && p == d.path { out.outer = .Some(calls[at].line) }
+    }
+    out
+}
+
+/// How a line of the margin shows its breakpoint, if it has one: one that stops there is over one that does not.
+pub fn Signs.at(s: Signs, line: u64) -> Option<Sign> {
+    let found: Option<Sign> = .None
+    for (at, sign) in s.stops { if at == line && !(found == .Some(.Full)) { found = .Some(sign) } }
+    found
+}
+
+/// How things stand, for the status bar.
+pub fn App.standing(app: App) -> str {
+    let l = app.lang
+    match app.watch.phase {
+        .Idle => ""
+        .Building => l.say("Building…", "Compilando…")
+        .Preparing | .Starting => l.say("Starting the debugger…", "Arrancando el depurador…")
+        .Running => l.say("Running", "En marcha")
+        .Ending => l.say("Ending…", "Terminando…")
+        .Stopped => match app.watch.why {
+            .Some(.Breakpoint) => l.say("Stopped at a breakpoint", "Detenido en un punto de parada")
+            .Some(.Step) | .None => l.say("Stopped", "Detenido")
+            .Some(.Pause) => l.say("Paused", "En pausa")
+            .Some(.Trap(what)) => l.say("Stopped: the program was about to fail (${what})", "Detenido: el programa iba a fallar (${what})")
+            .Some(.Signal(what)) => l.say("Stopped: ${what}", "Detenido: ${what}")
+        }
+    }
+}
+
+/// What the keys that make the program go on are called.
+fn drive_key(what: Step) -> str {
+    if std.os.macos() { return match what { .Over => "⌘'", .Into => "⌘;", .Out => "⇧⌘;" } }
+    match what { .Over => "F10", .Into => "F11", .Out => "F11" }
+}
+
+/// The buttons while a program is being debugged, in the place of those that start something.
+fn draw_drive(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    let shift = l.say("Shift+", "Mayús+")
+    let stopped = app.watch.phase is .Stopped
+    let going = app.watch.phase is .Running
+    let st = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !stopped }
+    if going { ui.kit.button(mut v, "pause", l.say("Pause  F6", "Pausa  F6"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .Bug(.Debug)) }
+        else { ui.kit.button(mut v, "go", l.say("Continue  F5", "Continuar  F5"), ui.kit.ButtonStyle { kind: .Primary, ..st }, .Dark, .Bug(.Drive(.None))) }
+    ui.kit.button(mut v, "over", "${l.say("Next", "Siguiente")}  ${drive_key(.Over)}", st, .Dark, .Bug(.Drive(.Some(.Over))))
+    ui.kit.button(mut v, "into", "${l.say("Into", "Entrar")}  ${drive_key(.Into)}", st, .Dark, .Bug(.Drive(.Some(.Into))))
+    ui.kit.button(mut v, "out", "${l.say("Out", "Salir")}  ${if std.os.macos() { "" } else { shift }}${drive_key(.Out)}", st, .Dark, .Bug(.Drive(.Some(.Out))))
+}
+
+/// The keys of the debugger, wherever the keyboard is.
+fn drive_keys(app: App, mut v: ui.View<Msg>) {
+    v.key(.F { n: 6u8 }, ui.Mods {}, .Bug(.Debug))
+    v.key(.F { n: 9u8 }, ui.Mods {}, .Breakpoint { y: .None })
+    if !app.debugging() { return }
+    v.key(.F { n: 10u8 }, ui.Mods {}, .Bug(.Drive(.Some(.Over))))
+    v.key(.F { n: 11u8 }, ui.Mods {}, .Bug(.Drive(.Some(.Into))))
+    v.key(.F { n: 11u8 }, ui.Mods { shift: true }, .Bug(.Drive(.Some(.Out))))
+    // On a Mac the system keeps F11 for itself.
+    if std.os.macos() {
+        v.key(.Char { ch: 39u32 }, ui.Mods { cmd: true }, .Bug(.Drive(.Some(.Over))))
+        v.key(.Char { ch: 59u32 }, ui.Mods { cmd: true }, .Bug(.Drive(.Some(.Into))))
+        v.key(.Char { ch: 59u32 }, ui.Mods { cmd: true, shift: true }, .Bug(.Drive(.Some(.Out))))
+        v.key(.Char { ch: 92u32 }, ui.Mods { cmd: true }, if app.watch.phase is .Running { .Bug(.Debug) } else { .Bug(.Drive(.None)) })
+    }
+}
+
+/// Shows a text in a row of a list, in `w` of width, cut if it does not fit. Returns where it ends.
+fn paint_cut(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, cell: f32, color: u32) -> f32 {
+    let room = ((w - x) / cell).to_i64()
+    if room < 2 || text.is_empty() { return x }
+    let shown = cut_to(text, room.to_u64())
+    let wide = v.measure_text(shown, code_font())
+    let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(x, y + DROP, w - x, ROW), color: rgb(color), font: code_font() })
+    x + wide
+}
+
+/// A text with at most `most` characters.
+fn cut_to(text: str, most: u64) -> str {
+    // A byte is at least a cell: a short text needs no counting.
+    if text.len() <= most || std.text.char_count(text) <= most { return text.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n + 1 >= most { break }
+        out.push_char(c)
+        n += 1
+    }
+    "${out}…"
+}
+
+fn list_title(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 6.0) })
+    v.text_box(key, text, .Fill, .Fixed { pt: HEAD }, st)
+}
+
+/// The functions that are running, the innermost first, and what the one in view has.
+fn draw_watch(app: App, mut v: ui.View<Msg>, h: f32, cell: f32) {
+    let l = app.lang
+    if !(app.watch.phase is .Stopped) {
+        let st = v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 10.0) })
+        v.text_box("standing", app.standing(), .Fill, .Fill, st)
+        return
+    }
+    list_title(mut v, "calls-title", l.say("Running functions", "Funciones en marcha"))
+    let calls = app.watch.calls
+    let shown = std.num.min<u64>(std.num.max<u64>(calls.len(), 1), CALL_ROWS)
+    let calls_h = shown.to_f32() * ROW + 2.0
+    let calls_max = calls.len().saturating_sub(shown)
+    let calls_top = std.num.min<u64>(app.sight.calls_top, calls_max)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("calls", ui.Box { w: .Fill, h: .Fixed { pt: calls_h }, style: clip }) { mut v =>
+        for i in calls_top..std.num.min<u64>(calls_top + shown + 1, calls.len()) {
+            let y = (i - calls_top).to_f32() * ROW
+            let c = calls[i]
+            if app.watch.at == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, SIDE, ROW), fill: rgb(0x2f4870u32) }) }
+            let place = if c.path is .Some(path) { "${short(path)}:${c.line + 1}" } else { "" }
+            // The place is always whole, on the right: names are what gets cut.
+            let wide = place.len().to_f32() * cell
+            let _ = paint_cut(mut v, c.name, 12.0, y, SIDE - wide - 12.0, cell, if c.path is .None { 0x8b8b95u32 } else { 0xe4e4e7u32 })
+            let _ = paint_cut(mut v, place, SIDE - wide - 8.0, y, SIDE, cell, 0x8b8b95u32)
+        }
+    }
+    let blocked = app.busy()
+    let n = calls.len()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Bug(.CallScroll(wheel_to(calls_top, dy, calls_max))))
+            .Down { button: .Left, .. } => {
+                let i = calls_top + (std.f32.max(e.y, 0.0) / ROW).to_u64()
+                if i < n { .Send(.Bug(.CallPick(i))) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+    ui.kit.divider_h(mut v, "d-vars", .Dark)
+    list_title(mut v, "vars-title", l.say("Variables", "Variables"))
+    let rows = app.rows()
+    let vars_h = std.f32.max(h - HEAD * 2.0 - calls_h - 1.0, ROW * 2.0)
+    let fit = (vars_h / ROW).to_u64()
+    let max = rows.len().saturating_sub(fit)
+    let top = std.num.min<u64>(app.sight.vars_top, max)
+    let over: Option<u64> = if app.sight.tip is .Some(t) { .Some(t.row) } else { .None }
+    v.stack("vars", ui.Box { w: .Fill, h: .Fixed { pt: vars_h }, style: clip }) { mut v =>
+        for i in top..std.num.min<u64>(top + fit + 1, rows.len()) {
+            let y = (i - top).to_f32() * ROW
+            let r = rows[i]
+            if over == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, SIDE, ROW), fill: rgb(0x27272au32) }) }
+            let x = 10.0 + r.depth.to_f32() * 12.0
+            if r.ref != 0 { let _ = paint_cut(mut v, if r.open { "▾" } else { "▸" }, x, y, SIDE, cell, 0xa1a1aau32) }
+            let end = paint_cut(mut v, r.name, x + 14.0, y, SIDE - 6.0, cell, 0x9cc9ffu32)
+            // Of what is only seen by unfolding it, what it is.
+            let text = if r.text.is_empty() { r.kind } else { r.text }
+            let _ = paint_cut(mut v, text, if r.name.is_empty() { end } else { end + cell }, y, SIDE - 6.0, cell, if r.known && !r.text.is_empty() { 0xd4d4d8u32 } else { 0x77777fu32 })
+        }
+    }
+    let count = rows.len()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        let i = top + (std.f32.max(e.y, 0.0) / ROW).to_u64()
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Bug(.VarScroll(wheel_to(top, dy, max))))
+            .Down { button: .Left, .. } => if i < count { .Send(.Bug(.VarPick(i))) } else { .Pass }
+            .Move => {
+                let next: Option<u64> = if i < count { .Some(i) } else { .None }
+                if next == over { .Pass } else { .Send(.Bug(.VarOver { row: next, y: e.rect.y + (i - top + 1).to_f32() * ROW })) }
+            }
+            .Leave => if over is .Some(_) { .Send(.Bug(.VarOver { row: .None, y: 0.0 })) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// What there is to say of a variable when the pointer rests on it: its type and all of its value.
+pub fn tip_lines(r: VarRow, cols: u64) -> Vec<CardLine> {
+    let out: Vec<CardLine> = []
+    if r.name.is_empty() { return out }
+    add_wrapped(mut out, if r.kind.is_empty() { r.name.clone() } else { "${r.name}: ${r.kind}" }, .Code, cols)
+    if !r.text.is_empty() { add_wrapped(mut out, r.text, .Plain, cols) }
+    if out.len() > 12 {
+        out.truncate(11)
+        out.push(CardLine { text: "…", look: .Plain })
+    }
+    out
+}
+
+/// The card of the variable under the pointer, over the code next to it.
+fn draw_tip(app: App, mut v: ui.View<Msg>, cell: f32) {
+    let .Some(t) = app.sight.tip else { return }
+    if !t.told || !app.sight.shown || !(app.watch.phase is .Stopped) { return }
+    let rows = app.rows()
+    if t.row >= rows.len() { return }
+    let room = v.width() - SIDE - 24.0
+    let lines = tip_lines(rows[t.row], std.num.clamp<u64>((room / cell).to_u64().saturating_sub(2), 16, 84))
+    if lines.is_empty() { return }
+    let cols: u64 = 8
+    for line in lines { cols = std.num.max<u64>(cols, std.text.char_count(line.text)) }
+    let (w, h) = ((cols + 2).to_f32() * cell, lines.len().to_f32() * LINE + 4.0)
+    let y = std.f32.max(std.f32.min(t.y - ROW, v.height() - STATUS - h - 4.0), 0.0)
+    v.stack("tip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(SIDE + 4.0, y, w, h), fill: rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: rgb(0x3f3f46u32) })
+        let painter = Painter.new("blood")
+        let spans: Vec<syntax.Span> = []
+        let parts: Vec<Part> = []
+        for k in 0..lines.len() {
+            let s = Slot { y: y + 2.0 + k.to_f32() * LINE, left: PAD - SIDE - 4.0 - cell, first: 0, last: cols, cell }
+            if lines[k].look is .Code {
+                painter.line(lines[k].text, mut spans, mut parts)
+                paint_parts(mut v, lines[k].text, parts, s)
+            } else { let _ = paint_span(mut v, lines[k].text, 0, lines[k].text.len(), 0, s, rgb(0xb4b4bcu32)) }
+        }
+    }
+}
+
+/// The line to type for the program, under what it writes.
+fn draw_typed(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    v.row("typed", ui.Box { w: .Fill, h: .Fixed { pt: TYPED }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: .Some(rgb(0x111113u32)) }) }) { mut v =>
+        let st = input_style(mut v, v.scope_id().child("line"), app.sight.typed.value.is_empty())
+        v.text_field("line", l.say("Type for the program and press Enter", "Escribe para el programa y pulsa Intro"), app.sight.typed, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style: st }) { move change => .Bug(.TypedEdit(move change)) }
+        v.on_key(.Enter, ui.Mods {}, .Bug(.TypedSend))
+        // As in a terminal, Ctrl+D says that there is no more.
+        v.on_key(.Char { ch: 100u32 }, if std.os.macos() { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }, .Bug(.TypedEnd))
+    }
+}
+
+/// Answers to what is done with the debugger in the window.
+pub fn on_bug(mut app: App, move what: Bug) needs { ui.WindowHost, std.sys.Fs } {
+    match move what {
+        .Debug => {
+            app.notice = ""
+            if !app.debugging() { app.watch.ask(.Start) } else if app.watch.phase is .Running { app.watch.ask(.Pause) }
+        }
+        .Drive(how) => {
+            if !(app.watch.phase is .Stopped) { return }
+            app.watch.ask(if how is .Some(step) { .Step(step) } else { .Go })
+        }
+        .Side { shown } => {
+            if !app.debugging() { return }
+            app.sight.shown = shown
+            app.sight.chosen = .Some(shown)
+        }
+        .CallScroll(top) => { app.sight.calls_top = top }
+        .CallPick(i) => {
+            if !(app.watch.phase is .Stopped) || i >= app.watch.calls.len() { return }
+            app.watch.at = .Some(i)
+            app.sight.vars_top = 0
+            show_call(mut app)
+            ask_open(mut app)
+        }
+        .VarScroll(top) => {
+            app.sight.vars_top = top
+            app.sight.tip = .None
+        }
+        .VarPick(i) => {
+            app.sight.tip = .None
+            let rows = app.rows()
+            if i >= rows.len() || rows[i].ref == 0 { return }
+            let path = rows[i].path.clone()
+            if rows[i].open { app.sight.unfolded.retain { p => p != path } } else { app.sight.unfolded.push(path) }
+            ask_open(mut app)
+        }
+        .VarOver { row, y } => { app.sight.tip = if row is .Some(i) { .Some(Tip { row: i, y, since: ui.WindowHost.now_ns() }) } else { .None } }
+        .TipRest => { if app.sight.tip is .Some(t) { app.sight.tip = .Some(Tip { told: true, ..t }) } }
+        .TypedEdit(change) => { let _ = app.sight.typed.apply_change(change) }
+        .TypedSend => {
+            if !app.can_type() { return }
+            app.watch.ask(.Type("${app.sight.typed.value}\n"))
+            app.sight.typed = ui.TextField {}
+            app.out_follow = true
+        }
+        .TypedEnd => { if app.can_type() { app.watch.ask(.Type("\u{4}")) } }
+    }
+}
