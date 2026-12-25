@@ -1179,3 +1179,169 @@ test "dap: diga lo que diga un depurador, en cualquier orden, la conversación s
         fine
     }
 }
+
+/// Una llamada como la dice un depurador cuando no cuenta dónde están sus instrucciones.
+fn a_frame(id: u64, name: str, path: str, line: u64) -> str {
+    let file = if path.is_empty() { "" } else { ",\"source\":{\"name\":\"x\",\"path\":\"${path}\"}" }
+    "{\"id\":${id},\"name\":\"${name}\",\"line\":${line},\"column\":0${file}}"
+}
+
+/// La pila del hilo que Windows arranca en un programa para pararlo.
+fn break_in() -> str { "${a_frame(90, "DbgBreakPoint", "", 0)},${a_frame(91, "DbgUiRemoteBreakin", "", 0)},${a_frame(92, "BaseThreadInitThunk", "", 0)},${a_frame(93, "RtlUserThreadStart", "", 0)}" }
+
+/// Lo que dice `lldb` en Windows cuando el programa se para por eso.
+const BROKEN_IN: str = "{\"reason\":\"exception\",\"description\":\"Exception 0x80000003 encountered at address 0x7ff912483f30\",\"threadId\":9,\"allThreadsStopped\":true}"
+
+test "dap: una pausa que Windows da en un hilo suyo se enseña como una pausa, en el hilo del programa" {
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut l)
+    l.pause()
+    assert dap_lines(mut l) == "pause {\"threadId\":0}\n"
+    assert dap_event(mut l, "stopped", BROKEN_IN).len() == 0
+    let seen = dap_out(mut l)
+    assert seen.len() == 1 && seen[0].arguments == "{\"threadId\":9,\"startFrame\":0,\"levels\":64}"
+    // La pila es del sistema: todavía no se dice nada, y se preguntan los hilos del programa.
+    assert dap_ok(mut l, seen[0].seq, "{\"stackFrames\":[${break_in()}]}").len() == 0 && l.status == .Running
+    let asked = dap_out(mut l)
+    assert asked.len() == 1 && asked[0].command == "threads"
+    assert dap_ok(mut l, asked[0].seq, "{\"threads\":[{\"id\":5,\"name\":\"a\"},{\"id\":6,\"name\":\"b\"},{\"id\":9,\"name\":\"c\"}]}").len() == 0
+    // El primero no tiene a la vista nada del código del programa; el segundo está en él.
+    let first = dap_out(mut l)
+    assert first.len() == 1 && first[0].arguments == "{\"threadId\":5,\"startFrame\":0,\"levels\":64}"
+    assert dap_ok(mut l, first[0].seq, "{\"stackFrames\":[${a_frame(1, "NtWaitForSingleObject", "", 0)},${a_frame(2, "std.rt.wait", "std/rt/sync.blood", 7)}]}").len() == 0
+    let second = dap_out(mut l)
+    assert second.len() == 1 && second[0].arguments == "{\"threadId\":6,\"startFrame\":0,\"levels\":64}"
+    let got = dap_ok(mut l, second[0].seq, "{\"stackFrames\":[${a_frame(3, "NtDelayExecution", "", 0)},${a_frame(4, "probe.tick", "/p/main.blood", 4)},${a_frame(5, "probe.main", "/p/main.blood", 11)}]}")
+    assert in_words(got) == "stopped pause at main.blood:3 in NtDelayExecution probe.tick probe.main\n" && l.status == .Stopped
+    // Lo que se haga después se le hace a ese hilo, y lo que tiene se puede mirar.
+    l.open(calls_in(got)[1])
+    assert dap_lines(mut l) == "scopes {\"frameId\":4}\n"
+    l.step(.Over)
+    assert dap_lines(mut l) == "next {\"threadId\":6}\n"
+    // Si ninguno está en el código del programa, se enseña el primero de los suyos.
+    let m = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut m)
+    m.pause()
+    let _ = dap_out(mut m)
+    let _ = dap_event(mut m, "stopped", BROKEN_IN)
+    let a = dap_out(mut m)
+    let _ = dap_ok(mut m, a[0].seq, "{\"stackFrames\":[${break_in()}]}")
+    let b = dap_out(mut m)
+    let _ = dap_ok(mut m, b[0].seq, "{\"threads\":[{\"id\":9},{\"id\":5},{\"id\":6}]}")
+    let c = dap_out(mut m)
+    let _ = dap_ok(mut m, c[0].seq, "{\"stackFrames\":[${a_frame(1, "NtWaitForSingleObject", "", 0)}]}")
+    let d = dap_out(mut m)
+    assert in_words(dap_ok(mut m, d[0].seq, "{\"stackFrames\":[]}")) == "stopped pause at nowhere in NtWaitForSingleObject\n"
+    m.go()
+    assert dap_lines(mut m) == "continue {\"threadId\":5}\n"
+    // Si no quiere decir qué hilos hay, se enseña lo que hay: sigue siendo una pausa.
+    let n = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut n)
+    n.pause()
+    let _ = dap_out(mut n)
+    let _ = dap_event(mut n, "stopped", BROKEN_IN)
+    let e = dap_out(mut n)
+    let _ = dap_ok(mut n, e[0].seq, "{\"stackFrames\":[${break_in()}]}")
+    let f = dap_out(mut n)
+    assert in_words(dap_no(mut n, f[0].seq, "no")) == "stopped pause at nowhere in DbgBreakPoint DbgUiRemoteBreakin BaseThreadInitThunk RtlUserThreadStart\n"
+}
+
+test "dap: la excepción con la que llega una pausa en Windows es del programa cuando está en su código" {
+    // Nadie la pidió: se dice lo que el depurador dice que es, en el hilo en que pasó.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let got = stop_at(mut l, "exception\",\"description\":\"Exception 0x80000003 encountered at address 0x7ff600001000", "${a_frame(1, "probe.main", "/p/main.blood", 9)}")
+    assert in_words(got) == "stopped signal Exception 0x80000003 encountered at address 0x7ff600001000 at main.blood:8 in probe.main\n"
+    assert dap_out(mut l).len() == 0
+    // En el hilo del sistema no es problema de nadie: si no se quiere ninguna pausa, el programa sigue.
+    let k = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut k)
+    assert dap_event(mut k, "stopped", BROKEN_IN).len() == 0
+    let late = dap_out(mut k)
+    assert dap_ok(mut k, late[0].seq, "{\"stackFrames\":[${break_in()}]}").len() == 0 && k.status == .Running
+    assert dap_lines(mut k) == "continue {\"threadId\":9}\n"
+    // Había una pausa en camino, pero esta está en el código del programa y no en el hilo del sistema.
+    let m = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut m)
+    m.pause()
+    let _ = dap_out(mut m)
+    let _ = dap_event(mut m, "stopped", BROKEN_IN)
+    let a = dap_out(mut m)
+    assert in_words(dap_ok(mut m, a[0].seq, "{\"stackFrames\":[${a_frame(1, "probe.main", "/p/main.blood", 9)}]}")) == "stopped signal Exception 0x80000003 encountered at address 0x7ff912483f30 at main.blood:8 in probe.main\n"
+    // La misma pila con `gdb`, o con otra excepción, tampoco es la pausa de nadie.
+    let g = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut g)
+    g.pause()
+    let _ = dap_out(mut g)
+    let _ = dap_event(mut g, "stopped", BROKEN_IN)
+    let b = dap_out(mut g)
+    assert in_words(dap_ok(mut g, b[0].seq, "{\"stackFrames\":[${break_in()}]}")).starts_with("stopped signal Exception 0x80000003")
+}
+
+test "dap: parado en Windows solo para decirle un punto de parada, el programa sigue sin que se vea" {
+    // Un `lldb` que no admite puntos de parada mientras el programa funciona, como acaba de decir.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut l)
+    l.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let tried = dap_out(mut l)
+    let _ = dap_no(mut l, tried[0].seq, "notStopped")
+    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+    assert dap_event(mut l, "stopped", BROKEN_IN).len() == 0
+    let told = dap_out(mut l)
+    assert [w.command.clone() for w in told] == ["setBreakpoints", "stackTrace"]
+    assert dap_ok(mut l, told[1].seq, "{\"stackFrames\":[${break_in()}]}").len() == 0 && l.status == .Running
+    assert [w.command.clone() for w in dap_out(mut l)] == ["continue"]
+}
+
+test "dap: una pausa que pilla al programa en un hilo sin nada de su código enseña uno que lo tiene" {
+    let g = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut g)
+    g.pause()
+    let _ = dap_out(mut g)
+    let _ = dap_event(mut g, "stopped", "{\"reason\":\"pause\",\"threadId\":3,\"allThreadsStopped\":true}")
+    let a = dap_out(mut g)
+    assert dap_ok(mut g, a[0].seq, "{\"stackFrames\":[${a_frame(1, "futex_wait", "", 0)},${a_frame(2, "std.rt.park", "std/rt/sync.blood", 4)}]}").len() == 0
+    let b = dap_out(mut g)
+    assert b.len() == 1 && b[0].command == "threads"
+    let _ = dap_ok(mut g, b[0].seq, "{\"threads\":[{\"id\":1,\"name\":\"a\"},{\"id\":3,\"name\":\"b\"}]}")
+    let c = dap_out(mut g)
+    assert c[0].arguments == "{\"threadId\":1,\"startFrame\":0,\"levels\":64}"
+    assert in_words(dap_ok(mut g, c[0].seq, "{\"stackFrames\":[${a_frame(7, "probe.main", "/p/main.blood", 9)}]}")) == "stopped pause at main.blood:8 in probe.main\n"
+    g.step(.Into)
+    assert dap_lines(mut g) == "stepIn {\"threadId\":1}\n"
+    // Si tampoco hay otro en el código del programa, se enseña donde se le pilló.
+    let h = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut h)
+    h.pause()
+    let _ = dap_out(mut h)
+    let _ = dap_event(mut h, "stopped", "{\"reason\":\"pause\",\"threadId\":3}")
+    let d = dap_out(mut h)
+    let _ = dap_ok(mut h, d[0].seq, "{\"stackFrames\":[${a_frame(1, "futex_wait", "", 0)}]}")
+    let e = dap_out(mut h)
+    let _ = dap_ok(mut h, e[0].seq, "{\"threads\":[{\"id\":1},{\"id\":3}]}")
+    let f = dap_out(mut h)
+    assert in_words(dap_ok(mut h, f[0].seq, "{\"stackFrames\":[${a_frame(8, "nanosleep", "", 0)}]}")) == "stopped pause at nowhere in futex_wait\n"
+    h.go()
+    assert dap_lines(mut h) == "continue {\"threadId\":3}\n"
+    // Un punto de parada se enseña donde se alcanzó, sea cual sea el hilo.
+    let k = started(.Gdb, launch_of("/b/prog"), [])
+    let got = stop_at(mut k, "breakpoint", a_frame(1, "futex_wait", "", 0))
+    assert in_words(got) == "stopped breakpoint at nowhere in futex_wait\n" && dap_out(mut k).len() == 0
+}
+
+test "dap: lo que una llamada no tiene donde está se deja fuera si el depurador lo enumera como ilegible" {
+    // Como dice el `lldb` de Windows lo que se declara más abajo, o en un bloque que ya ha terminado.
+    let l = started(.Lldb, Launch { beyond: true, ..launch_of("/b/prog") }, [])
+    let stop = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 21, "0x10"))
+    let vars = "${a_var("total", "24", "double", 0, "")},${a_var("n", "<error: variable not available>", "long long", 0, "")},${a_var("deep", "<error: variable not available>", "unsigned long long", 0, "")}"
+    assert open_plain(mut l, calls_in(stop)[0], vars) == "vars total=24:f64\n"
+    // En otros sitios se dice que el depurador no lo puede leer, ahí donde está.
+    let (m, at) = halted(.Lldb)
+    assert open_plain(mut m, at, a_var("n", "<error: variable not available>", "long", 0, "")) == "vars n=<error: variable not available>?:i64\n"
+    // Y dentro de algo también se dice, allí igual.
+    let n = started(.Lldb, Launch { beyond: true, ..launch_of("/b/prog") }, [])
+    let again = stop_at(mut n, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 21, "0x10"))
+    let asked = open_with(mut n, calls_in(again)[0], a_var("p", "", "Point", 10, ""))
+    let got = dap_ok(mut n, asked[0].seq, "{\"variables\":[${a_var("x", "<error: variable not available>", "long long", 0, "")}]}")
+    let inside = { n.open(var_named(vars_in(got), "p").ref); dap_out(mut n) }
+    assert in_words(dap_ok(mut n, inside[0].seq, "{\"variables\":[${a_var("x", "<error: variable not available>", "long long", 0, "")}]}")) == "vars x=<error: variable not available>?:i64\n"
+}

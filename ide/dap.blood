@@ -102,6 +102,10 @@ pub struct Launch {
     /// Lo que la información de depuración del propio programa dice de sus tipos, si se ha podido leer:
     /// lo que `lldb` dice de un tipo se comprueba con ello. Ver `types.blood`.
     types: Types = Types {}
+    /// El depurador enumera además lo que una llamada no tiene donde está, declarado más abajo o en
+    /// un bloque que ya ha terminado, como algo que no puede leer: así lo hace el de Windows. Eso se
+    /// deja fuera, como lo dejan fuera los demás.
+    beyond: bool = false
 }
 
 /// Un mensaje del depurador, hasta donde se lee.
@@ -167,7 +171,7 @@ struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u6
 struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
 
 @derive(std.Json, Copy)
-struct TheirThread { id: u64 }
+struct TheirThread { id: u64 = 0 }
 
 @derive(std.Json)
 struct TheirThreads { @std.Json(omit_empty: true) threads: Vec<TheirThread> = [] }
@@ -248,6 +252,9 @@ enum Errand {
     Threads { stop: u64 }
     /// Qué señal ha parado el programa, preguntado a `gdb`, que no lo dice.
     Sign { stop: u64 }
+    /// Los hilos del programa, y la pila de uno de ellos, que se miran para elegir el que se enseña.
+    Kin { stop: u64 }
+    Other { stop: u64 }
     Scopes { list: u64 }
     Level { list: u64, part: u64 }
     Elems { list: u64 }
@@ -377,6 +384,12 @@ pub struct Talk {
     priv stop: u64 = 0
     priv thread: u64 = 0
     priv reason: TheirStop = TheirStop {}
+    /// Los hilos que quedan por mirar buscando uno que esté en el código del programa, la pila que se
+    /// enseña si no lo está ninguno, con su hilo, y si la parada es la pausa que se pidió.
+    priv kin: Vec<u64> = []
+    priv spare: Vec<TheirCall> = []
+    priv spare_of: u64 = 0
+    priv own: bool = false
     priv nodes: Vec<Node> = []
     priv lists: Vec<Listing> = []
     priv next_list: u64 = 1
@@ -836,6 +849,8 @@ fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
         let v = vars[i]
         if out.len() >= MOST_VARS { break }
         if list.scope && v.name.starts_with("__") { continue }
+        // Lo que la llamada no tiene donde está, no está ahí para enseñarlo.
+        if list.scope && t.launch.beyond && v.value.starts_with("<error: variable not available") { continue }
         // Uno llama a lo que está seguido `0`, `1`; el otro, `[0]`, `[1]`.
         let plain = v.name.len() > 0 && v.name.len() < 20 && count_in(v.name).is_some()
         let name = if plain { "[${v.name}]" } else { v.name.clone() }
@@ -1186,7 +1201,7 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
     if r.reason == "step" { return .Step }
     if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
-    if r.reason == "pause" || (t.pausing && t.paused()) { return .Pause }
+    if r.reason == "pause" || (t.pausing && t.paused()) || t.own { return .Pause }
     .Signal(if said.is_empty() { r.reason.clone() } else { move said })
 }
 
@@ -1199,14 +1214,43 @@ fn Talk.paused(t: Talk) -> bool {
     t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
 }
 
-/// El programa se ha parado y esta es su pila: se avisa a la ventana, salvo que solo esté más adelante
-/// en la línea de la que se le avisó la última vez.
+/// Si una pila es la del hilo que Windows arranca en un programa para pararlo para un depurador:
+/// así llega allí una pausa, como una excepción en un hilo que no es de los del programa.
+/// La misma excepción en cualquier otro sitio es del propio programa.
+fn Talk.broke_in(t: Talk, calls: Vec<TheirCall>) -> bool {
+    let r = t.reason
+    if !(t.speaks is .Lldb) || r.reason != "exception" || !(r.description.contains("0x80000003") || r.text.contains("0x80000003")) { return false }
+    calls.any { c => c.name.contains("DbgUiRemoteBreakin") }
+}
+
+/// Si alguna llamada de una pila está en código que el editor puede enseñar.
+fn in_sight(calls: Vec<TheirCall>) -> bool {
+    calls.any { c => if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+}
+
+/// El programa se ha parado y esta es la pila del hilo en el que el depurador dice que se ha parado.
+/// Se avisa a la ventana, salvo que solo esté más adelante en la línea de la que se la avisó por
+/// última vez, o que el hilo no sea el que hay que enseñar.
 ///
 /// `lldb` pone un punto de parada en cada tramo de las instrucciones de una línea, y una línea de Blood
 /// suele estar en varios, con lo que llama entre medias: al seguir desde una línea así se pararía en ella
 /// una y otra vez. `gdb` solo se para en el primer tramo, y esto también.
 fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
-    t.held = false
+    if t.broke_in(calls) {
+        // Ese hilo es del sistema y no se para para nadie más que un depurador. Si ya no se quiere ninguna
+        // pausa, el programa sigue; si se quiere, se miran los hilos del programa, y esta pila
+        // se guarda por si no hay otra que enseñar.
+        if !t.pausing {
+            t.held = false
+            t.send_on("continue")
+            return
+        }
+        t.own = true
+        t.spare = calls.clone()
+        t.spare_of = 0
+        t.ask("threads", .Kin { stop: t.stop })
+        return
+    }
     let here: Option<Halted> = if calls.len() > 0 {
         let file = if calls[0].source is .Some(s) { s.path.clone() } else { "" }
         .Some(Halted { name: calls[0].name.clone(), path: move file, line: calls[0].line, depth: calls.len(), pc: address(calls[0].pc) ?? 0, caller: if calls.len() > 1 { address(calls[1].pc) ?? 0 } else { 0 } })
@@ -1214,11 +1258,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     if t.reason.reason == "breakpoint" && !t.pausing && here is .Some(h) && t.seen is .Some(s) {
         let further = h.pc != s.pc && h.pc != 0 && s.pc != 0 && h.line > 0 && Halted { pc: s.pc, ..h.clone() } == s
         if further {
+            t.held = false
             t.send_on("continue")
             return
         }
     }
+    // Una pausa puede pillar al programa en un hilo que no tiene nada de su código: se busca
+    // otro, para que lo que se enseñe sea por dónde va el programa.
+    let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
+    if paused && !in_sight(calls) {
+        t.spare = calls.clone()
+        t.spare_of = t.thread
+        t.ask("threads", .Kin { stop: t.stop })
+        return
+    }
     t.seen = move here
+    t.tell(calls)
+}
+
+/// Avisa a la ventana de que el programa se ha parado, con estas llamadas.
+fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
+    t.held = false
     t.status = .Stopped
     let out: Vec<Call> = []
     let at: Option<u64> = .None
@@ -1233,7 +1293,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     }
     let why = t.why(first)
     t.pausing = false
+    t.own = false
+    t.kin.clear()
+    t.spare.clear()
+    t.spare_of = 0
     t.reports.push(.Stopped { why: move why, calls: move out, at })
+}
+
+/// Los hilos que se miran como mucho para elegir el que se enseña después de una pausa.
+const MOST_KIN: u64 = 8
+
+/// Mira el siguiente hilo, o si no queda ninguno enseña el que se guardó para eso.
+fn Talk.next_kin(mut t: Talk) {
+    if t.kin.len() > 0 {
+        t.body.push_str("{\"threadId\":${t.kin[0]},\"startFrame\":0,\"levels\":${MOST_CALLS}}")
+        t.ask("stackTrace", .Other { stop: t.stop })
+        return
+    }
+    if t.spare_of != 0 { t.thread = t.spare_of }
+    let calls = std.mem.take(mut t.spare)
+    t.seen = .None
+    t.tell(calls)
 }
 
 /// Los nombres que Linux da a sus señales, por número.
@@ -1339,6 +1419,34 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             if all.len() > 0 { t.thread = all[0].id }
             t.ask_stack()
         }
+        .Kin { stop } => {
+            if stop != t.stop || !t.held { return }
+            let threads: Option<TheirThreads> = if m.success { (try std.json.decode<TheirThreads>(m.body)).ok() } else { .None }
+            t.kin.clear()
+            // No aquel en el que se paró, que ya se ha visto.
+            for th in (threads ?? TheirThreads {}).threads { if th.id != 0 && th.id != t.reason.thread && th.id != t.thread && t.kin.len() < MOST_KIN { t.kin.push(th.id) } }
+            t.next_kin()
+        }
+        .Other { stop } => {
+            if stop != t.stop || !t.held || t.kin.is_empty() { return }
+            let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
+            let calls = (stack ?? TheirStack {}).calls
+            let thread = t.kin.remove(0) ?? 0
+            if in_sight(calls) {
+                // Por aquí va el programa: se enseña, y lo que se haga después se le hace a él.
+                t.thread = thread
+                t.kin.clear()
+                t.seen = .None
+                t.tell(calls)
+                return
+            }
+            // Se guarda el primero de los del programa, para enseñarlo si ninguno está en su código.
+            if t.spare_of == 0 && calls.len() > 0 {
+                t.spare = move calls
+                t.spare_of = thread
+            }
+            t.next_kin()
+        }
         .Go => {
             let last = m.request_seq == t.going
             if last { t.going = 0 }
@@ -1414,6 +1522,10 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         // A la ventana solo se le calla la parada que se pidió: cualquier otra es del propio programa.
         let quiet = t.hush && t.paused()
         t.hush = false
+        t.own = false
+        t.kin.clear()
+        t.spare.clear()
+        t.spare_of = 0
         // Lo que esperaba a que se parase se dice ahora.
         t.sync()
         if quiet && !t.pausing {
