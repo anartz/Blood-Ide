@@ -1269,3 +1269,127 @@ test "server: a mark, a name and a definition after a carriage return on its own
         assert app.docs[0].buf.caret == Pos { line: 1, col: 5 } && app.docs[0].buf.lines[1][5..14] == "/// Five."
     }
 }
+
+test "server: when a file comes, goes or changes name, a text it has is given to it again" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // The server looks at the files again when it is given a text: one it has goes as it is.
+        let c = greeted("/p")
+        c.reread()
+        assert !c.wants("/p/a.blood", 3, 0) && c.wants("/p/a.blood", 3, PAUSE_NS)
+        c.tell("/p/a.blood", "one", 3)
+        assert c.settle() && sent(mut c)[0].contains("textDocument/didOpen")
+        let _ = finish(mut c)
+        assert !c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        c.reread()
+        assert c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        c.tell("/p/a.blood", "one", 3)
+        assert c.settle() && !c.wants("/p/a.blood", 3, PAUSE_NS * 9)
+        let again = sent(mut c)
+        assert again.len() == 2 && again[0].contains("textDocument/didChange") && again[0].contains("\"version\":2") && again[0].contains("[{\"text\":\"one\"}]")
+        // The window asks for it when the files change without anything being typed.
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, "one\n")?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        let server = Server.new(["${t.path()}/no-such-blood"])
+        defer Server.stop(move server)
+        let _ = send(mut app, .Open(a.clone()))
+        // Looking at the window again, or inside a folder, is not a change.
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        let _ = send(mut app, .Fold(t.join("src")?))
+        assert !app.insight.reread
+        // A new file in that folder, another name for it, its end, and what another program leaves there.
+        let _ = send(mut app, .Name(.File))
+        write_name(mut app, "b.blood")
+        let _ = send(mut app, .NameDone)
+        assert std.mem.take(mut app.insight.reread) && app.docs.len() == 2
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "c.blood")
+        let _ = send(mut app, .NameDone)
+        assert std.mem.take(mut app.insight.reread) && app.docs[1].path == join(t.join("src")?, "c.blood")
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert std.mem.take(mut app.insight.reread) && app.docs.len() == 1
+        std.sys.write_text(t.join("d.blood")?, "two\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.insight.reread
+        // The server is told, and it is not asked for twice.
+        let _ = serve(mut app, mut server, 1)
+        assert !app.insight.reread
+        // Saving the code changes nothing for it, which has that text already. Saving a manifest does.
+        let _ = send(mut app, .Pick(0))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = send(mut app, .Save)
+        assert !app.insight.reread && !app.docs[0].buf.dirty()
+        let manifest = t.join("package.blood")?
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Open(manifest.clone()))
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let _ = send(mut app, .Save)
+        assert std.mem.take(mut app.insight.reread) && !app.docs[app.active].buf.dirty()
+        // A command may leave anything behind: when it ends, the files are read again.
+        app.running = true
+        command_over(mut app)
+        assert std.mem.take(mut app.insight.reread) && !app.running
+    }
+}
+
+/// With the real server, if there is one: it only looks at the files again when it is given a
+/// text, so one that is created, renamed or deleted without anything being typed has to be told.
+test "server: a file deleted, renamed or created under the code in view is seen without typing" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.write_text(join(root, "package.blood"), "Package { name: \"p\" }\n")?
+        let a = join(root, "a.blood")
+        let b = join(root, "b.blood")
+        std.sys.write_text(a, "namespace p\n\npub fn twice(n: u64) -> u64 { n * 2 }\n")?
+        std.sys.write_text(b, "namespace p\n\npub fn four() -> u64 { twice(2) }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(b.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged is .Some(_) || app.insight.state is .Off(_) }
+        // No compiler here: nothing to try.
+        if app.insight.state is .Off(_) { return }
+        assert app.docs[0].buf.flags.is_empty()
+        // The file with what `b` uses is deleted from the list. Nothing is typed.
+        app.picked = a.clone()
+        let _ = send(mut app, .Doom)
+        let _ = send(mut app, .Erase(true))
+        assert stamp(a) is .None
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.len() == 1 }
+        assert app.docs[0].buf.flags[0].line == 2 && app.docs[0].buf.flags[0].text.contains("twice")
+        // Another program brings it back, and the window is looked at again.
+        std.sys.write_text(a, "namespace p\n\npub fn twice(n: u64) -> u64 { n * 2 }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.is_empty() }
+        // It gets another name, with which it is still found; and a new file says the same again.
+        app.picked = a.clone()
+        let _ = send(mut app, .Name(.Rename))
+        write_name(mut app, "c.blood")
+        let _ = send(mut app, .NameDone)
+        assert stamp(a) is .None && app.docs[0].path == b
+        let _ = serve(mut app, mut server, std.sys.Clock.now())
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready }
+        assert app.docs[0].buf.flags.is_empty()
+        // Another program changes what is inside it, and the list of files is the same as before:
+        // that is seen when a command ends, which reads what there is.
+        let c = join(root, "c.blood")
+        std.sys.write_text(c, "namespace p\n\npub fn thrice(n: u64) -> u64 { n * 3 }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert !app.insight.reread
+        command_over(mut app)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.len() == 1 }
+        assert app.docs[0].buf.flags[0].text.contains("twice")
+    }
+}
