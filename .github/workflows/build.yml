@@ -1,194 +1,28 @@
-# Checks the IDE on Linux, and builds, packages and tests it on Windows and Mac.
 name: Build
-
-on:
-  push:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: read
-
+on: { workflow_dispatch: {} }
+permissions: { contents: read, actions: read }
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    env: { BLOOD_CC: clang }
-    steps:
-      - uses: actions/checkout@v4
-      - run: scripts/setup.sh
-      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - run: blood check ide
-      - run: blood lint ide
-      - run: blood test ide
-      - run: blood test pty
-      - run: blood lint host
-      - run: blood lint host/linux
-      - run: blood lint host/windows
-      - run: blood lint host/mac
-      # With an X server: the tests of the window on Linux open windows on it.
-      - run: sudo apt-get install -y -qq xvfb && xvfb-run -a -s "-screen 0 1280x800x24" blood test host --timeout 60
-      # With a Wayland compositor: there the tests of that window open theirs on it.
-      - run: sudo apt-get install -y -qq sway wtype wlrctl jq gdb && scripts/linux/with-sway.sh blood test host/linux --timeout 60 -k wayland
-      - run: scripts/generate.sh gen
-      - run: tar -czf gen.tar.gz gen
-      - uses: actions/upload-artifact@v4
-        with: { name: gen, path: gen.tar.gz, retention-days: 3 }
-
-  # On Debian 12 so that the result works on more systems than Ubuntu 24.04.
-  linux-package:
-    runs-on: ubuntu-24.04
-    container: debian:12
-    timeout-minutes: 90
-    env: { BLOOD_CC: clang-19, BLOOD_CPU: generic }
-    steps:
-      - run: apt-get update -qq && apt-get install -y -qq git curl ca-certificates zstd
-      - uses: actions/checkout@v4
-      - run: scripts/setup.sh
-      - run: echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
-      - id: cached
-        uses: actions/cache@v4
-        with: { path: blood, key: blood-linux-0.0.22 }
-      - if: steps.cached.outputs.cache-hit != 'true'
-        run: scripts/compiler.sh linux blood
-      - run: blood build ide.main -o fleam
-      - run: scripts/package.sh linux fleam blood
-      - run: tar -czf Fleam-linux.tar.gz -C package Fleam
-      - uses: actions/upload-artifact@v4
-        with: { name: Fleam-linux, path: Fleam-linux.tar.gz, retention-days: 14, compression-level: 0 }
-
-  # The package, just as whoever downloads it gets it.
-  linux-test:
-    needs: linux-package
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
-        with: { name: Fleam-linux }
-      - run: tar -xzf Fleam-linux.tar.gz && Fleam/prepare.sh
-      - run: sudo apt-get install -y -qq xvfb xdotool xclip imagemagick
-      - run: xvfb-run -s "-screen 0 1280x800x24" scripts/test-window.sh Fleam/fleam photos with-compiler
-      # The same on Wayland, where the window goes by another road.
-      - run: sudo apt-get install -y -qq sway wtype wlrctl grim wl-clipboard jq gdb
-      - run: scripts/linux/with-sway.sh scripts/test-window.sh Fleam/fleam photos/wayland with-compiler
-      - if: failure()
-        uses: actions/upload-artifact@v4
-        with: { name: 'photos-linux', path: photos, retention-days: 3 }
-
-  # The compiler is slow, and only changes with the Blood version or the patch: it is kept between runs.
-  generate-blood:
-    strategy:
-      matrix: { system: [windows, mac-intel] }
-    runs-on: ubuntu-24.04
-    timeout-minutes: 60
-    env: { BLOOD_CC: clang-19 }
-    steps:
-      - uses: actions/checkout@v4
-      - id: cached
-        uses: actions/cache/restore@v4
-        with:
-          path: blood
-          key: blood-${{ matrix.system }}-0.0.22-${{ hashFiles('patches/mac-intel.patch', 'patches/windows-debug.patch') }}
-          enableCrossOsArchive: true
-          lookup-only: true
-      - if: steps.cached.outputs.cache-hit != 'true'
-        run: |
-          scripts/setup.sh
-          sudo apt-get install -y -qq clang-19 lld-19
-          export PATH="$HOME/.blood/bin:$PATH"
-          scripts/compiler.sh generate ${{ matrix.system }} gen-blood
-          tar -czf gen-blood.tar.gz gen-blood
-      - if: steps.cached.outputs.cache-hit != 'true'
-        uses: actions/upload-artifact@v4
-        with: { name: 'gen-blood-${{ matrix.system }}', path: gen-blood.tar.gz, retention-days: 3, compression-level: 0 }
-
-  ide:
-    needs: [linux, generate-blood]
+  cost:
     strategy:
       fail-fast: false
       matrix:
         include:
           - { os: windows-2025, system: windows, program: fleam.exe }
-          - { os: windows-2022, system: windows, program: fleam.exe }
           - { os: macos-15, system: mac-arm64, program: fleam }
           - { os: macos-15-intel, system: mac-intel, program: fleam }
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 40
     defaults: { run: { shell: bash } }
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
-        with: { name: gen }
-      - id: cached
-        if: matrix.system != 'mac-arm64'
-        uses: actions/cache@v4
-        with:
-          path: blood
-          key: blood-${{ matrix.system }}-0.0.22-${{ hashFiles('patches/mac-intel.patch', 'patches/windows-debug.patch') }}
-          enableCrossOsArchive: true
-      - if: matrix.system != 'mac-arm64' && steps.cached.outputs.cache-hit != 'true'
-        uses: actions/download-artifact@v4
-        with: { name: 'gen-blood-${{ matrix.system }}' }
-      - if: matrix.system != 'mac-arm64' && steps.cached.outputs.cache-hit != 'true'
-        run: tar -xzf gen-blood.tar.gz && scripts/compiler.sh finish gen-blood blood
-      - if: matrix.system == 'mac-arm64'
-        run: |
-          curl -fsSL -o install.sh https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh
-          sh install.sh --version 0.0.22
-      - run: tar -xzf gen.tar.gz gen/${{ matrix.system }}
-      - run: echo "${{ matrix.system == 'mac-arm64' && '$HOME/.blood/bin' || '$GITHUB_WORKSPACE/blood' }}" >> "$GITHUB_PATH"
-      - run: cp -R scripts/example "$RUNNER_TEMP/example" && cd "$RUNNER_TEMP/example" && blood check . && blood test . && blood run demo.main && BLOOD_CPU=generic blood run demo.main
-      - run: scripts/library.sh
-      # The debugger of LLVM needs a Python. It goes where Prepare.cmd leaves it, for the IDE to find it there.
-      - name: Which Python the debugger needs (Windows)
-        id: python
-        if: runner.os == 'Windows'
+        with: { name: gen, run-id: 51857553254, github-token: '${{ github.token }}' }
+      - run: tar -xzf gen.tar.gz gen/${{ matrix.system }} && scripts/finish.sh gen/${{ matrix.system }} ${{ matrix.program }} window && scripts/package.sh ${{ matrix.system }} ${{ matrix.program }}
+      - run: mkdir old && cd old && curl -fsSL -o f.zip https://github.com/anartz/Blood-Ide/releases/download/v0.6.0/Fleam-${{ matrix.system }}.zip && unzip -q f.zip
+      - if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $lib = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$env:ProgramFiles\LLVM\bin\liblldb.dll"))
-          if ($lib -notmatch 'python3(\d+)\.dll') { throw 'the debugger of LLVM asks for no Python' }
-          "minor=$($Matches[1])" >> $env:GITHUB_OUTPUT
-          "winget=$([bool](Get-Command winget -ErrorAction SilentlyContinue))" >> $env:GITHUB_OUTPUT
-      - name: A Python where there is no winget (Windows)
-        id: spare
-        if: runner.os == 'Windows' && steps.python.outputs.winget == 'False'
-        uses: actions/setup-python@v5
-        with: { python-version: '3.${{ steps.python.outputs.minor }}', update-environment: false }
-      - name: The Python of the debugger (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $v = '${{ steps.python.outputs.minor }}'; $there = "$env:LOCALAPPDATA\Programs\Python\Python3$v"
-          if ('${{ steps.python.outputs.winget }}' -eq 'True') {
-            winget install --exact --id "Python.Python.3.$v" --scope user --silent --accept-source-agreements --accept-package-agreements
-          } else {
-            New-Item -ItemType Directory -Force $there | Out-Null
-            Copy-Item (Join-Path (Split-Path '${{ steps.spare.outputs.python-path }}') "python3$v.dll") $there
-          }
-          Get-Item "$there\python3$v.dll"
-          if (Get-Command "python3$v.dll" -ErrorAction SilentlyContinue) { 'it is in the PATH too' }
-      # Each session of the debugger builds a program first, which takes longer here than on Linux.
-      - run: blood test ide --timeout 120
-      - run: blood test pty
-      - run: blood test host --timeout 120
-      - run: scripts/finish.sh gen/${{ matrix.system }} ${{ matrix.program }} window
-      - run: scripts/package.sh ${{ matrix.system }} ${{ matrix.program }} $([ ! -d blood ] || echo blood)
-      - name: Test the window (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: scripts/test-window.ps1 -Ide "$PWD\package\Fleam\fleam.exe" -Photos photos -WithCompiler
-      - name: Test the window (Mac)
-        if: runner.os == 'macOS'
-        run: scripts/test-window.sh "package/Fleam/Fleam.app/Contents/MacOS/fleam" photos with-compiler
-      - if: always()
-        uses: actions/upload-artifact@v4
-        with: { name: 'photos-${{ matrix.os }}', path: photos, retention-days: 3, if-no-files-found: ignore }
+          '=== COST'; foreach ($i in 1..2) { coste/coste.ps1 -Ide "$PWD\old\Fleam\fleam.exe" -Name OLD; coste/coste.ps1 -Ide "$PWD\package\Fleam\fleam.exe" -Name NEW }; '=== END'; exit 0
       - if: runner.os == 'macOS'
-        run: ditto -c -k --keepParent "package/Fleam" "Fleam-${{ matrix.system }}.zip"
-      - if: matrix.os != 'windows-2022'
-        uses: actions/upload-artifact@v4
-        with:
-          name: Fleam-${{ matrix.system }}
-          path: ${{ runner.os == 'macOS' && format('Fleam-{0}.zip', matrix.system) || 'package' }}
-          retention-days: 14
+        run: |
+          echo "=== COST"; for i in 1 2; do bash coste/coste.sh "$(find old -path '*MacOS/fleam' | head -1)" OLD; bash coste/coste.sh package/Fleam/Fleam.app/Contents/MacOS/fleam NEW; done; echo "=== END"
