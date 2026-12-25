@@ -175,7 +175,8 @@ en `licenses/`.
 - `patches/click-keys.patch`: en Linux, los clics no decían si estaban pulsadas Ctrl o Mayús.
 - `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
 
-`patches/mac-intel.patch` se aplica al compilador para los Mac con Intel.
+`patches/mac-intel.patch` se aplica al compilador para los Mac con Intel, y `patches/windows-debug.patch`
+al de Windows, para que sus programas se puedan depurar.
 
 ## Las dos versiones del código
 

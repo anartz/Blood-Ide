@@ -173,7 +173,8 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 - `patches/click-keys.patch`: on Linux, clicks did not tell whether Ctrl or Shift were held.
 - `patches/win-clipboard.patch`: on Windows, copying failed if another program was using the clipboard.
 
-`patches/mac-intel.patch` is applied to the compiler for Intel Macs.
+`patches/mac-intel.patch` is applied to the compiler for Intel Macs, and `patches/windows-debug.patch`
+to the one for Windows, so that its programs can be debugged.
 
 ## The two editions of the code
 
