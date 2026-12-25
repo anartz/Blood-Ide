@@ -122,6 +122,7 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and 
 ## Development
 
 ```sh
+scripts/library.sh
 blood check ide
 blood test ide
 blood lint ide
