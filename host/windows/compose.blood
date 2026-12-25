@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
 /// Input methods: how Chinese, Japanese or Korean is typed. Windows shows the choices next to the
-/// caret, and `ui` draws the text while it is being composed; when it is settled `ui` takes it.
+/// caret, and says what is being composed and what is settled.
 namespace host.windows
 
 pub extern service Imm {
@@ -25,34 +25,9 @@ const COMPOSING: u32 = 8u32
 const CARET: u32 = 128u32
 const SETTLED: u32 = 2048u32
 
-/// The most bytes kept of a text, and the most texts that wait for `ui`: as much as it takes at once.
-const MOST: u64 = 1023
-const WAITING: u64 = 16
-
-/// What the mail keeps of all this. The texts live in memory reserved when the window opens.
-pub struct Compose {
-    caret: ui.ImeCursor
-    text: Vec<u8>
-    text_len: u64
-    settled: Vec<u8>
-    lens: [u64; 16]
-    first: u64
-    count: u64
-}
-
-fn Compose.new() -> Compose { Compose { caret: ui.ImeCursor.inactive(), text: Vec.filled<u8>(MOST, 0u8), text_len: 0, settled: Vec.filled<u8>(MOST * WAITING, 0u8), lens: [0; 16], first: 0, count: 0 } }
-
 /// Text of the input method, as UTF-8 in memory of C's, with how much of it there is before the caret.
 @derive(Copy)
 struct Composed { at: u64, len: u64, caret: u64 }
-
-/// How much of `n` bytes of good UTF-8 fits in `room` with no letter cut.
-fn whole(at: u64, n: u64, room: u64) -> u64 needs { std.Unsafe } {
-    if n <= room { return n }
-    let k = room
-    while k > 0 && (u8_at(at, k) & 0xC0u8) == 0x80u8 { k -= 1 }
-    k
-}
 
 /// Reads one of the texts of the input method. With `at` 0 there is none; if not, whoever asks frees it.
 fn read_composed(context: u64, which: u32, caret: bool) -> Composed needs { Win, Imm, C } {
@@ -102,54 +77,35 @@ fn composed(window: u64, cell: u64, what: u32) needs { Win, Imm, C, std.Unsafe }
     let _ = Imm.release(window, context)
 }
 
-/// Keeps a settled text for `ui`, and tells it so with its length and its first letter.
+/// One byte more than what is kept of a text: enough to see whether the last letter is whole.
+fn start_of(c: Composed, mut out: [u8]) -> u64 needs { C } {
+    let n = if c.at == 0 { 0 } else { std.num.min<u64>(c.len, out.len) }
+    if n > 0 { let _ = C.take(mut out, c.at, n) }
+    n
+}
+
+/// Keeps a settled text for `ui`.
 fn settle(cell: u64, c: Composed, ts: u64) needs { C, std.Unsafe } {
-    let n = whole(c.at, c.len, MOST)
+    let text: [u8; 1024] = [0u8; 1024]
+    let n = start_of(c, mut text)
     let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
     let (lease, post) = std.hot.box_open<Post>(move t)
-    let was = post.mail[0].compose.text_len > 0
-    post.mail[0].compose.text_len = 0
-    if n > 0 && post.mail[0].compose.count < WAITING {
-        let slot = (post.mail[0].compose.first + post.mail[0].compose.count) % WAITING
-        let _ = C.take(mut post.mail[0].compose.settled.slice_mut(slot * MOST, slot * MOST + n), c.at, n)
-        let ev = host.event(host.EV_COMMIT, if was { 1u32 } else { 0u32 }, n.to_i32(), first_letter(c.at, n).to_i32(), ts)
-        if post.mail[0].inbox.push(ev) {
-            post.mail[0].compose.lens[slot] = n
-            post.mail[0].compose.count += 1
-        }
-    }
+    post.mail[0].compose.settle(mut post.mail[0].inbox, text[0..n], 0u32, ts)
     std.hot.box_restore<Post>(move lease, move post)
 }
 
 /// Keeps the text being composed, for `ui` to draw it with its caret; none ends it.
 fn composing(cell: u64, c: Composed, ts: u64) needs { C, std.Unsafe } {
-    let n = if c.at == 0 { 0 } else { whole(c.at, c.len, MOST) }
-    let caret = std.num.min<u64>(c.caret, n).to_i32()
+    let text: [u8; 1024] = [0u8; 1024]
+    let n = start_of(c, mut text)
     let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
     let (lease, post) = std.hot.box_open<Post>(move t)
-    if n > 0 { let _ = C.take(mut post.mail[0].compose.text.slice_mut(0, n), c.at, n) }
-    post.mail[0].compose.text_len = n
-    let _ = post.mail[0].inbox.push(host.event(host.EV_PREEDIT, n.to_u32(), caret, caret, ts))
+    post.mail[0].compose.write(mut post.mail[0].inbox, text[0..n], c.caret, c.caret, ts)
     std.hot.box_restore<Post>(move lease, move post)
 }
 
 /// The input method has finished, or was told to: nothing is being composed.
-fn composed_none(cell: u64) needs { Win, C, std.Unsafe } {
-    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
-    let (lease, post) = std.hot.box_open<Post>(move t)
-    let was = post.mail[0].compose.text_len > 0
-    std.hot.box_restore<Post>(move lease, move post)
-    if was { composing(cell, Composed { at: 0, len: 0, caret: 0 }, now_ns()) }
-}
-
-/// The scalar of the first letter of good UTF-8.
-fn first_letter(at: u64, n: u64) -> u32 needs { std.Unsafe } {
-    let b = u8_at(at, 0).to_u32()
-    let (value, more) = if b < 0x80u32 { (b, 0u64) } else if b < 0xE0u32 { (b & 0x1Fu32, 1u64) } else if b < 0xF0u32 { (b & 0xFu32, 2u64) } else { (b & 7u32, 3u64) }
-    if more >= n { return 0u32 }
-    for i in 0..more { value = (value << 6) | (u8_at(at, i + 1) & 0x3Fu8).to_u32() }
-    value
-}
+fn composed_none(cell: u64) needs { Win, C, std.Unsafe } { composing(cell, Composed { at: 0, len: 0, caret: 0 }, now_ns()) }
 
 /// Puts the input method's own windows by the caret: what it composes at it, and its choices below.
 fn place_by_caret(window: u64, cell: u64) needs { Imm, std.Unsafe } {
@@ -186,40 +142,24 @@ pub fn set_caret(cell: u64, caret: ui.ImeCursor) -> u64 needs { Imm, std.Unsafe 
     let win = post.mail[0].facts.win
     let was = post.mail[0].compose.caret.active != 0u32
     post.mail[0].compose.caret = caret
-    if caret.active == 0u32 { post.mail[0].compose.text_len = 0 }
+    if caret.active == 0u32 { post.mail[0].compose.len = 0 }
     std.hot.box_restore<Post>(move lease, move post)
     if caret.active != 0u32 { place_by_caret(win, cell) } else if was { cancel_composing(win) }
     1
 }
 
-/// Copies the text being composed, whole letters, with a zero after it if there is room.
 pub fn composing_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
     let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
     let (lease, post) = std.hot.box_open<Post>(move t)
-    let n = post.mail[0].compose.text_len
-    if n > out.len {
-        n = out.len
-        while n > 0 && (post.mail[0].compose.text[n] & 0xC0u8) == 0x80u8 { n -= 1 }
-    }
-    for i in 0..n { out[i] = post.mail[0].compose.text[i] }
-    if n < out.len { out[n] = 0u8 }
+    let n = post.mail[0].compose.read(mut out)
     std.hot.box_restore<Post>(move lease, move post)
     n
 }
 
-/// Hands over the oldest of the settled texts, or nothing if it does not fit: it waits for more room.
 pub fn settled_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
     let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
     let (lease, post) = std.hot.box_open<Post>(move t)
-    let slot = post.mail[0].compose.first
-    let n = if post.mail[0].compose.count == 0 { 0 } else { post.mail[0].compose.lens[slot] }
-    if n > out.len { n = 0 }
-    if n > 0 {
-        for i in 0..n { out[i] = post.mail[0].compose.settled[slot * MOST + i] }
-        if n < out.len { out[n] = 0u8 }
-        post.mail[0].compose.first = (slot + 1) % WAITING
-        post.mail[0].compose.count -= 1
-    }
+    let n = post.mail[0].compose.take(mut out)
     std.hot.box_restore<Post>(move lease, move post)
     n
 }
