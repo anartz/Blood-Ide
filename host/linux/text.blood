@@ -1,0 +1,665 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Text on Linux: Fontconfig finds the faces, HarfBuzz shapes a run into glyphs, and FreeType
+/// gives each glyph's coverage, kept in the atlas in four positions within the pixel. A single
+/// line is centred on its rectangle and ends in an ellipsis when it does not fit; a run more than
+/// 2.2 lines tall is wrapped at its spaces.
+namespace host.linux
+
+pub extern service Ft {
+    fn init(mut lib: u64) -> i32 = "FT_Init_FreeType"
+    fn done(lib: u64) -> i32 = "FT_Done_FreeType"
+    fn new_face(lib: u64, path: std.ffi.CStr, index: i64, mut face: u64) -> i32 = "FT_New_Face"
+    fn done_face(face: u64) -> i32 = "FT_Done_Face"
+    fn set_char_size(face: u64, w: i64, h: i64, hres: u32, vres: u32) -> i32 = "FT_Set_Char_Size"
+    fn char_index(face: u64, code: u64) -> u32 = "FT_Get_Char_Index"
+    fn load_glyph(face: u64, glyph: u32, flags: i32) -> i32 = "FT_Load_Glyph"
+    fn render_glyph(slot: u64, mode: i32) -> i32 = "FT_Render_Glyph"
+    fn set_shift(face: u64, matrix: u64, delta: FtVector) = "FT_Set_Transform"
+    fn no_shift(face: u64, matrix: u64, delta: u64) = "FT_Set_Transform"
+    fn sfnt_table(face: u64, tag: i32) -> u64 = "FT_Get_Sfnt_Table"
+    fn mul_fix(a: i64, b: i64) -> i64 = "FT_MulFix"
+}
+
+/// `FT_Vector`.
+@repr(C) @derive(Copy)
+pub struct FtVector { x: i64, y: i64 }
+
+pub extern service Hb {
+    fn buffer_create() -> u64 = "hb_buffer_create"
+    fn buffer_destroy(b: u64) = "hb_buffer_destroy"
+    fn buffer_clear(b: u64) = "hb_buffer_clear_contents"
+    fn buffer_add(b: u64, @ptr text: [u8], len: i32, offset: u32, item_len: i32) = "hb_buffer_add_utf8"
+    fn buffer_guess(b: u64) = "hb_buffer_guess_segment_properties"
+    fn ft_font(face: u64) -> u64 = "hb_ft_font_create_referenced"
+    fn font_destroy(f: u64) = "hb_font_destroy"
+    fn shape(font: u64, b: u64, features: u64, n: u32) = "hb_shape"
+    fn infos(b: u64, mut count: u32) -> u64 = "hb_buffer_get_glyph_infos"
+    fn positions(b: u64, mut count: u32) -> u64 = "hb_buffer_get_glyph_positions"
+}
+
+pub extern service Fc {
+    fn init() -> i32 = "FcInit"
+    fn pattern_create() -> u64 = "FcPatternCreate"
+    fn pattern_destroy(p: u64) = "FcPatternDestroy"
+    fn add_string(p: u64, object: std.ffi.CStr, s: std.ffi.CStr) -> i32 = "FcPatternAddString"
+    fn add_integer(p: u64, object: std.ffi.CStr, i: i32) -> i32 = "FcPatternAddInteger"
+    fn substitute(config: u64, p: u64, kind: i32) -> i32 = "FcConfigSubstitute"
+    fn default_substitute(p: u64) = "FcDefaultSubstitute"
+    fn font_match(config: u64, p: u64, mut result: i32) -> u64 = "FcFontMatch"
+    fn get_string(p: u64, object: std.ffi.CStr, n: i32, mut s: u64) -> i32 = "FcPatternGetString"
+    fn get_integer(p: u64, object: std.ffi.CStr, n: i32, mut i: i32) -> i32 = "FcPatternGetInteger"
+}
+
+pub extern service Mem {
+    /// `memcpy` from an address of the system's into a buffer of ours.
+    fn take(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy"
+    /// `memcpy` from pixels of ours to an address of the system's.
+    fn give(dst: u64, @ptr src: [u32], n: u64) -> u64 = "memcpy"
+}
+
+// Where FreeType keeps what is read here, on a 64-bit system: `FT_FaceRec`, `FT_SizeRec`,
+// `FT_GlyphSlotRec` and `TT_OS2` are part of its public interface and have not moved since 2.0.
+const FACE_UNITS_PER_EM: u64 = 136
+const FACE_GLYPH: u64 = 152
+const FACE_SIZE: u64 = 160
+const SIZE_Y_SCALE: u64 = 40
+const SIZE_ASCENDER: u64 = 48
+const SIZE_DESCENDER: u64 = 56
+const SIZE_HEIGHT: u64 = 64
+const SLOT_METRICS_HEIGHT: u64 = 56
+const SLOT_BEARING_Y: u64 = 72
+const SLOT_ADVANCE_X: u64 = 128
+const SLOT_BITMAP_ROWS: u64 = 152
+const SLOT_BITMAP_WIDTH: u64 = 156
+const SLOT_BITMAP_PITCH: u64 = 160
+const SLOT_BITMAP_BUFFER: u64 = 168
+const SLOT_BITMAP_MODE: u64 = 178
+const SLOT_BITMAP_LEFT: u64 = 192
+const SLOT_BITMAP_TOP: u64 = 196
+const OS2_VERSION: u64 = 0
+const OS2_CAP_HEIGHT: u64 = 122
+
+const LOAD_LIGHT: i32 = 0x10000
+const FACE_SLOTS: u64 = 256
+const FALLBACK: u64 = 256
+const FONT_CACHE: u64 = 96
+const SHAPE_CAP: u64 = 4096
+const MAX_LINES: u64 = 64
+const GLYPH_MAX_PX: u64 = 256
+
+fn u8_at(p: u64, off: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(p + off).read() }
+fn u16_at(p: u64, off: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(p + off).read() }
+fn i16_at(p: u64, off: u64) -> i16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i16>(p + off).read() }
+fn u32_at(p: u64, off: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(p + off).read() }
+fn i32_at(p: u64, off: u64) -> i32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i32>(p + off).read() }
+fn u64_at(p: u64, off: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(p + off).read() }
+fn i64_at(p: u64, off: u64) -> i64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<i64>(p + off).read() }
+
+/// The text at an address of the system's, up to its zero.
+fn text_at(p: u64) -> str needs { std.Unsafe } {
+    if p == 0 { return "" }
+    let bytes: Vec<u8> = []
+    loop {
+        let b = u8_at(p, bytes.len())
+        if b == 0u8 || bytes.len() >= 4096 { break }
+        bytes.push(b)
+    }
+    std.text.from_utf8(bytes) catch { std.Malformed { .. } => "" }
+}
+
+/// Where a face's glyphs come from: a font file and the face inside it.
+pub struct FaceFile { path: str, index: i32, set: bool }
+
+/// One face at one size in pixels. `key` is the slot and the size in quarter pixels.
+@derive(Copy)
+struct Sized {
+    key: u32
+    ft: u64
+    hb: u64
+    ascent: f32
+    descent: f32
+    line: f32
+    cap: f32
+    last_use: u64
+    used: bool
+}
+
+/// One shaped glyph: its number in its face (the fallback's when `fb`), its advance and offsets in pixels.
+@derive(Copy)
+struct Shaped { glyph: u32, cluster: u32, adv: f32, dx: f32, dy: f32, fb: bool }
+
+pub struct Text {
+    ft: u64
+    scale: f32
+    faces: Vec<FaceFile>
+    fonts: Vec<Sized>
+    clock: u64
+    atlas: host.Atlas
+    buf: u64
+    shaped: Vec<Shaped>
+    /// Widths already measured: the text with its face and size, and its width in points.
+    widths: Map<str, f32>
+}
+
+fn fc_weight(w: u64) -> i32 { if w == 0 { 80 } else if w == 1 { 100 } else if w == 2 { 180 } else if w == 5 { 50 } else { 200 } }
+
+fn same_name(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let x = a.byte(i)
+        let y = b.byte(i)
+        let lx = if x >= 'A' && x <= 'Z' { x + 32u8 } else { x }
+        let ly = if y >= 'A' && y <= 'Z' { y + 32u8 } else { y }
+        if lx != ly { return false }
+    }
+    true
+}
+
+/// The file Fontconfig answers for a family, or for a PostScript name, at a weight. With `exact`,
+/// only a face that bears that very name counts: Fontconfig always answers something.
+fn fc_find(object: std.ffi.CStr, name: str, weight: i32, exact: bool) -> FaceFile needs { Fc, std.Unsafe } {
+    let none = FaceFile { path: "", index: 0, set: false }
+    let pat = Fc.pattern_create()
+    if pat == 0 { return none }
+    defer Fc.pattern_destroy(pat)
+    let named = provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => return none }
+        Fc.add_string(pat, object, cname)
+    }
+    let _ = named
+    let _ = Fc.add_integer(pat, c"weight", weight)
+    let _ = Fc.substitute(0, pat, 0)
+    Fc.default_substitute(pat)
+    let res = 1i32
+    let m = Fc.font_match(0, pat, mut res)
+    if m == 0 { return none }
+    defer Fc.pattern_destroy(m)
+    let file = 0u64
+    if Fc.get_string(m, c"file", 0, mut file) != 0 || file == 0 { return none }
+    if exact {
+        let ok = false
+        let i = 0i32
+        loop {
+            let got = 0u64
+            if Fc.get_string(m, object, i, mut got) != 0 { break }
+            if same_name(text_at(got), name) { ok = true; break }
+            i += 1
+        }
+        if !ok { return none }
+    }
+    let index = 0i32
+    if Fc.get_integer(m, c"index", 0, mut index) != 0 { index = 0 }
+    FaceFile { path: text_at(file), index, set: true }
+}
+
+pub fn Text.open(scale: f32) -> Option<Text> needs { Ft, Hb, Fc, std.Unsafe } {
+    let ft = 0u64
+    if Ft.init(mut ft) != 0 || Fc.init() == 0 { return .None }
+    let buf = Hb.buffer_create()
+    let faces: Vec<FaceFile> = Vec.with_capacity(FACE_SLOTS + 1)
+    for _ in 0..FACE_SLOTS + 1 { faces.push(FaceFile { path: "", index: 0, set: false }) }
+    for w in 0..4u64 { faces[w] = fc_find(c"family", "sans-serif", fc_weight(w), false) }
+    faces[4] = fc_find(c"family", "monospace", 80, false)
+    faces[5] = fc_find(c"family", "sans-serif", 50, false)
+    faces[6] = fc_find(c"family", "monospace", 80, false)
+    let fb = fc_find(c"family", "DejaVu Sans", 80, true)
+    if !fb.set { fb = fc_find(c"family", "Noto Sans", 80, true) }
+    if !fb.set { fb = FaceFile { path: faces[0].path.clone(), index: faces[0].index, set: faces[0].set } }
+    faces[FALLBACK] = move fb
+    if !faces[0].set { return .None }
+    let fonts: Vec<Sized> = Vec.with_capacity(FONT_CACHE)
+    for _ in 0..FONT_CACHE { fonts.push(Sized { key: 0u32, ft: 0, hb: 0, ascent: 0.0, descent: 0.0, line: 0.0, cap: 0.0, last_use: 0, used: false }) }
+    .Some(Text { ft, scale: if scale >= 0.25 { scale } else { 1.0 }, faces, fonts, clock: 0, atlas: host.Atlas.new(), buf, shaped: Vec.with_capacity(SHAPE_CAP), widths: Map.new() })
+}
+
+fn drop_font(mut f: Sized) needs { Ft, Hb } {
+    if f.hb != 0 { Hb.font_destroy(f.hb) }
+    if f.ft != 0 { let _ = Ft.done_face(f.ft) }
+    f = Sized { key: 0u32, ft: 0, hb: 0, ascent: 0.0, descent: 0.0, line: 0.0, cap: 0.0, last_use: 0, used: false }
+}
+
+pub fn Text.close(move t: Text) needs { Ft, Hb } {
+    for i in 0..t.fonts.len() { if t.fonts[i].used { drop_font(mut t.fonts[i]) } }
+    if t.buf != 0 { Hb.buffer_destroy(t.buf) }
+    let _ = Ft.done(t.ft)
+}
+
+/// A new scale: faces are sized in pixels, and what the atlas holds was drawn at the old one.
+pub fn Text.set_scale(mut t: Text, scale: f32) needs { Ft, Hb } {
+    if !(scale >= 0.25) || scale == t.scale { return }
+    t.scale = scale
+    for i in 0..t.fonts.len() { if t.fonts[i].used { drop_font(mut t.fonts[i]) } }
+    t.atlas.full = true
+    t.widths = Map.new()
+}
+
+/// Before a frame shapes anything: the atlas starts over when the last frame filled it.
+pub fn Text.begin_frame(mut t: Text) { if t.atlas.full { t.atlas.reset() } }
+
+/// The size in points times 16 that `ui` writes in a run; 0 for a size that is no size.
+fn size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u16 }
+    if size_pt >= 4095.9375 { return 65535u16 }
+    let sm = std.f64.round(size_pt.to_f64() * 16.0).to_i64()
+    if sm < 1 { 1u16 } else { sm.to_u16() }
+}
+
+fn quarter_px(milli: u16, scale: f32) -> u32 {
+    let pt = std.f32.max(milli.to_f32() / 16.0, 6.0)
+    let q4 = std.f32.round(pt * scale * 4.0)
+    if q4 < 24.0 { 24u32 } else if q4 > 65535.0 { 65535u32 } else { q4.to_u32() }
+}
+
+/// A slot at a size, made on first use and kept while it is among the 96 last used. A slot
+/// nobody filled is the regular sans. Returns its place in `t.fonts`.
+fn font_at(mut t: Text, slot_in: u64, milli: u16) -> Option<u64> needs { Ft, Hb, std.Unsafe } {
+    if milli == 0u16 { return .None }
+    let slot = if slot_in == FALLBACK { FALLBACK } else if slot_in >= FACE_SLOTS || !t.faces[slot_in].set { 0 } else { slot_in }
+    let px_q4 = quarter_px(milli, t.scale)
+    let key = (slot.to_u32() << 16) | px_q4
+    let free: Option<u64> = .None
+    let cold: u64 = 0
+    for i in 0..t.fonts.len() {
+        let f = t.fonts[i]
+        if f.used && f.key == key {
+            t.clock += 1
+            t.fonts[i].last_use = t.clock
+            return .Some(i)
+        }
+        if !f.used { if free is .None { free = .Some(i) } } else if !t.fonts[cold].used || f.last_use < t.fonts[cold].last_use { cold = i }
+    }
+    let at = free ?? cold
+    if t.fonts[at].used { drop_font(mut t.fonts[at]) }
+    if !t.faces[slot].set { return .None }
+    let face = 0u64
+    let opened = provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(t.faces[slot].path) catch { std.Malformed { .. } => return .None }
+        Ft.new_face(t.ft, path, t.faces[slot].index.to_i64(), mut face)
+    }
+    if opened != 0 || face == 0 { return .None }
+    if Ft.set_char_size(face, 0, (px_q4 * 16u32).to_i64(), 72u32, 72u32) != 0 {
+        let _ = Ft.done_face(face)
+        return .None
+    }
+    let hb = Hb.ft_font(face)
+    if hb == 0 {
+        let _ = Ft.done_face(face)
+        return .None
+    }
+    let size = u64_at(face, FACE_SIZE)
+    let ascent = i64_at(size, SIZE_ASCENDER).to_f32() / 64.0
+    let descent = -(i64_at(size, SIZE_DESCENDER).to_f32()) / 64.0
+    let line = std.f32.max(i64_at(size, SIZE_HEIGHT).to_f32() / 64.0, ascent + descent)
+    let cap: f32 = 0.0
+    let os2 = Ft.sfnt_table(face, 2)
+    if os2 != 0 {
+        let version = u16_at(os2, OS2_VERSION)
+        let cap_units = i16_at(os2, OS2_CAP_HEIGHT)
+        if version >= 2u16 && version != 0xFFFFu16 && cap_units > 0i16 && u16_at(face, FACE_UNITS_PER_EM) > 0u16 {
+            cap = Ft.mul_fix(cap_units.to_i64(), i64_at(size, SIZE_Y_SCALE)).to_f32() / 64.0
+        }
+    }
+    if !(cap > 0.0) {
+        let h = Ft.char_index(face, 72)
+        if h != 0u32 && Ft.load_glyph(face, h, LOAD_LIGHT) == 0 {
+            let slot_p = u64_at(face, FACE_GLYPH)
+            let by = i64_at(slot_p, SLOT_BEARING_Y)
+            let gh = i64_at(slot_p, SLOT_METRICS_HEIGHT)
+            if by > 0 { cap = by.to_f32() / 64.0 } else if gh > 0 { cap = gh.to_f32() / 64.0 }
+        }
+    }
+    t.clock += 1
+    t.fonts[at] = Sized { key, ft: face, hb, ascent, descent, line, cap: if cap > 0.0 { cap } else { 0.0 }, last_use: t.clock, used: true }
+    .Some(at)
+}
+
+/// Registers a face of the program's own in a slot: a family, or a font file when it has a slash.
+pub fn Text.register(mut t: Text, face: u64, spec: str, weight: u64) -> bool needs { Ft, Hb, Fc, std.Unsafe } {
+    if face < 16 || face >= FACE_SLOTS || spec.is_empty() || spec.len() >= 1024 { return false }
+    let found = FaceFile { path: "", index: 0, set: false }
+    if spec.contains("/") {
+        let probe = 0u64
+        let ok = provide { std.mem.Arena } {
+            let path = std.ffi.CStr.from_str(spec) catch { std.Malformed { .. } => return false }
+            Ft.new_face(t.ft, path, 0, mut probe)
+        }
+        if ok == 0 && probe != 0 {
+            let _ = Ft.done_face(probe)
+            found = FaceFile { path: spec.clone(), index: 0, set: true }
+        }
+    } else {
+        let w = fc_weight(if weight > 3 { 3 } else { weight })
+        found = fc_find(c"family", spec, w, true)
+        if !found.set { found = fc_find(c"postscriptname", spec, w, true) }
+    }
+    for i in 0..t.fonts.len() { if t.fonts[i].used && (t.fonts[i].key >> 16).to_u64() == face { drop_font(mut t.fonts[i]) } }
+    t.atlas.full = true
+    t.widths = Map.new()
+    let ok = found.set
+    t.faces[face] = move found
+    ok
+}
+
+/// The coverage of a glyph at one of the four positions within the pixel, drawn the first time.
+fn raster(mut t: Text, f: Sized, glyph: u32, bin: u32) -> Option<host.Cell> needs { Ft, Mem, std.Unsafe } {
+    let key = (f.key.to_u64() << 26) | ((glyph & 0xFFFFFFu32).to_u64() << 2) | (bin & 3u32).to_u64()
+    if t.atlas.find(key) is .Some(cell) { return .Some(cell) }
+    Ft.set_shift(f.ft, 0, FtVector { x: (bin * 16u32).to_i64(), y: 0 })
+    let err = Ft.load_glyph(f.ft, glyph, LOAD_LIGHT)
+    let slot = u64_at(f.ft, FACE_GLYPH)
+    if err == 0 { err = Ft.render_glyph(slot, 0) }
+    Ft.no_shift(f.ft, 0, 0)
+    let gw: u64 = if err != 0 { 0 } else { u32_at(slot, SLOT_BITMAP_WIDTH).to_u64() }
+    let gh: u64 = if err != 0 { 0 } else { u32_at(slot, SLOT_BITMAP_ROWS).to_u64() }
+    let pitch = i32_at(slot, SLOT_BITMAP_PITCH)
+    let stride: u64 = if pitch >= 0 { pitch.to_u64() } else { (-pitch).to_u64() }
+    let buffer = u64_at(slot, SLOT_BITMAP_BUFFER)
+    // Nothing to draw (a space, a colour bitmap): remembered, so that it is not loaded again.
+    if gw == 0 || gh == 0 || gw > GLYPH_MAX_PX || gh > GLYPH_MAX_PX || buffer == 0 || stride < gw || u8_at(slot, SLOT_BITMAP_MODE) != 2u8 {
+        t.atlas.keep_empty(key)
+        return t.atlas.find(key)
+    }
+    let left = i32_at(slot, SLOT_BITMAP_LEFT).to_i16()
+    let top = i32_at(slot, SLOT_BITMAP_TOP).to_i16()
+    let .Some(cell) = t.atlas.place(key, gw, gh, left, top) else { return .None }
+    for r in 0..gh {
+        // A negative pitch is bottom-up: the buffer holds the last row first.
+        let row = (if pitch >= 0 { r } else { gh - 1 - r }) * stride
+        let at = (cell.y.to_u64() + r) * host.ATLAS + cell.x.to_u64()
+        let dst = t.atlas.px.items.slice_mut(at, at + gw)
+        let _ = Mem.take(mut dst, buffer + row, gw)
+    }
+    .Some(cell)
+}
+
+/// The Unicode scalar that begins at byte `at` of `s`.
+fn scalar_at(s: [u8], at: u64) -> u32 {
+    if at >= s.len { return 0u32 }
+    let b0 = s[at].to_u32()
+    if b0 < 0x80u32 { return b0 }
+    if b0 >= 0xF0u32 && at + 3 < s.len { return ((b0 & 7u32) << 18) | ((s[at + 1].to_u32() & 63u32) << 12) | ((s[at + 2].to_u32() & 63u32) << 6) | (s[at + 3].to_u32() & 63u32) }
+    if b0 >= 0xE0u32 && at + 2 < s.len { return ((b0 & 15u32) << 12) | ((s[at + 1].to_u32() & 63u32) << 6) | (s[at + 2].to_u32() & 63u32) }
+    if b0 >= 0xC0u32 && at + 1 < s.len { return ((b0 & 31u32) << 6) | (s[at + 1].to_u32() & 63u32) }
+    0xFFFDu32
+}
+
+/// Shapes `s` into `t.shaped`; a glyph the face lacks comes from the fallback. Returns the whole advance.
+fn shape(mut t: Text, f: Sized, fb: Option<Sized>, s: [u8]) -> f32 needs { Ft, Hb, std.Unsafe } {
+    t.shaped.clear()
+    Hb.buffer_clear(t.buf)
+    let len = std.num.min<u64>(s.len, 0x7FFFFFFF).to_i32()
+    Hb.buffer_add(t.buf, s, len, 0u32, len)
+    Hb.buffer_guess(t.buf)
+    Hb.shape(f.hb, t.buf, 0, 0u32)
+    let count = 0u32
+    let info = Hb.infos(t.buf, mut count)
+    let pos = Hb.positions(t.buf, mut count)
+    let n = std.num.min<u64>(count.to_u64(), SHAPE_CAP)
+    let w: f32 = 0.0
+    for i in 0..n {
+        // `hb_glyph_info_t` and `hb_glyph_position_t` are 20 bytes each.
+        let g = Shaped {
+            glyph: u32_at(info, i * 20), cluster: u32_at(info, i * 20 + 8)
+            adv: i32_at(pos, i * 20).to_f32() / 64.0, dx: i32_at(pos, i * 20 + 8).to_f32() / 64.0, dy: i32_at(pos, i * 20 + 12).to_f32() / 64.0, fb: false
+        }
+        if g.glyph == 0u32 {
+            if fb is .Some(b) {
+                let fg = Ft.char_index(b.ft, scalar_at(s, g.cluster.to_u64()).to_u64())
+                if fg != 0u32 && Ft.load_glyph(b.ft, fg, LOAD_LIGHT) == 0 {
+                    g = Shaped { glyph: fg, cluster: g.cluster, adv: i64_at(u64_at(b.ft, FACE_GLYPH), SLOT_ADVANCE_X).to_f32() / 64.0, dx: 0.0, dy: 0.0, fb: true }
+                }
+            }
+        }
+        t.shaped.push(g)
+        w += g.adv
+    }
+    w
+}
+
+/// What a run adds to every glyph it places.
+@derive(Copy)
+struct Emit { shift_x: f32, shift_y: f32, loose: f32 }
+
+fn emit_glyph(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, glyph: u32, gx: f32, base: f32, dy: f32) needs { Ft, Mem, std.Unsafe } {
+    if !std.f32.is_finite(gx) || !std.f32.is_finite(base) || !std.f32.is_finite(dy) { return }
+    let fl = std.f32.floor(gx)
+    let bin = std.f32.floor((gx - fl) * 4.0).to_u32() & 3u32
+    let .Some(cell) = raster(mut t, f, glyph, bin) else { return }
+    if cell.w == 0u16 || cell.h == 0u16 { return }
+    // At rest a glyph is the raster of its quarter-pixel position on a whole pixel, its baseline on
+    // a whole pixel. A run in motion is that same raster moved by its shift, between pixels.
+    let snap_y = std.f32.round(base - dy)
+    let x = fl + cell.left.to_f32()
+    let y = snap_y - cell.top.to_f32()
+    if em.shift_x != 0.0 || em.shift_y != 0.0 || em.loose != 0.0 {
+        x = x + em.shift_x + em.loose * (gx - fl - 0.25 * bin.to_f32())
+        y = y + em.shift_y + em.loose * (base - dy - snap_y)
+    }
+    out.push(host.Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+}
+
+fn emit_range(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, i0: u64, i1: u64, x: f32, base: f32) needs { Ft, Mem, std.Unsafe } {
+    let pen = x
+    for i in i0..i1 {
+        let g = t.shaped[i]
+        let face = if g.fb { fb ?? f } else { f }
+        emit_glyph(mut t, mut out, em, face, g.glyph, pen + g.dx, base, g.dy)
+        pen += g.adv
+    }
+}
+
+fn emit_line(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, s: [u8], tr: ui.engine.TextRun) needs { Ft, Hb, Mem, std.Unsafe } {
+    let sc = t.scale
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let tw = shape(mut t, f, fb, s)
+    let n = t.shaped.len()
+    let keep = n
+    let ell = 0u32
+    if tw > (rect[2] + 1.0) * sc && rect[2] > 20.0 {
+        // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
+        let ell_adv: f32 = 0.0
+        ell = Ft.char_index(f.ft, 0x2026)
+        if ell != 0u32 && Ft.load_glyph(f.ft, ell, LOAD_LIGHT) == 0 { ell_adv = i64_at(u64_at(f.ft, FACE_GLYPH), SLOT_ADVANCE_X).to_f32() / 64.0 }
+        let w: f32 = 0.0
+        keep = 0
+        while keep < n && w + t.shaped[keep].adv <= box_w - ell_adv {
+            w += t.shaped[keep].adv
+            keep += 1
+        }
+        tw = w + ell_adv
+    }
+    let ox = box_x
+    let al = tr.align & 3u8
+    if al == 1u8 && tw < box_w { ox += (box_w - tw) * 0.5 } else if al == 2u8 && tw < box_w { ox += box_w - tw }
+    let base: f32 = if (tr.align & 4u8) != 0u8 && f.cap > 0.0 {
+        rect[1] * sc + (rect[3] * sc + f.cap) * 0.5
+    } else {
+        rect[1] * sc + (rect[3] * sc + f.ascent - f.descent) * 0.5
+    }
+    emit_range(mut t, mut out, em, f, fb, 0, keep, ox, base)
+    if keep < n && ell != 0u32 {
+        let pen = ox
+        for i in 0..keep { pen += t.shaped[i].adv }
+        emit_glyph(mut t, mut out, em, f, ell, pen, base, 0.0)
+    }
+}
+
+/// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+fn emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, f: Sized, fb: Option<Sized>, s: [u8], tr: ui.engine.TextRun) needs { Ft, Hb, Mem, std.Unsafe } {
+    let sc = t.scale
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let bottom = (rect[1] + rect[3]) * sc
+    let pitch = f.line
+    let base = rect[1] * sc + pitch - f.descent
+    let lines: u64 = 0
+    let p0: u64 = 0
+    while p0 <= s.len {
+        let p1 = p0
+        while p1 < s.len && s[p1] != '\n' { p1 += 1 }
+        let n: u64 = 0
+        if p1 > p0 {
+            let _ = shape(mut t, f, fb, s[p0..p1])
+            n = t.shaped.len()
+        } else { t.shaped.clear() }
+        let start: u64 = 0
+        loop {
+            if base + f.descent > bottom + 0.5 || lines >= MAX_LINES { return }
+            let w: f32 = 0.0
+            let i = start
+            let brk: Option<u64> = .None
+            while i < n {
+                let a = t.shaped[i].adv
+                if w + a > box_w && i > start { break }
+                if s[p0 + t.shaped[i].cluster.to_u64()] == ' ' { brk = .Some(i) }
+                w += a
+                i += 1
+            }
+            let end = i
+            let next = i
+            if i < n {
+                if brk is .Some(b) {
+                    if b > start { end = b; next = b + 1 }
+                }
+            }
+            emit_range(mut t, mut out, em, f, fb, start, end, box_x, base)
+            lines += 1
+            base += pitch
+            start = next
+            if start >= n { break }
+        }
+        if p1 >= s.len { break }
+        p0 = p1 + 1
+    }
+}
+
+fn lin(c: u8) -> f32 {
+    let s = c.to_f32() / 255.0
+    if s <= 0.04045 { s / 12.92 } else { std.f32.pow((s + 0.055) / 1.055, 2.4) }
+}
+
+/// What `ui` rounds a colour to on its way to the graphics card: 16-bit floating point.
+fn half(x: f32) -> f32 { x.to_f16().to_f32() }
+
+fn bits_u32(x: f32) -> u32 { x.to_bits() }
+
+/// Shapes the runs of a frame into glyphs, each run with its ink and its clip. `frame_clips` are
+/// the clips `ui` sent, which a run may name.
+pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], frame_clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Ft, Hb, Mem, std.Unsafe } {
+    for tr in runs {
+        if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.byte_off.to_u64() + tr.byte_len.to_u64() > text.len { continue }
+        let rect = std.simd.f32x4.to_array(tr.rect)
+        if !std.f32.is_finite(rect[0]) || !std.f32.is_finite(rect[1]) || !std.f32.is_finite(rect[2]) || !std.f32.is_finite(rect[3]) { continue }
+        if !(rect[2] > 1.0) || !(rect[3] > 1.0) || tr.rgba[3] == 0u8 { continue }
+        let shift = std.simd.f32x2.to_array(tr.shift)
+        let sx: f32 = if std.f32.is_finite(shift[0]) { shift[0] } else { 0.0 }
+        let sy: f32 = if std.f32.is_finite(shift[1]) { shift[1] } else { 0.0 }
+        let em = Emit { shift_x: sx * t.scale, shift_y: sy * t.scale, loose: if std.f32.is_finite(tr.loose) { std.f32.clamp(tr.loose, 0.0, 1.0) } else { 0.0 } }
+        let by_slot = (tr.align & 64u8) != 0u8
+        let banded = (tr.align & 72u8) == 72u8
+        let clip = std.simd.f32x4.to_array(tr.clip)
+        let zero4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        let ref_clip = ui.engine.ClipRect { rect: zero4, radii: zero4 }
+        let has_ref = false
+        let band: u8 = 0
+        // Glyphs are clipped to the run's rectangle, where it is drawn, cut by its clip when it has one.
+        let cx = rect[0] + sx
+        let cy = rect[1] + sy
+        let cw = rect[2]
+        let ch = rect[3]
+        if by_slot {
+            let slot = bits_u32(clip[0])
+            if banded { band = (bits_u32(clip[1]) & 255u32).to_u8() }
+            if !(banded && slot == 0xFFFFFFFFu32) {
+                if slot.to_u64() >= frame_clips.len { continue }
+                ref_clip = frame_clips[slot.to_u64()]
+                let rc = std.simd.f32x4.to_array(ref_clip.rect)
+                if !std.f32.is_finite(rc[0]) || !std.f32.is_finite(rc[1]) || !std.f32.is_finite(rc[2]) || !std.f32.is_finite(rc[3]) { continue }
+                if rc[0] != 0.0 || rc[1] != 0.0 || rc[2] != 0.0 || rc[3] != 0.0 {
+                    let x0 = std.f32.max(cx, rc[0])
+                    let y0 = std.f32.max(cy, rc[1])
+                    let x1 = std.f32.min(cx + cw, rc[0] + rc[2])
+                    let y1 = std.f32.min(cy + ch, rc[1] + rc[3])
+                    cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
+                    has_ref = true
+                }
+            }
+        } else if clip[0] != 0.0 || clip[1] != 0.0 || clip[2] != 0.0 || clip[3] != 0.0 {
+            if !std.f32.is_finite(clip[0]) || !std.f32.is_finite(clip[1]) || !std.f32.is_finite(clip[2]) || !std.f32.is_finite(clip[3]) { continue }
+            let x0 = std.f32.max(cx, clip[0])
+            let y0 = std.f32.max(cy, clip[1])
+            let x1 = std.f32.min(cx + cw, clip[0] + clip[2])
+            let y1 = std.f32.min(cy + ch, clip[1] + clip[3])
+            cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
+        }
+        if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || !(cw > 0.5) || !(ch > 0.5) { continue }
+        let fbi = font_at(mut t, FALLBACK, tr.size_milli)
+        let .Some(fi) = font_at(mut t, tr.face.to_u64(), tr.size_milli) else { continue }
+        let f = t.fonts[fi]
+        let fb: Option<Sized> = match fbi {
+            .Some(i) => if t.fonts[i].used && t.fonts[i].ft != f.ft { .Some(t.fonts[i]) } else { .None }
+            .None => .None
+        }
+        let clip_y = cy
+        let clip_h = ch
+        let feather = 0u32
+        let rc = std.simd.f32x4.to_array(ref_clip.rect)
+        let has_fade_rect = if by_slot { has_ref && rc[2] > 0.0 && rc[3] > 0.0 } else { clip[2] > 0.0 && clip[3] > 0.0 }
+        if std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0 && has_fade_rect {
+            feather = std.f32.round(std.f32.min(255.0, tr.fade_y) * 64.0).to_u32() & 0x3FFFu32
+            clip_y = if by_slot { rc[1] } else { clip[1] }
+            clip_h = if by_slot { rc[3] } else { clip[3] }
+        }
+        // A rounded clip of `ui`'s keeps its corners; they are not shrunk to the run's part of it.
+        let run_clip = ui.engine.ClipRect { rect: std.simd.f32x4.from_array([cx, clip_y, cw, clip_h]), radii: if has_ref { ref_clip.radii } else { zero4 } }
+        let pol: u8 = if (tr.align & 16u8) != 0u8 { 1u8 } else if (tr.align & 32u8) != 0u8 { 2u8 } else { 0u8 }
+        let a = tr.rgba[3].to_f32() / 255.0
+        let first = out.len()
+        let s = text[tr.byte_off.to_u64()..tr.byte_off.to_u64() + tr.byte_len.to_u64()]
+        let size_pt = tr.size_milli.to_f32() / 16.0
+        if (tr.align & 4u8) == 0u8 && rect[3] > size_pt * 2.2 { emit_wrapped(mut t, mut out, em, f, fb, s, tr) } else { emit_line(mut t, mut out, em, f, fb, s, tr) }
+        if out.len() == first { continue }
+        out_runs.push(host.Run {
+            first: first.to_u32(), count: (out.len() - first).to_u32()
+            r: half(lin(tr.rgba[0]) * a), g: half(lin(tr.rgba[1]) * a), b: half(lin(tr.rgba[2]) * a), a: half(a)
+            pol, band, overlay: (tr.align & 128u8) != 0u8, clip: run_clip, feather
+        })
+    }
+}
+
+/// The width of one line of text in points, by HarfBuzz's advances, drawing nothing.
+pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 needs { Ft, Hb, std.Unsafe } {
+    if text.len == 0 || text.len > 1048576 || !std.f32.is_finite(size_pt) || !(size_pt > 0.0) { return 0.0 }
+    let milli = size_milli(size_pt)
+    if milli == 0u16 { return 0.0 }
+    let slot = if face < FACE_SLOTS { face } else { 0 }
+    let fbi = font_at(mut t, FALLBACK, milli)
+    let .Some(fi) = font_at(mut t, slot, milli) else { return 0.0 }
+    let f = t.fonts[fi]
+    let fb: Option<Sized> = match fbi {
+        .Some(i) => if t.fonts[i].used && t.fonts[i].ft != f.ft { .Some(t.fonts[i]) } else { .None }
+        .None => .None
+    }
+    let w = shape(mut t, f, fb, text)
+    if w > 0.0 { w / t.scale } else { 0.0 }
+}
+
+/// Ascent, descent (positive), leading and cap height of a slot at a size, in points.
+pub fn Text.metrics(mut t: Text, size_pt: f32, face: u64) -> Option<[f32; 4]> needs { Ft, Hb, std.Unsafe } {
+    let milli = size_milli(size_pt)
+    if milli == 0u16 { return .None }
+    let .Some(fi) = font_at(mut t, if face < FACE_SLOTS { face } else { 0 }, milli) else { return .None }
+    let f = t.fonts[fi]
+    let sc = t.scale
+    let asc = f.ascent / sc
+    let desc = std.f32.max(f.descent / sc, 0.0)
+    let line = std.f32.max(f.line / sc, asc + desc)
+    let lead = std.f32.max(line - asc - desc, 0.0)
+    let cap = std.f32.max(f.cap / sc, 0.0)
+    if !std.f32.is_finite(asc) || !(asc > 0.0) || !std.f32.is_finite(desc) || !std.f32.is_finite(lead) || !std.f32.is_finite(cap) { return .None }
+    .Some([asc, desc, lead, cap])
+}

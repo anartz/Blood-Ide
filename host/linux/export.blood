@@ -1,0 +1,298 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The functions `ui` asks its host for, `blood_ui_*`, defined in Blood. Each borrows the window's
+/// state from its box, does its work and gives it back; a call that arrives while the state is
+/// out (the window is inside another call) answers as a closed window would.
+///
+/// `ui` marks many of the functions that call these as allocating nothing, and what is allocated
+/// here counts against them: none of these allocates on Blood's heap but `open`, `present_frame`,
+/// `set_title`, `font` and the clipboard, which `ui` calls from places with no such limit.
+namespace host.linux
+
+/// What this host can do beyond the basics, as `ui` asks: nothing optional yet.
+const CAPS: u64 = 0
+
+/// Every library of the system this host calls.
+pub bundle Sys = { Xcb, Shm, Xkb, Ft, Hb, Fc, Mem, C }
+
+/// A claim on a window's state, or nothing when there is no such window or its state is already
+/// out: the call came from inside another one on it.
+fn claim(window: u64) -> Option<std.hot.BoxTicket<Slot>> {
+    match std.hot.try_box_ticket<Slot>(window, KEY) {
+        .Claimed(ticket) => .Some(move ticket)
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+@export("blood_ui_capabilities")
+pub fn ui_capabilities() -> u64 { CAPS }
+
+@export("blood_ui_now_ns")
+pub fn ui_now_ns() -> u64 { provide { Sys } { now_ns() } }
+
+@export("blood_ui_open")
+pub fn ui_open(w: u64, h: u64, title: [u8], kind: u64) -> u64 {
+    provide { std.Unsafe, Sys } {
+        let .Some(s) = open(w, h, title, kind) else { return 0 }
+        let one: Vec<Shell> = Vec.with_capacity(1)
+        one.push(move s)
+        match std.hot.try_box_new<Slot>(Slot { shell: move one }) {
+            .Ok(handle) => handle
+            .Err(back) => {
+                drop_slot(move back)
+                0
+            }
+        }
+    }
+}
+
+fn drop_slot(move slot: Slot) needs { Xcb, Shm, Xkb, Ft, Hb, C } {
+    let Slot { shell } = move slot
+    for s in move shell { close(move s) }
+}
+
+@export("blood_ui_close")
+pub fn ui_close(window: u64) -> u64 {
+    match std.hot.try_box_ticket<Slot>(window, KEY) {
+        .Claimed(ticket) => {
+            let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+            std.hot.box_retire<Slot>(move lease)
+            provide { Sys } { drop_slot(move slot) }
+        }
+        .Invalid => ()
+        .Busy => ()
+    }
+    0
+}
+
+@export("blood_ui_adopt")
+pub fn ui_adopt(window: u64) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let now = provide { Sys } { now_ns() }
+    slot.shell[0].inbox.clear()
+    let _ = slot.shell[0].inbox.push(host.event(host.EV_RESIZE, 0u32, (slot.shell[0].w_pt * 16u32).to_i32(), (slot.shell[0].h_pt * 16u32).to_i32(), now))
+    let _ = slot.shell[0].inbox.push(host.event(if slot.shell[0].focused { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now))
+    std.hot.box_restore<Slot>(move lease, move slot)
+    window
+}
+
+@export("blood_ui_set_visible")
+pub fn ui_set_visible(window: u64, visible: u64) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let out = provide { Sys } { set_visible(mut slot.shell[0], visible != 0) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    out
+}
+
+@export("blood_ui_set_title")
+pub fn ui_set_title(window: u64, title: [u8]) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    provide { std.Unsafe, Sys } { set_title(mut slot.shell[0], title) }
+    let ok: u64 = if slot.shell[0].dead { 0 } else { 1 }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    ok
+}
+
+@export("blood_ui_set_theme")
+pub fn ui_set_theme(window: u64, light: u64) -> u64 { let _ = window; let _ = light; 0 }
+
+@export("blood_ui_set_window_level")
+pub fn ui_set_window_level(window: u64, level: u64) -> u64 { let _ = window; let _ = level; 0 }
+
+@export("blood_ui_set_logical_size")
+pub fn ui_set_logical_size(window: u64, w_pt: u32, h_pt: u32) {
+    if w_pt < 10u32 || h_pt < 10u32 { return }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    if !slot.shell[0].dead {
+        slot.shell[0].w_pt = std.num.min<u32>(w_pt, 16384u32)
+        slot.shell[0].h_pt = std.num.min<u32>(h_pt, 16384u32)
+        provide { Sys } { let _ = Xcb.configure_window(slot.shell[0].conn, slot.shell[0].win, 12u16, [slot.shell[0].w_pt, slot.shell[0].h_pt]) }
+    }
+    std.hot.box_restore<Slot>(move lease, move slot)
+}
+
+@export("blood_ui_set_min_size")
+pub fn ui_set_min_size(window: u64, min_w_pt: f32, min_h_pt: f32) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    slot.shell[0].min_w = min_w_pt
+    slot.shell[0].min_h = min_h_pt
+    std.hot.box_restore<Slot>(move lease, move slot)
+    1
+}
+
+@export("blood_ui_set_cursor")
+pub fn ui_set_cursor(window: u64, kind: u32) -> u64 { let _ = window; let _ = kind; 0 }
+
+@export("blood_ui_set_overlay_hits")
+pub fn ui_set_overlay_hits(window: u64, rects: [ui.engine.ClipRect], blocking_len: u64) -> u64 {
+    let _ = window
+    if blocking_len > rects.len || rects.len > 16384 { 0 } else { 1 }
+}
+
+@export("blood_ui_toggle_fullscreen")
+pub fn ui_toggle_fullscreen(window: u64) -> u64 { let _ = window; 0 }
+
+@export("blood_ui_post_event")
+pub fn ui_post_event(window: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let now = provide { Sys } { now_ns() }
+    let ok = slot.shell[0].inbox.push(host.event(kind.to_u32(), mods.to_u32(), a.to_i32(), b.to_i32(), now))
+    std.hot.box_restore<Slot>(move lease, move slot)
+    if ok { 1 } else { 0 }
+}
+
+@export("blood_ui_poll")
+pub fn ui_poll(window: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 {
+    if ev.len == 0 { return 0 }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let n = provide { std.Unsafe, Sys } { poll(mut slot.shell[0], wait_ms, mut ev) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    n
+}
+
+pub extern service Calls {
+    /// `ui`'s callback for a resize that must be drawn before the call returns.
+    @indirect fn live(f: u64, target: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64
+}
+
+@export("blood_ui_poll_live")
+pub fn ui_poll_live(window: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent], on_live: Option<std.ffi.CFn<ui.LiveEventCAbi>>, ctx: u64) -> u64 {
+    let n = ui_poll(window, wait_ms, mut ev)
+    let .Some(f) = on_live else { return n }
+    // The window's state is back in its box: the callback draws through this same host.
+    let kept: u64 = 0
+    for i in 0..n {
+        let e = ev[i]
+        if e.kind == host.EV_RESIZE {
+            let handled = provide { std.Unsafe } { provide { Calls } { Calls.live(f.raw(), window, e, ctx) } }
+            if handled != 0 { continue }
+        }
+        ev[kept] = e
+        kept += 1
+    }
+    kept
+}
+
+@export("blood_ui_wait")
+pub fn ui_wait(wait_ms: u64) {
+    if wait_ms == 0 { return }
+    let none: [PollFd; 0] = []
+    provide { Sys } { let _ = C.poll(mut none, std.num.min<u64>(wait_ms, 2000).to_i32()) }
+}
+
+@export("blood_ui_present_frame")
+pub fn ui_present_frame(
+    window: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], icons: [ui.engine.IconRun], runs: [ui.engine.TextRun], text_bytes: [u8]
+    strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect], flags: u64, sidebar_w_milli: u64,
+) -> u64 {
+    let extra = tris.len + icons.len + strokes.len + images.len
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    slot.shell[0].undrawn += extra
+    let us = provide { std.Unsafe, Sys } { present(mut slot.shell[0], quads, runs, text_bytes, clips, flags, sidebar_w_milli.to_f32() / 256.0) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    us
+}
+
+@export("blood_ui_gpu_fence")
+pub fn ui_gpu_fence(window: u64, token: u64) -> u64 { let _ = window; let _ = token; 0 }
+
+@export("blood_ui_font")
+pub fn ui_font(window: u64, face: u64, spec: [u8], weight: u64) -> u64 {
+    let name = std.text.from_utf8_slice(spec) catch { std.Malformed { .. } => "" }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let ok = provide { std.Unsafe, Sys } { slot.shell[0].text.register(face, name, weight) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    if ok { 1 } else { 0 }
+}
+
+@export("blood_ui_measure_text")
+pub fn ui_measure_text(window: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 {
+    let _ = family
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0.0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let w = provide { std.Unsafe, Sys } { slot.shell[0].text.measure(text, size_pt, weight) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    w
+}
+
+@export("blood_ui_font_metrics")
+pub fn ui_font_metrics(window: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 {
+    if out.len < 4 { return 0 }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let m = provide { std.Unsafe, Sys } { slot.shell[0].text.metrics(size_pt, face) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    let .Some(v) = m else { return 0 }
+    for i in 0..4u64 { out[i] = v[i] }
+    4
+}
+
+@export("blood_ui_clipboard_read")
+pub fn ui_clipboard_read(window: u64, mut out: [u8]) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let n = std.num.min<u64>(slot.shell[0].clipboard.len(), out.len)
+    for i in 0..n { out[i] = slot.shell[0].clipboard[i] }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    n
+}
+
+@export("blood_ui_clipboard_write")
+pub fn ui_clipboard_write(window: u64, text: [u8]) -> u64 {
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    slot.shell[0].clipboard.clear()
+    for b in text { slot.shell[0].clipboard.push(b) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    1
+}
+
+@export("blood_ui_window_display")
+pub fn ui_window_display(window: u64, mut out: [ui.DisplayMetrics]) -> u64 {
+    if out.len < 1 { return 0 }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    out[0] = display(slot.shell[0])
+    std.hot.box_restore<Slot>(move lease, move slot)
+    1
+}
+
+@export("blood_ui_a11y_update")
+pub fn ui_a11y_update(window: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 {
+    let _ = window; let _ = nodes; let _ = removed; let _ = text_bytes; let _ = focus_id; let _ = focus_changed
+    0
+}
+
+@export("blood_ui_set_ime_cursor")
+pub fn ui_set_ime_cursor(window: u64, cursor: [ui.ImeCursor]) -> u64 { let _ = window; let _ = cursor; 0 }
+
+@export("blood_ui_ime_preedit")
+pub fn ui_ime_preedit(window: u64, mut out: [u8]) -> u64 { let _ = window; let _ = out.len; 0 }
+
+@export("blood_ui_ime_commit")
+pub fn ui_ime_commit(window: u64, mut out: [u8]) -> u64 { let _ = window; let _ = out.len; 0 }
+
+@export("blood_ui_set_screen_share_private")
+pub fn ui_set_screen_share_private(window: u64, hidden: u64) -> u64 { let _ = window; let _ = hidden; 0 }
+
+@export("blood_ui_set_panel_origin")
+pub fn ui_set_panel_origin(window: u64, x: f32, y: f32) -> u64 { let _ = window; let _ = x; let _ = y; 0 }
+
+@export("blood_ui_watch_fd")
+pub fn ui_watch_fd(window: u64, fd: i32, event_kind: u32) -> u64 { let _ = window; let _ = fd; let _ = event_kind; 0 }
+
+@export("blood_ui_rearm_fd")
+pub fn ui_rearm_fd(watch: u64) -> u64 { let _ = watch; 0 }
+
+@export("blood_ui_unwatch_fd")
+pub fn ui_unwatch_fd(watch: u64) -> u64 { let _ = watch; 0 }
