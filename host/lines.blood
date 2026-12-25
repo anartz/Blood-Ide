@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The lines a text engine has already shaped, so that a window that scrolls or blinks does not ask
+/// for them again. Everything it will ever use is taken when the window opens. There are two halves:
+/// a new line goes into the young one, and when that is full the old one is emptied and becomes the
+/// young one. A line found in the old half is copied into the young one, so what is in use stays.
+namespace host
+
+/// A letter of a shaped line: its number in the font, the byte it comes from, how far it moves the
+/// pen and how far it sits from it, in pixels; and whether the fallback font has it.
+@derive(Copy)
+pub struct Shaped { glyph: u32, cluster: u32, adv: f32, dx: f32, dy: f32, fb: bool }
+
+/// How many lines, letters and bytes of text a half holds. A 4K window full of code is some 3,000
+/// runs of 30,000 letters.
+const LINES: u64 = 8192
+const LETTERS: u64 = 65536
+const TEXT: u64 = 262144
+/// The longest line that is kept, in letters: what `find` writes into has room for as many.
+pub const LONGEST: u64 = 4096
+/// Twice the lines, so that a search ends soon. A power of two.
+const SLOTS: u64 = 16384
+
+@derive(Copy)
+struct Entry { font: u64, text: u32, bytes: u32, first: u32, count: u32, width: f32 }
+
+struct Half {
+    /// For each slot the line's hash, or 0 when there is none.
+    tags: Vec<u64>
+    entries: Vec<Entry>
+    letters: Vec<Shaped>
+    text: Vec<u8>
+    lines: u64
+}
+
+pub struct Lines { priv young: Half, priv old: Half }
+
+fn Half.new() -> Half {
+    Half {
+        tags: Vec.filled<u64>(SLOTS, 0), entries: Vec.filled<Entry>(SLOTS, Entry { font: 0, text: 0u32, bytes: 0u32, first: 0u32, count: 0u32, width: 0.0 })
+        letters: Vec.with_capacity(LETTERS), text: Vec.with_capacity(TEXT), lines: 0
+    }
+}
+
+pub fn Lines.new() -> Lines { Lines { young: Half.new(), old: Half.new() } }
+
+fn Half.clear(mut h: Half) {
+    for t in mut h.tags { t = 0u64 }
+    h.letters.clear()
+    h.text.clear()
+    h.lines = 0
+}
+
+/// Forgets every line: a font or the scale has changed.
+@budget(max_heap_allocs: 0)
+pub fn Lines.clear(mut l: Lines) {
+    l.young.clear()
+    l.old.clear()
+}
+
+/// Never 0, which marks an empty slot.
+@overflow(wrap)
+fn line_hash(font: u64, s: [u8]) -> u64 {
+    let h = mix(0x9E3779B97F4A7C15u64, font)
+    for b in s { h = (h ^ b.to_u64()) * 0x100000001B3u64 }
+    mix(h, s.len) | 1u64
+}
+
+/// Whether the line at `slot` is this very one: the hash only says where to look.
+fn Half.holds(h: Half, slot: u64, font: u64, s: [u8]) -> bool {
+    let e = h.entries[slot]
+    if e.font != font || e.bytes.to_u64() != s.len { return false }
+    let at = e.text.to_u64()
+    for i in 0..s.len { if h.text[at + i] != s[i] { return false } }
+    true
+}
+
+/// The slot that has the line, or the empty one where it would go.
+fn Half.slot(h: Half, tag: u64, font: u64, s: [u8]) -> (u64, bool) {
+    let at = (tag >> 20) & (SLOTS - 1)
+    loop {
+        if h.tags[at] == 0 { return (at, false) }
+        if h.tags[at] == tag && h.holds(at, font, s) { return (at, true) }
+        at = (at + 1) & (SLOTS - 1)
+    }
+}
+
+fn Half.has_room(h: Half, bytes: u64, letters: u64) -> bool { h.lines < LINES && h.text.len() + bytes <= TEXT && h.letters.len() + letters <= LETTERS }
+
+fn Half.add(mut h: Half, slot: u64, tag: u64, font: u64, s: [u8], letters: [Shaped], width: f32) {
+    h.tags[slot] = tag
+    h.entries[slot] = Entry { font, text: h.text.len().to_u32(), bytes: s.len.to_u32(), first: h.letters.len().to_u32(), count: letters.len.to_u32(), width }
+    for b in s { h.text.push(b) }
+    for g in letters { h.letters.push(g) }
+    h.lines += 1
+}
+
+/// The line as it was shaped before: its letters into `out`, which has room for `LONGEST`, and its width.
+/// `font` names the face and the size.
+@budget(max_heap_allocs: 0)
+pub fn Lines.find(mut l: Lines, font: u64, s: [u8], mut out: Vec<Shaped>) -> Option<f32> {
+    let tag = line_hash(font, s)
+    let (at, found) = l.young.slot(tag, font, s)
+    if found {
+        let e = l.young.entries[at]
+        out.clear()
+        for i in e.first.to_u64()..(e.first + e.count).to_u64() { out.push(l.young.letters[i]) }
+        return .Some(e.width)
+    }
+    let (there, older) = l.old.slot(tag, font, s)
+    if !older { return .None }
+    let e = l.old.entries[there]
+    out.clear()
+    for i in e.first.to_u64()..(e.first + e.count).to_u64() { out.push(l.old.letters[i]) }
+    // With no room it stays where it is: only a new line empties a half.
+    if l.young.has_room(s.len, out.len()) { l.young.add(at, tag, font, s, out.view_of(), e.width) }
+    .Some(e.width)
+}
+
+/// Remembers a line just shaped, which `find` did not have. One too long to leave room for others is
+/// not kept.
+@budget(max_heap_allocs: 0)
+pub fn Lines.keep(mut l: Lines, font: u64, s: [u8], letters: [Shaped], width: f32) {
+    if s.len > 4 * LONGEST || letters.len > LONGEST { return }
+    if !l.young.has_room(s.len, letters.len) {
+        l.old.clear()
+        std.mem.swap(mut l.young, mut l.old)
+    }
+    let tag = line_hash(font, s)
+    let (at, found) = l.young.slot(tag, font, s)
+    if !found { l.young.add(at, tag, font, s, letters, width) }
+}

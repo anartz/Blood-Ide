@@ -1,0 +1,696 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The renderer: it draws a frame of `ui` on the processor, into pixels the system then shows.
+///
+/// What it draws is what the shaders of Blood's own hosts draw, with the same arithmetic: every
+/// pixel takes its colour at its centre, a rectangle's edge is the distance to its rounded outline,
+/// and letters are the coverage their system's text engine gave, taken through the same curve.
+/// Colours are blended in linear light and stored as sRGB bytes, as on an sRGB target.
+///
+/// The window is cut into tiles. Each remembers what was drawn on it last, and only the tiles whose
+/// contents have changed are drawn again, so that a caret that blinks costs one tile.
+namespace host
+
+/// The side of a tile, in pixels.
+pub const TILE: u64 = 128
+/// The side of the texture that holds the letters' coverage.
+pub const ATLAS: u64 = 2048
+/// No window is this many pixels wide or tall, nor half as many.
+const FAR: f32 = 1e6
+
+/// The bits of a rectangle's flags: corners that ease into the sides, drawn over the window, and
+/// clipped by the entry of the frame's list of clips that the upper half of the flags names.
+const SQUIRCLE: u32 = 1
+const OVERLAY: u32 = 4
+const BY_SLOT: u32 = 32
+
+/// A letter placed on the window: where its coverage is in the atlas and where it goes, in pixels.
+@derive(Copy)
+pub struct Glyph { x: f32, y: f32, ax: u16, ay: u16, w: u16, h: u16 }
+
+/// What the letters of one run of text share.
+@derive(Copy)
+pub struct Run {
+    first: u32
+    count: u32
+    /// The ink, linear and premultiplied, as the shader receives it.
+    r: f32, g: f32, b: f32, a: f32
+    /// 1 over a light background, 2 over a dark one, 0 to tell by the ink.
+    pol: u8
+    band: u8
+    overlay: bool
+    /// The rectangle outside which nothing of the run is drawn, in points, and its corners.
+    clip: ui.engine.ClipRect
+    /// How far from the top and bottom of `clip` the letters fade, in 64ths of a point; 0 for none.
+    feather: u32
+}
+
+/// A rectangle of `ui` with its numbers ready to use.
+struct Shape {
+    x: f32, y: f32, w: f32, h: f32
+    kind: u32
+    flags: u32
+    clip: [f32; 4]
+    rad: [f32; 4]
+    border: [f32; 4]
+    fill: [f32; 4]
+    ink: [f32; 4]
+    shadow: [f32; 4]
+    /// The pixels its drawing may touch: from x0, y0 up to but not x1, y1.
+    x0: i64, y0: i64, x1: i64, y1: i64
+    /// A pane: square corners, no border, no shadow, opaque. Its pixels are all `pixel`.
+    flat: bool
+    pixel: u32
+}
+
+/// The ink of a run with its coverage curve worked out, and the pixels it gives over the backgrounds
+/// it has been drawn on.
+struct Shade {
+    key: u64
+    /// The coverage the shader would use for each coverage byte.
+    boost: Vec<f32>
+    /// The backgrounds seen, and for each the 256 pixels a coverage byte gives over it.
+    grounds: Vec<u32>
+    pixels: Vec<u32>
+}
+
+pub struct Canvas {
+    /// In pixels.
+    w: u64
+    h: u64
+    /// Pixels per point.
+    scale: f32
+    /// One word per pixel, 0xffRRGGBB in sRGB: on a little-endian machine, the bytes B, G, R, X.
+    px: Vec<u32>
+    tones: Tones
+    /// What each tile held when it was last drawn, as a hash; 0 when it has to be drawn whatever comes.
+    seen: Vec<u64>
+    cols: u64
+    rows: u64
+    priv shapes: Vec<Shape>
+    priv order: Vec<u64>
+    priv lists: Vec<Vec<u64>>
+    priv hashes: Vec<u64>
+    priv shades: Vec<Shade>
+    /// What the last frame held that this renderer does not draw: glass, gradients, glows, holes.
+    skipped: u64
+}
+
+/// The pixels that changed in a frame: from x0, y0 up to but not x1, y1. Empty when x1 <= x0.
+@derive(Copy)
+pub struct Damage { x0: u64, y0: u64, x1: u64, y1: u64, tiles: u64 }
+
+pub fn Damage.is_empty(d: Damage) -> bool { d.x1 <= d.x0 || d.y1 <= d.y0 }
+
+pub fn Canvas.new(w: u64, h: u64, scale: f32) -> Canvas {
+    let c = Canvas { w: 0, h: 0, scale: 1.0, px: [], tones: Tones.new(), seen: [], cols: 0, rows: 0, shapes: [], order: [], lists: [], hashes: [], shades: [], skipped: 0 }
+    c.resize(w, h, scale)
+    c
+}
+
+/// A new size or scale: everything is drawn again in the next frame.
+pub fn Canvas.resize(mut c: Canvas, w: u64, h: u64, scale: f32) {
+    let w1 = std.num.clamp<u64>(w, 1, 16384)
+    let h1 = std.num.clamp<u64>(h, 1, 16384)
+    if w1 == c.w && h1 == c.h && scale == c.scale { return }
+    c.w = w1
+    c.h = h1
+    c.scale = if scale >= 0.25 { scale } else { 1.0 }
+    c.px = Vec.filled<u32>(w1 * h1, 0xff161618u32)
+    c.cols = (w1 + TILE - 1) / TILE
+    c.rows = (h1 + TILE - 1) / TILE
+    c.seen = Vec.filled<u64>(c.cols * c.rows, 0u64)
+    c.hashes = Vec.filled<u64>(c.cols * c.rows, 0u64)
+    let need = c.cols * c.rows
+    if c.lists.len() < need {
+        c.lists.reserve(need - c.lists.len())
+        while c.lists.len() < need { c.lists.push([]) }
+    }
+}
+
+/// Forgets what the tiles hold: the atlas has been started over, or the window uncovered.
+pub fn Canvas.forget(mut c: Canvas) {
+    for h in mut c.seen { h = 0u64 }
+    c.shades.clear()
+}
+
+@inline @overflow(wrap)
+fn mix(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9E3779B97F4A7C15u64
+    x ^ (x >> 29)
+}
+
+@inline
+fn bits(x: f32) -> u64 { x.to_bits().to_u64() }
+
+fn four(v: simd<f16, 4>) -> [f32; 4] {
+    let a = std.simd.f16x4.to_array(v)
+    [a[0].to_f32(), a[1].to_f32(), a[2].to_f32(), a[3].to_f32()]
+}
+
+/// The whole part of a coordinate in pixels. One further than any window reaches stays at that
+/// distance: as a whole number it would not fit.
+@inline
+fn whole(x: f32) -> i64 { if x > FAR { FAR.to_i64() } else if x > -FAR { std.f32.floor(x).to_i64() } else { -FAR.to_i64() } }
+
+/// The first pixel whose centre is at or past `pt` points, and never under `lo`.
+fn first_at(pt: f32, scale: f32, lo: i64, hi: i64) -> i64 {
+    let guess = whole(pt * scale - 0.5) - 1
+    let p = std.num.clamp<i64>(guess, lo, hi)
+    while p < hi && (p.to_f32() + 0.5) / scale < pt { p += 1 }
+    p
+}
+
+/// One past the last pixel whose centre is at or before `pt` points.
+fn past_at(pt: f32, scale: f32, lo: i64, hi: i64) -> i64 {
+    let guess = whole(pt * scale - 0.5) + 3
+    let p = std.num.clamp<i64>(guess, lo, hi)
+    while p > lo && (p.to_f32() - 0.5) / scale > pt { p -= 1 }
+    p
+}
+
+fn shape_of(q: ui.engine.QuadInst, c: Canvas) -> Shape {
+    let r = std.simd.f32x4.to_array(q.rect)
+    let clip = std.simd.f32x4.to_array(q.clip)
+    let rad = four(q.radii)
+    let border = four(q.border)
+    let fill = four(q.fill)
+    let ink = four(q.second_ink)
+    let shadow = four(q.shadow)
+    let has_shadow = q.kind == 0u32 && shadow[0] > 0.01 && shadow[3] > 0.001
+    let pad: f32 = if has_shadow { shadow[0] * 2.4 + std.f32.abs(shadow[1]) + 2.0 } else { 1.5 }
+    let w = c.w.to_i64()
+    let h = c.h.to_i64()
+    let x0 = first_at(r[0] - pad, c.scale, 0, w)
+    let y0 = first_at(r[1] - pad, c.scale, 0, h)
+    let x1 = past_at(r[0] + r[2] + pad, c.scale, x0, w)
+    let y1 = past_at(r[1] + r[3] + pad, c.scale, y0, h)
+    let square = std.f32.max(std.f32.max(rad[0], rad[1]), std.f32.max(rad[2], rad[3])) <= 0.01
+    let bordered = border[0] > 0.01 && ink[3] > 0.001
+    let flat = q.kind == 0u32 && square && !bordered && !has_shadow && fill[3] >= 1.0 && (q.flags & BY_SLOT) == 0u32
+    let s = Shape { x: r[0], y: r[1], w: r[2], h: r[3], kind: q.kind, flags: q.flags, clip, rad, border, fill, ink, shadow, x0, y0, x1, y1, flat, pixel: 0u32 }
+    if flat { s.pixel = c.tones.pixel(fill[0], fill[1], fill[2]) }
+    s
+}
+
+@overflow(wrap)
+fn shape_hash(s: Shape, clips: [ui.engine.ClipRect]) -> u64 {
+    let h = mix(0x51ED270B0A1Fu64, bits(s.x) | (bits(s.y) << 32))
+    h = mix(h, bits(s.w) | (bits(s.h) << 32))
+    h = mix(h, s.kind.to_u64() | (s.flags.to_u64() << 32))
+    for i in 0..4u64 {
+        h = mix(h, bits(s.clip[i]) | (bits(s.rad[i]) << 32))
+        h = mix(h, bits(s.border[i]) | (bits(s.fill[i]) << 32))
+        h = mix(h, bits(s.ink[i]) | (bits(s.shadow[i]) << 32))
+    }
+    // A clip that is named by its place in the list: what counts is what it says in this frame.
+    if (s.flags & BY_SLOT) != 0u32 {
+        let clip = clips[(s.flags >> 16).to_u64()]
+        let rect = std.simd.f32x4.to_array(clip.rect)
+        let radii = std.simd.f32x4.to_array(clip.radii)
+        for i in 0..4u64 { h = mix(h, bits(rect[i]) | (bits(radii[i]) << 32)) }
+    }
+    h
+}
+
+@overflow(wrap)
+fn run_hash(r: Run, glyphs: [Glyph]) -> u64 {
+    let h = mix(0x7E57C0DEu64, bits(r.r) | (bits(r.g) << 32))
+    h = mix(h, bits(r.b) | (bits(r.a) << 32))
+    h = mix(h, r.pol.to_u64() | (r.feather.to_u64() << 8))
+    let cr = std.simd.f32x4.to_array(r.clip.rect)
+    let rr = std.simd.f32x4.to_array(r.clip.radii)
+    for i in 0..4u64 { h = mix(h, bits(cr[i]) | (bits(rr[i]) << 32)) }
+    for i in r.first.to_u64()..(r.first + r.count).to_u64() {
+        let g = glyphs[i]
+        h = mix(h, bits(g.x) | (bits(g.y) << 32))
+        h = mix(h, g.ax.to_u64() | (g.ay.to_u64() << 16) | (g.w.to_u64() << 32) | (g.h.to_u64() << 48))
+    }
+    h
+}
+
+/// Per-instance scissor in points: all zero is none, and one with no area hides the instance.
+@inline
+fn scissored(c: [f32; 4], px: f32, py: f32) -> bool {
+    if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { return false }
+    !(c[2] > 0.0) || !(c[3] > 0.0) || px < c[0] || px > c[0] + c[2] || py < c[1] || py > c[1] + c[3]
+}
+
+@inline
+fn hyp(x: f32, y: f32) -> f32 { std.f32.sqrt(x * x + y * y) }
+
+@inline
+fn unit(x: f32) -> f32 { if x < 0.0 { 0.0 } else if x > 1.0 { 1.0 } else { x } }
+
+/// How much of a pixel a rounded clip leaves, 0 to 1: `clip_coverage` of the shaders.
+fn clip_cover(cr: ui.engine.ClipRect, px: f32, py: f32, aa: f32) -> f32 {
+    let c = std.simd.f32x4.to_array(cr.rect)
+    if c[0] == 0.0 && c[1] == 0.0 && c[2] == 0.0 && c[3] == 0.0 { return 1.0 }
+    let x0 = c[0]
+    let y0 = c[1]
+    let x1 = c[0] + c[2]
+    let y1 = c[1] + c[3]
+    if !(c[2] > 0.0 && c[3] > 0.0 && c[2] < 1e9 && c[3] < 1e9) || !(px >= x0 && px <= x1 && py >= y0 && py <= y1) { return 0.0 }
+    let r = std.simd.f32x4.to_array(cr.radii)
+    let tl: f32 = if r[0] > 0.01 && r[0] < 1e9 { r[0] } else { 0.0 }
+    let tr: f32 = if r[1] > 0.01 && r[1] < 1e9 { r[1] } else { 0.0 }
+    let br: f32 = if r[2] > 0.01 && r[2] < 1e9 { r[2] } else { 0.0 }
+    let bl: f32 = if r[3] > 0.01 && r[3] < 1e9 { r[3] } else { 0.0 }
+    if std.f32.max(std.f32.max(tl, tr), std.f32.max(br, bl)) <= 0.01 { return 1.0 }
+    let qx = std.f32.max(x0 - px, px - x1)
+    let qy = std.f32.max(y0 - py, py - y1)
+    let d = hyp(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)) + std.f32.min(std.f32.max(qx, qy), 0.0)
+    if tl > 0.0 && px < x0 + tl && py < y0 + tl { d = std.f32.max(d, hyp(px - (x0 + tl), py - (y0 + tl)) - tl) }
+    if tr > 0.0 && px > x1 - tr && py < y0 + tr { d = std.f32.max(d, hyp(px - (x1 - tr), py - (y0 + tr)) - tr) }
+    if br > 0.0 && px > x1 - br && py > y1 - br { d = std.f32.max(d, hyp(px - (x1 - br), py - (y1 - br)) - br) }
+    if bl > 0.0 && px < x0 + bl && py > y1 - bl { d = std.f32.max(d, hyp(px - (x0 + bl), py - (y1 - bl)) - bl) }
+    unit(0.5 - d / (2.0 * aa))
+}
+
+/// The distance to the outline of a rounded rectangle, negative inside: `sdf_rrect` of the shaders.
+fn outline(px: f32, py: f32, hx: f32, hy: f32, r: f32, squircle: bool) -> f32 {
+    let min_half = std.f32.min(hx, hy)
+    let rad = std.f32.min(r, min_half)
+    let qx = std.f32.abs(px) - (hx - rad)
+    let qy = std.f32.abs(py) - (hy - rad)
+    let ox = std.f32.max(qx, 0.0)
+    let oy = std.f32.max(qy, 0.0)
+    let outer: f32 = if squircle && rad > 1.5 && rad < min_half * 0.95 && ox > 0.0 && oy > 0.0 {
+        let ratio = rad / std.f32.max(min_half, 1e-4)
+        let e = std.f32.lerp(2.7, 2.0, std.f32.smoothstep(0.55, 0.95, ratio))
+        std.f32.pow(std.f32.pow(ox / rad, e) + std.f32.pow(oy / rad, e), 1.0 / e) * rad
+    } else { hyp(ox, oy) }
+    outer + std.f32.min(std.f32.max(qx, qy), 0.0) - rad
+}
+
+/// Abramowitz and Stegun 7.1.26, as the shaders have it.
+fn erf(x: f32) -> f32 {
+    let a = std.f32.abs(x)
+    let t = 1.0 / (1.0 + 0.3275911 * a)
+    let y = 1.0 - (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * std.f32.exp(-a * a)
+    if x < 0.0 { -y } else if x > 0.0 { y } else { 0.0 }
+}
+
+/// The shadow a rounded box casts at a point, 0 to 1: `shadow_rounded_box` of the shaders.
+fn shadow_at(px: f32, py: f32, hx: f32, hy: f32, r: f32, sigma: f32, sharp: bool) -> f32 {
+    let s = std.f32.max(sigma * 0.5, 0.5)
+    let inv = 1.0 / (1.41421356 * s)
+    let ax = std.f32.abs(px)
+    let ay = std.f32.abs(py)
+    if sharp {
+        let gx = 0.5 * (erf((hx - ax) * inv) + erf((hx + ax) * inv))
+        let gy = 0.5 * (erf((hy - ay) * inv) + erf((hy + ay) * inv))
+        return unit(gx * gy)
+    }
+    let rad = std.f32.clamp(r, 0.0, std.f32.min(hx, hy))
+    let qx = ax - (hx - rad)
+    let qy = ay - (hy - rad)
+    let d = hyp(std.f32.max(qx, 0.0), std.f32.max(qy, 0.0)) + std.f32.min(std.f32.max(qx, qy), 0.0) - rad
+    let base = 0.5 * (1.0 - erf(d * inv))
+    let delta = 3.0 * s * s / (2.0 * std.f32.max(rad, 1e-3))
+    let arc = 0.6666667 * base + 0.3333333 * (0.5 * (1.0 - erf((d + delta) * inv)))
+    let corner: f32 = if qx > 0.0 && qy > 0.0 { 1.0 } else if qy > 0.0 { unit(0.5 + qx * (0.5 / s)) } else if qx > 0.0 { unit(0.5 + qy * (0.5 / s)) } else { 0.0 }
+    unit(std.f32.lerp(base, arc, corner))
+}
+
+/// Draws the part of a rectangle that falls in the pixels x0..x1, y0..y1: `quad_fs` for a plain one.
+fn draw_shape(mut px: Vec<u32>, stride: u64, tones: Tones, clips: [ui.engine.ClipRect], s: Shape, scale: f32, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let ax0 = std.num.max<i64>(x0, s.x0)
+    let ay0 = std.num.max<i64>(y0, s.y0)
+    let ax1 = std.num.min<i64>(x1, s.x1)
+    let ay1 = std.num.min<i64>(y1, s.y1)
+    if ax1 <= ax0 || ay1 <= ay0 { return }
+    if s.flat {
+        // Its pixels are those whose centre is in the rectangle and in its scissor, edges included.
+        let lx = s.x
+        let hx = s.x + s.w
+        let ly = s.y
+        let hy = s.y + s.h
+        let clipped = !(s.clip[0] == 0.0 && s.clip[1] == 0.0 && s.clip[2] == 0.0 && s.clip[3] == 0.0)
+        if clipped {
+            if !(s.clip[2] > 0.0) || !(s.clip[3] > 0.0) { return }
+            lx = std.f32.max(lx, s.clip[0])
+            ly = std.f32.max(ly, s.clip[1])
+            hx = std.f32.min(hx, s.clip[0] + s.clip[2])
+            hy = std.f32.min(hy, s.clip[1] + s.clip[3])
+        }
+        let fx0 = first_at(lx, scale, ax0, ax1)
+        let fx1 = past_at(hx, scale, fx0, ax1)
+        let fy0 = first_at(ly, scale, ay0, ay1)
+        let fy1 = past_at(hy, scale, fy0, ay1)
+        if fx1 <= fx0 { return }
+        let v = std.simd.u32x8.splat(s.pixel)
+        for y in fy0..fy1 {
+            let row = px.items.slice_mut(y.to_u64() * stride + fx0.to_u64(), y.to_u64() * stride + fx1.to_u64())
+            let n = row.len
+            let i: u64 = 0
+            while i + 8 <= n {
+                std.simd.u32x8.store_slice(v, mut row, i)
+                i += 8
+            }
+            while i < n {
+                row[i] = s.pixel
+                i += 1
+            }
+        }
+        return
+    }
+    let aa = 0.5 / std.f32.max(scale, 1.0)
+    let hx = s.w * 0.5
+    let hy = s.h * 0.5
+    let cx = s.x + hx
+    let cy = s.y + hy
+    let max_rad = std.f32.max(std.f32.max(s.rad[0], s.rad[1]), std.f32.max(s.rad[2], s.rad[3]))
+    let has_shadow = s.shadow[0] > 0.01 && s.shadow[3] > 0.001
+    let bordered = s.border[0] > 0.01 && s.ink[3] > 0.001
+    let by_slot = (s.flags & BY_SLOT) != 0u32
+    let slot = (s.flags >> 16).to_u64()
+    if by_slot && slot >= clips.len { return }
+    for y in ay0..ay1 {
+        let row = px.items.slice_mut(y.to_u64() * stride + ax0.to_u64(), y.to_u64() * stride + ax1.to_u64())
+        let pty = (y.to_f32() + 0.5) / scale
+        let py = pty - cy
+        for i in 0..row.len {
+            let ptx = ((ax0 + i.to_i64()).to_f32() + 0.5) / scale
+            let cover: f32 = 1.0
+            if by_slot {
+                cover = clip_cover(clips[slot], ptx, pty, aa)
+                if cover <= 0.0005 { continue }
+            } else if scissored(s.clip, ptx, pty) { continue }
+            let qx = ptx - cx
+            // The radius of the corner of this quarter: top left, top right, bottom right, bottom left.
+            let rad = std.f32.max(if qx > 0.0 { if py > 0.0 { s.rad[2] } else { s.rad[1] } } else { if py > 0.0 { s.rad[3] } else { s.rad[0] } }, 0.0)
+            let d = outline(qx, py, hx, hy, rad, (s.flags & SQUIRCLE) != 0u32)
+            let fill_cov = unit(0.5 - d / (2.0 * aa))
+            if max_rad <= 0.01 { fill_cov = if std.f32.abs(qx) <= hx && std.f32.abs(py) <= hy { 1.0 } else { 0.0 } }
+            let sa: f32 = 0.0
+            if has_shadow {
+                let sy = py - s.shadow[1]
+                let sg = std.f32.max(s.shadow[0] * 0.5, 0.5)
+                let tx = std.f32.smoothstep(-sg, sg, qx)
+                let ty = std.f32.smoothstep(-sg, sg, sy)
+                let top = std.f32.lerp(std.f32.max(s.rad[0], 0.0), std.f32.max(s.rad[1], 0.0), tx)
+                let bot = std.f32.lerp(std.f32.max(s.rad[3], 0.0), std.f32.max(s.rad[2], 0.0), tx)
+                sa = shadow_at(qx, sy, hx, hy, std.f32.lerp(top, bot, ty), s.shadow[0], max_rad <= 0.01) * s.shadow[3]
+            }
+            let ring: f32 = 0.0
+            if bordered { ring = unit(fill_cov - unit(0.5 - (d + s.border[0]) / (2.0 * aa))) }
+            let ba = s.ink[3] * ring
+            let inside = std.f32.max(fill_cov - ba, 0.0)
+            let qr = s.ink[0] * ring + s.fill[0] * inside
+            let qg = s.ink[1] * ring + s.fill[1] * inside
+            let qb = s.ink[2] * ring + s.fill[2] * inside
+            let qa = ba + s.fill[3] * inside
+            // Over the shadow, which is black: it adds only to the alpha.
+            let oa = (qa + sa * (1.0 - unit(qa))) * cover
+            if oa <= 0.0005 { continue }
+            row[i] = tones.over(row[i], qr * cover, qg * cover, qb * cover, std.f32.min(oa, 1.0))
+        }
+    }
+}
+
+fn enc1(l: f32) -> f32 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(std.f32.max(l, 0.0031308), 1.0 / 2.4) - 0.055 } }
+
+fn dec1(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow(std.f32.max(c + 0.055, 0.09545) / 1.055, 2.4) } }
+
+fn cov_over(a: f32, ink_lin: f32, ink_srgb: f32, bg_srgb: f32) -> f32 {
+    let bg_lin = dec1(bg_srgb)
+    let denom = ink_lin - bg_lin
+    if std.f32.abs(denom) < 0.02 { return a }
+    let target = dec1(std.f32.lerp(bg_srgb, ink_srgb, a))
+    unit((target - bg_lin) / denom)
+}
+
+/// The coverage a letter's pixel is drawn with, from what the atlas holds: `txb_text_coverage`.
+fn text_cover(cov: f32, luminance: f32, pol: u8) -> f32 {
+    let a = unit(cov)
+    let ink_lin = unit(luminance)
+    let ink_srgb = enc1(ink_lin)
+    if pol == 1u8 { return cov_over(a, ink_lin, ink_srgb, 0.94) }
+    if pol == 2u8 { return cov_over(a, ink_lin, ink_srgb, 0.06) }
+    let t = std.f32.smoothstep(0.35, 0.65, ink_srgb)
+    std.f32.lerp(cov_over(a, ink_lin, ink_srgb, 0.94), cov_over(a, ink_lin, ink_srgb, 0.06), t)
+}
+
+@overflow(wrap)
+fn shade_key(r: Run) -> u64 {
+    mix(mix(mix(0x5AADEu64, bits(r.r) | (bits(r.g) << 32)), bits(r.b) | (bits(r.a) << 32)), r.pol.to_u64())
+}
+
+/// The shade of a run's ink, made the first time it is seen.
+fn shade_for(mut shades: Vec<Shade>, r: Run) -> u64 {
+    let key = shade_key(r)
+    for i in 0..shades.len() { if shades[i].key == key { return i } }
+    if shades.len() >= 96 { shades.clear() }
+    let alpha = std.f32.max(r.a, 1e-6)
+    let luminance = unit((r.r / alpha) * 0.2126 + (r.g / alpha) * 0.7152 + (r.b / alpha) * 0.0722)
+    let boost: Vec<f32> = Vec.with_capacity(256)
+    boost.push(0.0)
+    for i in 1..256u64 { boost.push(text_cover(i.to_f32() / 255.0, luminance, r.pol)) }
+    shades.push(Shade { key, boost, grounds: [], pixels: [] })
+    shades.len() - 1
+}
+
+/// Where in `sh.pixels` the 256 pixels over the background `ground` begin, worked out if new.
+fn ground_for(mut sh: Shade, tones: Tones, r: Run, ground: u32) -> u64 {
+    for i in 0..sh.grounds.len() { if sh.grounds[i] == ground { return i * 256 } }
+    if sh.grounds.len() >= 8 {
+        sh.grounds.clear()
+        sh.pixels.clear()
+    }
+    sh.grounds.push(ground)
+    sh.pixels.push(ground)
+    for i in 1..256u64 {
+        let a = sh.boost[i]
+        sh.pixels.push(if a <= 0.002 { ground } else { tones.over(ground, r.r * a, r.g * a, r.b * a, r.a * a) })
+    }
+    (sh.grounds.len() - 1) * 256
+}
+
+/// Draws the letters of a run that fall in the pixels x0..x1, y0..y1: `glyph_fs`.
+fn draw_run(mut px: Vec<u32>, stride: u64, tones: Tones, mut sh: Shade, atlas: [u8], glyphs: [Glyph], r: Run, scale: f32, x0: i64, y0: i64, x1: i64, y1: i64) {
+    let cr = std.simd.f32x4.to_array(r.clip.rect)
+    let rr = std.simd.f32x4.to_array(r.clip.radii)
+    let round = std.f32.max(std.f32.max(rr[0], rr[1]), std.f32.max(rr[2], rr[3])) > 0.01
+    let aa = 0.5 / std.f32.max(scale, 1.0)
+    // Inside a square clip a pixel is whole or not at all, so the clip is a range of pixels.
+    let cx0 = first_at(cr[0], scale, x0, x1)
+    let cx1 = past_at(cr[0] + cr[2], scale, cx0, x1)
+    let cy0 = first_at(cr[1], scale, y0, y1)
+    let cy1 = past_at(cr[1] + cr[3], scale, cy0, y1)
+    if cx1 <= cx0 || cy1 <= cy0 { return }
+    let plain = !round && r.feather == 0u32
+    let ground: u32 = 0
+    let table: u64 = std.u64.MAX
+    for gi in r.first.to_u64()..(r.first + r.count).to_u64() {
+        let g = glyphs[gi]
+        let fx = std.f32.floor(g.x)
+        let fy = std.f32.floor(g.y)
+        let frx = g.x - fx
+        let fry = g.y - fy
+        let moved = frx > 0.0 || fry > 0.0
+        let gx0 = whole(g.x)
+        let gy0 = whole(g.y)
+        let gw = g.w.to_i64() + (if frx > 0.0 { 1 } else { 0 })
+        let gh = g.h.to_i64() + (if fry > 0.0 { 1 } else { 0 })
+        let bx0 = std.num.max<i64>(gx0, cx0)
+        let by0 = std.num.max<i64>(gy0, cy0)
+        let bx1 = std.num.min<i64>(gx0 + gw, cx1)
+        let by1 = std.num.min<i64>(gy0 + gh, cy1)
+        if bx1 <= bx0 || by1 <= by0 { continue }
+        let ax = g.ax.to_u64()
+        let ay = g.ay.to_u64()
+        for y in by0..by1 {
+            let v = (y - gy0).to_u64()
+            let row = px.items.slice_mut(y.to_u64() * stride + bx0.to_u64(), y.to_u64() * stride + bx1.to_u64())
+            if plain && !moved {
+                let src = atlas[(ay + v) * ATLAS + ax + (bx0 - gx0).to_u64()..(ay + v) * ATLAS + ax + (bx1 - gx0).to_u64()]
+                for i in 0..row.len {
+                    let cov = src[i]
+                    if cov == 0u8 { continue }
+                    let d = row[i]
+                    if d != ground || table == std.u64.MAX {
+                        ground = d
+                        table = ground_for(mut sh, tones, r, d)
+                    }
+                    row[i] = sh.pixels[table + cov.to_u64()]
+                }
+                continue
+            }
+            let pty = (y.to_f32() + 0.5) / scale
+            for i in 0..row.len {
+                let x = bx0 + i.to_i64()
+                let u = (x - gx0).to_u64()
+                let part: f32 = 1.0
+                if !plain {
+                    let ptx = (x.to_f32() + 0.5) / scale
+                    part = clip_cover(r.clip, ptx, pty, aa)
+                    if part <= 0.0005 { continue }
+                    if r.feather != 0u32 {
+                        let edge = std.f32.min(pty - cr[1], cr[1] + cr[3] - pty)
+                        part = part * unit(edge * (64.0 / r.feather.to_f32()))
+                    }
+                }
+                let cov: f32 = 0.0
+                if moved {
+                    // The bitmap moved by a fraction of a pixel: each pixel takes its own texel and
+                    // the ones to the left and above, and a texel outside the bitmap is empty.
+                    let here_x = u < g.w.to_u64()
+                    let here_y = v < g.h.to_u64()
+                    let c00: f32 = if here_x && here_y { atlas[(ay + v) * ATLAS + ax + u].to_f32() / 255.0 } else { 0.0 }
+                    let c10: f32 = if u >= 1 && here_y { atlas[(ay + v) * ATLAS + ax + u - 1].to_f32() / 255.0 } else { 0.0 }
+                    let c01: f32 = if here_x && v >= 1 { atlas[(ay + v - 1) * ATLAS + ax + u].to_f32() / 255.0 } else { 0.0 }
+                    let c11: f32 = if u >= 1 && v >= 1 { atlas[(ay + v - 1) * ATLAS + ax + u - 1].to_f32() / 255.0 } else { 0.0 }
+                    cov = std.f32.lerp(std.f32.lerp(c00, c10, frx), std.f32.lerp(c01, c11, frx), fry)
+                    if cov <= 0.002 { continue }
+                    cov = text_cover(cov, run_luminance(r), r.pol)
+                } else {
+                    let b = atlas[(ay + v) * ATLAS + ax + u]
+                    if b == 0u8 { continue }
+                    cov = sh.boost[b.to_u64()]
+                }
+                let a = cov * part
+                if a <= 0.002 { continue }
+                row[i] = tones.over(row[i], r.r * a, r.g * a, r.b * a, r.a * a)
+            }
+        }
+    }
+}
+
+fn run_luminance(r: Run) -> f32 {
+    let alpha = std.f32.max(r.a, 1e-6)
+    unit((r.r / alpha) * 0.2126 + (r.g / alpha) * 0.7152 + (r.b / alpha) * 0.0722)
+}
+
+/// The pixels a run's letters may touch.
+fn run_box(r: Run, glyphs: [Glyph], scale: f32, w: i64, h: i64) -> (i64, i64, i64, i64) {
+    let cr = std.simd.f32x4.to_array(r.clip.rect)
+    let cx0 = first_at(cr[0], scale, 0, w)
+    let cx1 = past_at(cr[0] + cr[2], scale, cx0, w)
+    let cy0 = first_at(cr[1], scale, 0, h)
+    let cy1 = past_at(cr[1] + cr[3], scale, cy0, h)
+    let gx0: i64 = w
+    let gy0: i64 = h
+    let gx1: i64 = 0
+    let gy1: i64 = 0
+    for gi in r.first.to_u64()..(r.first + r.count).to_u64() {
+        let g = glyphs[gi]
+        let x = whole(g.x)
+        let y = whole(g.y)
+        gx0 = std.num.min<i64>(gx0, x)
+        gy0 = std.num.min<i64>(gy0, y)
+        gx1 = std.num.max<i64>(gx1, x + g.w.to_i64() + 1)
+        gy1 = std.num.max<i64>(gy1, y + g.h.to_i64() + 1)
+    }
+    (std.num.max<i64>(cx0, gx0), std.num.max<i64>(cy0, gy0), std.num.min<i64>(cx1, gx1), std.num.min<i64>(cy1, gy1))
+}
+
+/// Draws a frame and says which pixels changed. `quads`, `clips` are `ui`'s; `runs` and `glyphs`
+/// are its text as the system's engine shaped it, their coverage in `atlas`. The order is the
+/// hosts': the window, then what floats over it; in each, by band; in a band, rectangles and then text.
+pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engine.ClipRect], runs: [Run], glyphs: [Glyph], atlas: [u8], sidebar_w: f32) -> Damage {
+    c.shapes.clear()
+    c.order.clear()
+    c.skipped = 0
+    let tiles = c.cols * c.rows
+    for t in 0..tiles {
+        c.lists[t].clear()
+        c.hashes[t] = 0x9E3779B97F4A7C15u64
+    }
+    // The backing the Mac keeps behind a sidebar: here a plain rectangle under everything.
+    if std.f32.is_finite(sidebar_w) && sidebar_w > 0.0 {
+        let l = c.tones.dec[24]
+        let side = Shape {
+            x: 0.0, y: 0.0, w: sidebar_w, h: c.h.to_f32() / c.scale, kind: 0u32, flags: 0u32, clip: [0.0; 4], rad: [0.0; 4], border: [0.0; 4]
+            fill: [l, l, c.tones.dec[26], 1.0], ink: [0.0; 4], shadow: [0.0; 4], x0: 0, y0: 0, x1: 0, y1: 0, flat: true, pixel: 0xff18181au32
+        }
+        side.x1 = past_at(sidebar_w, c.scale, 0, c.w.to_i64())
+        side.y1 = c.h.to_i64()
+        c.shapes.push(side)
+        c.order.push(0u64)
+    }
+    for q in quads {
+        if q.kind != 0u32 { c.skipped += 1; continue }
+        if (q.flags & BY_SLOT) != 0u32 && (q.flags >> 16).to_u64() >= clips.len { continue }
+        // A rectangle that is nowhere, or without end, is no rectangle.
+        let place = std.simd.f32x4.to_array(q.rect)
+        if !std.f32.is_finite(place[0]) || !std.f32.is_finite(place[1]) || !std.f32.is_finite(place[2]) || !std.f32.is_finite(place[3]) { c.skipped += 1; continue }
+        let at = c.shapes.len()
+        let s = shape_of(q, c)
+        c.shapes.push(s)
+        let layer: u64 = if (q.flags & OVERLAY) != 0u32 { 1 } else { 0 }
+        c.order.push((layer << 48) | (((q.flags >> 8) & 255u32).to_u64() << 40) | at)
+    }
+    for i in 0..runs.len {
+        let r = runs[i]
+        let layer: u64 = if r.overlay { 1 } else { 0 }
+        c.order.push((layer << 48) | (r.band.to_u64() << 40) | (5u64 << 36) | i)
+    }
+    std.slice.sort_u64(mut c.order)
+    let w = c.w.to_i64()
+    let h = c.h.to_i64()
+    for k in 0..c.order.len() {
+        let item = c.order[k]
+        let at = item & 0xFFFFFFFFu64
+        let is_run = ((item >> 36) & 15u64) == 5u64
+        let x0: i64 = 0
+        let y0: i64 = 0
+        let x1: i64 = 0
+        let y1: i64 = 0
+        let hash: u64 = 0
+        if is_run {
+            let (a, b, cc, d) = run_box(runs[at], glyphs, c.scale, w, h)
+            x0 = a; y0 = b; x1 = cc; y1 = d
+            if x1 > x0 && y1 > y0 { hash = run_hash(runs[at], glyphs) }
+        } else {
+            x0 = c.shapes[at].x0; y0 = c.shapes[at].y0; x1 = c.shapes[at].x1; y1 = c.shapes[at].y1
+            hash = shape_hash(c.shapes[at], clips)
+        }
+        if x1 <= x0 || y1 <= y0 { continue }
+        let tx0 = x0.to_u64() / TILE
+        let ty0 = y0.to_u64() / TILE
+        let tx1 = (x1.to_u64() - 1) / TILE
+        let ty1 = (y1.to_u64() - 1) / TILE
+        for ty in ty0..ty1 + 1 {
+            for tx in tx0..tx1 + 1 {
+                let t = ty * c.cols + tx
+                c.lists[t].push(item)
+                c.hashes[t] = mix(c.hashes[t], hash)
+            }
+        }
+    }
+    let out = Damage { x0: c.w, y0: c.h, x1: 0, y1: 0, tiles: 0 }
+    for ty in 0..c.rows {
+        for tx in 0..c.cols {
+            let t = ty * c.cols + tx
+            if c.hashes[t] == c.seen[t] { continue }
+            c.seen[t] = c.hashes[t]
+            let x0 = tx * TILE
+            let y0 = ty * TILE
+            let x1 = std.num.min<u64>(x0 + TILE, c.w)
+            let y1 = std.num.min<u64>(y0 + TILE, c.h)
+            // The opaque backing a window keeps behind its content: sRGB 22, 22, 24.
+            for y in y0..y1 {
+                let row = c.px.items.slice_mut(y * c.w + x0, y * c.w + x1)
+                std.slice.fill<u32>(mut row, 0xff161618u32)
+            }
+            for k in 0..c.lists[t].len() {
+                let item = c.lists[t][k]
+                let at = item & 0xFFFFFFFFu64
+                if ((item >> 36) & 15u64) == 5u64 {
+                    let r = runs[at]
+                    let si = shade_for(mut c.shades, r)
+                    draw_run(mut c.px, c.w, c.tones, mut c.shades[si], atlas, glyphs, r, c.scale, x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64())
+                } else {
+                    draw_shape(mut c.px, c.w, c.tones, clips, c.shapes[at], c.scale, x0.to_i64(), y0.to_i64(), x1.to_i64(), y1.to_i64())
+                }
+            }
+            out.x0 = std.num.min<u64>(out.x0, x0)
+            out.y0 = std.num.min<u64>(out.y0, y0)
+            out.x1 = std.num.max<u64>(out.x1, x1)
+            out.y1 = std.num.max<u64>(out.y1, y1)
+            out.tiles += 1
+        }
+    }
+    out
+}

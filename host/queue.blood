@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The events of a window on their way to `ui`, kept as Blood's own hosts keep them: moves, resizes
+/// and ticks that follow one another become one, the queue holds 256, and when it is full what
+/// matters least goes first while a release, a commit or a quit is never lost.
+namespace host
+
+pub const EV_TICK: u32 = 1
+pub const EV_RESIZE: u32 = 2
+pub const EV_MOVE: u32 = 3
+pub const EV_DOWN: u32 = 4
+pub const EV_UP: u32 = 5
+pub const EV_SCROLL: u32 = 6
+pub const EV_KEY: u32 = 7
+pub const EV_TEXT: u32 = 8
+pub const EV_MENU: u32 = 9
+pub const EV_QUIT: u32 = 10
+pub const EV_HOTKEY: u32 = 11
+pub const EV_BLUR: u32 = 12
+pub const EV_FOCUS: u32 = 13
+pub const EV_MODS: u32 = 14
+pub const EV_PREEDIT: u32 = 15
+pub const EV_COMMIT: u32 = 16
+pub const EV_A11Y_ACTION: u32 = 17
+pub const EV_KEY_UP: u32 = 18
+pub const EV_REOPEN: u32 = 19
+
+/// The modifier bits of an event, as the Mac names them: on Linux and Windows Ctrl is `MOD_CMD`.
+pub const MOD_CMD: u32 = 1
+pub const MOD_SHIFT: u32 = 2
+pub const MOD_ALT: u32 = 4
+pub const MOD_CTRL: u32 = 8
+pub const MOD_REPEAT: u32 = 16
+
+pub const QUEUE_CAP: u64 = 256
+
+pub struct Queue {
+    priv events: Vec<ui.engine.HostEvent>
+    priv quit: bool
+    priv quit_mods: u32
+    priv quit_ns: u64
+}
+
+pub fn Queue.new() -> Queue { Queue { events: Vec.with_capacity(QUEUE_CAP), quit: false, quit_mods: 0u32, quit_ns: 0 } }
+
+pub fn event(kind: u32, mods: u32, a: i32, b: i32, t_ns: u64) -> ui.engine.HostEvent { ui.engine.HostEvent { kind, mods, a, b, t_ns } }
+
+pub fn Queue.is_empty(q: Queue) -> bool { q.events.len() == 0 && !q.quit }
+
+/// How easily an event is given up when the queue is full: 0 never, 1 first, then 2, then 3.
+fn rank(ev: ui.engine.HostEvent) -> u32 {
+    let k = ev.kind
+    if k == EV_UP || k == EV_KEY_UP || k == EV_COMMIT || k == EV_QUIT || k == EV_RESIZE || k == EV_REOPEN { return 0u32 }
+    if k == EV_PREEDIT { return if ev.mods == 0u32 { 0u32 } else { 1u32 } }
+    if k == EV_TICK || k == EV_MOVE || k == EV_SCROLL { return 1u32 }
+    if k == EV_KEY || k == EV_TEXT || k == EV_DOWN || k == EV_HOTKEY || k == EV_A11Y_ACTION { return 2u32 }
+    if k == EV_MENU || k == EV_BLUR || k == EV_FOCUS || k == EV_MODS { return 3u32 }
+    0u32
+}
+
+fn never_dropped(kind: u32) -> bool { kind == EV_UP || kind == EV_KEY_UP || kind == EV_COMMIT || kind == EV_REOPEN || kind == EV_QUIT }
+
+/// Makes room by giving up the oldest event of the lowest rank that may go.
+fn evict(mut q: Queue) -> bool {
+    let victim: Option<u64> = .None
+    let best: u32 = 0
+    for i in 0..q.events.len() {
+        let r = rank(q.events[i])
+        if r != 0u32 && (best == 0u32 || r < best) {
+            best = r
+            victim = .Some(i)
+            if r == 1u32 { break }
+        }
+    }
+    let .Some(at) = victim else { return false }
+    let last = q.events.len() - 1
+    for i in at..last { q.events[i] = q.events[i + 1] }
+    q.events.truncate(last)
+    true
+}
+
+/// Adds an event. Says false when it had to be dropped.
+@budget(max_heap_allocs: 0)
+pub fn Queue.push(mut q: Queue, ev: ui.engine.HostEvent) -> bool {
+    if ev.kind == EV_QUIT {
+        // A quit waits apart: it never takes the place of anything, and never goes missing.
+        if !q.quit {
+            q.quit = true
+            q.quit_mods = ev.mods
+            q.quit_ns = ev.t_ns
+        } else {
+            q.quit_mods = q.quit_mods | ev.mods
+            if ev.t_ns > q.quit_ns { q.quit_ns = ev.t_ns }
+        }
+        return true
+    }
+    let n = q.events.len()
+    if n > 0 {
+        let last = q.events[n - 1]
+        let same = last.kind == ev.kind && last.mods == ev.mods
+        if same && (ev.kind == EV_RESIZE || ev.kind == EV_MOVE) {
+            q.events[n - 1] = ev
+            return true
+        }
+        if same && ev.kind == EV_TICK && last.a == ev.a && last.b == ev.b {
+            q.events[n - 1] = ev
+            return true
+        }
+    }
+    if n >= QUEUE_CAP - 1 {
+        if !never_dropped(ev.kind) || !evict(mut q) { return false }
+    }
+    q.events.push(ev)
+    true
+}
+
+/// Hands over the events in order, the quit last. Returns how many it wrote.
+@budget(max_heap_allocs: 0)
+pub fn Queue.drain(mut q: Queue, mut out: [ui.engine.HostEvent]) -> u64 {
+    let n = std.num.min<u64>(q.events.len(), out.len)
+    for i in 0..n { out[i] = q.events[i] }
+    // What did not fit moves to the front, in place: `ui` polls from functions that may not allocate.
+    let left = q.events.len() - n
+    for i in 0..left { q.events[i] = q.events[n + i] }
+    q.events.truncate(left)
+    if q.quit && q.events.len() == 0 && n < out.len {
+        out[n] = event(EV_QUIT, q.quit_mods, 0, 0, q.quit_ns)
+        q.quit = false
+        q.quit_mods = 0u32
+        q.quit_ns = 0
+        return n + 1
+    }
+    n
+}
+
+/// Whether a resize is already waiting, so that a repaint does not ask for another.
+pub fn Queue.has(q: Queue, kind: u32) -> bool {
+    for e in q.events { if e.kind == kind { return true } }
+    false
+}
+
+/// Drops everything but the quit: a window taken over by another loop starts clean.
+pub fn Queue.clear(mut q: Queue) { q.events.clear() }
