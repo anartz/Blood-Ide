@@ -6,6 +6,7 @@
 - **Go to the definition** with F12, or Ctrl and a click (⌘ and a click on a Mac). Alt+← comes back (Ctrl+- on a Mac).
 - **Much less work for the processor** while a program runs: the window is only drawn when there is something new.
 - **Fixed on Linux:** Shift and a click did not extend the selection (all earlier versions).
+- **Fixed:** checking, testing or running could use a program called `blood` from the project's own folder instead of the compiler (all earlier versions). It took a `PATH` with an unfinished entry, such as `.`, and no compiler next to Fleam, as in the Apple Silicon package.
 
 These come from Blood's own language server, included with the compiler. It uses from 100 MB of memory, with a small project, to some 900 MB with a large one. It does not know the definitions of Blood's library.
 
@@ -36,6 +37,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Ir a la definición** con F12, o con Ctrl y clic (⌘ y clic en un Mac). Alt+← vuelve (Ctrl+- en un Mac).
 - **Mucho menos trabajo para el procesador** mientras corre un programa: la ventana solo se dibuja cuando hay algo nuevo.
 - **Corregido en Linux:** Mayús y clic no ampliaba la selección (todas las versiones anteriores).
+- **Corregido:** al comprobar, probar o ejecutar se podía usar un programa llamado `blood` de la carpeta del propio proyecto en lugar del compilador (todas las versiones anteriores). Hacía falta un `PATH` con una entrada incompleta, como `.`, y que no hubiera compilador junto a Fleam, como en el paquete para Apple Silicon.
 
 Todo esto sale del servidor de lenguaje del propio Blood, incluido con el compilador. Usa desde 100 MB de memoria, con un proyecto pequeño, hasta unos 900 MB con uno grande. No conoce las definiciones de la biblioteca de Blood.
 
