@@ -174,7 +174,6 @@ en este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/` y le 
 - `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
 - `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
-- `patches/win-close.patch`: en Windows 10, la ventana se colgaba a veces al acabar un programa.
 - `patches/click-keys.patch`: en Linux, los clics no decían si estaban pulsadas Ctrl o Mayús.
 - `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
 
@@ -198,5 +197,5 @@ distribuyes, con cambios o sin ellos:
 - comparte tu versión con esta misma licencia y con su código;
 - indica que la has modificado, si es el caso.
 
-Los paquetes de Blood que trae `scripts/library.sh`, y `patches/`, siguen con la licencia MIT de Blood
+Los paquetes de Blood que trae `scripts/library.sh`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
 (`licenses/blood`).
