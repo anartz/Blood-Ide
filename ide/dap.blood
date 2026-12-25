@@ -99,6 +99,9 @@ pub struct Launch {
     theirs: str = ""
     /// El `long` de C tiene ahí 64 bits, como en Linux y Mac.
     wide: bool = true
+    /// Lo que la información de depuración del propio programa dice de sus tipos, si se ha podido leer:
+    /// lo que `lldb` dice de un tipo se comprueba con ello. Ver `types.blood`.
+    types: Types = Types {}
 }
 
 /// Un mensaje del depurador, hasta donde se lee.
@@ -221,10 +224,14 @@ enum Node {
     /// Una llamada: lo que recibió y lo que tiene.
     Scope { frame: u64 }
     /// Lo que el depurador guarda con un número suyo: `count` cosas, si dijo cuántas, y `path` es cómo se
-    /// le pregunta por ello con su nombre, si se puede.
-    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool }
-    /// Tantos valores seguidos en la memoria del programa, cada uno del tipo que el depurador llama `of`.
+    /// `path` es cómo se le pregunta a `gdb` por ello con su nombre, si se puede, y `kind` el nombre de su
+    /// tipo si es un registro.
+    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool, kind: str }
+    /// Tantos valores seguidos en la memoria del programa. `of` es cómo se le preguntan al depurador:
+    /// a `lldb`, el nombre de su tipo; a `gdb`, lo que apunta a ellos.
     Items { at: u64, len: u64, of: str, frame: u64 }
+    /// Tantos bytes seguidos en la memoria del programa, leídos de ella tal como están.
+    Bytes { at: u64, len: u64, signed: bool, frame: u64 }
 }
 
 /// Para qué se hizo una petición: su respuesta se toma según eso.
@@ -242,6 +249,12 @@ enum Errand {
     Scopes { list: u64 }
     Level { list: u64, part: u64 }
     Elems { list: u64 }
+    /// A `gdb` se le ha dicho qué son las cosas de una lista, para pedírselas con ese nombre.
+    Bound { list: u64 }
+    /// Los bytes de una fila de ellos.
+    Row { list: u64 }
+    /// Dónde está una fila de bytes.
+    Spot { list: u64, row: u64 }
     Probe { list: u64, row: u64 }
     Inner { list: u64, row: u64 }
     Where { list: u64, row: u64 }
@@ -300,8 +313,12 @@ struct Listing {
     row: bool = false
     pointer: bool = false
     scope: bool = false
-    /// Los valores están seguidos en memoria, cada uno de este tipo, a partir de este sitio.
+    /// Los valores están seguidos en memoria a partir de este sitio, y cómo se le preguntan al depurador.
     items: Option<(u64, str)> = .None
+    /// O son bytes: desde dónde, cuántos se enseñan y si tienen signo.
+    bytes: Option<(u64, u64, bool)> = .None
+    /// El nombre del tipo de aquello de lo que es la lista, si es un registro.
+    kind: str = ""
 }
 
 /// La conversación con el depurador, sin su proceso.
@@ -404,8 +421,11 @@ fn lldb_setup(launch: Launch) -> Vec<str> {
         "settings set target.load-script-from-symbol-file false",
         "settings set target.load-cwd-lldbinit false",
         "settings set target.detach-on-error false",
+        // Con ellas, una variable llamada `long` o `new` estropea todo lo que se pregunte mientras esté a la vista.
+        "settings set target.experimental.inject-local-vars false",
         "type format add --format unsigned 'unsigned char'",
         "type format add --format decimal 'signed char'",
+        "type format add --format decimal char",
     ]
     // El resto de cada línea es la ruta, tal cual.
     if launch.tty is .Some(path) {
@@ -685,9 +705,10 @@ pub fn Talk.open(mut t: Talk, ref: u64) {
             t.body.push_str("{\"frameId\":${frame}}")
             t.ask("scopes", .Scopes { list: id })
         }
-        .Theirs { r, frame, count, path, row, pointer } => {
+        .Theirs { r, frame, count, path, row, pointer, kind } => {
             list.frame = frame
             list.path = path.clone()
+            list.kind = kind.clone()
             list.row = row
             list.pointer = pointer
             list.more = count > MOST_VARS
@@ -703,11 +724,33 @@ pub fn Talk.open(mut t: Talk, ref: u64) {
             list.more = len > MOST_VARS
             list.items = .Some((at, of.clone()))
             let n = std.num.min<u64>(len, MOST_VARS)
-            let what = if t.speaks is .Gdb { "*(${of} *)${hex(at)}@${n}" } else { "*(${of} (*)[${n}])${hex(at)}" }
             t.body.push_str("{")
-            key_text(mut t.body, "expression", what)
-            t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
-            t.ask("evaluate", .Elems { list: id })
+            if t.speaks is .Gdb {
+                // Por el tipo de lo que apunta a ellos, se llame como se llame: `gdb` lo guarda con
+                // un nombre suyo, y después se le pregunta por ese nombre.
+                key_text(mut t.body, "expression", "python gdb.set_convenience_variable('fleam${id}', (lambda p: p.cast(p.type.strip_typedefs().target().array(${n} - 1).pointer()).dereference())(${of}))")
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"repl\"}")
+                t.ask("evaluate", .Bound { list: id })
+            } else {
+                key_text(mut t.body, "expression", "*(${of} (*)[${n}])${hex(at)}")
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+                t.ask("evaluate", .Elems { list: id })
+            }
+        }
+        .Bytes { at, len, signed, frame } => {
+            list.frame = frame
+            list.row = true
+            list.more = len > MOST_VARS
+            let n = std.num.min<u64>(len, MOST_VARS)
+            list.bytes = .Some((at, n, signed))
+            if !t.peek(at, n, frame, .Row { list: id }) {
+                list.rows.push(Draft { var: Var { name: "", text: t.unknown("the debugger cannot read them", "el depurador no puede leerlos"), known: false }, theirs: "", r: 0, count: 0, row: false })
+                list.more = false
+                list.waiting = 1
+                t.lists.push(move list)
+                t.settled(t.lists.len() - 1)
+                return
+            }
         }
     }
     list.waiting = 1
@@ -759,6 +802,20 @@ fn count_in(text: str) -> Option<u64> {
 /// Si un tipo es un número de un byte, y con signo.
 fn byte_kind(kind: str) -> Option<bool> { if kind == "u8" { .Some(false) } else if kind == "i8" { .Some(true) } else { .None } }
 
+/// Cuántos bytes tiene una fila de ellos, y si tienen signo, según su tipo: `[u8; 4]`.
+fn byte_row(kind: str) -> Option<(u64, bool)> {
+    let signed = if kind.starts_with("[u8; ") { false } else if kind.starts_with("[i8; ") { true } else { return .None }
+    if !kind.ends_with("]") { return .None }
+    .Some((count_in(kind[5..kind.len() - 1])?, signed))
+}
+
+/// Cómo se le pregunta a `gdb` dónde está algo: por lo que es para sus propios guiones, donde un nombre
+/// no es más que un nombre. Lo que sacaría de una expresión, en cambio, lee `short` como un tipo.
+fn asks_where(path: str) -> str { "python print(int((${path}).address))" }
+
+/// La manera más larga de preguntarle a `gdb` por algo con su nombre que se guarda.
+const MOST_PATH: u64 = 2000
+
 /// El tipo de cosas que están seguidas, a partir del de lo que las señala: `struct Point *` es `struct Point`.
 fn pointed(kind: str) -> Option<str> {
     let t = kind.trim()
@@ -779,15 +836,16 @@ fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
         let plain = v.name.len() > 0 && v.name.len() < 20 && count_in(v.name).is_some()
         let name = if plain { "[${v.name}]" } else { v.name.clone() }
         let kind = blood_type(v.kind, t.speaks, t.launch.wide)
-        let path = if list.items is .Some((at, of)) {
-            if t.speaks is .Gdb && plain { "((${of} *)${hex(at)})[${v.name}]" } else { "" }
-        } else if list.scope {
-            if is_name(v.name) { v.name.clone() } else { "" }
-        } else if list.path.is_empty() { "" }
+        // Cómo se le pregunta a `gdb` por ello con su nombre: solo entran nombres que no son más que nombres.
+        let path = if !(t.speaks is .Gdb) { "" }
+        else if list.items is .Some((_, of)) { if plain { "${of}[${v.name}]" } else { "" } }
+        else if list.scope { if is_name(v.name) { "gdb.selected_frame().read_var('${v.name}')" } else { "" } }
+        else if list.path.is_empty() { "" }
         else if list.row && plain { "${list.path}[${v.name}]" }
-        else if list.pointer { "(*${list.path})" }
-        else if is_name(v.name) { "${list.path}.${v.name}" }
+        else if list.pointer { "${list.path}.dereference()" }
+        else if is_name(v.name) { "${list.path}['${v.name}']" }
         else { "" }
+        if path.len() > MOST_PATH { path = "" }
         let place: Option<u64> = if t.speaks is .Lldb { first_of(address(v.place), located(v.value, v.kind)) } else { .None }
         let count = std.num.max<u64>(v.named, v.indexed)
         out.push(Draft { var: Var { name: move name, text: v.value.clone(), kind: move kind }, theirs: v.kind.clone(), r: v.r, count, row: v.indexed > 0, place, path: move path })
@@ -804,7 +862,9 @@ fn Talk.study(mut t: Talk, at: u64) {
         let (theirs, r, count, row, place, path) = (d.theirs.clone(), d.r, d.count, d.row, d.place, d.path.clone())
         let kind = d.var.kind.clone()
         let text = d.var.text.clone()
-        if kind == "str" {
+        // Lo que `lldb` dice de un tipo vale solo hasta donde lo confirman las palabras del propio programa.
+        let checked = t.speaks is .Lldb && t.launch.types.ready
+        if kind == "str" && (!checked || t.launch.types.blank("str")) {
             // Su texto está en memoria, donde el depurador no lo busca.
             t.lists[at].rows[i].var.text = t.no_text()
             t.lists[at].rows[i].var.known = false
@@ -812,14 +872,27 @@ fn Talk.study(mut t: Talk, at: u64) {
                 if t.peek(p, 24, frame, .Cell { list: id, row: i }) { t.lists[at].waiting += 1 }
             } else if t.speaks is .Gdb && !path.is_empty() {
                 t.body.push_str("{")
-                key_text(mut t.body, "expression", "&${path}")
-                t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+                key_text(mut t.body, "expression", asks_where(path))
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"repl\"}")
                 t.ask("evaluate", .Where { list: id, row: i })
                 t.lists[at].waiting += 1
             }
             continue
         }
         if r == 0 {
+            if t.speaks is .Gdb && byte_row(kind) is .Some(_) {
+                // `gdb` escribe los bytes seguidos como un texto a su manera: se leen de la memoria en su lugar.
+                t.lists[at].rows[i].var.text = t.unknown("the debugger cannot read them", "el depurador no puede leerlos")
+                t.lists[at].rows[i].var.known = false
+                if !path.is_empty() {
+                    t.body.push_str("{")
+                    key_text(mut t.body, "expression", asks_where(path))
+                    t.body.push_str(",\"frameId\":${frame},\"context\":\"repl\"}")
+                    t.ask("evaluate", .Spot { list: id, row: i })
+                    t.lists[at].waiting += 1
+                }
+                continue
+            }
             // Un número, o lo que escribe el depurador cuando no puede llegar a él.
             if text.starts_with("<") { t.lists[at].rows[i].var.known = false }
             if byte_kind(kind) is .Some(signed) { if byte_number(text, signed) is .Some(n) { t.lists[at].rows[i].var.text = move n } }
@@ -827,11 +900,22 @@ fn Talk.study(mut t: Talk, at: u64) {
         }
         if row || kind.ends_with("]") {
             t.lists[at].rows[i].var.text = ""
-            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false })
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false, kind: "" })
             continue
         }
         if theirs.trim().ends_with("*") {
-            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true })
+            // En un registro cuyos tocayos apuntan a otras cosas, `lldb` no sabe decir a qué apunta esto.
+            let within = t.lists[at].kind.clone()
+            if checked && !within.is_empty() && !t.launch.types.exact(within) {
+                t.lists[at].rows[i].var.kind = ""
+            } else {
+                t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true, kind: "" })
+            }
+            continue
+        }
+        if checked && t.launch.types.known(kind) && !t.launch.types.agreed(kind) {
+            t.lists[at].rows[i].var.text = t.unknown("this program has more than one type called ${kind}, and this debugger takes them for one", "este programa tiene más de un tipo llamado ${kind}, y este depurador los toma por uno")
+            t.lists[at].rows[i].var.known = false
             continue
         }
         // Algo con partes, o algo de lo que Blood no dice nada: lo que tiene dentro lo aclara.
@@ -855,8 +939,9 @@ fn row_of(vars: Vec<TheirVar>, speaks: Speaks) -> Option<(u64, u64, Option<u64>,
     .Some((at, len, room, vars[0].kind.clone()))
 }
 
-/// Enseña una fila como tantas cosas, que se pueden abrir, si lo que dice de sí misma puede ser.
-fn Talk.as_items(mut t: Talk, at: u64, i: u64, found: (u64, u64, Option<u64>, str)) {
+/// Enseña una fila como tantas cosas, para abrirla, si lo que dice de sí misma puede ser. `inner` dice
+/// que están en algo que la fila tiene, y no en la propia fila.
+fn Talk.as_items(mut t: Talk, at: u64, i: u64, found: (u64, u64, Option<u64>, str), inner: bool) {
     let (place, len, room, kind) = (found.0, found.1, found.2, found.3.clone())
     let frame = t.lists[at].frame
     // Más de las que caben, o algunas y en ninguna parte: aún no se le ha dado un valor, o no es uno.
@@ -868,10 +953,40 @@ fn Talk.as_items(mut t: Talk, at: u64, i: u64, found: (u64, u64, Option<u64>, st
     }
     t.lists[at].rows[i].var.text = if len == 1 { t.lang.say("1 item", "1 elemento") } else { t.lang.say("${len} items", "${len} elementos") }
     if len == 0 { return }
-    if pointed(kind) is .Some(of) { t.lists[at].rows[i].var.ref = t.node(.Items { at: place, len, of: move of, frame }) } else {
-        let none = t.unknown("of a type with no name: they cannot be listed", "de un tipo sin nombre: no se pueden listar")
-        t.lists[at].rows[i].var.text.push(" ${none}")
+    let why = if t.speaks is .Gdb {
+        // `gdb` sabe a qué apunta cada uno, y los enumera por eso.
+        let path = t.lists[at].rows[i].path.clone()
+        let of = blood_type(pointed(kind) ?? "", .Gdb, t.launch.wide)
+        if byte_kind(of) is .Some(signed) {
+            t.lists[at].rows[i].var.ref = t.node(.Bytes { at: place, len, signed, frame })
+            return
+        }
+        if !path.is_empty() {
+            t.lists[at].rows[i].var.ref = t.node(.Items { at: place, len, of: if inner { "${path}['items']['ptr']" } else { "${path}['ptr']" }, frame })
+            return
+        }
+        t.unknown("they cannot be listed from here", "desde aquí no se pueden listar")
+    } else {
+        // `lldb` toma por un solo tipo aquello en lo que todas las listas guardan sus cosas, así que lo que
+        // guarda esta se saca de las palabras del propio programa, por el nombre de la lista.
+        let held: Option<Held> = if t.launch.types.ready { t.launch.types.items(t.lists[at].rows[i].var.kind) } else { .None }
+        match move held {
+            .Some(.Plain(blood, c)) => {
+                t.lists[at].rows[i].var.ref = if byte_kind(blood) is .Some(signed) { t.node(.Bytes { at: place, len, signed, frame }) } else { t.node(.Items { at: place, len, of: move c, frame }) }
+                return
+            }
+            .Some(.Named(name)) => {
+                if t.launch.types.agreed(name) {
+                    t.lists[at].rows[i].var.ref = t.node(.Items { at: place, len, of: move name, frame })
+                    return
+                }
+                t.unknown("of a type called ${name}, of which this program has more than one: this debugger cannot list them", "de un tipo llamado ${name}, de los que este programa tiene más de uno: este depurador no puede listarlos")
+            }
+            .Some(.Odd) => t.unknown("of a type with no name: they cannot be listed", "de un tipo sin nombre: no se pueden listar")
+            .None => t.unknown("this debugger cannot tell what they are", "este depurador no sabe decir qué son")
+        }
     }
+    t.lists[at].rows[i].var.text.push(" ${why}")
 }
 
 /// Una respuesta menos que esperar; cuando no queda ninguna, se da la lista.
@@ -887,14 +1002,14 @@ fn Talk.settled(mut t: Talk, at: u64) {
 /// La respuesta a una petición sobre una lista, que puede que ya no se quiera.
 fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
     let (id, row) = match errand {
-        .Scopes { list } | .Elems { list } => (list, 0u64)
+        .Scopes { list } | .Elems { list } | .Bound { list } | .Row { list } => (list, 0u64)
         .Level { list, .. } => (list, 0u64)
-        .Probe { list, row } | .Inner { list, row } | .Where { list, row } | .Cell { list, row } => (list, row)
+        .Probe { list, row } | .Inner { list, row } | .Where { list, row } | .Cell { list, row } | .Spot { list, row } => (list, row)
         .Text { list, row, .. } => (list, row)
         _ => return
     }
     let .Some(at) = t.list(id) else { return }
-    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. }) { return }
+    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. }) { return }
     let frame = t.lists[at].frame
     match errand {
         .Scopes { .. } => {
@@ -932,6 +1047,39 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 t.study(at)
             }
         }
+        .Bound { .. } => {
+            if ok {
+                t.body.push_str("{\"expression\":\"$$fleam${id}\",\"frameId\":${frame},\"context\":\"watch\"}")
+                t.ask("evaluate", .Elems { list: id })
+                t.lists[at].waiting += 1
+            } else {
+                let why = t.unknown("the debugger cannot list them: ${brief_to(said, 120)}", "el depurador no puede listarlos: ${brief_to(said, 120)}")
+                t.lists[at].rows.push(Draft { var: Var { name: "", text: move why, known: false }, theirs: "", r: 0, count: 0, row: false })
+                t.lists[at].more = false
+            }
+        }
+        .Row { .. } => {
+            let (from, n, signed) = t.lists[at].bytes ?? (0u64, 0u64, false)
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, from, n) } else { .None }
+            if bytes is .Some(b) {
+                for k in 0..b.len() {
+                    let text = if signed && b[k] >= 128u8 { "-${256 - b[k].to_u64()}" } else { "${b[k]}" }
+                    t.lists[at].rows.push(Draft { var: Var { name: "[${k}]", text: move text, kind: if signed { "i8" } else { "u8" } }, theirs: "", r: 0, count: 0, row: false })
+                }
+            } else {
+                t.lists[at].rows.push(Draft { var: Var { name: "", text: t.unknown("the debugger cannot read them", "el depurador no puede leerlos"), known: false }, theirs: "", r: 0, count: 0, row: false })
+                t.lists[at].more = false
+            }
+        }
+        .Spot { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let place: Option<u64> = if value is .Some(v) { count_in(v.result.trim()) } else { .None }
+            if place is .Some(p) && byte_row(t.lists[at].rows[row].var.kind) is .Some((n, signed)) {
+                t.lists[at].rows[row].var.text = ""
+                t.lists[at].rows[row].var.known = true
+                if n > 0 && p != 0 { t.lists[at].rows[row].var.ref = t.node(.Bytes { at: p, len: n, signed, frame }) }
+            }
+        }
         .Elems { .. } => {
             let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
             let r = if value is .Some(v) { v.r } else { 0 }
@@ -943,6 +1091,7 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 // El depurador no quiso leerlas: dice por qué, y eso es todo lo que hay que enseñar.
                 let why = t.unknown("the debugger cannot list them: ${brief_to(said, 120)}", "el depurador no puede listarlos: ${brief_to(said, 120)}")
                 t.lists[at].rows.push(Draft { var: Var { name: "", text: move why, known: false }, theirs: "", r: 0, count: 0, row: false })
+                t.lists[at].more = false
             }
         }
         .Probe { .. } => {
@@ -963,22 +1112,24 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 t.ask("variables", .Inner { list: id, row })
                 t.lists[at].waiting += 1
             } else if row_of(got, t.speaks) is .Some(found) {
-                t.as_items(at, row, found)
+                t.as_items(at, row, found, false)
             } else {
-                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+                let kind = t.lists[at].rows[row].var.kind.clone()
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind })
             }
         }
         .Inner { .. } => {
             let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
-            if row_of((vars ?? TheirVars {}).variables, t.speaks) is .Some(found) { t.as_items(at, row, found) } else {
+            if row_of((vars ?? TheirVars {}).variables, t.speaks) is .Some(found) { t.as_items(at, row, found, true) } else {
                 let d = t.lists[at].rows[row]
-                let (r, count, path) = (d.r, d.count, d.path.clone())
-                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+                let (r, count, path, kind) = (d.r, d.count, d.path.clone(), d.var.kind.clone())
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind })
             }
         }
         .Where { .. } => {
             let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
-            let place: Option<u64> = if value is .Some(v) { first_of(address(v.place), address(v.result)) } else { .None }
+            // Sus guiones lo escriben como un número sin más.
+            let place: Option<u64> = if value is .Some(v) { first_of(count_in(v.result.trim()), first_of(address(v.place), address(v.result))) } else { .None }
             if place is .Some(p) {
                 t.lists[at].rows[row].place = .Some(p)
                 if t.peek(p, 24, frame, .Cell { list: id, row }) { t.lists[at].waiting += 1 }
@@ -1183,7 +1334,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
                 t.send_pause()
             }
         }
-        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
+        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. } | .Spot { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
         .Ready | .Traps | .Bye | .Nothing => ()
     }
 }
@@ -1221,6 +1372,9 @@ fn Talk.happened(mut t: Talk, m: Packet) {
                 let now: Option<u64> = if c.breakpoint.verified && c.breakpoint.line > 0 { .Some(c.breakpoint.line - 1) } else { .None }
                 // Uno que ya ha encontrado se queda donde dijo, si no dice nada nuevo.
                 if c.breakpoint.verified && c.breakpoint.line == 0 { continue }
+                // `lldb` pierde sus sitios un momento mientras el sistema carga el programa, y no siempre dice
+                // cuándo los vuelve a tener: lo que encontró sigue estando ahí.
+                if !c.breakpoint.verified && t.speaks is .Lldb && t.sent[f].got[i] is .Some(_) { continue }
                 if t.sent[f].got[i] != now {
                     t.sent[f].got[i] = now
                     t.mark(f)

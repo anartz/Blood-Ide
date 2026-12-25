@@ -242,6 +242,24 @@ test "dap: dónde está de verdad cada punto de parada, dicho cuando ya está el
     assert in_words(dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":1,\"verified\":false}}")) == "marked main.blood: 9>no 20>22 30>30\n"
 }
 
+test "dap: un sitio que `lldb` pierde mientras el sistema carga el programa no se pierde" {
+    let t = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+    t.stops([Stops { path: "/p/main.blood", lines: [13, 15] }])
+    let _ = dap_out(mut t)
+    let _ = dap_ok(mut t, 1, ABLE)
+    let _ = dap_event(mut t, "initialized", "{}")
+    let said = dap_out(mut t)
+    let asked = for m in said { if m.command == "setBreakpoints" { break m.seq } } else { 0 }
+    assert dap_ok(mut t, asked, "{\"breakpoints\":[{\"id\":23,\"verified\":true,\"line\":14},{\"id\":24,\"verified\":false,\"line\":16}]}").len() == 0
+    assert in_words(dap_event(mut t, "process", "{\"systemProcessId\":77}")) == "running\nmarked main.blood: 13>13 15>no\n"
+    // Como lo dice el de un Mac: por un momento no tiene dirección, no dice cuándo la vuelve a
+    // tener, y luego se para ahí.
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"column\":29,\"id\":23,\"instructionReference\":\"0xFFFFFFFFFFFFFFFF\",\"line\":14,\"verified\":false}}").len() == 0
+    // Uno que nunca tuvo sigue sin estar en ninguna parte, hasta que lo diga.
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":24,\"line\":16,\"verified\":false}}").len() == 0
+    assert in_words(dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":24,\"line\":18,\"verified\":true}}")) == "marked main.blood: 13>13 15>17\n"
+}
+
 test "dap: solo se dice otra vez lo que cambia en los puntos de parada, y a un archivo que se queda sin ninguno se le dice" {
     let t = started(.Lldb, launch_of("/b/prog"), [Stops { path: "/p/a.blood", lines: [1] }, Stops { path: "/p/b.blood", lines: [2] }])
     let _ = dap_out(mut t)
@@ -598,20 +616,34 @@ test "dap: unos bytes que no son un texto nunca se enseñan como si lo fueran" {
     assert open_plain(mut l, at, a_var("s", "", "str", 4, "")) == no_text
 }
 
+/// Cómo se le pregunta a `gdb` dónde está algo de esta llamada, con sus propios guiones.
+fn where_is(what: str) -> str { "{\"expression\":\"python print(int((gdb.selected_frame().read_var(${what}).address))\",\"frameId\":1000,\"context\":\"repl\"}" }
+
 test "dap: a gdb se le pregunta dónde está un texto por su nombre, y solo si es un nombre simple" {
     let (g, at) = halted(.Gdb)
     let asked = open_with(mut g, at, "${a_var("word", "", "struct str", 5, ",\"namedVariables\":0")},${a_var("x #2", "", "struct str", 6, ",\"namedVariables\":0")}")
     // El segundo está tapado por otro con el mismo nombre: no se puede preguntar por él, y no se hace.
-    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == "{\"expression\":\"&word\",\"frameId\":1000,\"context\":\"watch\"}"
-    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"0x7ffc10\",\"type\":\"struct str *\",\"memoryReference\":\"0x7ffc10\",\"variablesReference\":8}")
+    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == where_is("'word')")
+    // Contesta con un número sin más, y desde ahí se leen los 24 bytes.
+    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"8387600\\n\",\"variablesReference\":0}")
     let read = dap_out(mut g)
     assert read[0].arguments == "{\"memoryReference\":\"0x7ffc10\",\"offset\":0,\"count\":24}"
     assert in_words(dap_ok(mut g, read[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("first"), .Standard)}\"}")) == "vars x #2=(its text cannot be read)?:str word=\"first\":str\n"
-    // Si resulta que no conoce el nombre, no se lee nada.
+    // Si no sabe decir dónde, o dice algo que no es un sitio, no se lee nada.
     let again = open_with(mut g, at, a_var("word", "", "struct str", 5, ""))
-    assert in_words(dap_no(mut g, again[0].seq, "No symbol \\\"word\\\" in current context.")) == "vars word=(its text cannot be read)?:str\n"
-    // Un nombre que es más que un nombre nunca llega a lo que se le pide calcular al depurador.
-    for name in ["a)+$$_shell(\\\"x\\\")", "a b", "a.b", "1a", "", "ñ"] {
+    assert in_words(dap_no(mut g, again[0].seq, "Error occurred in Python: Variable 'word' not found.")) == "vars word=(its text cannot be read)?:str\n"
+    for said in ["{\"result\":\"None\\n\"}", "{\"result\":\"\"}", "{\"result\":\"-5\\n\"}", "{}", "7"] {
+        let once = open_with(mut g, at, a_var("word", "", "struct str", 5, ""))
+        assert in_words(dap_ok(mut g, once[0].seq, said)) == "vars word=(its text cannot be read)?:str\n" && dap_out(mut g).len() == 0
+    }
+    // Un nombre que para C significa otra cosa es aquí un nombre como cualquier otro.
+    for name in ["short", "long", "int", "union", "new", "class", "x"] {
+        let one = open_with(mut g, at, a_var(name, "", "struct str", 5, ""))
+        assert one.len() == 1 && one[0].arguments == where_is("'${name}')")
+        let _ = dap_no(mut g, one[0].seq, "no")
+    }
+    // Un nombre que es más que un nombre nunca llega a lo que se le pide al depurador que ejecute.
+    for name in ["a')+__import__('os').system('x')+('", "a b", "a.b", "1a", "", "ñ", "a'", "a\\\\"] {
         assert open_plain(mut g, at, a_var(name, "", "struct str", 5, "")).contains("=(its text cannot be read)?:str")
     }
 }
@@ -662,23 +694,50 @@ test "dap: estructuras, lo que Blood no describe, arrays y punteros" {
     let none = "(Blood does not describe this type to debuggers yet)?"
     assert in_words(got) == "vars p=0x5000:Point *+ names=:[str; 2]+ best=${none}:Option_Point pair=${none}: bag=:Bag+\n"
     let rows = vars_in(got)
-    // Una estructura se abre en sus campos, y se pregunta por cada uno con su nombre completo.
+    // Una estructura se abre en sus campos, y por cada uno se pregunta a través de aquella en la que está.
     let fields = { g.open(var_named(rows, "bag").ref); dap_out(mut g) }
     assert fields[0].arguments == "{\"variablesReference\":10}"
-    let _ = dap_ok(mut g, fields[0].seq, "{\"variables\":[${a_var("name", "", "struct str", 20, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&bag.name\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    let _ = dap_ok(mut g, fields[0].seq, "{\"variables\":[${a_var("name", "", "struct str", 20, "")},${a_var("a b", "", "struct str", 21, "")}]}")
+    assert dap_lines(mut g) == "evaluate ${where_is("'bag')['name']")}\n"
     // Un array, en lo que contiene, con los sitios numerados como los numera el código.
     let items = { g.open(var_named(rows, "names").ref); dap_out(mut g) }
     let _ = dap_ok(mut g, items[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 30, "")},${a_var("1", "7", "u64", 0, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&names[0]\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert dap_lines(mut g) == "evaluate ${where_is("'names')[0]")}\n"
     // Un puntero, en aquello a lo que señala.
     let target = { g.open(var_named(rows, "p").ref); dap_out(mut g) }
     let _ = dap_ok(mut g, target[0].seq, "{\"variables\":[${a_var("value", "", "struct str", 40, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&(*p)\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert dap_lines(mut g) == "evaluate ${where_is("'p').dereference()")}\n"
     // Un depurador que se niega a decir lo que hay dentro de algo: se dice así.
     let (l, lat) = halted(.Lldb)
     let asked = open_with(mut l, lat, a_var("bag", "Bag @ 0x10", "Bag", 10, ""))
     assert in_words(dap_no(mut l, asked[0].seq, "invalid reference")) == "vars bag=(the debugger cannot read it)?:Bag\n"
+}
+
+test "dap: los bytes seguidos se leen de la memoria del programa, como números" {
+    let (g, at) = halted(.Gdb)
+    // `gdb` los escribe como un texto a su manera y no deja entrar en ellos: se le pregunta dónde están.
+    let asked = open_with(mut g, at, "${a_var("bytes", "\\\"\\\\000\\\\177\\\\200\\\\377\\\"", "u8 [4]", 0, "")},${a_var("signed", "\\\"\\\\200\\\\377\\\\177\\\"", "i8 [3]", 0, "")},${a_var("x #2", "\\\"a\\\"", "u8 [1]", 0, "")}")
+    assert [w.arguments.clone() for w in asked] == [where_is("'signed')"), where_is("'bytes')")]
+    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"24576\\n\"}")
+    let got = dap_ok(mut g, asked[1].seq, "{\"result\":\"20480\\n\"}")
+    assert in_words(got) == "vars x #2=(the debugger cannot read them)?:[u8; 1] signed=:[i8; 3]+ bytes=:[u8; 4]+\n"
+    let rows = vars_in(got)
+    g.open(var_named(rows, "bytes").ref)
+    g.open(var_named(rows, "signed").ref)
+    let reads = dap_out(mut g)
+    assert [w.arguments.clone() for w in reads] == ["{\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":4}", "{\"memoryReference\":\"0x6000\",\"offset\":0,\"count\":3}"]
+    assert in_words(dap_ok(mut g, reads[0].seq, "{\"data\":\"${std.enc.base64_str([0u8, 127u8, 128u8, 255u8], .Standard)}\"}")) == "vars [0]=0:u8 [1]=127:u8 [2]=128:u8 [3]=255:u8\n"
+    assert in_words(dap_ok(mut g, reads[1].seq, "{\"data\":\"${std.enc.base64_str([128u8, 255u8, 127u8], .Standard)}\"}")) == "vars [0]=-128:i8 [1]=-1:i8 [2]=127:i8\n"
+    // Menos de los que se pidieron, o ninguno: no se enseñan como si fueran todos.
+    g.open(var_named(rows, "bytes").ref)
+    let short = dap_out(mut g)
+    assert in_words(dap_ok(mut g, short[0].seq, "{\"data\":\"AAA=\"}")) == "vars =(the debugger cannot read them)?:\n"
+    g.open(var_named(rows, "bytes").ref)
+    let refused = dap_out(mut g)
+    assert in_words(dap_no(mut g, refused[0].seq, "Cannot access memory at address 0x5000")) == "vars =(the debugger cannot read them)?:\n"
+    // Si no sabe decir dónde están, se quedan sin leer.
+    let lost = open_with(mut g, at, a_var("bytes", "\\\"a\\\"", "u8 [1]", 0, ""))
+    assert in_words(dap_ok(mut g, lost[0].seq, "{\"result\":\"None\\n\"}")) == "vars bytes=(the debugger cannot read them)?:[u8; 1]\n"
 }
 
 test "dap: un Vec se enseña como tantas cosas, que se listan de cien en cien" {
@@ -687,31 +746,101 @@ test "dap: un Vec se enseña como tantas cosas, que se listan de cien en cien" {
     let buf = "${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "250", "u64", 0, "")},${a_var("cap", "256", "u64", 0, "")}"
     let _ = dap_ok(mut g, seq_with(probes, ":10}"), "{\"variables\":[${a_var("items", "", "struct buf", 20, ",\"namedVariables\":3")}]}")
     let _ = dap_ok(mut g, seq_with(probes, ":11}"), "{\"variables\":[${a_var("items", "", "struct buf", 22, ",\"namedVariables\":3")}]}")
-    let _ = dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[${a_var("ptr", "0x6000 \\\"abc\\\"", "u8 *", 23, ",\"memoryReference\":\"0x6000\"")},${a_var("len", "1", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
+    let _ = dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[${a_var("ptr", "0x6000 \\\"abc\\\"", "u8 *", 23, ",\"memoryReference\":\"0x6000\"")},${a_var("len", "300", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
     let inner = dap_out(mut g)
     assert inner.len() == 2
     let _ = dap_ok(mut g, seq_with(inner, ":20}"), "{\"variables\":[${buf}]}")
     let got = dap_ok(mut g, seq_with(inner, ":22}"), "{\"variables\":[${a_var("ptr", "0x0", "struct Point *", 21, ",\"memoryReference\":\"0x0\"")},${a_var("len", "0", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
     // Lo que tiene una llamada viene de `gdb` con lo último declarado primero, y se enseña al revés.
-    assert in_words(got) == "vars raw=1 item:buf+ empty=0 items:Vec_Point points=250 items:Vec_Point+\n"
-    // Al abrirlo se piden las cien primeras, como un array de ese tipo en memoria; y dice que hay más.
+    assert in_words(got) == "vars raw=300 items:buf+ empty=0 items:Vec_Point points=250 items:Vec_Point+\n"
+    // Al abrirla, a `gdb` se le dice qué son los cien primeros, por el tipo de lo que apunta a ellos, y
+    // después se le piden con el nombre con el que se le dijo que los guardara.
     let rows = vars_in(got)
     let first = { g.open(var_named(rows, "points").ref); dap_out(mut g) }
-    assert first[0].command == "evaluate" && first[0].arguments == "{\"expression\":\"*(struct Point *)0x5000@100\",\"frameId\":1000,\"context\":\"watch\"}"
-    let _ = dap_ok(mut g, first[0].seq, "{\"result\":\"\",\"variablesReference\":60,\"indexedVariables\":100}")
+    assert first.len() == 1 && first[0].command == "evaluate" && first[0].arguments.starts_with("{\"expression\":\"python gdb.set_convenience_variable('fleam")
+    assert first[0].arguments.ends_with(".array(100 - 1).pointer()).dereference())(gdb.selected_frame().read_var('points')['items']['ptr']))\",\"frameId\":1000,\"context\":\"repl\"}")
+    assert dap_ok(mut g, first[0].seq, "{\"result\":\"\"}").len() == 0
+    let named = dap_out(mut g)
+    assert named.len() == 1 && named[0].arguments.starts_with("{\"expression\":\"$$fleam") && named[0].arguments.ends_with("\",\"frameId\":1000,\"context\":\"watch\"}")
+    let _ = dap_ok(mut g, named[0].seq, "{\"result\":\"\",\"variablesReference\":60,\"indexedVariables\":100}")
     let list = dap_out(mut g)
     assert list[0].arguments == "{\"variablesReference\":60}"
+    // Y dice que hay más. Lo que tiene cada uno se pregunta a través de lo que apunta a ellos.
     let shown = dap_ok(mut g, list[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 61, "")},${a_var("1", "5", "u64", 0, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&((struct Point *)0x5000)[0]\",\"frameId\":1000,\"context\":\"watch\"}\n" && shown.len() == 0
-    // `lldb` escribe lo mismo de otra manera.
+    assert dap_lines(mut g) == "evaluate ${where_is("'points')['items']['ptr'][0]")}\n" && shown.len() == 0
+    // Los bytes se leen de la memoria, cien como mucho, los tenga quien los tenga.
+    g.open(var_named(rows, "raw").ref)
+    let read = dap_out(mut g)
+    assert read.len() == 1 && read[0].arguments == "{\"memoryReference\":\"0x6000\",\"offset\":0,\"count\":100}"
+    let words = in_words(dap_ok(mut g, read[0].seq, "{\"data\":\"${std.enc.base64_str(Vec.filled(100, 7u8), .Standard)}\"}"))
+    assert words.starts_with("vars [0]=7:u8 [1]=7:u8 ") && words.ends_with(" [99]=7:u8 …\n")
+    // `gdb` no se deja decir: se enseña lo que contesta.
+    g.open(var_named(rows, "points").ref)
+    let again = dap_out(mut g)
+    assert in_words(dap_no(mut g, again[0].seq, "Error occurred in Python: There is no member named items.")) == "vars =(the debugger cannot list them: Error occurred in Python: There is no member named items.)?:\n"
+    // Una que no tiene nombre con el que preguntar por ella se cuenta, no se enumera.
+    let hidden = open_with(mut g, at, a_var("v #2", "", "struct Vec_Point", 10, ""))
+    let _ = dap_ok(mut g, hidden[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
+    let deeper = dap_out(mut g)
+    assert in_words(dap_ok(mut g, deeper[0].seq, "{\"variables\":[${buf}]}")) == "vars v #2=250 items (they cannot be listed from here):Vec_Point\n"
+}
+
+test "dap: lo que guarda una lista se saca de las palabras del propio programa, no de lldb" {
+    // `lldb` dice que todas las listas guardan lo que guarda la primera que miró: aquí, bytes.
+    let said = "${a_var("ptr", "0x0000000000005000", "unsigned char *", 21, ",\"memoryReference\":\"0x10\"")},${a_var("len", "3", "unsigned long", 0, "")},${a_var("cap", "8", "unsigned long", 0, "")}"
+    let cases: Vec<(str, str, str)> = [
+        ("Vec_Point", "v=3 items:Vec_Point+", "evaluate {\"expression\":\"*(Point (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        ("Vec_Str", "v=3 items:Vec_Str+", "evaluate {\"expression\":\"*(str (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        ("Vec_u32", "v=3 items:Vec_u32+", "evaluate {\"expression\":\"*(unsigned int (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        // Los bytes se leen de la memoria tal como están.
+        ("Vec_u8", "v=3 items:Vec_u8+", "readMemory {\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":3}\n"),
+        ("Vec_i8", "v=3 items:Vec_i8+", "readMemory {\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":3}\n"),
+        // Cosas de un nombre que comparten dos tipos, cosas sin nombre y una lista de la que el programa no dice nada.
+        ("Vec_Twin", "v=3 items (of a type called Twin, of which this program has more than one: this debugger cannot list them):Vec_Twin", ""),
+        ("Vec_Odd", "v=3 items (of a type with no name: they cannot be listed):Vec_Odd", ""),
+        ("Vec_Nope", "v=3 items (this debugger cannot tell what they are):Vec_Nope", ""),
+    ]
+    for (kind, want, asks) in cases {
+        let l = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
+        let got = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+        let lp = open_with(mut l, calls_in(got)[0], a_var("v", "${kind} @ 0x10", kind, 10, ""))
+        let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
+        let li = dap_out(mut l)
+        let lgot = dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")
+        assert in_words(lgot) == "vars ${want}\n"
+        if !asks.is_empty() {
+            l.open(vars_in(lgot)[0].ref)
+            assert dap_lines(mut l) == asks
+        }
+    }
+    // Si las palabras del programa no se han podido leer, no se dice nada de lo que guarda ninguna lista.
     let (l, lat) = halted(.Lldb)
     let lp = open_with(mut l, lat, a_var("v", "Vec_u8 @ 0x10", "Vec_u8", 10, ""))
     let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
     let li = dap_out(mut l)
-    let lgot = dap_ok(mut l, li[0].seq, "{\"variables\":[${a_var("ptr", "0x0000000000005000 \\\"abc\\\"", "unsigned char *", 21, ",\"memoryReference\":\"0x10\"")},${a_var("len", "3", "unsigned long", 0, "")},${a_var("cap", "8", "unsigned long", 0, "")}]}")
-    assert in_words(lgot) == "vars v=3 items:Vec_u8+\n"
-    l.open(vars_in(lgot)[0].ref)
-    assert dap_lines(mut l) == "evaluate {\"expression\":\"*(unsigned char (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert in_words(dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")) == "vars v=3 items (this debugger cannot tell what they are):Vec_u8\n"
+}
+
+test "dap: no se da por bueno lo que lldb dice de un tipo que comparten dos, ni de adónde lleva un puntero" {
+    let l = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
+    let stop = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+    let at = calls_in(stop)[0]
+    // Dos tipos se llaman `Twin`: no se mira dentro de ninguno. El que se llama `Point` es un solo tipo, dicho dos veces.
+    let probes = open_with(mut l, at, "${a_var("t", "Twin @ 0x10", "Twin", 10, "")},${a_var("p", "Point @ 0x20", "Point", 11, "")},${a_var("k", "Link @ 0x30", "Link", 12, "")}")
+    assert [w.arguments.clone() for w in probes] == ["{\"variablesReference\":11}", "{\"variablesReference\":12}"]
+    let _ = dap_ok(mut l, probes[0].seq, "{\"variables\":[${a_var("x", "1", "long", 0, "")}]}")
+    let got = dap_ok(mut l, probes[1].seq, "{\"variables\":[${a_var("next", "0x0000000000005000", "Bag *", 30, "")}]}")
+    assert in_words(got) == "vars t=(this program has more than one type called Twin, and this debugger takes them for one)?:Twin p=:Point+ k=:Link+\n"
+    // A qué apunta un `Link` cambia de uno a otro: se enseña el sitio, no lo que `lldb` hace de él.
+    let rows = vars_in(got)
+    let inside = { l.open(var_named(rows, "k").ref); dap_out(mut l) }
+    assert in_words(dap_ok(mut l, inside[0].seq, "{\"variables\":[${a_var("next", "0x0000000000005000", "Bag *", 30, "")}]}")) == "vars next=0x0000000000005000:\n"
+    // Un puntero que no es miembro de nadie lleva adonde dice el programa.
+    let free = open_plain(mut l, at, a_var("q", "0x0000000000005000", "Bag *", 31, ""))
+    assert free == "vars q=0x0000000000005000:Bag *+\n"
+    // Un texto lo es solo si las palabras del programa lo dicen de ese nombre.
+    let read = open_with(mut l, at, a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    assert read.len() == 1 && read[0].command == "readMemory"
 }
 
 test "dap: un Vec que dice de sí mismo lo que no puede ser no se abre" {
@@ -730,19 +859,15 @@ test "dap: un Vec que dice de sí mismo lo que no puede ser no se abre" {
         let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", ptr, "struct Point *", 21, ",\"memoryReference\":\"${ptr}\"")},${a_var("len", len, "u64", 0, "")},${a_var("cap", cap, "u64", 0, "")}]}"))
         assert got.starts_with("vars v=${want}:Vec_Point")
     }
-    // Lo que contiene es de un tipo sin nombre, o con uno que es más que un nombre: se cuenta, no se lista.
+    // Lo que guarda no tiene nombre propio, o tiene uno que es más que un nombre: a `gdb` se le piden
+    // por lo que apunta a ellos, que no necesita nombre.
     for kind in ["struct {...} *", "struct Point **", "struct a)b *"] {
         let probes = open_with(mut g, at, a_var("v", "", "struct Vec_x", 10, ""))
         let _ = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
         let inner = dap_out(mut g)
         let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", kind, 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")},${a_var("cap", "2", "u64", 0, "")}]}"))
-        assert got == "vars v=2 items (of a type with no name: they cannot be listed):Vec_x\n"
+        assert got == "vars v=2 items:Vec_x+\n"
     }
-    // El depurador no quiere listarlas: se enseña en su lugar lo que dice.
-    let probes = open_with(mut g, at, a_var("v", "", "struct buf", 10, ""))
-    let got = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")}]}")
-    let listing = { g.open(vars_in(got)[0].ref); dap_out(mut g) }
-    assert in_words(dap_no(mut g, listing[0].seq, "No symbol \\\"Point\\\" in current context.")) == "vars =(the debugger cannot list them: No symbol \"Point\" in current context.)?:\n"
 }
 
 test "dap: un nivel con demasiadas cosas enseña las cien primeras y dice que hay más" {
