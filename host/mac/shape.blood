@@ -1,0 +1,205 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// From the bytes of a text to its letters. CoreText sets it on a line, on a line cut to a width, or
+/// on as many as it takes, and says of each letter which font has it and where it goes. Nothing is
+/// drawn here, and a text set once is not set again.
+///
+/// A letter is kept as `host.Shaped`: the upper half of `glyph` is the number of its font and the
+/// lower half its number in that font; `cluster` is the line it is on. The pen stays where the text
+/// begins, so `adv` is 0, and `dx` and `dy` are how far to the right and how far above the letter is, in points.
+namespace host.mac
+
+/// How a text is set: whole on one line, cut to a width, wrapped at it; and, of a short one, where its ink is.
+const WHOLE: u64 = 0
+const CUT: u64 = 1
+const WRAPPED: u64 = 2
+const INK: u64 = 3
+
+/// A box so tall that any text that is kept fits, in points: which of its lines are drawn is said when they are.
+const TALL: f64 = 100000.0
+/// How many letters are asked of CoreText at once.
+const BATCH: u64 = 256
+/// What a text that is cut ends in.
+const ELLIPSIS: [u8] = b"\xE2\x80\xA6"
+
+/// What tells a face at a size, set one way, from every other.
+fn way_key(way: u64, side: u64, slot: u64, milli: u16, width: f32) -> u64 { (way << 58) | (side << 56) | (slot << 48) | (milli.to_u64() << 32) | width.to_bits().to_u64() }
+
+/// A text with what says how it looks; 0 when the bytes are no text.
+fn styled(s: [u8], attrs: u64) -> u64 needs { Cf } {
+    let text = Cf.text(0, s, s.len.to_i64(), CF_UTF8, false)
+    if text == 0 { return 0 }
+    let made = Cf.styled(0, text, attrs)
+    Cf.release(text)
+    made
+}
+
+/// A text on one line; 0 when the bytes are no text.
+fn line_of(s: [u8], attrs: u64) -> u64 needs { Cf, Ct } {
+    let text = styled(s, attrs)
+    if text == 0 { return 0 }
+    let line = Ct.line(text)
+    Cf.release(text)
+    line
+}
+
+/// The font of a slot at a size, by its place in the table. When the table is full there is none, and everything starts over.
+fn Text.font(mut t: Text, slot: u64, milli: u16) -> Option<u64> needs { Cf, Ct, std.Unsafe } {
+    let at = t.fonts.of_slot(slot, milli)
+    if t.fonts.crowded { t.atlas.full = true }
+    at
+}
+
+/// Adds the letters of a line of CoreText's to `t.shaped`: the line's beginning is `x` to the right of
+/// the text's and its baseline `down` below. `own` is the font of the text, for a stretch that says
+/// none. False when some font found no place in the table.
+fn Text.add_line(mut t: Text, line: u64, own: u64, x: f64, down: f64, row: u32) -> bool needs { Cf, Ct, std.Unsafe } {
+    let runs = Ct.runs(line)
+    let count = if runs == 0 { 0i64 } else { Cf.count(runs) }
+    let whole = true
+    for r in 0i64..count {
+        let run = Cf.item(runs, r)
+        let given = Cf.value(Ct.attributes(run), Ct.font_key().read())
+        let id = t.fonts.number(if given != 0 { given } else { t.fonts.all[own].ct })
+        if id == 0u32 {
+            t.atlas.full = true
+            whole = false
+        }
+        let n = std.num.max<i64>(Ct.glyph_count(run), 0).to_u64()
+        let at: u64 = 0
+        while at < n {
+            let len = std.num.min<u64>(std.num.min<u64>(n - at, BATCH), host.LONGEST - t.shaped.len())
+            if len == 0 { return whole }
+            let (glyphs, places): ([u16; 256], [f64; 512]) = ([0u16; 256], [0.0; 512])
+            Ct.glyphs(run, Range { at, len }, mut glyphs)
+            Ct.places(run, Range { at, len }, mut places)
+            for i in 0..len {
+                t.shaped.push(host.Shaped { glyph: (id << 16) | glyphs[i].to_u32(), cluster: row, adv: 0.0, dx: (x + places[i * 2]).to_f32(), dy: (places[i * 2 + 1] - down).to_f32(), fb: false })
+            }
+            at += len
+        }
+    }
+    whole
+}
+
+/// Sets a text on one line, into `t.shaped`. Returns its width in points.
+fn Text.whole(mut t: Text, slot: u64, milli: u16, s: [u8]) -> f32 needs { Cf, Ct, std.Unsafe } {
+    let key = way_key(WHOLE, 0, slot, milli, 0.0)
+    if t.lines.find(key, s, mut t.shaped) is .Some(w) { return w }
+    t.shaped.clear()
+    let .Some(own) = t.font(slot, milli) else { return 0.0 }
+    let line = line_of(s, t.fonts.all[own].attrs)
+    if line == 0 { return 0.0 }
+    let w = std.f64.max(Ct.width(line, 0, 0, 0), 0.0).to_f32()
+    if t.add_line(line, own, 0.0, 0.0, 0u32) { t.lines.keep(key, s, t.shaped.view_of(), w) }
+    Cf.release(line)
+    w
+}
+
+/// Sets a text on one line cut to a width and ended in an ellipsis, into `t.shaped`. Returns its
+/// width; nothing when CoreText cannot, and then `t.shaped` is as it was.
+fn Text.cut(mut t: Text, slot: u64, milli: u16, s: [u8], width: f32) -> Option<f32> needs { Cf, Ct, std.Unsafe } {
+    let key = way_key(CUT, 0, slot, milli, width)
+    if t.lines.find(key, s, mut t.shaped) is .Some(w) { return .Some(w) }
+    let .Some(own) = t.font(slot, milli) else { return .None }
+    let line = line_of(s, t.fonts.all[own].attrs)
+    let mark = line_of(ELLIPSIS, t.fonts.all[own].attrs)
+    let short = if line == 0 || mark == 0 { 0 } else { Ct.cut(line, width.to_f64(), 1u32, mark) }
+    let_go(mark)
+    let_go(line)
+    if short == 0 { return .None }
+    t.shaped.clear()
+    let w = std.f64.max(Ct.width(short, 0, 0, 0), 0.0).to_f32()
+    if t.add_line(short, own, 0.0, 0.0, 0u32) { t.lines.keep(key, s, t.shaped.view_of(), w) }
+    Cf.release(short)
+    .Some(w)
+}
+
+/// Where what is seen of a short text begins and how wide it is, in points. It is kept as a line of
+/// one letter that is none, and `t.shaped` is lost.
+fn Text.ink(mut t: Text, slot: u64, milli: u16, s: [u8]) -> (f32, f32) needs { Cf, Ct, std.Unsafe } {
+    let key = way_key(INK, 0, slot, milli, 0.0)
+    if t.lines.find(key, s, mut t.shaped) is .Some(w) { return (t.shaped[0].dx, w) }
+    let .Some(own) = t.font(slot, milli) else { return (0.0, 0.0) }
+    let line = line_of(s, t.fonts.all[own].attrs)
+    if line == 0 { return (0.0, 0.0) }
+    let seen = Ct.bounds(line, 8)
+    Cf.release(line)
+    let (x, w) = (seen.at.x.to_f32(), seen.size.w.to_f32())
+    t.shaped.clear()
+    t.shaped.push(host.Shaped { glyph: 0u32, cluster: 0u32, adv: 0.0, dx: x, dy: 0.0, fb: false })
+    t.lines.keep(key, s, t.shaped.view_of(), w)
+    (x, w)
+}
+
+/// How tall a line of a paragraph is: what the font says, which is what `ui` counts when it lays out the box.
+fn Font.pitch(f: Font) -> f64 {
+    let h = f.ascent + f.descent + f.leading
+    if h > 0.0 && std.f64.is_finite(h) { h } else { f.size }
+}
+
+/// What a paragraph is set with: its font, and lines of its height with nothing between them. Ours to release.
+fn paragraph_style(font: Font, memory: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    // Four settings of three words each, which kind, how long and where it is, and then what each says.
+    let says: [f64; 4] = [1.0, 0.0, font.pitch(), font.pitch()]
+    let kinds: [u64; 4] = [7, 11, 9, 8]
+    for i in 0..4u64 {
+        set_word(memory, i * 3, kinds[i])
+        set_word(memory, i * 3 + 1, 8)
+        set_word(memory, i * 3 + 2, memory + (12 + i) * 8)
+        set_real(memory, 12 + i, says[i])
+    }
+    let style = Ct.paragraph(memory, 4)
+    if style == 0 { return 0 }
+    let keys: [u64; 2] = [Ct.font_key().read(), Ct.paragraph_key().read()]
+    let values: [u64; 2] = [font.ct, style]
+    let made = Cf.dictionary(0, keys, values, 2, Cf.key_calls().raw(), Cf.value_calls().raw())
+    Cf.release(style)
+    made
+}
+
+/// The words `paragraph_style` writes in the memory it is given.
+const STYLE_WORDS: u64 = 16
+
+/// A text on as many lines as it takes in a box, as CoreText sets it; 0 when it cannot.
+fn frame_of(font: Font, memory: u64, s: [u8], width: f64, height: f64) -> u64 needs { Cf, Ct, Cg, std.Unsafe } {
+    let attrs = paragraph_style(font, memory)
+    let text = if attrs == 0 { 0 } else { styled(s, attrs) }
+    let_go(attrs)
+    let setter = if text == 0 { 0 } else { Ct.setter(text) }
+    let_go(text)
+    if setter == 0 { return 0 }
+    let path = Cg.path()
+    let frame: u64 = 0
+    if path != 0 {
+        Cg.add_rect(path, 0, Rect { at: Point { x: 0.0, y: 0.0 }, size: Size { w: width, h: height } })
+        frame = Ct.frame(setter, Range { at: 0, len: 0 }, path, 0)
+    }
+    let_go(path)
+    Cf.release(setter)
+    frame
+}
+
+/// Sets a text on as many lines as it takes at a width, into `t.shaped`: each to the left, in the
+/// middle or to the right, as `side` says. False when it has no letters.
+fn Text.paragraph(mut t: Text, slot: u64, milli: u16, side: u64, width: f32, s: [u8]) -> bool needs { Cf, Ct, Cg, std.Unsafe } {
+    let key = way_key(WRAPPED, side, slot, milli, width)
+    if t.lines.find(key, s, mut t.shaped) is .Some(_) { return true }
+    t.shaped.clear()
+    let .Some(own) = t.font(slot, milli) else { return false }
+    let frame = frame_of(t.fonts.all[own], t.settings, s, width.to_f64(), TALL)
+    if frame == 0 { return false }
+    let lines = Ct.lines(frame)
+    let whole = true
+    for i in 0i64..(if lines == 0 { 0i64 } else { Cf.count(lines) }) {
+        let line = Cf.item(lines, i)
+        let at: [f64; 2] = [0.0, 0.0]
+        Ct.origins(frame, Range { at: i.to_u64(), len: 1 }, mut at)
+        let spare = if side == 1 { Ct.flush(line, 0.5, width.to_f64()) } else if side == 2 { Ct.flush(line, 1.0, width.to_f64()) } else { 0.0 }
+        if !t.add_line(line, own, at[0] + spare, TALL - at[1], i.to_u32()) { whole = false }
+        if t.shaped.len() >= host.LONGEST { break }
+    }
+    Cf.release(frame)
+    if whole { t.lines.keep(key, s, t.shaped.view_of(), width) }
+    !t.shaped.is_empty()
+}

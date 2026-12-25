@@ -1,0 +1,300 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The fonts of the text engine. A slot of `ui`'s is a face: the first seven are the system's, and
+/// from the sixteenth on a program registers its own, by family or by file. A font is a face at a
+/// size in points, whatever the scale of the window, or one that CoreText chose for the letters a
+/// face lacks. Each has a number, which the letters shaped with it and their drawings in the atlas
+/// carry: so no font is dropped alone, and when the table fills everything starts over.
+namespace host.mac
+
+const FACE_MONO: u64 = 4
+const FACE_LIGHT: u64 = 5
+const FACE_TABULAR: u64 = 6
+const FACE_USER: u64 = 16
+const FACE_SLOTS: u64 = 256
+/// How many fonts are in use at once.
+const FONTS: u64 = 512
+
+/// The fonts of the system CoreText is asked for by their use: fixed pitch, and the one of the windows.
+const UI_FIXED: u32 = 1
+const UI_SYSTEM: u32 = 2
+/// Along the line, not down it.
+const HORIZONTAL: u32 = 1
+/// What CoreText says of a font: all its letters are as wide, and it has glyphs in colour.
+const MONO_TRAIT: u32 = 1024
+const COLOR_TRAIT: u32 = 8192
+/// The features of a font that make its digits as wide as each other, and its punctuation fit capitals.
+const NUMBER_SPACING: i32 = 6
+const CASE_LAYOUT: i32 = 33
+
+/// A font in use.
+@derive(Copy)
+struct Font {
+    /// CoreText's, held.
+    ct: u64
+    /// What a text is given to CoreText with to be shaped in it; 0 for a font CoreText chose.
+    attrs: u64
+    /// The slot and the size it was made for, as `slot_key` says; 0 for a font CoreText chose.
+    key: u32
+    size: f64
+    ascent: f64
+    descent: f64
+    leading: f64
+    cap: f64
+    mono: bool
+    color: bool
+}
+
+const NO_FONT: Font = Font { ct: 0, attrs: 0, key: 0u32, size: 0.0, ascent: 0.0, descent: 0.0, leading: 0.0, cap: 0.0, mono: false, color: false }
+
+fn Font.of(ct: u64, key: u32, attrs: u64) -> Font needs { Ct } {
+    let traits = Ct.traits(ct)
+    Font {
+        ct, attrs, key, size: Ct.size(ct), ascent: Ct.ascent(ct), descent: Ct.descent(ct), leading: Ct.leading(ct), cap: Ct.cap_height(ct)
+        mono: (traits & MONO_TRAIT) != 0u32, color: (traits & COLOR_TRAIT) != 0u32
+    }
+}
+
+pub struct Fonts {
+    /// For each slot, the description of the face a program registered in it; 0 for the system's.
+    faces: Vec<u64>
+    /// The fonts, of which the first `count` are in use. A font's number is its place plus one.
+    all: Vec<Font>
+    count: u64
+    /// A font did not fit: before anything else is shaped, everything starts over.
+    crowded: bool
+}
+
+pub fn Fonts.new() -> Fonts { Fonts { faces: Vec.filled<u64>(FACE_SLOTS, 0), all: Vec.filled<Font>(FONTS, NO_FONT), count: 0, crowded: false } }
+
+/// Lets go of every font. Nothing shaped or drawn with them may be used again.
+fn Fonts.clear(mut f: Fonts) needs { Cf } {
+    for i in 0..f.count {
+        let_go(f.all[i].attrs)
+        Cf.release(f.all[i].ct)
+    }
+    f.count = 0
+    f.crowded = false
+}
+
+fn Fonts.close(mut f: Fonts) needs { Cf } {
+    f.clear()
+    for i in 0..FACE_SLOTS {
+        let_go(f.faces[i])
+        f.faces[i] = 0
+    }
+}
+
+/// A size as `ui` writes it in a run, in points. Nothing is drawn smaller than 6 points.
+fn points(milli: u16) -> f64 { std.f64.max(milli.to_f64() / 16.0, 6.0) }
+
+/// What tells a slot at a size from every other. Never 0.
+fn slot_key(slot: u64, milli: u16) -> u32 { ((slot << 16) | std.num.max<u64>(milli.to_u64(), 96)).to_u32() + 1u32 }
+
+/// The font of a slot at a size, made the first time it is asked for. None for a size that is no
+/// size, when the table is full, or when CoreText has no font at all.
+fn Fonts.of_slot(mut f: Fonts, face: u64, milli: u16) -> Option<u64> needs { Cf, Ct, std.Unsafe } {
+    if milli == 0u16 { return .None }
+    let slot = if face < FACE_SLOTS { face } else { 0 }
+    let key = slot_key(slot, milli)
+    for i in 0..f.count { if f.all[i].key == key { return .Some(i) } }
+    if f.count == FONTS {
+        f.crowded = true
+        return .None
+    }
+    let ct = new_font(f.faces[slot], slot, points(milli))
+    if ct == 0 { return .None }
+    let attrs = pair(Ct.font_key().read(), ct)
+    if attrs == 0 {
+        Cf.release(ct)
+        return .None
+    }
+    f.all[f.count] = Font.of(ct, key, attrs)
+    f.count += 1
+    .Some(f.count - 1)
+}
+
+/// The number of a font that CoreText shaped with, given one the first time it is seen; 0 when
+/// the table is full.
+fn Fonts.number(mut f: Fonts, ct: u64) -> u32 needs { Cf, Ct } {
+    for i in 0..f.count { if f.all[i].ct == ct { return (i + 1).to_u32() } }
+    // For the same letters of another line CoreText may make the same font anew.
+    for i in 0..f.count { if Cf.equal(f.all[i].ct, ct) { return (i + 1).to_u32() } }
+    if f.count == FONTS {
+        f.crowded = true
+        return 0u32
+    }
+    f.all[f.count] = Font.of(Cf.retain(ct), 0u32, 0)
+    f.count += 1
+    f.count.to_u32()
+}
+
+/// Puts a face in a slot, or the system's back with 0. The description is taken over. The fonts of
+/// the face before are not found again, but keep their numbers for the letters that carry them.
+fn Fonts.set_face(mut f: Fonts, slot: u64, desc: u64) needs { Cf } {
+    let_go(f.faces[slot])
+    f.faces[slot] = desc
+    for i in 0..f.count { if f.all[i].key != 0u32 && ((f.all[i].key - 1u32) >> 16).to_u64() == slot { f.all[i].key = 0u32 } }
+}
+
+/// The weight CoreText knows a weight of `ui`'s by: regular, medium, semibold and bold; 5 is light.
+fn weight_of(w: u64) -> f64 { if w == FACE_LIGHT { -0.40 } else if w == 0 { 0.0 } else if w == 1 { 0.23 } else if w == 2 { 0.30 } else { 0.40 } }
+
+/// Numbers as CoreFoundation keeps them, ours to release.
+fn real(x: f64) -> u64 needs { Cf } {
+    let v: [f64; 1] = [x]
+    Cf.real(0, CF_REAL, v)
+}
+
+fn whole(x: i32) -> u64 needs { Cf } {
+    let v: [i32; 1] = [x]
+    Cf.whole(0, CF_INT, v)
+}
+
+/// A dictionary of one entry whose value is let go of here; 0 with no value.
+fn keeping(key: u64, value: u64) -> u64 needs { Cf } {
+    if value == 0 { return 0 }
+    let d = pair(key, value)
+    Cf.release(value)
+    d
+}
+
+/// What says of a font how much it weighs.
+fn weighing(w: u64) -> u64 needs { Cf, Ct, std.Unsafe } { keeping(Ct.weight_key().read(), real(weight_of(w))) }
+
+/// The font with some attributes more, which are let go of here. The font given is let go of too
+/// when another takes its place; it is kept when CoreText makes no such font.
+fn restyled(font: u64, pt: f64, attrs: u64) -> u64 needs { Cf, Ct } {
+    let desc = if attrs == 0 { 0 } else { Ct.descriptor(attrs) }
+    let made = if desc == 0 { 0 } else { Ct.font_with(font, pt, 0, desc) }
+    let_go(desc)
+    let_go(attrs)
+    if made == 0 { return font }
+    Cf.release(font)
+    made
+}
+
+fn weighted(font: u64, pt: f64, w: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if font == 0 || w == 0 { return font }
+    restyled(font, pt, keeping(Ct.traits_key().read(), weighing(w)))
+}
+
+/// One feature of a font set to its first choice.
+fn feature(kind: i32) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let (k, choice) = (whole(kind), whole(0))
+    let keys: [u64; 2] = [Ct.feature_kind_key().read(), Ct.feature_choice_key().read()]
+    let values: [u64; 2] = [k, choice]
+    let made = if k == 0 || choice == 0 { 0 } else { Cf.dictionary(0, keys, values, 2, Cf.key_calls().raw(), Cf.value_calls().raw()) }
+    let_go(choice)
+    let_go(k)
+    made
+}
+
+/// The font with digits as wide as each other and punctuation that sits at their height, so that a
+/// number that changes does not move what follows it.
+fn tabular(font: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if font == 0 { return 0 }
+    let both: [u64; 2] = [feature(NUMBER_SPACING), feature(CASE_LAYOUT)]
+    let list = if both[0] == 0 || both[1] == 0 { 0 } else { Cf.array(0, both, 2, Cf.array_calls().raw()) }
+    let_go(both[1])
+    let_go(both[0])
+    restyled(font, pt, keeping(Ct.features_key().read(), list))
+}
+
+/// A font of the system's drawn as its designers meant it for this very size.
+fn optical(font: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let from = Ct.descriptor_of(font)
+    if from == 0 { return font }
+    let attrs = keeping(Ct.optical_size_key().read(), real(pt))
+    let desc = if attrs == 0 { 0 } else { Ct.descriptor_with(from, attrs) }
+    let made = if desc == 0 { 0 } else { Ct.font_of(desc, pt, 0) }
+    let_go(desc)
+    let_go(attrs)
+    Cf.release(from)
+    if made == 0 { return font }
+    Cf.release(font)
+    made
+}
+
+/// A font by its name, whatever CoreText has nearest to it.
+fn named(name: [u8], pt: f64) -> u64 needs { Cf, Ct } {
+    let s = Cf.text(0, name, name.len.to_i64(), CF_UTF8, false)
+    if s == 0 { return 0 }
+    let font = Ct.font_named(s, pt, 0)
+    Cf.release(s)
+    font
+}
+
+/// The font of the system for a slot nobody registered a face in, before its optical size.
+fn system_font(slot: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if slot == FACE_MONO {
+        let fixed = Ct.ui_font(UI_FIXED, pt, 0)
+        return if fixed != 0 { fixed } else { named(b"Menlo-Regular", pt) }
+    }
+    let plain = Ct.ui_font(UI_SYSTEM, pt, 0)
+    if slot == FACE_LIGHT { return weighted(plain, pt, FACE_LIGHT) }
+    if slot == FACE_TABULAR {
+        let digits = tabular(plain, pt)
+        return if digits != 0 { digits } else { Ct.ui_font(UI_FIXED, pt, 0) }
+    }
+    weighted(plain, pt, if slot < FACE_MONO { slot } else { 0 })
+}
+
+/// A new font for a slot at a size in points, ours to release: the registered face, or the
+/// system's; 0 when CoreText has none at all.
+fn new_font(desc: u64, slot: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let own = if desc == 0 { 0 } else { Ct.font_of(desc, pt, 0) }
+    if own != 0 { return own }
+    let system = system_font(slot, pt)
+    let font = if system != 0 { system } else { named(b"Helvetica", pt) }
+    if font == 0 { 0 } else { optical(font, pt) }
+}
+
+/// The description of an installed font that has `name` under `key`, with `traits` if any, which
+/// are let go of here; 0 when no font has that name.
+fn installed(key: u64, name: u64, traits: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let keys: [u64; 2] = [key, Ct.traits_key().read()]
+    let values: [u64; 2] = [name, traits]
+    let attrs = Cf.dictionary(0, keys, values, if traits == 0 { 1 } else { 2 }, Cf.key_calls().raw(), Cf.value_calls().raw())
+    let_go(traits)
+    let want = if attrs == 0 { 0 } else { Ct.descriptor(attrs) }
+    let_go(attrs)
+    if want == 0 { return 0 }
+    // The name is not open to discussion: without this, CoreText answers some other font.
+    let must: [u64; 1] = [key]
+    let mandatory = Cf.set(0, must, 1, Cf.set_calls().raw())
+    let found = Ct.matching(want, mandatory)
+    let_go(mandatory)
+    Cf.release(want)
+    found
+}
+
+/// The description of a family at a weight, or of a font by its own name; 0 when none is installed.
+fn family_face(spec: [u8], w: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let name = Cf.text(0, spec, spec.len.to_i64(), CF_UTF8, false)
+    if name == 0 { return 0 }
+    let found = installed(Ct.family_key().read(), name, weighing(w))
+    if found == 0 { found = installed(Ct.name_key().read(), name, 0) }
+    Cf.release(name)
+    found
+}
+
+/// The description of the first face in a font file; 0 when it is not one.
+fn file_face(path: [u8]) -> u64 needs { Cf, Ct } {
+    let url = Cf.file(0, path, path.len.to_i64(), false)
+    if url == 0 { return 0 }
+    let faces = Ct.descriptors_in(url)
+    Cf.release(url)
+    if faces == 0 { return 0 }
+    let first = if Cf.count(faces) > 0 { Cf.item(faces, 0) } else { 0 }
+    if first != 0 { let _ = Cf.retain(first) }
+    Cf.release(faces)
+    first
+}
+
+/// The description of the face a program names: a font file when the name has a slash, a family
+/// or a font's own name otherwise.
+fn face_of(spec: [u8], weight: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    for b in spec { if b == '/' { return file_face(spec) } }
+    family_face(spec, if weight > 3 { 3 } else { weight })
+}
