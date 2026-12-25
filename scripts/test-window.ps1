@@ -103,14 +103,27 @@ try {
         foreach ($i in 1..30) { Start-Sleep 1; if (-not (Traced) -and -not (AtWork)) { break } }
         if ((Traced) -or (AtWork)) { Photo 'not-ended'; throw "something of the debugger is still there after the program ended: $((AtWork).CommandLine)" }
         Photo '8-ended'
+        # A program that reads: what is typed under the output reaches it. The file is written from outside.
+        Copy-Item -Force "$PSScriptRoot\reader.blood" $main; Start-Sleep 2
+        Keys '{F6}'
+        foreach ($i in 1..180) { Start-Sleep 1; Alive; if (Traced) { break } }
+        if (-not (Traced)) { Photo 'not-debugged'; throw "F6 did not start the program that reads: $(Said)" }
+        Start-Sleep 3; Click 300 -50; Keys 'Ana{ENTER}'
+        foreach ($i in 1..30) { Start-Sleep 1; $said = Said; if ($said.Contains('Ana')) { break } }
+        # It may have stopped at the breakpoint that was there.
+        Start-Sleep 1; if (Traced) { Keys '{F5}' }
+        foreach ($i in 1..30) { Start-Sleep 1; if (-not (Traced) -and -not (AtWork)) { break } }
+        $said = Said; Photo '9-read'
+        if (-not $said.Contains('Hello, Ana!')) { throw "what was typed did not reach the program: $said" }
+        if ((Traced) -or (AtWork)) { throw "the program that reads did not end: $said" }
         # From where a function is used to where it is defined, which the language server knows.
         if (-not (Servers $p.Id)) { Photo 'no-server'; throw 'the language server is not there' }
         Click 600 300
-        Keys '^f'; Keys 'sum{(}Point {{} x: 40'; Keys '{ESC}'; Keys '{LEFT}{F12}'; Start-Sleep 6; Photo '9-definition'
+        Keys '^f'; Keys 'sum{(}Point {{} x: 40'; Keys '{ESC}'; Keys '{LEFT}{F12}'; Start-Sleep 6; Photo '10-definition'
         Keys 'my_'; Keys '^s'; Start-Sleep 1
         if (-not ([IO.File]::ReadAllText($main).Contains('pub fn my_sum(p'))) { Photo 'not-defined'; throw 'F12 did not go to the definition' }
     }
-    Photo '10-final'
+    Photo '11-final'
     Alive
     if (-not $p.CloseMainWindow()) { throw 'there was no window to close' }
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }

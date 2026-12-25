@@ -171,15 +171,29 @@ if [ "${3:-}" = with-compiler ]; then
     for _ in $(seq 30); do sleep 1; [ -n "$(traced)$(at_work)" ] || break; done
     [ -z "$(traced)$(at_work)" ] || fail "something of the debugger is still there after the program ended: $(ps -o pid,args -p "$(echo $(traced) $(at_work) | tr ' ' ,)")"
     photo 8-ended
+    # A program that reads: what is typed under the output reaches it. The file is written from outside.
+    cp "$(dirname "$0")/reader.blood" "$main"; sleep 2
+    debug
+    for _ in $(seq 180); do sleep 1; there; [ -z "$(traced)" ] || break; done
+    [ -n "$(traced)" ] || fail "F6 did not start the program that reads; the output says: $(click -35 -234; clipboard)"
+    sleep 3; click 300 -43; write "Ana"; enter
+    for _ in $(seq 30); do sleep 1; click -35 -234; said=$(clipboard); [[ "$said" != *"Ana"* ]] || break; done
+    # It may have stopped at the breakpoint that was there.
+    sleep 1; [ -z "$(traced)" ] || run
+    for _ in $(seq 30); do sleep 1; [ -n "$(traced)$(at_work)" ] || break; done
+    click -35 -234; said=$(clipboard); photo 9-read
+    [[ "$said" == *"Hello, Ana!"* ]] || fail "what was typed did not reach the program; the output says: $said"
+    [ -z "$(traced)$(at_work)" ] || fail "the program that reads did not end; the output says: $said"
+    click 600 300
     # From where a function is used to where it is defined, which the language server knows.
     server=$(servers)
     [ -n "$server" ] || fail "the language server is not there"
-    shortcut f; write "sum(Point { x: 40"; escape; left; definition; sleep 6; photo 9-definition
+    shortcut f; write "sum(Point { x: 40"; escape; left; definition; sleep 6; photo 10-definition
     write "my_"; shortcut s; sleep 1
     grep -q "pub fn my_sum(p" "$main" || fail "F12 did not go to the definition"
     sleep 1
 fi
-photo 10-final
+photo 11-final
 shortcut q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || fail "the window did not close"
