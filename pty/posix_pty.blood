@@ -1,0 +1,537 @@
+// SPDX-License-Identifier: MIT
+// Copyright (C) 2026 anartz. After `pty.c` of Blood 0.0.19.
+/// La mitad POSIX de `Pty` (Linux y macOS), toda en Blood.
+///
+/// El hijo arranca con `posix_spawn`, nunca con `fork`, así que en él no corre nada del código de este
+/// programa. Encabeza una sesión nueva (`POSIX_SPAWN_SETSID`), y al abrir la terminal como su descriptor 0
+/// la convierte en la que lo controla. Sus señales empiezan como vienen de fábrica, y ninguna bloqueada.
+namespace pty
+
+/// Un `struct winsize`.
+@derive(Copy)
+@repr(C)
+priv struct PosixWinSize {
+    rows: u16,
+    cols: u16,
+    xpixel: u16,
+    ypixel: u16,
+}
+
+/// Un `posix_spawn_file_actions_t`: 80 bytes en glibc, un puntero en macOS.
+@repr(C)
+priv struct PosixActions {
+    words: [u64; 12],
+}
+
+/// Un `posix_spawnattr_t`: 336 bytes en glibc, un puntero en macOS.
+@repr(C)
+priv struct PosixAttrs {
+    words: [u64; 48],
+}
+
+/// Un `sigset_t`: 128 bytes en Linux, 4 en macOS. La señal `n` es el bit `n - 1` de la primera palabra en los dos.
+@repr(C)
+priv struct PosixSignals {
+    words: [u64; 16],
+}
+
+/// Un `struct statfs` de Linux, 120 bytes; la primera palabra es el tipo del sistema de archivos.
+@repr(C)
+priv struct LinuxStatFs {
+    words: [u64; 16],
+}
+
+/// Un `struct proc_bsdinfo` de macOS, 136 bytes.
+@repr(C)
+priv struct DarwinProcess {
+    words: [u32; 34],
+}
+
+priv const POSIX_RDWR: i32 = 2i32
+priv const POSIX_NOCTTY: i32 = if std.os.linux() { 256i32 } else { 131072i32 }
+priv const POSIX_CLOEXEC: i32 = if std.os.linux() { 524288i32 } else { 16777216i32 }
+priv const POSIX_SETFD: i32 = 2i32
+priv const POSIX_FD_CLOEXEC: i32 = 1i32
+priv const POSIX_TIOCSWINSZ: u64 = if std.os.linux() { 21524u64 } else { 2148037735u64 }
+priv const POSIX_SIGCHLD: i32 = if std.os.linux() { 17i32 } else { 20i32 }
+priv const POSIX_NOCLDWAIT: i32 = if std.os.linux() { 2i32 } else { 32i32 }
+priv const POSIX_SIGSTOP: i32 = if std.os.linux() { 19i32 } else { 17i32 }
+/// `ICANON` y `ECHO` en las opciones locales de una terminal.
+priv const POSIX_ICANON: u64 = if std.os.linux() { 2u64 } else { 256u64 }
+priv const POSIX_ECHO: u64 = 8u64
+/// El tipo de `/proc` en `statfs`.
+priv const LINUX_PROC: u64 = 40864u64
+/// Cuántos grupos de procesos se recuerdan como mucho mientras se avisa a una sesión.
+priv const MAX_GROUPS: u64 = 16384u64
+
+priv fn posix_close(fd: i32) needs { PtySys } {
+    let _ = PtySys.posix_close(fd)
+}
+
+priv fn posix_window(size: WinSize) -> PosixWinSize {
+    PosixWinSize { rows: size.rows, cols: size.cols, xpixel: size.xpixel, ypixel: size.ypixel }
+}
+
+priv fn posix_resize(fd: i32, size: WinSize) needs { PtySys } fails { std.os.Errno } {
+    let window: PosixWinSize = posix_window(size)
+    loop {
+        try { let _ = PtySys.posix_set_size(fd, POSIX_TIOCSWINSZ, mut window)?; break } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { fail std.os.Errno { code } },
+        }
+    }
+}
+
+/// Si `fd` espera a líneas enteras (`2`) y enseña lo que se escribe (`1`), sumados; `-1` si no lo
+/// dice.
+priv fn posix_line_mode(fd: i32) -> i32 needs { PtySys } {
+    if fd < 0i32 { return -1i32 }
+    let mode: [u64; 16] = [0u64; 16]
+    loop {
+        try { let _ = PtySys.posix_tcgetattr(fd, mut mode)?; break } catch {
+            std.os.Errno { code } => if code != std.os.EINTR { return -1i32 },
+        }
+    }
+    // Las opciones locales: el cuarto `u32` en Linux, el cuarto `u64` en macOS.
+    let flags: u64 = if std.os.linux() { mode[1] >> 32u64 } else { mode[3] }
+    (if flags & POSIX_ICANON != 0u64 { 2i32 } else { 0i32 }) | (if flags & POSIX_ECHO != 0u64 { 1i32 } else { 0i32 })
+}
+
+/// El lado propio de la terminal, y el nombre del lado para el programa.
+priv fn posix_open_terminal() -> (i32, str) needs { PtySys } fails { std.os.Errno } {
+    let fd: i32 = try { PtySys.posix_openpt(POSIX_RDWR | POSIX_NOCTTY | POSIX_CLOEXEC)? } catch {
+        // Aquí macOS no acepta la última opción.
+        std.os.Errno { code } => if code == std.os.EINVAL { PtySys.posix_openpt(POSIX_RDWR | POSIX_NOCTTY)? } else { fail std.os.Errno { code } },
+    }
+    errdefer posix_close(fd)
+    let _ = PtySys.posix_fcntl(fd, POSIX_SETFD, POSIX_FD_CLOEXEC)?
+    let _ = PtySys.posix_grantpt(fd)?
+    let _ = PtySys.posix_unlockpt(fd)?
+    let name: [u8; 256] = [0u8; 256]
+    let code: i32 = PtySys.posix_ptsname(fd, mut name)
+    if code != 0i32 { fail std.os.Errno { code: if code > 0i32 { code } else { std.os.EIO } } }
+    let end: u64 = std.bytes.find_byte_opt(name, 0u8) ?? 256u64
+    // Es ASCII normal, como `/dev/pts/3` o `/dev/ttys003`.
+    (fd, std.text.from_utf8_lossy(name[0..end]))
+}
+
+/// El nombre de una entrada del entorno: lo que va antes de `=`.
+priv fn posix_env_name(entry: [u8]) -> [u8] {
+    entry[0..(std.bytes.find_byte_opt(entry, 61u8) ?? 0u64)]
+}
+
+/// El entorno del hijo: el de este programa, salvo con `clear`, con `over` por encima. Un nombre que se
+/// repite en `over` cuenta una vez, con su último valor.
+priv fn posix_environment(over: [(str, str)], clear: bool) -> Vec<std.bytes.Bytes> needs { std.sys.ProcSys } {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    if !clear {
+        for text: str in std.sys.inherited_env() {
+            let entry: std.bytes.Bytes = std.bytes.Bytes.new()
+            entry.push_str(text)
+            let name: [u8] = posix_env_name(entry.view_of())
+            let replaced: bool = false
+            for j: u64 in 0..over.len() { if name.len > 0u64 && std.bytes.eq(over[j].0, name) { replaced = true } }
+            if !replaced { out.push(entry) }
+        }
+    }
+    for i: u64 in 0..over.len() {
+        let repeated: bool = false
+        for j: u64 in (i + 1u64)..over.len() { if over[j].0 == over[i].0 { repeated = true } }
+        if !repeated {
+            let entry: std.bytes.Bytes = std.bytes.Bytes.new()
+            entry.push_str(over[i].0)
+            entry.push_byte(61u8)
+            entry.push_str(over[i].1)
+            out.push(entry)
+        }
+    }
+    out
+}
+
+/// Los archivos que puede ser `program`: él mismo si lleva una `/`, o uno en cada carpeta del `PATH` del
+/// entorno del hijo.
+priv fn posix_candidates(program: str, env: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    if program.contains("/") {
+        let whole: std.bytes.Bytes = std.bytes.Bytes.new()
+        whole.push_str(program)
+        out.push(whole)
+        return out
+    }
+    let usual: std.bytes.Bytes = std.bytes.Bytes.new()
+    usual.push_str("PATH=/usr/bin:/bin")
+    let path: std.bytes.Bytes = env.find(|e| std.bytes.eq(posix_env_name(e.view_of()), "PATH")) ?? usual
+    let folders: [u8] = path.view_of()[5..]
+    if folders.len == 0u64 { return out }
+    let start: u64 = 0u64
+    for i: u64 in 0..(folders.len + 1u64) {
+        if i < folders.len && folders[i] != 58u8 { continue }
+        let one: std.bytes.Bytes = std.bytes.Bytes.new()
+        if i == start { one.push_byte(46u8) } else { one.push_bytes(folders[start..i]) }
+        if one.view_of()[one.len() - 1u64] != 47u8 { one.push_byte(47u8) }
+        one.push_str(program)
+        out.push(one)
+        start = i + 1u64
+    }
+    out
+}
+
+/// La lista como la quiere C: la dirección de cada texto, y un cero detrás de la última. Los textos viven
+/// lo que viva la arena.
+priv fn posix_list(items: Vec<std.bytes.Bytes>) -> Vec<u64> needs { PtySys, std.mem.Arena } fails { std.os.Errno } {
+    let out: Vec<u64> = Vec.with_capacity(items.len() + 1u64)
+    for i: u64 in 0..items.len() {
+        // Blood lee como `U+FFFD` lo que no es UTF-8: esa entrada le llega al hijo como la recibió este programa.
+        let entry: [u8] = items[i].view_of()
+        let own: u64 = if std.text.from_utf8_lossy(entry).contains("\u{fffd}") { PtySys.posix_getenv(posix_text(posix_env_name(entry))?) } else { 0u64 }
+        out.push(if own != 0u64 { own - posix_env_name(entry).len - 1u64 } else { posix_text(entry)?.as_ptr() })
+    }
+    out.push(0u64)
+    out
+}
+
+priv fn posix_text(bytes: [u8]) -> std.ffi.CStr needs { std.mem.Arena } fails { std.os.Errno } {
+    std.ffi.CStr.from_bytes(bytes) catch { std.Malformed { .. } => fail std.os.Errno { code: std.os.EINVAL } }
+}
+
+/// Si el sistema tira cómo terminó un hijo antes de que nadie lo pregunte: entonces no se podría esperar
+/// a un hijo, y su número podría ser ya el de otro programa.
+priv fn posix_forgets_children() -> bool needs { PtySys } fails { std.os.Errno } {
+    if std.os.linux() {
+        let now: std.os.LinuxSigaction = std.os.LinuxSigaction { handler: 0u64, mask: [0u64; 16], flags: 0i32, pad: 0i32, restorer: 0u64 }
+        let _ = PtySys.linux_sigaction(POSIX_SIGCHLD, .None, mut now)?
+        return now.handler == std.os.SIG_IGN || now.flags & POSIX_NOCLDWAIT != 0i32
+    }
+    let now: std.os.DarwinSigaction = std.os.DarwinSigaction { handler: 0u64, mask: 0u32, flags: 0i32 }
+    let _ = PtySys.darwin_sigaction(POSIX_SIGCHLD, .None, mut now)?
+    now.handler == std.os.SIG_IGN || now.flags & POSIX_NOCLDWAIT != 0i32
+}
+
+/// El código que devuelve una llamada a `posix_spawn_*`, como fallo.
+priv fn posix_done(code: i32) fails { std.os.Errno } {
+    if code != 0i32 { fail std.os.Errno { code: if code > 0i32 { code } else { std.os.EIO } } }
+}
+
+/// Arranca `program` en una terminal nueva. Da el lado de este programa y el número del hijo.
+priv fn posix_start(program: str, args: [str], opts: SpawnOptions) -> (i32, i32) needs { PtySys, std.sys.ProcSys } fails { std.os.Errno } {
+    if posix_forgets_children()? { fail std.os.Errno { code: std.os.EINVAL } }
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+    for i: u64 in 0..(args.len() + 1u64) {
+        let one: std.bytes.Bytes = std.bytes.Bytes.new()
+        one.push_str(if i == 0u64 { program } else { args[i - 1u64] })
+        argv.push(one)
+    }
+    let env: Vec<std.bytes.Bytes> = match opts.env {
+        .Inherit => posix_environment([], false),
+        .Overlay(entries) => posix_environment(entries.view_of(), false),
+        .Clear(entries) => posix_environment(entries.view_of(), true),
+    }
+    // Ningún otro hijo de este programa puede arrancar con estos descriptores antes de que se marquen como suyos.
+    let held: std.sys.WatchedSpawn = std.sys.WatchedSpawn.hold()
+    defer { std.sys.WatchedSpawn.release(move held) }
+    let (fd, name) = posix_open_terminal()?
+    errdefer posix_close(fd)
+    // Este programa sujeta el otro lado hasta que lo tiene el hijo: en macOS el tamaño solo se puede poner
+    // ahí, y un intento fallido no cuelga la terminal.
+    let pid: i32 = provide { std.mem.Arena } {
+        let path: std.ffi.CStr = posix_text(name)?
+        let side: i32 = PtySys.posix_open(path, POSIX_RDWR | POSIX_NOCTTY | POSIX_CLOEXEC, 0u32)?
+        defer posix_close(side)
+        posix_resize(side, opts.size)?
+        posix_spawn_in(path, opts.cwd, posix_candidates(program, env), argv, env)?
+    }
+    (fd, pid)
+}
+
+/// Prueba los candidatos en orden, como hace un intérprete de órdenes, en una sesión nueva cuya terminal es `name`.
+priv fn posix_spawn_in(name: std.ffi.CStr, cwd: str, files: Vec<std.bytes.Bytes>, argv: Vec<std.bytes.Bytes>, env: Vec<std.bytes.Bytes>) -> i32 needs { PtySys, std.mem.Arena } fails { std.os.Errno } {
+    let actions: PosixActions = PosixActions { words: [0u64; 12] }
+    posix_done(PtySys.posix_actions_init(mut actions))?
+    defer { let _ = PtySys.posix_actions_destroy(mut actions) }
+    posix_done(PtySys.posix_actions_open(mut actions, 0i32, name, POSIX_RDWR, 0u16))?
+    posix_done(PtySys.posix_actions_dup(mut actions, 0i32, 1i32))?
+    posix_done(PtySys.posix_actions_dup(mut actions, 0i32, 2i32))?
+    if cwd.len > 0u64 { posix_done(PtySys.posix_actions_dir(mut actions, posix_text(cwd)?))? }
+    let attrs: PosixAttrs = PosixAttrs { words: [0u64; 48] }
+    posix_done(PtySys.posix_attrs_init(mut attrs))?
+    defer { let _ = PtySys.posix_attrs_destroy(mut attrs) }
+    posix_done(PtySys.posix_attrs_flags(mut attrs, std.sys.SPAWN_SETSID | std.sys.SPAWN_SETSIGDEF | std.sys.SPAWN_SETSIGMASK))?
+    let signals: PosixSignals = PosixSignals { words: [0u64; 16] }
+    posix_done(PtySys.posix_attrs_mask(mut attrs, mut signals))?
+    // Todas las señales menos las dos que nadie puede cambiar.
+    signals.words[0] = ~((1u64 << (std.sys.SIGKILL - 1i32).to_u64()) | (1u64 << (POSIX_SIGSTOP - 1i32).to_u64()))
+    if !std.os.linux() { signals.words[0] = signals.words[0] & 4294967295u64 }
+    posix_done(PtySys.posix_attrs_defaults(mut attrs, mut signals))?
+    let argv_list: Vec<u64> = posix_list(argv)?
+    let env_list: Vec<u64> = posix_list(env)?
+    let failure: i32 = std.os.ENOENT
+    for i: u64 in 0..files.len() {
+        let file: std.bytes.Bytes = files[i].clone()
+        // macOS busca el archivo antes de cambiar de carpeta.
+        if !std.os.linux() && cwd.len > 0u64 && (file.len() == 0u64 || file.view_of()[0u64] != 47u8) {
+            file = std.bytes.Bytes.new()
+            file.push_str(cwd)
+            file.push_byte(47u8)
+            file.push_bytes(files[i].view_of())
+        }
+        let pid: i32 = 0i32
+        let code: i32 = PtySys.posix_spawn(mut pid, posix_text(file.view_of())?, actions, attrs, argv_list, env_list)
+        if code == 0i32 { return pid }
+        // Uno que está pero no se puede usar cuenta más que uno que no está.
+        if code == std.os.EACCES || code == std.os.EISDIR || code == std.os.EPERM {
+            failure = std.os.EACCES
+        } else if code == std.os.ENAMETOOLONG {
+            if failure == std.os.ENOENT { failure = code }
+        } else if code != std.os.ENOENT && code != std.os.ENOTDIR {
+            fail std.os.Errno { code }
+        }
+    }
+    fail std.os.Errno { code: failure }
+}
+
+/// Cómo terminó el hijo, o nada si sigue corriendo. Falla con `ECHILD` si no es un hijo.
+priv fn posix_poll(pid: i32) -> Option<ExitStatus> needs { PtySys } fails { std.os.Errno } {
+    loop {
+        let status: i32 = 0i32
+        let got: i32 = PtySys.posix_waitpid(pid, mut status, std.sys.WNOHANG) catch {
+            std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+        }
+        if got == 0i32 { return .None }
+        let low: i32 = status & 127i32
+        if low == 0i32 { return .Some(.Exited(((status >> 8i32) & 255i32).to_u32())) }
+        // 127 es un hijo que se ha parado, no que ha terminado.
+        if low != 127i32 { return .Some(.Signaled(low.to_u32())) }
+    }
+}
+
+/// Espera `limit_ms` como mucho a que termine el hijo.
+priv fn posix_wait(pid: i32, limit_ms: i32) -> Option<ExitStatus> needs { PtySys } fails { std.os.Errno } {
+    let start: u64 = std.perf.now_ns()
+    let limit: u64 = std.num.max(limit_ms, 0i32).to_u64() * 1000000u64
+    loop {
+        if posix_poll(pid)? is .Some(status) { return .Some(status) }
+        if std.perf.now_ns() - start >= limit { return .None }
+        let _ = PtySys.posix_usleep(2000i32)
+    }
+}
+
+priv fn posix_try_wait(pid: i32) -> Option<ExitStatus> needs { PtySys } {
+    if pid <= 1i32 { return .None }
+    posix_poll(pid) catch { std.os.Errno { code } => if code == std.os.ECHILD { .Some(.Unknown) } else { .None } }
+}
+
+/// Los grupos de procesos ya avisados, hasta `most`: a partir de ahí, a los demás se les avisa sin
+/// recordarlos.
+priv struct SeenGroups { items: Vec<i32>, most: u64 }
+
+priv fn remember(mut seen: SeenGroups, group: i32) {
+    if seen.items.len() < seen.most { seen.items.push(group) }
+}
+
+/// Avisa al grupo de un proceso de la sesión, salvo que sea el del que la encabeza, el de este programa o
+/// uno ya avisado. Siempre solo al grupo: un proceso que ha dejado la sesión también ha dejado el grupo.
+priv fn posix_signal_group(leader: i32, own: i32, group: i32, sig: i32, mut seen: SeenGroups) -> bool needs { PtySys } {
+    if group <= 1i32 || group == leader || group == own || seen.items.contains(group) { return false }
+    let sent: bool = PtySys.posix_kill(0i32 - group, sig) == 0i32
+    remember(mut seen, group)
+    sent
+}
+
+/// El grupo de `pid` si sigue corriendo en la sesión de `leader`. macOS no da las dos cosas a la vez: la
+/// sesión se pregunta entre dos miradas al proceso, que tiene que ser el mismo.
+priv fn darwin_group_in(leader: i32, pid: i32) -> Option<i32> needs { PtySys } {
+    let one: DarwinProcess = DarwinProcess { words: [0u32; 34] }
+    let two: DarwinProcess = DarwinProcess { words: [0u32; 34] }
+    if PtySys.darwin_pidinfo(pid, 3i32, 0u64, mut one, 136i32) != 136i32 { return .None }
+    let group: u32 = one.words[25]
+    if one.words[1] == 5u32 || group <= 1u32 || group > 2147483647u32 || group.to_i32() == leader { return .None }
+    if PtySys.posix_getsid(pid) != leader { return .None }
+    if PtySys.darwin_pidinfo(pid, 3i32, 0u64, mut two, 136i32) != 136i32 { return .None }
+    // Su estado, su grupo, cuándo empezó, su padre y su dueño.
+    if two.words[1] == 5u32 { return .None }
+    for i: u64 in [4u64, 5u64, 25u64, 30u64, 31u64, 32u64, 33u64] {
+        if one.words[i] != two.words[i] { return .None }
+    }
+    .Some(group.to_i32())
+}
+
+/// Una mirada a todos los procesos de macOS. Da a cuántos grupos se avisó.
+priv fn darwin_signal_others(leader: i32, own_pid: i32, own: i32, sig: i32, mut seen: SeenGroups) -> u64 needs { PtySys } {
+    let pids: Vec<i32> = Vec.new()
+    let got: u64 = loop (room: u64 = 4096u64) {
+        pids = Vec.filled(room, 0i32)
+        let bytes: i32 = PtySys.darwin_listpids(1u32, 0u32, mut pids, (room * 4u64).to_i32())
+        if bytes <= 0i32 { return 0u64 }
+        // En una lista llena pueden faltar algunos.
+        if bytes.to_u64() < room * 4u64 || room >= 1048576u64 { break bytes.to_u64() / 4u64 }
+        continue(room * 2u64)
+    }
+    let sent: u64 = 0u64
+    for i: u64 in 0..std.num.min(got, pids.len()) {
+        let pid: i32 = pids[i]
+        if pid <= 1i32 || pid == leader || pid == own_pid { continue }
+        if darwin_group_in(leader, pid) is .Some(group) && posix_signal_group(leader, own, group, sig, mut seen) { sent += 1u64 }
+    }
+    sent
+}
+
+/// El principio de un archivo de dentro de la carpeta `at`, `most` bytes como mucho. Nada si no se puede leer.
+priv fn posix_read_at(at: i32, name: str, most: u64) -> Option<std.bytes.Bytes> needs { PtySys } {
+    try {
+        let fd: i32 = provide { std.mem.Arena } { PtySys.posix_openat(at, posix_text(name)?, POSIX_CLOEXEC, 0u32)? }
+        defer posix_close(fd)
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        while out.len() < most {
+            let part: [u8; 4096] = [0u8; 4096]
+            let n: i64 = PtySys.posix_read(fd, mut part) catch {
+                std.os.Errno { code } => if code == std.os.EINTR { continue } else { fail std.os.Errno { code } },
+            }
+            if n <= 0i64 { break }
+            out.push_bytes(part[0..n.to_u64()])
+        }
+        if out.len() == 0u64 { .None } else { .Some(out) }
+    } catch { std.os.Errno { .. } => .None }
+}
+
+priv fn posix_number(text: str) -> Option<i32> {
+    try { .Some(std.num.parse_i32(text)?) } catch { std.Malformed { .. } => .None, std.Overflow { .. } => .None }
+}
+
+/// Lo que dice `/proc/N/stat`: el estado, el grupo y la sesión. El nombre del programa va entre paréntesis
+/// y puede llevar cualquier cosa, así que lo que cuenta empieza detrás del último.
+priv fn linux_stat(text: str) -> Option<(u8, i32, i32)> {
+    let close: u64 = text.rfind(")") catch { std.NotFound { .. } => return .None }
+    let fields: Vec<str> = text[close + 1u64..].trim().split(" ")
+    if fields.len() < 4u64 || fields[0].len != 1u64 { return .None }
+    .Some((fields[0].byte(0u64), posix_number(fields[2])?, posix_number(fields[3])?))
+}
+
+/// Si la carpeta abierta como `proc` es el `/proc` de los procesos de este mismo programa: dentro de un
+/// contenedor puede ser el de la máquina, donde los mismos números son otros programas.
+priv fn linux_own_proc(proc: i32, pid: i32) -> bool needs { PtySys } {
+    let system: LinuxStatFs = LinuxStatFs { words: [0u64; 16] }
+    try { let _ = PtySys.linux_fstatfs(proc, mut system)? } catch { std.os.Errno { .. } => return false }
+    if system.words[0] != LINUX_PROC { return false }
+    let own: str = "${pid}"
+    let link: [u8; 32] = [0u8; 32]
+    let n: i64 = PtySys.linux_readlinkat(proc, c"self", mut link) catch { std.os.Errno { .. } => return false }
+    if n <= 0i64 || !std.bytes.eq(link[0..n.to_u64()], own) { return false }
+    if posix_read_at(proc, "self/stat", 4096u64) is .Some(stat) {
+        let text: str = std.text.from_utf8_lossy(stat.view_of())
+        if !text.starts_with("${own} ") { return false }
+        if linux_stat(text) is .Some((_, group, session)) {
+            if group != PtySys.posix_getpgrp() || session != PtySys.posix_getsid(0i32) { return false }
+        } else { return false }
+    } else { return false }
+    // Su número visto desde cada nivel de contenedores: tiene que haber solo uno, este.
+    if posix_read_at(proc, "self/status", 1048576u64) is .Some(status) {
+        for line: str in std.text.from_utf8_lossy(status.view_of()).lines() {
+            if line.starts_with("NSpid:") { return line[6..].trim() == own }
+        }
+    }
+    false
+}
+
+/// Una mirada a todos los procesos de Linux. Da a cuántos grupos se avisó.
+priv fn linux_signal_others(leader: i32, own_pid: i32, own: i32, sig: i32, mut seen: SeenGroups) -> u64 needs { PtySys } {
+    let proc: i32 = PtySys.posix_open(c"/proc", 65536i32 | POSIX_CLOEXEC, 0u32) catch { std.os.Errno { .. } => return 0u64 }
+    defer posix_close(proc)
+    if !linux_own_proc(proc, own_pid) { return 0u64 }
+    let sent: u64 = 0u64
+    let batch: [u8; 32768] = [0u8; 32768]
+    loop {
+        let got: i64 = PtySys.linux_getdents(proc, mut batch) catch { std.os.Errno { .. } => break }
+        if got <= 0i64 { break }
+        // Cada entrada: 16 bytes, su longitud en 2, su tipo en 1, y su nombre hasta un cero.
+        let at: u64 = 0u64
+        while at + 19u64 < got.to_u64() {
+            let size: u64 = batch[at + 16u64].to_u64() | (batch[at + 17u64].to_u64() << 8u64)
+            if size < 20u64 || at + size > got.to_u64() { break }
+            let name: [u8] = batch[(at + 19u64)..(at + size)]
+            let text: str = std.text.from_utf8_lossy(name[0..(std.bytes.find_byte_opt(name, 0u8) ?? name.len)])
+            at += size
+            let pid: i32 = posix_number(text) ?? 0i32
+            if pid <= 1i32 || pid == leader || pid == own_pid { continue }
+            if posix_read_at(proc, "${text}/stat", 1024u64) is .Some(stat)
+                && linux_stat(std.text.from_utf8_lossy(stat.view_of())) is .Some((state, group, session))
+                && session == leader && state != 90u8 && state != 88u8 && state != 120u8
+                && posix_signal_group(leader, own, group, sig, mut seen) { sent += 1u64 }
+        }
+    }
+    sent
+}
+
+/// Avisa al grupo del que encabeza y a todos los demás grupos que queden en su sesión. Ningún sistema lo
+/// hace de una vez, así que para matarla mira otra vez hasta que no aparece nada nuevo. Da el error de la
+/// sesión y el del que encabeza a solas, `0` si no hubo ninguno.
+priv fn posix_signal_session(pid: i32, sig: i32) -> (i32, i32) needs { PtySys } {
+    if pid <= 1i32 { return (std.os.EINVAL, std.os.EINVAL) }
+    let group_code: i32 = posix_kill_code(0i32 - pid, sig)
+    let leader_code: i32 = if sig == std.sys.SIGKILL || group_code != 0i32 { posix_kill_code(pid, sig) } else { group_code }
+    let first: i32 = if group_code == 0i32 || leader_code == 0i32 { 0i32 } else { leader_code }
+    let own_pid: i32 = PtySys.posix_getpid()
+    if pid == own_pid || pid == PtySys.posix_getsid(0i32) { return (first, leader_code) }
+    let own: i32 = PtySys.posix_getpgrp()
+    let seen: SeenGroups = SeenGroups { items: Vec.new(), most: MAX_GROUPS }
+    let others: bool = false
+    for _: u64 in 0..(if sig == std.sys.SIGKILL { 4u64 } else { 1u64 }) {
+        let sent: u64 = if std.os.linux() { linux_signal_others(pid, own_pid, own, sig, mut seen) } else { darwin_signal_others(pid, own_pid, own, sig, mut seen) }
+        if sent == 0u64 { break }
+        others = true
+    }
+    (if others { 0i32 } else { first }, leader_code)
+}
+
+priv fn posix_kill_code(pid: i32, sig: i32) -> i32 needs { PtySys } {
+    try { let _ = PtySys.posix_kill_or_fail(pid, sig)?; 0i32 } catch { std.os.Errno { code } => if code > 0i32 { code } else { std.os.EIO } }
+}
+
+priv fn posix_signal_number(sig: Signal) -> i32 {
+    match sig {
+        .Hangup => 1i32,
+        .Interrupt => 2i32,
+        .Quit => 3i32,
+        .Terminate => 15i32,
+        .Kill => 9i32,
+    }
+}
+
+/// Avisa al hijo y a su sesión. Si ya había terminado, dice cómo, y el error es `ESRCH`.
+priv fn posix_signal(pid: i32, sig: Signal) -> (Option<ExitStatus>, i32) needs { PtySys } {
+    if pid <= 1i32 { return (.None, std.os.EINVAL) }
+    let ended: Option<ExitStatus> = posix_poll(pid) catch {
+        std.os.Errno { code } => return if code == std.os.ECHILD { (.Some(.Unknown), std.os.ESRCH) } else { (.None, code) },
+    }
+    if ended is .Some(_) { return (ended, std.os.ESRCH) }
+    (.None, posix_signal_session(pid, posix_signal_number(sig)).0)
+}
+
+/// Espera `limit_ms` como mucho a que un hijo al que se ha matado empiece a terminar, y dice cómo terminó si
+/// ya lo ha hecho. En macOS, a una señal a la que el hijo aún no ha llegado se le adelanta otra con un
+/// número más bajo: cerrar la terminal demasiado pronto lo terminaría con `SIGHUP`. Y puede que tampoco
+/// termine antes, porque ahí espera a que se lea lo que escribió.
+priv fn posix_struck(pid: i32, limit_ms: i32) -> Option<ExitStatus> needs { PtySys } {
+    if std.os.target_os() != 1u8 { return .None }
+    let start: u64 = std.perf.now_ns()
+    let limit: u64 = std.num.max(limit_ms, 0i32).to_u64() * 1000000u64
+    loop {
+        if posix_try_wait(pid) is .Some(status) { return .Some(status) }
+        // Uno que está terminando ya no está entre los procesos que da esto.
+        let process: DarwinProcess = DarwinProcess { words: [0u32; 34] }
+        if PtySys.darwin_pidinfo(pid, 3i32, 0u64, mut process, 136i32) != 136i32 { return .None }
+        if std.perf.now_ns() - start >= limit { return .None }
+        let _ = PtySys.posix_usleep(250i32)
+    }
+}
+
+/// Termina el hijo y dice cómo terminó: pidiéndoselo antes salvo que `mode` sea `Force`, y sin esperar
+/// nunca para siempre.
+priv fn posix_end(pid: i32, mode: CloseMode, grace_ms: i32) -> ExitStatus needs { PtySys } fails { std.os.Errno } {
+    if posix_poll(pid)? is .Some(status) { return status }
+    if mode is .Graceful {
+        if posix_wait(pid, 50i32)? is .Some(status) { return status }
+        let _ = posix_signal_session(pid, posix_signal_number(.Hangup))
+        if grace_ms > 0i32 && posix_wait(pid, grace_ms)? is .Some(status) { return status }
+    }
+    let _ = posix_signal_session(pid, std.sys.SIGKILL)
+    posix_wait(pid, std.num.max(grace_ms, 500i32))? ?? .Unknown
+}

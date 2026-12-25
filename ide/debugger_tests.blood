@@ -1,0 +1,403 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Depurar con los depuradores de verdad, donde los haya: desde compilar un programa hasta el valor de
+/// de cada una de sus variables, y sin dejar nada en marcha después. Y con depuradores que no
+/// están, no contestan o dicen disparates: ninguno retiene la ventana ni se queda atrás.
+namespace ide
+
+/// Un programa con algo de cada clase dentro.
+const PROBE: str = r#"namespace probe
+
+pub enum Shape { Dot, Circle(f64), Box { w: u32, h: u32 } }
+
+pub struct Point { x: i64, y: i64 = 0 }
+
+pub struct Bag { name: str, points: Vec<Point> = [], best: Option<Point> = .None, note: Option<str> = .None, on: bool = true }
+
+fn area(s: Shape) -> f64 {
+    match s {
+        .Dot => 0.0,
+        .Circle(r) => 3.0 * r * r,
+        .Box { w, h } => w.to_f64() * h.to_f64(),
+    }
+}
+
+fn sum(p: Point, times: u64) -> i64 {
+    let total: i64 = 0
+    for i in 0..times {
+        let step = p.x + p.y
+        total += step * i.to_i64()
+    }
+    total
+}
+
+fn down(n: u64) -> u64 {
+    if n == 0 { return 0 }
+    1 + down(n - 1)
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let word = "añil"
+    let small: u8 = 200
+    let minus: i32 = -7
+    let ratio: f64 = 1.5
+    let yes = true
+    let letter: u8 = 'n'
+    let bag = Bag { name: "first", points: [Point { x: 1 }, Point { x: -2, y: 5 }], best: .Some(Point { x: 9, y: 9 }), note: .Some("hello") }
+    let shapes: Vec<Shape> = [.Dot, .Circle(2.0), .Box { w: 3, h: 4 }]
+    let names = ["one", "two"]
+    let pair = (small, word.len())
+    let total: f64 = 0.0
+    for s in shapes {
+        total += area(s)
+    }
+    let n = sum(bag.points[1], 4)
+    let deep = down(5)
+    std.sys.Stdio.write_out("${word} ${minus} ${ratio} ${yes} ${letter} ${total} ${n} ${deep} ${names.len()} ${pair.1}\n")?
+    std.sys.Stdio.write_out("${bag.name}\n")?
+}
+"#
+
+/// Uno que da vueltas hasta que se le para.
+const SLOW: str = r#"namespace probe
+
+fn tick(n: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(10))
+    n + 1
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("go\n")?
+    let n: u64 = 0
+    while n < 100000 {
+        n = tick(n)
+    }
+    std.sys.Stdio.write_out("done\n")?
+}
+"#
+
+/// Crea en `dir` un paquete llamado `probe` con este código, y devuelve la ruta de su único archivo.
+fn project(dir: str, code: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(join(dir, "package.blood"), "Package {\n    name: \"probe\"\n    version: \"0.1.0\"\n    entry: \"probe.main\"\n}\n")?
+    let path = join(dir, "main.blood")
+    std.sys.write_text(path, code)?
+    path
+}
+
+/// Los depuradores de una clase que hay aquí.
+fn on_hand(speaks: Speaks) -> Vec<Adapter> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Adapter> = []
+    for a in adapters() { if a.speaks == speaks { out.push(Adapter { speaks: a.speaks, program: a.program.clone(), args: a.args.clone(), env: a.env.clone() }) } }
+    out
+}
+
+fn plan_in(dir: str, move adapters: Vec<Adapter>) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let plan = plan_for(dir)?
+    plan.compilers = ["blood"]
+    plan.env = ["NO_COLOR=1"]
+    plan.adapters = move adapters
+    plan
+}
+
+/// Llama a `poll` cada par de milisegundos hasta que `done` diga que sí, durante `ms` como mucho.
+/// Devuelve lo que más tardó una llamada, en milisegundos, como lo cuenta `Turns`.
+fn pump(mut d: Debugger, ms: u64, mut got: Vec<Report>, done: Vec<Report> -> bool from { done }) -> u64 needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let begun = std.sys.Clock.now()
+    let turns = Turns {}
+    loop {
+        let before = std.sys.Clock.now()
+        let news = d.poll(before)
+        turns.took(std.sys.Clock.now() - before)
+        got.append_move(move news)
+        if done(got) || std.sys.Clock.now() - begun > ms * 1000000 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    turns.longest() / 1000000
+}
+
+fn show_var(v: Var) -> str { "${v.name}=${v.text}${if v.known { "" } else { "?" }}:${v.kind}${if v.ref != 0 { "+" } else { "" }}" }
+
+fn halt_word(why: Halt) -> str {
+    match why {
+        .Breakpoint => "breakpoint"
+        .Step => "step"
+        .Pause => "pause"
+        .Trap(kind) => "trap ${kind}"
+        .Signal(said) => "signal ${said}"
+    }
+}
+
+/// Lo que dicen los avisos, en una línea cada uno.
+fn in_words(reports: Vec<Report>) -> str {
+    let out = ""
+    for r in reports {
+        match r {
+            .Output { bytes, program } => out.push("${if program { "out" } else { "say" }} ${std.text.from_utf8_lossy(bytes).replace("\r", "").replace("\n", "|")}")
+            .Marked { path, lines } => {
+                out.push("marked ${short(path)}:")
+                for p in lines { out.push(" ${p.asked}>${if p.line is .Some(l) { "${l}" } else { "no" }}") }
+            }
+            .Running => out.push("running")
+            .Stopped { why, calls, at } => {
+                out.push("stopped ${halt_word(why)} at ${if at is .Some(i) { "${short(calls[i].path ?? "")}:${calls[i].line}" } else { "nowhere" }} in")
+                for c in calls { out.push(" ${c.name}") }
+            }
+            .Vars { of, vars, more } => {
+                out.push("vars")
+                for v in vars { out.push(" ${show_var(v)}") }
+                if more { out.push(" …") }
+                let _ = of
+            }
+            .Ended { code } => out.push("ended ${if code is .Some(c) { "${c}" } else { "-" }}")
+            .Failed { why } => out.push("failed ${why.en}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// Si hay un aviso de esa clase.
+fn has_stopped(reports: Vec<Report>) -> bool { reports.any { r => r is .Stopped { .. } } }
+fn has_vars(reports: Vec<Report>) -> bool { reports.any { r => r is .Vars { .. } } }
+fn is_done(reports: Vec<Report>) -> bool { reports.any { r => r is .Ended { .. } | .Failed { .. } } }
+
+/// Las variables del último aviso que tenga alguna.
+fn vars_in(reports: Vec<Report>) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for r in reports { if r is .Vars { vars, .. } { out = [Var { name: v.name.clone(), text: v.text.clone(), kind: v.kind.clone(), ref: v.ref, known: v.known } for v in vars] } }
+    out
+}
+
+fn var_named(vars: Vec<Var>, name: str) -> Var {
+    for v in vars { if v.name == name { return Var { name: v.name.clone(), text: v.text.clone(), kind: v.kind.clone(), ref: v.ref, known: v.known } } }
+    Var { name: "", text: "<none>" }
+}
+
+/// Abre lo que hay bajo `ref` y espera a sus variables.
+fn inside(mut d: Debugger, ref: u64) -> Vec<Var> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    d.open(ref)
+    let _ = pump(mut d, 20000, mut got) { g => has_vars(g) }
+    vars_in(got)
+}
+
+fn listed_as(vars: Vec<Var>) -> str {
+    let out = ""
+    for v in vars { out.push("${show_var(v)} ") }
+    out
+}
+
+/// Lo que se ha visto mal en una sesión: nada, cuando todo es como debe. Se va juntando
+/// en vez de parar en lo primero, porque una prueba que se queda a medias deja un programa en marcha.
+struct Wrong { all: str = "" }
+
+fn Wrong.same(mut w: Wrong, what: str, got: str, want: str) { if got != want { w.all.push("${what}: got <<${got}>> wanted <<${want}>>\n") } }
+
+fn Wrong.has(mut w: Wrong, what: str, got: str, part: str) { if !got.contains(part) { w.all.push("${what}: <<${got}>> has no <<${part}>>\n") } }
+
+fn Wrong.unless(mut w: Wrong, what: str, fine: bool) { if !fine { w.all.push("${what}\n") } }
+
+/// Los números de las funciones de la última parada que hay en estos avisos.
+fn calls_in(reports: Vec<Report>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in reports { if r is .Stopped { calls, .. } { out = [c.ref for c in calls] } }
+    out
+}
+
+/// El número de la llamada a una función en la última parada que hay en estos avisos. Cero si no está en ella.
+fn call_named(reports: Vec<Report>, name: str) -> u64 {
+    let out: u64 = 0
+    for r in reports { if r is .Stopped { calls, .. } { for c in calls { if c.name == name { out = c.ref } } } }
+    out
+}
+
+/// Todo lo que escribió el programa, en estos avisos.
+fn written(reports: Vec<Report>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for r in reports { if r is .Output { bytes, program } { if program { out.push_bytes(bytes) } } }
+    out
+}
+
+/// Una sesión con uno de los depuradores de un tipo que hay aquí, para el programa de `dir`. Nada
+/// si no hay ninguno de ese tipo, y se dice en la salida de la prueba.
+fn session(speaks: Speaks, dir: str, stops: Vec<Stops>, over: Vec<str>) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+    let with = on_hand(speaks)
+    if with.is_empty() {
+        std.sys.Stdio.eprintln("skipped: there is no ${if speaks is .Gdb { "gdb" } else { "lldb-dap" }} here")
+        return .None
+    }
+    for a in mut with { for o in over { a.env.push(o.clone()) } }
+    let plan = plan_in(dir, move with)?
+    let d = Debugger.new(.En)
+    d.mark(stops)
+    d.start(move plan, std.sys.Clock.now())
+    .Some(move d)
+}
+
+/// Desde un punto de parada a toda clase de valores, un paso y el final, con un depurador.
+fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let plan = plan_for(path) catch { Trouble { en, .. } => return en }
+    let (dir, program) = (plan.dir.clone(), plan.program.clone())
+    w.unless("it builds first", d.phase == .Building)
+    let got: Vec<Report> = []
+    let longest = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    let said = in_words(got)
+    // Se compiló, los dos puntos de parada están donde se pidieron, y se ha parado en el primero al que llegó.
+    w.has("the build", said, "say $$ blood --no-color build probe.main --dev --symbols -o ${program}|")
+    w.has("the breakpoints", said, "marked main.blood: 47>47 20>20\n")
+    w.has("the first stop", said, "stopped breakpoint at main.blood:20 in probe.sum probe.main main")
+    w.unless("stopped, without holding anybody (${longest} ms)", d.phase == .Stopped && longest < 100 && is_dir(dir) && stamp(program) is .Some(_))
+    let pid = d.pid()
+    w.unless("the program is there", pid != 0 && lives("${pid}"))
+    let calls = calls_in(got)
+    if calls.len() < 2 { return "${w.all}no stack: ${said}" }
+    // Lo que recibió la función y lo que tiene, cada cosa con el nombre que le da Blood a su tipo.
+    let inner = inside(mut d, calls[0])
+    w.same("the inner call", listed_as(inner), "p=:Point+ times=4:u64 total=0:i64 i=0:u64 step=3:i64 ")
+    w.same("a structure given to it", listed_as(inside(mut d, var_named(inner, "p").ref)), "x=-2:i64 y=5:i64 ")
+    // Quien la llamó tiene lo suyo, tal como está en mitad de esa línea: `n` aún no existe,
+    // y lo que el compilador se guarda para sí no se enseña.
+    let outer = inside(mut d, calls[1])
+    let pair = var_named(outer, "pair")
+    w.same("the outer call", listed_as(outer), "word=\"añil\":str small=200:u8 minus=-7:i32 ratio=1.5:f64 yes=true:bool letter=110:u8 bag=:Bag+ names=:[str; 2]+ pair=${pair.text}?: total=24:f64 ")
+    // Blood no describe una tupla: se dice, no se inventa.
+    w.unless("a tuple is said not to be known", !pair.known && pair.ref == 0 && pair.text.contains("does not describe"))
+    // Una estructura, un `Vec` dentro, un texto propio y dos cosas que Blood no describe.
+    let bag = inside(mut d, var_named(outer, "bag").ref)
+    let none = "(Blood does not describe this type to debuggers yet)?"
+    w.same("a structure", listed_as(bag), "name=\"first\":str points=2 items:Vec_Point+ best=${none}:Option_Point note=${none}:Option_Str on=true:bool ")
+    let points = inside(mut d, var_named(bag, "points").ref)
+    w.same("what a Vec holds", listed_as(points), "[0]=:Point+ [1]=:Point+ ")
+    w.same("one of them", listed_as(inside(mut d, var_named(points, "[1]").ref)), "x=-2:i64 y=5:i64 ")
+    w.same("an array of texts", listed_as(inside(mut d, var_named(outer, "names").ref)), "[0]=\"one\":str [1]=\"two\":str ")
+    // Un número que no es de nadie no abre nada.
+    w.unless("nothing under a number that is nobody's", inside(mut d, 99999).is_empty() && inside(mut d, 0).is_empty())
+    // Una línea más: el bucle da la vuelta, y dónde empieza exactamente la línea siguiente lo dice cada depurador.
+    got.clear()
+    d.step(.Over)
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) }
+    let stepped = in_words(got)
+    w.unless("a step: ${stepped}", stepped.starts_with("running\nstopped step at main.blood:1") && (stepped.contains(":18 in probe.sum probe.main") || stepped.contains(":19 in probe.sum probe.main")))
+    // Luego al otro punto de parada, quitado el primero mientras está parado.
+    got.clear()
+    d.mark([Stops { path: path.clone(), lines: [47] }])
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) }
+    let next = in_words(got)
+    w.has("the breakpoints, changed", next, "marked main.blood: 47>47\n")
+    w.has("the second stop", next, "stopped breakpoint at main.blood:47 in probe.main")
+    w.same("now it has them all", var_named(inside(mut d, calls_in(got)[0]), "deep").text, "5")
+    // Hasta el final: lo que escribe llega según lo escribe, y después cómo terminó.
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.same("the end", in_words(got), "running\nout añil -7 1.5 true 110 24.0 18 5 2 5|first|\nended 0\n")
+    // No queda nada: ni programa, ni carpeta, ni sesión.
+    w.unless("nothing is left", d.phase == .Idle && d.pid() == 0 && is_over("${pid}") && stamp(dir) is .None && d.wake() is .None)
+    w.all
+}
+
+test "debugger: con gdb, desde un punto de parada a toda clase de valores y hasta el final" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pro yecto ñ")?, PROBE)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        defer Debugger.stop(move d)
+        assert whole_session(mut d, path) == ""
+    }
+}
+
+test "debugger: con lldb, desde un punto de parada a toda clase de valores y hasta el final" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pro yecto ñ")?, PROBE)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        defer Debugger.stop(move d)
+        assert whole_session(mut d, path) == ""
+    }
+}
+
+fn is_running(reports: Vec<Report>) -> bool { reports.any { r => r is .Running } }
+
+/// Un programa que no se para solo: puesto en pausa antes de haberse parado nunca, seguido, puesto
+/// en pausa otra vez, y con un punto de parada puesto mientras corre.
+fn pausing(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    // Sin puntos de parada corre, y lo dice una vez pasado el arranque.
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    w.unless("it runs: ${in_words(got)}", d.phase == .Running && in_words(got).ends_with("running\nout go|\n"))
+    let pid = d.pid()
+    // No se ha parado nunca, así que aún no se sabe nada de sus hilos.
+    got.clear()
+    d.pause()
+    let _ = pump(mut d, 5000, mut got) { g => has_stopped(g) || is_done(g) }
+    let first = in_words(got)
+    w.unless("paused before it had ever stopped: ${first}", first.starts_with("stopped pause at main.blood:") && first.contains(" probe.main") && d.phase == .Stopped)
+    if !(d.phase is .Stopped) { return w.all }
+    // Lo que tiene se puede mirar, como en cualquier parada.
+    w.same("what it has can be looked at", var_named(inside(mut d, call_named(got, "probe.main")), "n").kind, "u64")
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_running(g) }
+    w.same("it goes on", in_words(got), "running\n")
+    got.clear()
+    d.pause()
+    // Pedida dos veces, es una sola pausa.
+    d.pause()
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    let second = in_words(got)
+    w.unless("paused again: ${second}", second.starts_with("stopped pause at main.blood:") && d.phase == .Stopped)
+    // Con el punto puesto mientras corre: se para ahí, y en ningún otro sitio de camino a decírselo.
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_running(g) }
+    got.clear()
+    d.mark([Stops { path: path.clone(), lines: [4] }])
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    // Lo que hay por debajo de `main` lo dice cada depurador.
+    w.unless("a breakpoint put while it runs: ${in_words(got)}", in_words(got).starts_with("marked main.blood: 4>4\nstopped breakpoint at main.blood:4 in probe.tick probe.main main"))
+    // Quitado mientras está parado, sigue corriendo hasta que se le termina.
+    got.clear()
+    d.mark([])
+    d.go()
+    let _ = pump(mut d, 2000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.same("no breakpoint, no stop", in_words(got), "running\nmarked main.blood:\n")
+    w.unless("the program is still there", pid != 0 && lives("${pid}"))
+    got.clear()
+    d.halt(std.sys.Clock.now())
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.same("ended by the window", in_words(got), "ended -\n")
+    w.unless("nothing is left", d.phase == .Idle && is_over("${pid}"))
+    w.all
+}
+
+test "debugger: con gdb, un programa que nunca se para solo se pausa, sigue y se le dice dónde parar" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], [])? else { return }
+        defer Debugger.stop(move d)
+        assert pausing(mut d, path) == ""
+    }
+}
+
+test "debugger: con lldb, un programa que nunca se para solo se pausa, sigue y se le dice dónde parar" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], [])? else { return }
+        defer Debugger.stop(move d)
+        assert pausing(mut d, path) == ""
+    }
+}

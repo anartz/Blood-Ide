@@ -4,18 +4,12 @@
 param([string]$Ide, [string]$Fotos, [switch]$ConCompilador)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class W {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  public struct R { public int L, T, Ri, B; }
-}
-'@
-[void][W]::SetProcessDPIAware()
+# El puntero lo mueve un programa de Blood, que se compila aquí.
+$mano = Join-Path ([IO.Path]::GetTempPath()) 'mano'
+Remove-Item -Recurse -Force $mano -ErrorAction SilentlyContinue
+Copy-Item -Recurse "$PSScriptRoot\mano" $mano
+Push-Location $mano; blood build mano.main -o clic.exe; $hecho = $LASTEXITCODE; Pop-Location
+if ($hecho -ne 0) { throw 'no se pudo compilar el programa que mueve el puntero' }
 New-Item -ItemType Directory -Force $Fotos | Out-Null
 $Fotos = (Resolve-Path $Fotos).Path
 function Foto($name) {
@@ -35,12 +29,10 @@ function Teclas($k) { Viva; [System.Windows.Forms.SendKeys]::SendWait($k); Start
 # Sin su tipo, un número negativo llega como texto.
 function Clic([int]$x, [int]$y) {
     Viva
-    $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     # En negativo, desde la derecha y desde abajo: el tamaño de la ventana depende de la pantalla.
-    $x += if ($x -lt 0) { $r.Ri } else { $r.L }
-    $y += if ($y -lt 0) { $r.B } else { $r.T }
-    [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 100
-    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+    & "$mano\clic.exe" $p.MainWindowHandle.ToInt64() $x $y
+    if ($LASTEXITCODE -ne 0) { throw "no se pudo mover el puntero a $x, $y" }
+    Start-Sleep -Milliseconds 400
 }
 
 $proj = Join-Path ([IO.Path]::GetTempPath()) 'ejemplo año'
@@ -53,7 +45,7 @@ try {
     foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }
     if ($p.HasExited) { throw "el IDE se cerró solo con código $($p.ExitCode): $(Get-Content -Raw "$Fotos\errores.txt")" }
     if ($p.MainWindowHandle -eq 0) { Foto 'sin-ventana'; throw 'no apareció la ventana' }
-    [void][W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 2
+    & "$mano\clic.exe" $p.MainWindowHandle.ToInt64(); Start-Sleep 2
     Foto '1-abierto'
     Clic 600 300
     Teclas '^{END}'
@@ -89,14 +81,34 @@ try {
         # El botón que copia la salida dice lo que ha escrito el programa.
         Clic -42 -241
         if (-not "$(Get-Clipboard -Raw)".Contains('El total es 42')) { Foto 'sin-ejecutar'; throw "F5 no ejecutó el programa: $(Get-Clipboard -Raw)" }
+        # El programa con el depurador: parado donde va a escribir, luego un paso, luego hasta el final.
+        function Depurado { Get-Process 'demo-main' -ErrorAction SilentlyContinue }
+        function Dicho { Set-Clipboard 'nada'; Clic -42 -241; "$(Get-Clipboard -Raw)" }
+        # Lo que el IDE tiene en marcha, aparte del servidor de lenguaje.
+        function EnMarcha { Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object { $_.CommandLine -notmatch ' lsp\s*$' -and $_.Name -ne 'conhost.exe' } }
+        Clic 600 300
+        Teclas '^f'; Teclas 'write_out{(}'; Teclas '{ESC}'; Teclas '{F9}'; Foto '5-punto'
+        Teclas '{F6}'
+        foreach ($i in 1..180) { Start-Sleep 1; Viva; if (Depurado) { break } }
+        if (-not (Depurado)) { Foto 'sin-depurar'; throw "F6 no arrancó el programa con el depurador: $(Dicho)" }
+        Start-Sleep 8; $dicho = Dicho; Foto '6-parado'
+        if (-not (Depurado)) { throw "el programa no esperó en el punto de parada: $dicho" }
+        if (-not $dicho.Contains('--symbols') -or $dicho.Contains('El total es')) { throw "el programa no se paró en el punto de parada: $dicho" }
+        Teclas '{F10}'; Start-Sleep 3; $dicho = Dicho; Foto '7-paso'
+        if (-not $dicho.Contains('El total es 42')) { throw "el paso no ejecutó la línea: $dicho" }
+        if (-not (Depurado)) { throw 'el programa no esperó después del paso' }
+        Teclas '{F5}'
+        foreach ($i in 1..30) { Start-Sleep 1; if (-not (Depurado) -and -not (EnMarcha)) { break } }
+        if ((Depurado) -or (EnMarcha)) { Foto 'sin-terminar'; throw "queda algo del depurador después de terminar el programa: $((EnMarcha).CommandLine)" }
+        Foto '8-terminado'
         # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
         if (-not (Servidores $p.Id)) { Foto 'sin-servidor'; throw 'no está el servidor de lenguaje' }
         Clic 600 300
-        Teclas '^f'; Teclas 'suma{(}Punto {{} x: 40'; Teclas '{ESC}'; Teclas '{LEFT}{F12}'; Start-Sleep 6; Foto '5-definicion'
+        Teclas '^f'; Teclas 'suma{(}Punto {{} x: 40'; Teclas '{ESC}'; Teclas '{LEFT}{F12}'; Start-Sleep 6; Foto '9-definicion'
         Teclas 'mi_'; Teclas '^s'; Start-Sleep 1
         if (-not ([IO.File]::ReadAllText($main).Contains('pub fn mi_suma(p'))) { Foto 'sin-definicion'; throw 'F12 no fue a la definición' }
     }
-    Foto '6-final'
+    Foto '10-final'
     Viva
     if (-not $p.CloseMainWindow()) { throw 'no había ventana que cerrar' }
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
@@ -111,10 +123,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Fotos\errores.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
-    Foto '7-elegir'
+    Foto '11-elegir'
     Teclas "$otro{ENTER}"; Start-Sleep 2; Teclas '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
-    Start-Sleep 2; Foto '8-elegida'
+    Start-Sleep 2; Foto '12-elegida'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la segunda ventana no se cerró' }

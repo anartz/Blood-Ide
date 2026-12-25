@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que dice un depurador de un programa, puesto como lo escribe Blood: los nombres de las funciones y
+/// de los tipos, los números, y el texto de un `str` a partir de los bytes en que se guarda.
+///
+/// Aquí no se adivina nada. Blood 0.0.22 solo le describe a un depurador números, estructuras, arrays y
+/// lo que contiene un `Vec`; de un `str` da el tamaño, y cómo está dispuesto sale del propio Blood, de
+/// `std/rt/str.blood` y `compiler/codegen/layout.blood`. De unos bytes que no están dispuestos así se
+/// responde eso mismo, y nunca se leen como si lo estuvieran.
+namespace ide
+
+/// De la memoria del programa se lee como mucho esto de un texto.
+pub const MOST_TEXT: u64 = 1024
+
+fn is_lower_hex(s: str, from: u64, to: u64) -> bool {
+    if from >= to || to > s.len() { return false }
+    for i in from..to {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// El nombre de una función como lo tiene el código: `probe.main`. Algunos depuradores dan en su lugar el
+/// que escribe Blood para el enlazador, `blood$probe_probe.main$` y treinta y dos letras.
+pub fn short_name(name: str) -> str {
+    let n = name.len()
+    if !name.starts_with("blood$") || n < 40 || name.byte(n - 33) != '$' || !is_lower_hex(name, n - 32, n) { return name.clone() }
+    let end = n - 33
+    // Lo que se hizo para un tipo lleva un número propio detrás del nombre.
+    let k = end
+    while k > 6 && name.byte(k - 1) != '_' { k -= 1 }
+    if k > 7 && end - k >= 32 && is_lower_hex(name, k, end) { end = k - 1 }
+    // Primero va el paquete, y luego el nombre con su espacio de nombres, que suele empezar igual.
+    for i in 6..end {
+        if name.byte(i) != '_' { continue }
+        let pkg = name[6..i]
+        let rest = name[i + 1..end]
+        if rest == pkg || (rest.starts_with(pkg) && rest.byte(pkg.len()) == '.') { return rest.clone() }
+    }
+    name[6..end].clone()
+}
+
+/// Qué fue mal, si una función es una de las que llama Blood cuando un programa cae en una trampa:
+/// `__blood_trap_bounds_check` es `bounds_check`.
+pub fn trap_kind(name: str) -> Option<str> {
+    let mark = "__blood_trap_"
+    if !name.starts_with(mark) || name.len() == mark.len() { return .None }
+    .Some(name[mark.len()..name.len()].clone())
+}
+
+/// Las funciones de Blood 0.0.22 por las que pasa una trampa, una por cada clase.
+pub const TRAPS: [str; 22] = [
+    "arena_out_of_memory", "assertion_failed", "bounds", "bounds_check", "buffer_copy_budget_exceeded", "callback_off_thread",
+    "change_under_view", "deadlock", "division_by_zero", "double_free", "empty_read", "ensures_violation", "heap_budget_exceeded",
+    "host_depth_limit", "host_memory_limit", "host_step_limit", "integer_overflow", "requires_violation", "shift_out_of_bounds",
+    "step_budget_exceeded", "use_after_free", "utf8_boundary",
+]
+
+/// El nombre que le da Blood a uno de los tipos de C. `wide` es que el `long` de C tiene 64 bits, como en Linux y Mac.
+fn from_c(name: str, wide: bool) -> Option<str> {
+    let to = match name {
+        "unsigned char" => "u8"
+        "signed char" => "i8"
+        "unsigned short" => "u16"
+        "short" => "i16"
+        "unsigned int" => "u32"
+        "int" => "i32"
+        "unsigned long" => if wide { "u64" } else { "u32" }
+        "long" => if wide { "i64" } else { "i32" }
+        "unsigned long long" | "unsigned __int64" => "u64"
+        "long long" | "__int64" => "i64"
+        "float" => "f32"
+        "double" => "f64"
+        "bool" | "_Bool" => "bool"
+        _ => return .None
+    }
+    .Some(to.clone())
+}
+
+/// El tipo de un valor como lo escribe Blood, a partir de cómo lo llama un depurador: `struct Point` es
+/// `Point`, `unsigned char[4]` es `[u8; 4]`. `lldb` toma de C los nombres de los números, donde `wide` dice
+/// que un `long` tiene 64 bits. Lo que no tiene nombre vuelve vacío, y lo que no se entiende, como vino.
+pub fn blood_type(theirs: str, speaks: Speaks, wide: bool) -> str {
+    let t = theirs.trim()
+    for word in ["struct ", "union ", "enum ", "class "] { if t.starts_with(word) { t = t[word.len()..t.len()].trim() } }
+    let cut = t.len()
+    for i in 0..t.len() { if (t.byte(i) == '*' || t.byte(i) == '[') && i < cut { cut = i } }
+    let base = t[0..cut].trim()
+    if base == "{...}" || base.starts_with("(unnamed") || base.starts_with("(anonymous") || base.starts_with("<unnamed") { base = "" }
+    if speaks is .Lldb && from_c(base, wide) is .Some(name) { base = move name }
+    // Detrás del nombre, asteriscos y luego tamaños: cualquier otra cosa se deja como está.
+    let out = base.clone()
+    let i = cut
+    while i < t.len() && (t.byte(i) == '*' || t.byte(i) == ' ') {
+        if t.byte(i) == '*' { out.push(" *") }
+        i += 1
+    }
+    let sizes: Vec<str> = []
+    while i < t.len() {
+        if t.byte(i) == ' ' { i += 1; continue }
+        if t.byte(i) != '[' { return t.clone() }
+        let from = i + 1
+        let to = from
+        while to < t.len() && std.text.is_ascii_digit(t.byte(to)) { to += 1 }
+        if to == from || to >= t.len() || t.byte(to) != ']' { return t.clone() }
+        sizes.push(t[from..to].clone())
+        i = to + 1
+    }
+    // `T[2][3]` son dos filas de tres.
+    let k = sizes.len()
+    while k > 0 {
+        k -= 1
+        out = "[${out}; ${sizes[k]}]"
+    }
+    out
+}
+
+/// Lo que escribe un depurador para un byte, como número: uno enseña `200 '\310'` y otro `'n'`. Nada si
+/// está escrito de otra manera.
+pub fn byte_number(text: str, signed: bool) -> Option<str> {
+    let t = text.trim()
+    let n = t.len()
+    if n == 0 { return .None }
+    let digits: u64 = if t.byte(0) == '-' { 1 } else { 0 }
+    let end = digits
+    while end < n && std.text.is_ascii_digit(t.byte(end)) { end += 1 }
+    if end > digits { return if end == n || t.byte(end) == ' ' { .Some(t[0..end].clone()) } else { .None } }
+    if n < 3 || t.byte(0) != '\'' || t.byte(n - 1) != '\'' { return .None }
+    let code: u64 = 0
+    if n == 3 {
+        code = t.byte(1).to_u64()
+        if code < 32 || code > 126 { return .None }
+    } else if t.byte(1) == '\\' && n == 4 {
+        code = match t.byte(2) {
+            '0' => 0
+            'a' => 7
+            'b' => 8
+            't' => 9
+            'n' => 10
+            'v' => 11
+            'f' => 12
+            'r' => 13
+            'e' => 27
+            '"' => 34
+            '\'' => 39
+            '\\' => 92
+            _ => return .None
+        }
+    } else if t.byte(1) == '\\' && t.byte(2) == 'x' && n <= 6 {
+        for i in 3..n - 1 { code = code * 16 + (std.enc.hex_nibble(t.byte(i)) ?? return .None).to_u64() }
+    } else if t.byte(1) == '\\' && n <= 6 {
+        for i in 2..n - 1 {
+            let c = t.byte(i)
+            if c < '0' || c > '7' { return .None }
+            code = code * 8 + (c - '0').to_u64()
+        }
+    } else { return .None }
+    if code > 255 { return .None }
+    if signed && code >= 128 { return .Some("-${256 - code}") }
+    .Some("${code}")
+}
+
+/// El número que hay en `0x7ffe5c0`, que es como escriben los depuradores un sitio de la memoria.
+pub fn address(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 3 || n > 18 || text.byte(0) != '0' || !(text.byte(1) == 'x' || text.byte(1) == 'X') { return .None }
+    let at: u64 = 0
+    for i in 2..n { at = at * 16 + (std.enc.hex_nibble(text.byte(i)) ?? return .None).to_u64() }
+    .Some(at)
+}
+
+pub fn hex(at: u64) -> str {
+    let out = "0x"
+    let started = false
+    for i in 0..16 {
+        let digit = (at >> (60 - 4 * i)) & 15
+        if digit != 0 || started || i == 15 {
+            started = true
+            out.push(std.text.from_scalar(std.enc.hex_digit_lower(digit).to_u32()))
+        }
+    }
+    out
+}
+
+/// Dónde está un valor, a partir de cómo escribe `lldb` uno con partes: `Point @ 0x7ffe5c0`.
+pub fn located(value: str, kind: str) -> Option<u64> {
+    let head = "${kind} @ "
+    if !value.starts_with(head) { return .None }
+    address(value[head.len()..value.len()])
+}
+
+/// Los bytes que hay en lo que responde `lldb` a `memory read`, si son los `count` que se pidieron en
+/// `at`: líneas como `0x7ffe5c0: 0x01 0xb1`.
+pub fn read_bytes(answer: str, at: u64, count: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for line in answer.split("\n") {
+        let t = line.trim()
+        if t.starts_with("error") { return .None }
+        if !t.starts_with("0x") { continue }
+        let words = t.split(" ")
+        if words.len() < 2 || !words[0].ends_with(":") { return .None }
+        let place = words[0]
+        if address(place[0..place.len() - 1]) != .Some(at + out.len()) { return .None }
+        for i in 1..words.len() {
+            if words[i].is_empty() { continue }
+            let b = address(words[i]) ?? return .None
+            if b > 255 || out.len() >= count { return .None }
+            out.push(b.to_u8())
+        }
+    }
+    if out.len() == count && count > 0 { .Some(out) } else { .None }
+}
+
+/// Un nombre que puede ir en lo que se le pide calcular a un depurador, y significar solo lo que es.
+pub fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 200 || std.text.is_ascii_digit(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_') { return false }
+    }
+    true
+}
+
+/// Lo mismo para el nombre de un tipo, que puede tener varias palabras: `struct Point`, `unsigned char`.
+pub fn is_type_name(text: str) -> bool {
+    let words = text.split(" ")
+    if words.is_empty() || words.len() > 4 { return false }
+    for w in words { if !is_name(w) { return false } }
+    true
+}
+
+/// Lo que dicen de su texto los 24 bytes de un `str`.
+@derive(Copy, Eq, Show)
+pub enum Cell {
+    /// Está entre esos mismos bytes: los `len` primeros.
+    Here { len: u64 }
+    /// Está en otra parte de la memoria.
+    There { at: u64, len: u64 }
+    /// Estos no son los bytes de un `str`: aún no se le ha dado un valor, o no lo es.
+    Odd
+}
+
+/// La última de las tres palabras dice de qué manera se guarda un `str`. Una que empieza por `0x80` más
+/// una longitud de hasta 23 tiene el texto en la propia celda; cero es un texto del propio programa, que
+/// nunca se libera; `0xB0…`, uno prestado por otro; y una cantidad por debajo de 2^48 es el sitio de uno en la memoria dinámica.
+pub fn cell_of(bytes: [u8]) -> Cell {
+    if bytes.len() != 24 { return .Odd }
+    let at = std.bytes.load_u64_le(bytes, 0)
+    let len = std.bytes.load_u64_le(bytes, 8)
+    let room = std.bytes.load_u64_le(bytes, 16)
+    let top = room >> 56
+    if top >= 128 && top <= 151 { return .Here { len: top - 128 } }
+    let lent = room == 0 || room == 0xB000_0000_0000_0000
+    if !lent && (room >= (1 << 48) || len > room) { return .Odd }
+    if len >= (1 << 48) || (len > 0 && at == 0) { return .Odd }
+    .There { at, len }
+}
+
+/// Cuántos de estos bytes son letras enteras: un texto cortado por cualquier sitio puede acabar a mitad de una.
+fn whole_letters(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let k: u64 = 0
+    while k < 3 && k < n && bytes[n - 1 - k] >= 128u8 && bytes[n - 1 - k] < 192u8 { k += 1 }
+    if k >= n { return n }
+    let lead = bytes[n - 1 - k]
+    let needs: u64 = if lead >= 240u8 { 3 } else if lead >= 224u8 { 2 } else if lead >= 192u8 { 1 } else { 0 }
+    if lead >= 192u8 && k < needs { n - 1 - k } else { n }
+}
+
+/// Un texto listo para enseñarse: entre comillas, con lo que no se ve escrito como lo escribiría el
+/// código. `whole` es cuántos bytes tiene en total, cuando estos son solo los primeros. Nada si los
+/// bytes no son texto.
+pub fn quoted(bytes: [u8], whole: u64) -> Option<str> {
+    let cut = whole > bytes.len()
+    let n = if cut { whole_letters(bytes) } else { bytes.len() }
+    std.bytes.validate_utf8(bytes[0..n]) catch { std.Malformed { .. } => return .None }
+    let out = std.bytes.Bytes.with_capacity(n + 2)
+    out.push_byte('"')
+    for i in 0..n {
+        let c = bytes[i]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 32u8 || c == 127u8 {
+            out.push_str("\\x")
+            out.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    if cut { out.push_str("… (${whole} bytes)") }
+    (try out.to_str()).ok()
+}

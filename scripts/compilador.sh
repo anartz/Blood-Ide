@@ -46,7 +46,10 @@ case "$1" in
         esac
         source_code "$out/fuente"
         cd "$out/fuente"
-        [ "$system" != mac-intel ] || git apply "$root/patches/mac-intel.patch"
+        case "$system" in
+            windows) git apply "$root/patches/windows-debug.patch" ;;
+            mac-intel) git apply "$root/patches/mac-intel.patch" ;;
+        esac
         MACOSX_DEPLOYMENT_TARGET=10.15 blood --no-color build blood.drive.main --emit ir --target "$target" -o "$out/ir"
         [ "$system" != mac-intel ] || "$root/scripts/mac-intel.py" "$out/ir"
         extras "$out"

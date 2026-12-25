@@ -1,0 +1,143 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La terminal en la que escribe un programa depurado: sus bytes llegan tal cual, y nada lo espera.
+namespace ide
+
+/// Ejecuta una línea de `sh` sin nada propio que leer ni donde escribir.
+fn sh(line: str) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.Command { program: "sh", args: ["-c", line.clone()], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+}
+
+/// Lee de la terminal hasta que `done` diga que sí, durante `ms` como mucho. Devuelve lo que más tardó una lectura.
+fn listen(t: Terminal, mut got: std.bytes.Bytes, ms: u64, most: u64, done: std.bytes.Bytes -> bool from { done }) -> u64 needs { std.sys.Clock, std.os.Libc } {
+    let begun = std.sys.Clock.now()
+    let longest: u64 = 0
+    loop {
+        let before = std.sys.Clock.now()
+        let _ = t.read(mut got, most)
+        longest = std.num.max<u64>(longest, std.sys.Clock.now() - before)
+        if done(got) || std.sys.Clock.now() - begun > ms * 1000000 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    longest
+}
+
+/// Espera a que `done` diga que sí, durante `ms` como mucho, mirando cada par de milisegundos.
+fn wait_until(ms: u64, done: () -> bool from { done }) needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while !done() && std.sys.Clock.now() - begun < ms * 1000000 { std.sys.Clock.sleep(std.time.millis(2)) }
+}
+
+/// Lee un torrente de `most` en `most` bytes hasta que diga `end`, y solo guarda la última parte. Devuelve
+/// si llegó el final, lo que más tardó una lectura y lo más que llegó de una vez.
+fn flood(t: Terminal, most: u64) -> (bool, u64, u64) needs { std.sys.Clock, std.os.Libc } {
+    let got = std.bytes.Bytes.new()
+    let all = std.bytes.Bytes.new()
+    let longest: u64 = 0
+    let biggest: u64 = 0
+    let begun = std.sys.Clock.now()
+    while !has(all, "end\r\n") && std.sys.Clock.now() - begun < 60000000000 {
+        got.clear()
+        let before = std.sys.Clock.now()
+        let n = t.read(mut got, most)
+        longest = std.num.max<u64>(longest, std.sys.Clock.now() - before)
+        biggest = std.num.max<u64>(biggest, std.num.max<u64>(n, got.len()))
+        if n == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
+        if all.len() > 100000 { all.clear() }
+        all.push_bytes(got.view_of())
+    }
+    (has(all, "end\r\n"), longest, biggest)
+}
+
+fn has(got: std.bytes.Bytes, what: str) -> bool { std.bytes.find(got.view_of(), 0, got.len(), what) < got.len() }
+
+test "terminal: lo que escribe un programa llega tal cual, y lo que se teclea le llega" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let .Some(t) = Terminal.open(24, 200) else { assert false; return }
+        defer Terminal.close(move t)
+        assert t.path.starts_with("/dev/")
+        // Bytes que no son texto, una línea sin final, y luego espera a que se le diga algo.
+        let child = sh("exec > ${t.path} 2>&1 < ${t.path}; printf 'a\\377\\376b\\n'; printf 'name? '; read x; echo \"got $$x\"; stty size")?
+        defer std.sys.IoChild.abort(move child)
+        let got = std.bytes.Bytes.new()
+        let _ = listen(t, mut got, 5000, 4096) { g => has(g, "name? ") }
+        let bad: Vec<u8> = ['a', 255u8, 254u8, 'b', '\r', '\n']
+        assert has(got, "name? ") && std.bytes.find(got.view_of(), 0, got.len(), bad) == 0
+        // No dice nada más hasta que se le responde, y preguntar no cuesta nada.
+        let before = got.len()
+        let longest = listen(t, mut got, 100, 4096) { _g => false }
+        assert got.len() == before && longest < 50000000
+        assert t.write("Ada\n") == 4
+        let _ = listen(t, mut got, 5000, 4096) { g => has(g, "24 200") }
+        // Lo tecleado se ve, como en cualquier terminal; y tiene el tamaño que se le dio.
+        assert has(got, "name? Ada\r\ngot Ada\r\n24 200\r\n")
+    }
+}
+
+test "terminal: un torrente se toma poco a poco, y llega entero" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let .Some(t) = Terminal.open(24, 200) else { assert false; return }
+        defer Terminal.close(move t)
+        // Dos megabytes, y termina sin esperar a nadie.
+        let child = sh("exec > ${t.path}; i=0; while [ $$i -lt 2000 ]; do printf '%01000d\\n' $$i; i=$$((i+1)); done; echo end")?
+        defer std.sys.IoChild.abort(move child)
+        let got = std.bytes.Bytes.new()
+        let once = t.read(mut got, 1)
+        assert once <= 1
+        // El programa escribe tan deprisa como se le lee: nunca llega de una vez más de lo que se pidió.
+        let (ended, longest, biggest) = flood(t, 4096)
+        assert ended && biggest <= 4096 && longest < 50000000
+    }
+}
+
+test "terminal: lo último que escribió un programa sigue ahí cuando ha terminado" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let .Some(t) = Terminal.open(24, 80) else { assert false; return }
+        defer Terminal.close(move t)
+        let child = sh("printf 'last words' > ${t.path}")?
+        let _ = child.wait_within(5000000000) ?? .None
+        std.sys.IoChild.abort(move child)
+        let got = std.bytes.Bytes.new()
+        let _ = listen(t, mut got, 2000, 4096) { g => has(g, "last words") }
+        assert has(got, "last words")
+        // Sin nadie al otro lado no hay nada más, y preguntar o teclear no hace daño.
+        got.clear()
+        assert t.read(mut got, 4096) == 0
+        let _ = t.write("x")
+    }
+}
+
+test "terminal: un programa se termina con los que arrancó" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let dir = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move dir)?
+        let kid = dir.join("kid")?
+        let child = sh("sleep 60 & echo $$! > '${kid}'; wait")?
+        defer std.sys.IoChild.abort(move child)
+        wait_until(5000) { stamp(kid) is .Some(_) }
+        let pids = lines_of(kid)
+        let me = child.pid().to_u64()
+        assert pids.len() == 1 && lives(pids[0]) && lives("${me}")
+        end_group(me)
+        let _ = child.wait_within(5000000000) ?? .None
+        // Su hijo ya no es de nadie, y el sistema lo recoge cuando le parece.
+        wait_until(5000) { is_over(pids[0]) }
+        assert is_over(pids[0])
+        // Los números que no son de nadie, o que son de todos, se dejan en paz.
+        end_group(0)
+        end_group(1)
+        end_group(std.u64.MAX)
+    }
+}
+
+/// El proceso con este número ya no corre: se ha ido, o solo queda su registro.
+fn is_over(pid: str) -> bool needs { std.sys.Process, std.sys.Fs } {
+    if !lives(pid) { return true }
+    let stat = std.sys.Fs.read_text("/proc/${pid}/stat") catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
+    stat.contains(") Z ")
+}

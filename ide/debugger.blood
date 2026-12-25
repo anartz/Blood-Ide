@@ -1,0 +1,1017 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Depurar un programa: se compila con sus símbolos en una carpeta del propio editor, se arranca con
+/// `gdb` o `lldb`, y se para donde dice la ventana.
+///
+/// Aquí no se espera a nada. El compilador, el depurador y el programa son otros procesos, a los que se
+/// mira un momento en cada vuelta, y un depurador ocupado, atascado o desaparecido no le cuesta nada a
+/// la ventana. No se arranca nada hasta que la ventana lo pide, y lo que se arrancó termina con la
+/// sesión: el depurador, el programa y lo que el programa hubiera arrancado.
+namespace ide
+
+/// Cuánto se le da al depurador para terminar solo cuando se le dice que lo haga.
+const LEAVE_NS: u64 = 300000000
+/// Cuánto puede tardar en responder al saludo antes de darlo por atascado.
+const GREET_NS: u64 = 30000000000
+/// Cuánto se le da a `gdb` para decir que el programa está antes de repetirle que eso es todo:
+/// ver `Talk.settle`.
+const URGE_NS: u64 = 250000000
+/// Cuánto se espera a lo último que escribió el programa, cuando ya ha terminado.
+const DRAIN_NS: u64 = 2000000000
+/// Cuánto se toma en cada vuelta de lo que escriben el programa o el compilador.
+const MOST_OUTPUT: u64 = 262144
+/// Cuántas unidades de información de depuración se repasan en cada vuelta.
+const RELABEL_UNITS: u64 = 256
+/// Lo que se escribe para el programa y aún no ha leído: no se guarda más que esto.
+const MOST_TYPED: u64 = 65536
+
+/// Un depurador que se puede ejecutar, y con qué se arranca. `env` se pone por encima del entorno del
+/// propio editor, como `CLAVE=VALOR`.
+pub struct Adapter { speaks: Speaks, program: str, args: Vec<str> = [], env: Vec<str> = [] }
+
+/// Con qué se arranca `gdb`: sin los archivos de arranque del usuario ni del proyecto, sin cargar nada
+/// porque lo digan el programa o su carpeta, sin traer nada de la red y sin un intérprete de órdenes
+/// entre él y el programa.
+fn gdb_args() -> Vec<str> {
+    ["-q", "-nx", "-iex", "set auto-load off", "-iex", "set debuginfod enabled off", "-iex", "set startup-with-shell off", "-iex", "set style enabled off", "--interpreter=dap"]
+}
+
+fn adapter_at(path: str) -> Adapter {
+    if short(path).contains("gdb") { return Adapter { speaks: .Gdb, program: path.clone(), args: gdb_args() } }
+    // En Windows, `lldb` solo lee los símbolos que escribe ahí Blood si se le dice que lo haga él mismo.
+    let env: Vec<str> = if std.os.windows() { ["LLDB_USE_NATIVE_PDB_READER=1"] } else { [] }
+    Adapter { speaks: .Lldb, program: path.clone(), env: move env }
+}
+
+fn add_adapter(mut out: Vec<Adapter>, path: str) needs { std.sys.Fs } {
+    let clean = normalize(path)
+    let st = follow(clean) catch { std.sys.IoError { .. } => return }
+    let there = out.any { a => a.program == clean }
+    if st.kind is .File && !there { out.push(adapter_at(clean)) }
+}
+
+/// Si una carpeta con ese nombre, donde se instala Python, tiene uno para PC de 64 bits: los de otros
+/// procesadores lo dicen en el nombre, como en `Python311-32`.
+fn is_python(name: str) -> bool {
+    if !name.starts_with("Python3") { return false }
+    for i in 7..name.len() { if !std.text.is_ascii_digit(name.byte(i)) { return false } }
+    name.len() > 7
+}
+
+/// El PATH para el `lldb` de Windows, que no arranca sin la biblioteca del Python con el que se compiló
+/// y no la trae. El instalador de Python la deja en una carpeta que solo está en el PATH si uno lo
+/// pide, así que las que haya van detrás de lo que tiene el PATH.
+fn with_pythons(path: str, homes: Vec<str>) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    if !path.is_empty() { out.push(path.clone()) }
+    for home in homes {
+        let entries = std.sys.Fs.list(home) catch { std.sys.IoError { .. } => continue }
+        for e in entries { if e.kind is .Dir && is_python(e.name) { out.push(join(home, e.name)) } }
+    }
+    std.text.join(out, ";")
+}
+
+/// Los depuradores que hay, en el orden en que se prueban. En Linux `gdb`, que enseña lo que escribe
+/// Blood tal como es, y luego `lldb-dap`; en un Mac el `lldb-dap` de Xcode o el de sus herramientas de
+/// línea de comandos; en Windows el de LLVM. `FLEAM_DEBUGGER` nombra uno que usar en su lugar.
+pub fn adapters() -> Vec<Adapter> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<Adapter> = []
+    if std.sys.Env.var("FLEAM_DEBUGGER") is .Some(path) {
+        if is_abs(path) { add_adapter(mut out, path) }
+        return out
+    }
+    let path = std.sys.Env.var("PATH") ?? ""
+    if std.os.windows() {
+        for file in in_path(path, "lldb-dap.exe") { add_adapter(mut out, file) }
+        let homes: Vec<str> = []
+        if std.sys.Env.var("LOCALAPPDATA") is .Some(dir) { homes.push("${dir}\\Programs\\Python") }
+        for name in ["ProgramFiles", "ProgramW6432"] {
+            if std.sys.Env.var(name) is .Some(dir) {
+                add_adapter(mut out, "${dir}\\LLVM\\bin\\lldb-dap.exe")
+                if !homes.contains(dir) { homes.push(dir.clone()) }
+            }
+        }
+        let full = with_pythons(whole(path), homes)
+        for a in mut out { a.env.push("PATH=${full}") }
+        return out
+    }
+    if std.os.macos() {
+        // Donde dice Xcode que están sus herramientas, donde suelen estar, y sus herramientas de línea de comandos.
+        if std.sys.Env.var("DEVELOPER_DIR") is .Some(dir) { add_adapter(mut out, "${dir}/usr/bin/lldb-dap") }
+        if (try std.sys.Fs.read_link("/var/db/xcode_select_link")).ok() is .Some(dir) { if is_abs(dir) { add_adapter(mut out, "${dir}/usr/bin/lldb-dap") } }
+        add_adapter(mut out, "/Applications/Xcode.app/Contents/Developer/usr/bin/lldb-dap")
+        add_adapter(mut out, "/Library/Developer/CommandLineTools/usr/bin/lldb-dap")
+        for file in in_path(path, "lldb-dap") { add_adapter(mut out, file) }
+        for dir in ["/opt/homebrew/opt/llvm/bin", "/usr/local/opt/llvm/bin"] { add_adapter(mut out, "${dir}/lldb-dap") }
+        return out
+    }
+    for file in in_path(path, "gdb") { add_adapter(mut out, file) }
+    for file in in_path(path, "lldb-dap") { add_adapter(mut out, file) }
+    // Debian y Ubuntu lo llaman según su versión.
+    let version: u64 = 30
+    while version >= 18 {
+        for file in in_path(path, "lldb-dap-${version}") { add_adapter(mut out, file) }
+        version -= 1
+    }
+    out
+}
+
+/// Qué decirle a quien no tiene depurador: cuál, y la orden que lo instala.
+pub fn no_adapter() -> Trouble {
+    if std.os.windows() {
+        return Trouble {
+            en: "No debugger was found (lldb-dap.exe). Open Prepare.cmd once: it installs LLVM, which brings it."
+            es: "No se ha encontrado ningún depurador (lldb-dap.exe). Abre Preparar.cmd una vez: instala LLVM, que lo trae."
+        }
+    }
+    if std.os.macos() {
+        return Trouble {
+            en: "No debugger was found (lldb-dap). It comes with Xcode 16 or later, or with its command line tools: xcode-select --install"
+            es: "No se ha encontrado ningún depurador (lldb-dap). Viene con Xcode 16 o posterior, o con sus herramientas de línea de comandos: xcode-select --install"
+        }
+    }
+    Trouble {
+        en: "No debugger was found. Install gdb, version 14 or later: sudo apt install gdb"
+        es: "No se ha encontrado ningún depurador. Instala gdb, versión 14 o posterior: sudo apt install gdb"
+    }
+}
+
+/// La misma ruta sin enlaces, que es como escribe el compilador los nombres de los archivos en un
+/// programa. En Windows se queda como está.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if std.os.windows() || !path.starts_with("/") { return path.clone() }
+    let rest = normalize(path)
+    // Cada enlace que aparece la empieza de nuevo con lo que dice el enlace, unas cuantas veces como mucho.
+    for _ in 0..40 {
+        let done = "/"
+        let found = false
+        let parts = rest.split("/")
+        for i in 0..parts.len() {
+            if parts[i].is_empty() { continue }
+            let here = join(done, parts[i])
+            let st = std.sys.Fs.lstat(here) catch { std.sys.IoError { .. } => return rest }
+            if !(st.kind is .Symlink) { done = move here; continue }
+            let to = std.sys.Fs.read_link(here) catch { std.sys.IoError { .. } => return rest }
+            let next = if to.starts_with("/") { move to } else { join(done, to) }
+            for k in i + 1..parts.len() { if !parts[k].is_empty() { next = join(next, parts[k]) } }
+            rest = normalize(next)
+            found = true
+            break
+        }
+        if !found { return done }
+    }
+    rest
+}
+
+/// Dónde guarda el editor lo que compila para depurar: una carpeta del usuario, nunca la del proyecto.
+fn cache_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA")?
+        return if is_abs(base) { .Some(join(join(base, "Fleam"), "debug")) } else { .None }
+    }
+    let home = std.sys.home_dir()?
+    if !is_abs(home) { return .None }
+    if std.os.macos() { return .Some("${home}/Library/Caches/Fleam/debug") }
+    let base = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    .Some(if is_abs(base) { "${base}/fleam/debug" } else { "${home}/.cache/fleam/debug" })
+}
+
+/// Un nombre solo con letras que no dan problemas en el nombre de un archivo.
+fn plain_name(text: str) -> str {
+    let out = ""
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if out.len() < 40 && (std.text.is_ascii_alnum(c) || c == '_' || c == '-') { out.push(std.text.from_scalar(c.to_u32())) }
+    }
+    if out.is_empty() { "program" } else { out }
+}
+
+/// Qué compilar y dónde ponerlo.
+pub struct Plan {
+    /// La carpeta en la que trabaja el compilador: la del espacio de trabajo o la del paquete.
+    cwd: str
+    /// Lo que se le dice que compile: el `entry` del paquete.
+    entry: str
+    /// La carpeta donde se compila el programa, que se crea para eso y se borra después, y el programa.
+    dir: str
+    program: str
+    /// Los compiladores que probar, en orden, con lo que se pone por encima del entorno del editor para ellos.
+    compilers: Vec<str> = []
+    env: Vec<str> = []
+    /// Los depuradores que probar, en orden.
+    adapters: Vec<Adapter> = []
+}
+
+/// Lo que hace falta para depurar el paquete en el que está `path`.
+pub fn plan_for(path: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let start = if is_dir(path) { path.clone() } else { parent(path) ?? path.clone() }
+    let .Some(pkg) = above(start, "package.blood") else {
+        fail Trouble {
+            en: "To debug, the code has to be in a Blood package (package.blood is missing)."
+            es: "Para depurar, el código tiene que estar en un paquete de Blood (falta package.blood)."
+        }
+    }
+    let cwd = above(pkg, "workspace.blood") ?? pkg.clone()
+    let manifest = load(join(pkg, "package.blood"))?
+    let .Some(entry) = entry_of(manifest) else {
+        fail Trouble {
+            en: "The package has no `entry` in package.blood, so there is no program to debug."
+            es: "El paquete no tiene `entry` en package.blood, así que no hay programa que depurar."
+        }
+    }
+    let .Some(base) = cache_dir() else {
+        fail Trouble {
+            en: "There is no folder of yours to build the program in (no home folder is known)."
+            es: "No hay ninguna carpeta tuya donde compilar el programa (no se conoce tu carpeta personal)."
+        }
+    }
+    // Una carpeta para cada proyecto, que se vuelve a usar cada vez.
+    let mark = hex(std.hash.fnv1a(cwd))
+    let dir = join(base, "${plain_name(short(cwd))}-${mark[2..mark.len()]}")
+    let name = "${plain_name(entry.replace(".", "-"))}${if std.os.windows() { ".exe" } else { "" }}"
+    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir }
+}
+
+/// El entorno del editor para una herramienta que trabaja en la carpeta del proyecto: no debe buscar
+/// ahí lo que arranca por su nombre. `over` se pone por encima, como `CLAVE=VALOR`.
+fn tool_env(over: Vec<str>) -> Vec<str> needs { std.sys.Env } {
+    let keys: Vec<str> = []
+    for o in over { keys.push(if (try std.text.find(o, "=")) is .Ok(eq) { o[0..eq].clone() } else { o.clone() }) }
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(e.key.view_of()) catch { std.Malformed { .. } => continue }
+        let value = std.text.from_utf8_slice(e.value.view_of()) catch { std.Malformed { .. } => continue }
+        let laid = keys.any { k => if std.os.windows() { std.text.eq_ignore_ascii_case(k, key) } else { k == key } }
+        if laid { continue }
+        // Windows la llama `Path`.
+        out.push(if std.text.eq_ignore_ascii_case(key, "PATH") { "${key}=${whole(value)}" } else { "${key}=${value}" })
+    }
+    for o in over { out.push(o.clone()) }
+    out
+}
+
+/// Lo que el programa encuentra a su alrededor: lo que tiene el editor, tal cual.
+fn program_env() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    for e in std.sys.Env.vars_bytes() {
+        let key = std.text.from_utf8_slice(e.key.view_of()) catch { std.Malformed { .. } => continue }
+        let value = std.text.from_utf8_slice(e.value.view_of()) catch { std.Malformed { .. } => continue }
+        out.push("${key}=${value}")
+    }
+    out
+}
+
+/// Si el sistema está puesto para escribir el texto en UTF-8. `gdb` lee sus propios mensajes como
+/// texto, y deja de pasarlos en la primera letra que no sabe leer.
+fn utf8_locale() -> bool needs { std.sys.Env } {
+    for name in ["LC_ALL", "LC_CTYPE", "LANG"] {
+        let value = std.sys.Env.var(name) ?? ""
+        if value.is_empty() { continue }
+        let low = value.clone()
+        return std.text.contains(low, "UTF-8") || std.text.contains(low, "utf8") || std.text.contains(low, "UTF8") || std.text.contains(low, "utf-8")
+    }
+    false
+}
+
+/// Lo que está haciendo una sesión.
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    /// Nada: no hay sesión.
+    Idle
+    /// El compilador está trabajando.
+    Building
+    /// Se está preparando la información de depuración del programa para el depurador.
+    Preparing
+    /// Se está arrancando el depurador, y con él el programa.
+    Starting
+    Running
+    Stopped
+    /// Se ha acabado, y se está terminando lo que se arrancó.
+    Ending
+}
+
+/// Una sesión: lo que se compila, el proceso del depurador y la conversación con él. Hay que devolverla
+/// con `Debugger.stop`.
+pub struct Debugger {
+    lang: Lang = .En
+    phase: Phase = .Idle
+    priv plan: Plan = Plan { cwd: "", entry: "", dir: "", program: "" }
+    /// Los puntos de parada que tiene que haber, haya o no una sesión.
+    priv stops: Vec<Stops> = []
+    priv talk: Talk = Talk.idle()
+    /// El compilador, y luego lo que prepara la información de depuración.
+    priv build: Option<std.sys.IoChild> = .None
+    priv tool: Option<std.sys.IoChild> = .None
+    priv relabel: Option<Relabel> = .None
+    /// La información de depuración del programa está como la necesita este depurador.
+    priv labelled: bool = false
+    priv tty: Option<Terminal> = .None
+    /// La bandeja compartida con quien atiende las tuberías del depurador: `porter`, aquí, salvo que lo
+    /// haga un hilo propio (`minded`).
+    priv line: Line
+    priv porter: Porter = Porter {}
+    priv minded: bool = false
+    /// Hay un proceso del depurador, y cuándo se arrancó.
+    priv live: bool = false
+    priv born: u64 = 0
+    /// Desde cuándo se espera al programa.
+    priv asked: u64 = 0
+    /// Cuál de los depuradores se está probando, y por qué no se pudo usar el primero.
+    priv which: u64 = 0
+    priv first: Option<Trouble> = .None
+    /// La última línea que escribió el depurador en su salida de errores.
+    priv note: str = ""
+    /// Cuándo se termina a la fuerza lo que se está terminando, y qué se dice cuando está todo recogido.
+    priv until: u64 = 0
+    priv last: Option<Report> = .None
+    /// La carpeta se creó para esta sesión, y se va con ella.
+    priv made: bool = false
+    priv reports: Vec<Report> = []
+    /// Lo que se escribió para el programa y aún no ha leído.
+    priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuándo volver sin que nadie llame.
+    priv next: Option<u64> = .None
+}
+
+pub fn Debugger.new(lang: Lang) -> Debugger { Debugger { lang, line: Line.new() } }
+
+/// Cuándo volver a llamar a `poll` si no pasa nada antes.
+pub fn Debugger.wake(d: Debugger) -> Option<u64> { d.next }
+
+/// El número que le da el sistema al programa mientras corre. Cero si no hay ninguno.
+pub fn Debugger.pid(d: Debugger) -> u64 { if d.live { d.talk.pid } else { 0 } }
+
+/// Los puntos de parada que tiene que haber: todos, cada vez que cambian. Se guardan también para la
+/// siguiente sesión.
+pub fn Debugger.mark(mut d: Debugger, all: Vec<Stops>) {
+    d.stops.clear()
+    for s in all { d.stops.push(Stops { path: s.path.clone(), lines: s.lines.clone() }) }
+    if d.live { d.talk.stops(d.stops) }
+}
+
+pub fn Debugger.go(mut d: Debugger) { if d.live { d.talk.go() } }
+
+pub fn Debugger.step(mut d: Debugger, how: Step) { if d.live { d.talk.step(how) } }
+
+pub fn Debugger.pause(mut d: Debugger) { if d.live { d.talk.pause() } }
+
+/// Pide lo que hay bajo un número que vino con una llamada o una variable. La respuesta llega después.
+pub fn Debugger.open(mut d: Debugger, ref: u64) {
+    if d.live { d.talk.open(ref) } else { d.reports.push(.Vars { of: ref, vars: [], more: false }) }
+}
+
+/// Le da al programa algo que leer, como si se tecleara. Falso si no hay manera: no está corriendo, o
+/// no tiene una terminal del editor.
+pub fn Debugger.type(mut d: Debugger, bytes: [u8]) -> bool {
+    if !d.live || d.tty is .None || d.typed.len() + bytes.len() > MOST_TYPED { return false }
+    d.typed.push_bytes(bytes)
+    true
+}
+
+fn Debugger.fail(mut d: Debugger, move why: Trouble) { d.last = .Some(.Failed { why: move why }) }
+
+/// Compila el programa y empieza a depurarlo. No pasa nada si ya hay una sesión.
+pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if !(d.phase is .Idle) { return }
+    d.plan = move plan
+    d.which = 0
+    d.first = .None
+    d.note = ""
+    d.last = .None
+    d.labelled = false
+    d.typed.clear()
+    d.phase = .Ending
+    d.until = now
+    if d.plan.adapters.is_empty() { d.fail(no_adapter()); return }
+    std.sys.Fs.make_dir_all(d.plan.dir) catch {
+        std.sys.IoError { kind, .. } => {
+            d.fail(Trouble { en: "The folder to build the program in could not be made (${d.plan.dir}): ${io_text(kind, .En)}.", es: "No se ha podido crear la carpeta donde compilar el programa (${d.plan.dir}): ${io_text(kind, .Es)}." })
+            return
+        }
+    }
+    d.made = true
+    let env = tool_env(d.plan.env)
+    let args: Vec<str> = ["--no-color", "build", d.plan.entry.clone(), "--dev", "--symbols", "-o", d.plan.program.clone()]
+    let line = "$$ blood ${std.text.join(args, " ")}\n"
+    d.reports.push(.Output { bytes: std.bytes.of_str(line), program: false })
+    for program in d.plan.compilers {
+        let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: d.plan.cwd.clone(), env: .Some(env.clone()), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let child = std.sys.spawn_io(cmd, options) catch {
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { kind, .. } => {
+                d.fail(Trouble { en: "Could not start blood: ${io_text(kind, .En)}.", es: "No se ha podido lanzar blood: ${io_text(kind, .Es)}." })
+                return
+            }
+        }
+        d.hold_build(move child)
+        d.phase = .Building
+        return
+    }
+    d.fail(Trouble { en: "Cannot find the `blood` program. Install it and check that it is in the PATH.", es: "No encuentro el programa `blood`. Instálalo y comprueba que está en el PATH." })
+}
+
+// Estas se guardan de una en una: nunca hay otra ahí que terminar, pero no se puede dejar al azar.
+fn Debugger.hold_build(mut d: Debugger, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut d.build, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+fn Debugger.hold_tool(mut d: Debugger, move c: std.sys.IoChild) needs { std.sys.Process } {
+    if std.mem.replace(mut d.tool, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
+}
+
+fn Debugger.hold_relabel(mut d: Debugger, move r: Relabel) needs { std.os.Libc } {
+    if std.mem.replace(mut d.relabel, .Some(move r)) is .Some(old) { Relabel.close(move old) }
+}
+
+fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
+    if std.mem.replace(mut d.tty, .Some(move t)) is .Some(old) { Terminal.close(move old) }
+}
+
+/// Toma lo que ha escrito un proceso, para enseñarlo: una parte cada vez. Devuelve si había algo.
+fn Debugger.drain(mut d: Debugger, mut c: std.sys.IoChild) -> bool {
+    d.piece.clear()
+    for _ in 0..16 {
+        if d.piece.len() >= MOST_OUTPUT { break }
+        let n = c.read_stdout_within(mut d.piece, 0) catch { std.sys.IoError { .. } => 0 }
+        let m = c.read_stderr_within(mut d.piece, 0) catch { std.sys.IoError { .. } => 0 }
+        if n + m == 0 { break }
+    }
+    if d.piece.is_empty() { return false }
+    d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: false })
+    true
+}
+
+/// El compilador trabajando: se enseña lo que dice, y cuando termina le toca al depurador.
+fn Debugger.building(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let .Some(c) = std.mem.take(mut d.build) else { d.phase = .Ending; return }
+    // Se mira antes de leer: una vez que ha acabado, esta lectura se lleva el resto.
+    let done = c.try_wait() ?? .Some(.Unknown)
+    let said = d.drain(mut c)
+    if done is .None || said {
+        d.hold_build(move c)
+        d.next = .Some(now + (if said { 0 } else { 20000000 }))
+        return
+    }
+    std.sys.IoChild.abort(move c)
+    if !(done is .Some(.Code { code: 0 })) {
+        d.fail(Trouble { en: "The program could not be built, so there is nothing to debug.", es: "No se ha podido compilar el programa, así que no hay nada que depurar." })
+        d.phase = .Ending
+        d.until = now
+        return
+    }
+    d.launch(now)
+}
+
+/// Una observación para quien está depurando: algo no va a funcionar, y por qué.
+fn Debugger.remark(mut d: Debugger, en: str, es: str) {
+    d.reports.push(.Output { bytes: std.bytes.of_str("${d.lang.say(en, es)}\n"), program: false })
+}
+
+fn Debugger.blind(mut d: Debugger, en: str, es: str) {
+    d.remark("The values of the variables will not be shown: ${en}", "No se mostrarán los valores de las variables: ${es}")
+}
+
+/// Arranca el depurador al que le toca, cuando el programa está como lo necesita.
+fn Debugger.launch(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    d.next = .Some(now)
+    if d.which >= d.plan.adapters.len() {
+        d.last = .Some(.Failed { why: std.mem.take(mut d.first) ?? no_adapter() })
+        d.phase = .Ending
+        d.until = now
+        return
+    }
+    let speaks = d.plan.adapters[d.which].speaks
+    // `lldb` no enseña ninguna variable de un lenguaje para el que no tiene nombre: véase `dwarf.blood`.
+    if speaks is .Lldb && !d.labelled && !std.os.windows() {
+        d.labelled = true
+        d.phase = .Preparing
+        if !std.os.macos() { d.label(d.plan.program.clone()); return }
+        // En un Mac la información de depuración se queda en los archivos que dejó el compilador: se junta una copia.
+        let tool = if (std.sys.Fs.exists("/usr/bin/dsymutil") ?? false) { "/usr/bin/dsymutil" } else { "dsymutil" }
+        let cmd = std.sys.Command { program: tool.clone(), args: [d.plan.program.clone(), "-o", "${d.plan.program}.dSYM"], cwd: d.plan.dir.clone(), env: .Some(tool_env([])), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true }
+        let spawned = try std.sys.spawn_io(cmd, options)
+        match move spawned {
+            .Ok(child) => d.hold_tool(move child)
+            .Err(_) => d.blind("dsymutil, one of Xcode's tools, could not be run.", "no se ha podido ejecutar dsymutil, una de las herramientas de Xcode.")
+        }
+        return
+    }
+    d.spawn(now)
+}
+
+/// Abre la información de depuración del programa para que diga C donde dice Blood.
+fn Debugger.label(mut d: Debugger, path: str) needs { std.sys.Fs, std.os.Libc } {
+    let opened = try Relabel.open(path)
+    match move opened {
+        .Ok(r) => d.hold_relabel(move r)
+        .Err(_) => d.blind("the program's debug information is not written as expected.", "la información de depuración del programa no está escrita como se esperaba.")
+    }
+}
+
+/// La preparación de la información de depuración: una herramienta trabajando, y luego su lenguaje cambiado poco a poco.
+fn Debugger.preparing(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    if std.mem.take(mut d.tool) is .Some(c) {
+        let done = c.try_wait() ?? .Some(.Unknown)
+        d.piece.clear()
+        let _ = c.read_stdout_within(mut d.piece, 0) ?? 0
+        let _ = c.read_stderr_within(mut d.piece, 0) ?? 0
+        if done is .None {
+            d.hold_tool(move c)
+            d.next = .Some(now + 10000000)
+            return
+        }
+        std.sys.IoChild.abort(move c)
+        if done is .Some(.Code { code: 0 }) {
+            d.label("${d.plan.program}.dSYM/Contents/Resources/DWARF/${short(d.plan.program)}")
+        } else {
+            d.blind("dsymutil, one of Xcode's tools, did not work.", "dsymutil, una de las herramientas de Xcode, no ha funcionado.")
+        }
+        d.next = .Some(now)
+        return
+    }
+    if std.mem.take(mut d.relabel) is .Some(r) {
+        if !r.step(RELABEL_UNITS) {
+            d.hold_relabel(move r)
+            d.next = .Some(now)
+            return
+        }
+        let lost = r.lost
+        Relabel.close(move r)
+        if lost { d.blind("the program's debug information is not written as expected.", "la información de depuración del programa no está escrita como se esperaba.") }
+    }
+    d.spawn(now)
+}
+
+/// Arranca el depurador y la conversación con él. Si uno no está, le toca al siguiente.
+fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let a = d.plan.adapters[d.which]
+    let (speaks, program) = (a.speaks, a.program.clone())
+    let args = a.args.clone()
+    let over = a.env.clone()
+    if d.tty is .None { if Terminal.open(ROWS, COLS) is .Some(t) { d.hold_tty(move t) } }
+    let tty: Option<str> = if d.tty is .Some(t) { .Some(t.path.clone()) } else { .None }
+    if speaks is .Gdb {
+        if tty is .Some(path) { args.push("-tty=${path}") }
+        if !std.os.windows() && !utf8_locale() { over.push("LC_ALL=C.UTF-8") }
+    }
+    let cmd = std.sys.Command { program: program.clone(), args: move args, cwd: d.plan.dir.clone(), env: .Some(tool_env(over)), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let spawned = try std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())
+    let child = match move spawned {
+        .Ok(c) => c
+        .Err(e) => {
+            if d.first is .None { d.first = .Some(Trouble { en: "The debugger could not be started (${program}): ${io_text(e.kind, .En)}.", es: "No se ha podido arrancar el depurador (${program}): ${io_text(e.kind, .Es)}." }) }
+            d.which += 1
+            d.launch(now)
+            return
+        }
+    }
+    let launch = Launch {
+        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty,
+        ours: d.plan.cwd.clone(), theirs: real_path(d.plan.cwd), wide: !std.os.windows(),
+    }
+    d.talk = Talk.new(speaks, move launch, d.lang)
+    d.talk.stops(d.stops)
+    d.put(.Some(move child))
+    d.live = true
+    d.born = now
+    d.asked = 0
+    d.note = ""
+    d.phase = .Starting
+}
+
+/// Deja un proceso que atender, o ninguno, en lugar del que había, que se termina.
+fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if d.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
+    if !d.minded { let _ = d.porter.carry(d.line) } else { d.line.ring() }
+}
+
+/// Lo que ha escrito el programa en su terminal, y lo que se escribió para él.
+fn Debugger.terminal(mut d: Debugger) -> bool needs { std.os.Libc } {
+    let .Some(t) = std.mem.take(mut d.tty) else { return false }
+    if !d.typed.is_empty() {
+        let n = t.write(d.typed.view_of())
+        d.typed.consume(std.num.min<u64>(n, d.typed.len()))
+    }
+    d.piece.clear()
+    let n = t.read(mut d.piece, MOST_OUTPUT)
+    d.hold_tty(move t)
+    if n > 0 { d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: true }) }
+    n > 0
+}
+
+/// Empieza a terminar la sesión: se le dice al depurador que termine el programa y termine él, y se le da un momento.
+fn Debugger.wind_up(mut d: Debugger, now: u64) {
+    if d.phase is .Ending { return }
+    d.phase = .Ending
+    d.until = now + LEAVE_NS
+    if d.live { d.talk.leave() }
+}
+
+/// La sesión con un depurador: lo que va hacia él y lo que viene de él, sin esperar a ninguna de las dos cosas.
+fn Debugger.debugging(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let wrote = d.terminal()
+    let n = d.line.give(d.talk.pending(HELD), true)
+    d.talk.wrote(n)
+    if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
+    let left = d.line.take(mut d.talk.back, mut d.note)
+    let reports = d.talk.read()
+    let news = reports.len() > 0
+    for r in move reports {
+        match move r {
+            .Ended { code } => {
+                if d.last is .None { d.last = .Some(.Ended { code }) }
+                d.wind_up(now)
+            }
+            .Failed { why } => {
+                if d.last is .None { d.last = .Some(.Failed { why: move why }) }
+                d.wind_up(now)
+            }
+            other => d.reports.push(move other)
+        }
+    }
+    // Lo que se le ha dicho sale enseguida.
+    if d.talk.out.len() > 0 {
+        let more = d.line.give(d.talk.pending(HELD), true)
+        d.talk.wrote(more)
+        if !d.minded { let _ = d.porter.carry(d.line) } else if more > 0 { d.line.ring() }
+    }
+    if d.phase is .Ending { return }
+    if !left.alive || d.talk.broken {
+        d.gone(left, now)
+        return
+    }
+    if !d.talk.greeted && now.saturating_sub(d.born) > GREET_NS {
+        let program = d.plan.adapters[d.which].program.clone()
+        d.fail(Trouble { en: "The debugger does not answer (${program}).", es: "El depurador no responde (${program})." })
+        d.wind_up(now)
+        return
+    }
+    if d.talk.waits() {
+        if d.asked == 0 { d.asked = now } else if now.saturating_sub(d.asked) > URGE_NS { d.talk.urge() }
+    }
+    d.phase = match d.talk.status {
+        .Starting => .Starting
+        .Running => .Running
+        .Stopped => .Stopped
+        .Over => d.phase
+    }
+    // Mientras corre el programa puede llegar algo suyo en cualquier momento; parado, solo respuestas.
+    d.next = .Some(now + (if wrote || news { 0 } else if d.phase is .Stopped { 30000000 } else { 15000000 }))
+}
+
+fn exit_text(exit: Option<std.sys.Exit>, lang: Lang) -> str {
+    match exit {
+        .Some(.Code { code }) => lang.say(", with code ${code}", ", con el código ${code}")
+        .Some(.Signal { number }) => lang.say(", by signal ${number}", ", por la señal ${number}")
+        _ => ""
+    }
+}
+
+/// El proceso del depurador ha terminado sin que se le dijera, o dice cosas que no se pueden seguir.
+fn Debugger.gone(mut d: Debugger, left: Left, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let program = d.plan.adapters[d.which].program.clone()
+    let said = if d.note.is_empty() { "" } else { ": ${d.note}" }
+    if !d.talk.greeted {
+        // No llegó ni a saludar: no es un depurador que se pueda usar. Se prueba el siguiente.
+        let why = Trouble {
+            en: "The debugger could not start (${program}): it ended${exit_text(left.exit, .En)}${said}."
+            es: "El depurador no ha podido arrancar (${program}): ha terminado${exit_text(left.exit, .Es)}${said}."
+        }
+        if d.first is .None { d.first = .Some(move why) }
+        d.put(.None)
+        d.live = false
+        d.talk = Talk.idle()
+        d.which += 1
+        d.launch(now)
+        return
+    }
+    // En Linux el programa termina con el depurador que lo vigilaba. Si sigue ahí y sigue siendo ese
+    // programa, se termina.
+    let pid = d.talk.pid
+    if pid != 0 && std.os.linux() {
+        let exe = (try std.sys.Fs.read_link("/proc/${pid}/exe")).ok() ?? ""
+        if exe == real_path(d.plan.program) { end_group(pid) }
+    }
+    if d.last is .None {
+        d.fail(Trouble {
+            en: "The debugger ended unexpectedly${exit_text(left.exit, .En)}${said}. The program has ended with it."
+            es: "El depurador ha terminado inesperadamente${exit_text(left.exit, .Es)}${said}. El programa ha terminado con él."
+        })
+    }
+    d.phase = .Ending
+    d.until = now
+}
+
+/// Termina de golpe lo que quede de la sesión y lo recoge. Antes se lee lo último que escribió el
+/// programa, mientras quede algo y no se haya acabado el tiempo.
+fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    if d.live {
+        // Puede que el depurador esté terminando solo: tiene hasta `until`.
+        d.debugging(now)
+        let gone = d.line.gone()
+        if !gone && now < d.until {
+            d.next = .Some(std.num.min<u64>(d.until, now + 5000000))
+            return
+        }
+        // Mientras vive su depurador, el número sigue siendo el del programa.
+        if !gone && d.talk.pid != 0 { end_group(d.talk.pid) }
+        d.put(.None)
+        d.live = false
+        d.until = now + DRAIN_NS
+    }
+    if std.mem.take(mut d.build) is .Some(c) { std.sys.IoChild.abort(move c) }
+    if std.mem.take(mut d.tool) is .Some(c) { std.sys.IoChild.abort(move c) }
+    if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
+    if d.terminal() && now < d.until {
+        d.next = .Some(now)
+        return
+    }
+    if std.mem.take(mut d.tty) is .Some(t) { Terminal.close(move t) }
+    d.clear()
+    d.talk = Talk.idle()
+    d.typed.clear()
+    d.phase = .Idle
+    d.next = .None
+    d.reports.push(std.mem.take(mut d.last) ?? .Ended { code: .None })
+}
+
+/// Borra la carpeta donde se compiló el programa, si la creó esta sesión.
+fn Debugger.clear(mut d: Debugger) needs { std.sys.Fs } {
+    if !std.mem.take(mut d.made) { return }
+    std.sys.Fs.remove_tree(d.plan.dir) ?? ()
+}
+
+/// Termina la sesión: lo ha pedido la ventana. Lo que dice cuando se acaba es que ha terminado.
+pub fn Debugger.halt(mut d: Debugger, now: u64) {
+    if d.phase is .Idle { return }
+    if d.last is .None { d.last = .Some(.Ended { code: .None }) }
+    if d.phase is .Ending {
+        d.until = std.num.min<u64>(d.until, now + LEAVE_NS)
+        return
+    }
+    if d.live { d.wind_up(now) } else {
+        d.phase = .Ending
+        d.until = now
+    }
+    d.next = .Some(now)
+}
+
+/// Hace lo que toque ahora y devuelve lo que ha pasado.
+pub fn Debugger.poll(mut d: Debugger, now: u64) -> Vec<Report> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    d.next = .None
+    match d.phase {
+        .Idle => ()
+        .Building => d.building(now)
+        .Preparing => d.preparing(now)
+        .Starting | .Running | .Stopped => d.debugging(now)
+        .Ending => ()
+    }
+    // Lo haya terminado lo que lo haya terminado, se recoge en la misma vuelta si se puede.
+    if d.phase is .Ending { d.ending(now) }
+    std.mem.take(mut d.reports)
+}
+
+/// Termina lo que haya, ahora, y lo devuelve todo: para cuando se cierra el editor.
+pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    if d.live && !d.line.gone() && d.talk.pid != 0 { end_group(d.talk.pid) }
+    d.clear()
+    let Debugger { line, porter, minded, build, tool, relabel, tty, .. } = move d
+    if move build is .Some(c) { std.sys.IoChild.abort(move c) }
+    if move tool is .Some(c) { std.sys.IoChild.abort(move c) }
+    if move relabel is .Some(r) { Relabel.close(move r) }
+    if move tty is .Some(t) { Terminal.close(move t) }
+    if line.swap(.None) is .Some(old) { std.sys.IoChild.abort(move old) }
+    if minded { line.quit() }
+    let Porter { child, .. } = move porter
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Line.drop(move line)
+}
+
+/// Ejecuta `body` con un hilo que atiende las tuberías del depurador, y después termina el depurador y
+/// el hilo: en Windows, escribir en una tubería espera a que lea el otro lado. Si no se puede tener un
+/// hilo, las atiende la propia ventana.
+@inline
+pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    let line = d.line.share()
+    let from = std.perf.thread_id()
+    let code = scope {
+        let minder = fork { mind(move line.share(), from) }
+        d.minded = !line.refused()
+        let code = body(mut d)
+        Debugger.stop(move d)
+        std.tasks.Task.cancel(move minder)
+        code
+    }
+    Line.drop(move line)
+    code
+}
+
+/// Algo que la ventana le pide al depurador.
+pub enum Order {
+    /// Compila el programa del archivo a la vista y empieza a depurarlo.
+    Start
+    Go
+    Pause
+    Step(Step)
+    /// Termina la sesión.
+    Halt
+    /// Pide lo que hay bajo un número que vino con una llamada o una variable.
+    Open(u64)
+    /// Algo que el programa puede leer, como si se tecleara.
+    Type(str)
+}
+
+/// Dónde están de verdad los puntos de parada de un archivo.
+pub struct Marking { path: str, lines: Vec<Placed> }
+
+/// Lo que se encontró bajo un número que se abrió.
+pub struct Level { of: u64, vars: Vec<Var>, more: bool }
+
+/// Lo que sabe la ventana del depurador, y lo que tiene para él. La ventana deja aquí los puntos de
+/// parada que tiene que haber y lo que quiere que se haga, y lee aquí cómo están las cosas: nada de
+/// ella espera a nada.
+pub struct Watch {
+    /// Los puntos de parada que tiene que haber, por archivo, con las líneas desde cero: todos, al día.
+    stops: Vec<Stops> = []
+    /// Qué hacer a continuación: el bucle lo coge de aquí.
+    orders: Vec<Order> = []
+    phase: Phase = .Idle
+    /// El alto del código en la ventana: una línea que está a la vista se queda donde está.
+    room: f32 = 0.0
+    /// Dónde ha puesto el depurador los puntos de parada de cada archivo del que ha hablado.
+    marked: Vec<Marking> = []
+    /// Por qué se ha parado el programa, si se ha parado: las llamadas en marcha, primero la más interior,
+    /// y cuál de ellas está a la vista.
+    why: Option<Halt> = .None
+    calls: Vec<Call> = []
+    at: Option<u64> = .None
+    /// Lo que se ha abierto hasta ahora, mientras está parado ahí.
+    levels: Vec<Level> = []
+    /// Cómo terminó la última sesión: el código del programa si terminó solo, o por qué no pudo seguir.
+    code: Option<i64> = .None
+    trouble: Option<Trouble> = .None
+    /// El número que le da el sistema al programa mientras corre. Cero cuando no hay ninguno.
+    pid: u64 = 0
+    /// Cuántas veces se ha parado o ha seguido el programa, en total.
+    turns: u64 = 0
+    /// Cuándo tiene que volver el bucle para escuchar al depurador.
+    wake: Option<u64> = .None
+    /// Los puntos de parada como se le dieron por última vez al depurador.
+    priv given: str = ""
+}
+
+/// Le deja algo que hacer al depurador.
+pub fn Watch.ask(mut w: Watch, move order: Order) { w.orders.push(move order) }
+
+/// Lo que hay bajo un número, si se ha abierto y ha llegado la respuesta.
+pub fn Watch.level(w: Watch, of: u64) -> Option<u64> {
+    for i in 0..w.levels.len() { if w.levels[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// Los puntos de parada en una línea de texto, para saber si siguen siendo los mismos.
+fn stops_text(stops: Vec<Stops>) -> str {
+    let out = ""
+    for s in stops {
+        out.push("${s.path}\n")
+        for l in s.lines { out.push(" ${l}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Empieza una sesión para el archivo a la vista, o dice por qué no puede.
+fn begin(mut app: App, mut bug: Debugger, now: u64) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.running || !(bug.phase is .Idle) || !save_all(mut app, false) { return }
+    // Lo que se compila es lo que se ve al empezar.
+    resync(mut app)
+    let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
+    let plan = plan_for(target) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    plan.compilers = compilers()
+    for (key, value) in command_env() { plan.env.push("${key}=${value}") }
+    plan.adapters = adapters()
+    app.notice = ""
+    app.console = Console {}
+    app.show_hits = false
+    app.out_follow = true
+    app.cwd = plan.cwd.clone()
+    app.running = true
+    app.stop = false
+    app.watch.code = .None
+    app.watch.trouble = .None
+    app.watch.marked.clear()
+    bug.lang = app.lang
+    bug.start(move plan, now)
+}
+
+/// Enseña dónde se ha parado el programa: el archivo de la llamada a la vista, por su línea.
+fn show_call(mut app: App) needs { std.sys.Fs } {
+    let .Some(i) = app.watch.at else { return }
+    if i >= app.watch.calls.len() { return }
+    let .Some(path) = app.watch.calls[i].path.clone() else { return }
+    let line = app.watch.calls[i].line
+    if stamp(path) is .None { return }
+    let before = app.active
+    let had = app.docs.len()
+    if !open_file(mut app, path) { return }
+    let k = app.active
+    // Sale a la vista sin que nadie lo haya pedido: lo que hubiera sobre el código se va, y lo que
+    // resalta en él se busca otra vez.
+    forget_card(mut app)
+    if had > 0 { app.docs[before].menu = .None }
+    if k != before || app.docs.len() != had { app.find.stale = true }
+    app.docs[k].prime()
+    look_again(mut app)
+    app.picked = app.docs[k].path.clone()
+    if line >= app.docs[k].buf.lines.len() { return }
+    let y = line.to_f32() * LINE - app.docs[k].top
+    if y >= 0.0 && y + LINE <= app.watch.room { app.docs[k].buf.place(Pos { line, col: 0 }, false) } else { app.docs[k].jump(line, 0) }
+}
+
+/// Hace lo que la ventana le ha pedido al depurador y recoge lo que el depurador tiene que decir: lo
+/// que escribe el programa va a la salida, y el sitio donde se para sale a la vista. Devuelve si hay
+/// que dibujar la ventana por ello.
+pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let given = stops_text(app.watch.stops)
+    if given != app.watch.given {
+        bug.mark(app.watch.stops)
+        app.watch.given = move given
+    }
+    // El botón que detiene una orden también detiene esto.
+    if app.stop && !(bug.phase is .Idle) {
+        app.stop = false
+        app.watch.orders.push(.Halt)
+    }
+    let orders = std.mem.take(mut app.watch.orders)
+    for order in move orders {
+        match move order {
+            .Start => begin(mut app, mut bug, now)
+            .Go => bug.go()
+            .Pause => bug.pause()
+            .Step(how) => bug.step(how)
+            .Halt => bug.halt(now)
+            .Open(ref) => bug.open(ref)
+            .Type(text) => { let _ = bug.type(text) }
+        }
+    }
+    let news = false
+    let reports = bug.poll(now)
+    for r in move reports {
+        news = true
+        match move r {
+            .Output { bytes, .. } => app.console.feed(bytes)
+            .Marked { path, lines } => {
+                app.watch.marked.retain { m => m.path != path }
+                app.watch.marked.push(Marking { path: move path, lines: move lines })
+            }
+            .Running => {
+                app.watch.turns += 1
+                app.watch.why = .None
+                app.watch.calls.clear()
+                app.watch.at = .None
+                app.watch.levels.clear()
+            }
+            .Stopped { why, calls, at } => {
+                app.watch.turns += 1
+                app.watch.why = .Some(move why)
+                app.watch.calls = move calls
+                app.watch.at = at
+                app.watch.levels.clear()
+                show_call(mut app)
+                // Lo que tiene la llamada a la vista se quiere enseguida.
+                if at is .Some(i) { bug.open(app.watch.calls[i].ref) }
+            }
+            .Vars { of, vars, more } => {
+                app.watch.levels.retain { l => l.of != of }
+                app.watch.levels.push(Level { of, vars: move vars, more })
+            }
+            .Ended { code } => {
+                app.watch.code = code
+                app.console.note(if code is .Some(n) { app.lang.say("The program ended with code ${n}.", "El programa ha terminado con el código ${n}.") } else { app.lang.say("Stopped.", "Detenido.") })
+                over(mut app)
+            }
+            .Failed { why } => {
+                app.console.note(app.lang.say(why.en, why.es))
+                app.watch.trouble = .Some(move why)
+                over(mut app)
+            }
+        }
+    }
+    if bug.phase != app.watch.phase { news = true }
+    app.watch.phase = bug.phase
+    app.watch.pid = bug.pid()
+    app.watch.wake = bug.wake()
+    news
+}
+
+/// La sesión se ha acabado: no queda nada que enseñar de dónde estaba, y lo que dijo el compilador se marca en el código.
+fn over(mut app: App) needs { std.sys.Fs } {
+    app.watch.why = .None
+    app.watch.calls.clear()
+    app.watch.at = .None
+    app.watch.levels.clear()
+    command_over(mut app)
+}

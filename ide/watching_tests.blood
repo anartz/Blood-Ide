@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El depurador como se ve y se usa en la ventana, sin ningún depurador detrás.
+namespace ide
+
+const CODE: str = "one\ntwo\nthree\nfour\nfive\n"
+
+/// Como si el programa se hubiera parado: estas llamadas, con la primera a la vista.
+fn halted_at(mut app: App, move calls: Vec<Call>) needs { std.sys.Fs } {
+    let before = app.debugging()
+    app.running = true
+    app.watch.phase = .Stopped
+    app.watch.turns += 1
+    app.watch.why = .Some(.Breakpoint)
+    app.watch.calls = move calls
+    app.watch.at = if app.watch.calls.is_empty() { .None } else { .Some(0) }
+    app.watch.levels.clear()
+    show_call(mut app)
+    keep_up(mut app, before)
+}
+
+/// Como si el programa hubiera seguido.
+fn go_on(mut app: App) {
+    let before = app.debugging()
+    app.running = true
+    app.watch.phase = .Running
+    app.watch.turns += 1
+    app.watch.why = .None
+    app.watch.calls.clear()
+    app.watch.at = .None
+    app.watch.levels.clear()
+    keep_up(mut app, before)
+}
+
+/// Como si hubiera terminado.
+fn all_over(mut app: App) needs { std.sys.Fs } {
+    app.watch.phase = .Idle
+    over(mut app)
+    keep_up(mut app, true)
+}
+
+/// El depurador dice lo que hay bajo un número.
+fn found_under(mut app: App, of: u64, move vars: Vec<Var>) {
+    app.watch.levels.push(Level { of, vars: move vars, more: false })
+    keep_up(mut app, true)
+}
+
+/// Lo que se ha pedido abrir, olvidándolo.
+fn asked_for(mut app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in std.mem.take(mut app.watch.orders) { if o is .Open(ref) { out.push(ref) } }
+    out
+}
+
+/// Cómo enseña su punto de parada cada una de las cinco líneas del primer documento.
+fn in_margin(app: App) -> Vec<Option<Sign>> {
+    let s = app.signs(0)
+    let out: Vec<Option<Sign>> = []
+    for i in 0..5 { out.push(s.at(i)) }
+    out
+}
+
+/// Dibuja la ventana entera, y dice cuántas piezas ha necesitado.
+fn drawn(app: App) -> u64 {
+    let v = ui.View.new<Msg>(1024, 1180.0, 760.0)
+    draw(app, mut v)
+    v.decl.len()
+}
+
+fn unfolded_rows(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.rows() { out.push("${r.depth}${if r.open { "-" } else if r.ref != 0 { "+" } else { " " }}${r.name}=${r.text}") }
+    out
+}
+
+fn value(name: str, text: str) -> Var { Var { name: name.clone(), text: text.clone(), kind: "i64" } }
+
+fn folded(name: str, ref: u64) -> Var { Var { name: name.clone(), text: "", kind: "Item", ref } }
+
+test "debugger: la columna pasa a él cuando se para el programa, y vuelve a los archivos cuando termina" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        // Sin nada que depurar no hay columna a la que pasar.
+        let _ = send(mut app, .Bug(.Side { shown: true }))
+        assert !app.sight.shown && app.standing().is_empty()
+        go_on(mut app)
+        assert !app.sight.shown && app.can_type() == !std.os.windows()
+        assert drawn(app) > 0
+        halted_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 2, ref: 7 }])
+        // Sale a la vista el archivo donde está, por su línea.
+        assert app.sight.shown && app.docs.len() == 1 && app.docs[0].path == a && app.docs[0].buf.caret.line == 2
+        assert app.signs(0).here == .Some(2) && app.signs(0).outer is .None
+        assert drawn(app) > 0
+        // Una trampa es una función sin código: el programa está donde esté quien la llamó.
+        halted_at(mut app, [Call { name: "trap", path: .None, line: 0, ref: 0 }, Call { name: "demo.one", path: .Some(a.clone()), line: 2, ref: 7 }, Call { name: "demo.main", path: .Some(a.clone()), line: 4, ref: 8 }])
+        assert app.signs(0).here == .Some(2) && app.signs(0).outer is .None
+        let _ = send(mut app, .Bug(.CallPick(2)))
+        assert app.signs(0).here == .Some(2) && app.signs(0).outer == .Some(4) && drawn(app) > 0
+        // Quien se pasa a los archivos se queda con ellos hasta que acaba la sesión.
+        let _ = send(mut app, .Bug(.Side { shown: false }))
+        go_on(mut app)
+        halted_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 3, ref: 9 }])
+        assert !app.sight.shown
+        all_over(mut app)
+        assert !app.sight.shown && !app.running && app.signs(0).here is .None && drawn(app) > 0
+        halted_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 1, ref: 4 }])
+        assert app.sight.shown
+        // Ni en español ni parado por otro motivo hay nada que no se pueda dibujar.
+        app.lang = .Es
+        for why in [Halt.Step, Halt.Pause, Halt.Trap("bounds_check"), Halt.Signal("SIGSEGV")] {
+            app.watch.why = .Some(why.clone())
+            assert !app.standing().is_empty() && drawn(app) > 0
+        }
+    }
+}
+
+test "debugger: lo desplegado sigue así mientras el programa va de línea en línea, y se pide una sola vez" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        halted_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 1 }])
+        // Lo que tiene la función se pidió al pararse.
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0 =…"]
+        found_under(mut app, 1, [value("n", "3"), folded("items", 2), folded("empty", 3)])
+        assert unfolded_rows(app) == ["0 n=3", "0+items=", "0+empty="]
+        // Algo que no tiene nada debajo no hace nada.
+        let _ = send(mut app, .Bug(.VarPick(0)))
+        let _ = send(mut app, .Bug(.VarPick(99)))
+        assert asked_for(mut app).is_empty()
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        assert asked_for(mut app) == [2] && unfolded_rows(app) == ["0 n=3", "0-items=", "1 =…", "0+empty="]
+        // Plegado y desplegado otra vez antes de la respuesta, no se pide dos veces.
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        assert asked_for(mut app).is_empty()
+        found_under(mut app, 2, [folded("[0]", 5), folded("[1]", 6)])
+        let _ = send(mut app, .Bug(.VarPick(3)))
+        assert asked_for(mut app) == [6]
+        found_under(mut app, 6, [value("price", "40"), value("price", "41")])
+        assert unfolded_rows(app) == ["0 n=3", "0-items=", "1+[0]=", "1-[1]=", "2 price=40", "2 price=41", "0+empty="]
+        assert drawn(app) > 0
+
+        // Una línea más allá, el depurador le da a todo otros números.
+        go_on(mut app)
+        assert app.rows().is_empty() && asked_for(mut app).is_empty()
+        halted_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 11 }])
+        found_under(mut app, 11, [value("n", "4"), folded("items", 12), folded("empty", 13)])
+        assert asked_for(mut app) == [12]
+        found_under(mut app, 12, [folded("[0]", 15), folded("[1]", 16)])
+        assert asked_for(mut app) == [16]
+        found_under(mut app, 16, [value("price", "50")])
+        assert unfolded_rows(app) == ["0 n=4", "0-items=", "1+[0]=", "1-[1]=", "2 price=50", "0+empty="]
+        // Otra función tiene lo suyo.
+        go_on(mut app)
+        halted_at(mut app, [Call { name: "demo.two", path: .None, line: 0, ref: 21 }, Call { name: "demo.one", path: .None, line: 0, ref: 22 }])
+        found_under(mut app, 21, [folded("items", 23)])
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0+items="]
+        let _ = send(mut app, .Bug(.CallPick(1)))
+        assert app.watch.at == .Some(1) && asked_for(mut app) == [22]
+        let _ = send(mut app, .Bug(.CallPick(2)))
+        assert app.watch.at == .Some(1)
+        // En una sesión nueva no hay nada desplegado.
+        all_over(mut app)
+        halted_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 1 }])
+        found_under(mut app, 1, [folded("items", 2)])
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0+items="]
+    }
+}
+
+test "debugger: un valor que dice que está dentro de sí mismo se acaba en algún sitio" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        halted_at(mut app, [Call { name: "f", path: .None, line: 0, ref: 1 }])
+        let many: Vec<Var> = []
+        for _ in 0..100 { many.push(folded("self", 1)) }
+        found_under(mut app, 1, move many)
+        // Despliega la última fila que hay, una y otra vez.
+        for _ in 0..60 {
+            let n = app.rows().len()
+            let _ = send(mut app, .Bug(.VarPick(n - 1)))
+            let _ = send(mut app, .Bug(.VarScroll(n)))
+            assert app.rows().len() <= MOST_ROWS && drawn(app) > 0
+        }
+        assert app.rows().len() > 1000
+    }
+}
+
+test "debugger: un punto de parada se ve donde se para el programa, y donde se pidió" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        for line in [0u64, 1, 3] { app.docs[0].buf.toggle_stop(line) }
+        let whole: Vec<Option<Sign>> = [.Some(.Full), .Some(.Full), .None, .Some(.Full), .None]
+        assert in_margin(app) == whole
+        // Hasta que habla el depurador, como se pusieron.
+        go_on(mut app)
+        assert in_margin(app) == whole
+        app.watch.marked = [Marking { path: a.clone(), lines: [Placed { asked: 0, line: .None }, Placed { asked: 1, line: .Some(2) }, Placed { asked: 3, line: .Some(3) }] }]
+        assert in_margin(app) == [.Some(.Empty), .Some(.Ring), .Some(.Full), .Some(.Full), .None]
+        assert drawn(app) > 0
+        // Dos que acaban en la misma línea: esa línea es uno de ellos.
+        app.watch.marked[0].lines[0].line = .Some(1)
+        app.watch.marked[0].lines[1].line = .Some(1)
+        assert in_margin(app) == [.Some(.Ring), .Some(.Full), .None, .Some(.Full), .None]
+        // Lo que dijo el depurador no dura más que el programa.
+        all_over(mut app)
+        assert in_margin(app) == whole
+    }
+}
+
+test "debugger: las líneas de un texto que ha cambiado desde que se compiló no se le dan al programa" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, CODE)?
+        std.sys.write_text(b, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() }, stops: [Stops { path: b.clone(), lines: [4] }] }
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].buf.toggle_stop(3)
+        app.watch.stops = app.breakpoints()
+        go_on(mut app)
+        // Una línea nueva encima: en el texto es ahora la quinta, en el programa sigue siendo la cuarta.
+        let _ = send(mut app, .Do { cmd: .Go { to: .DocStart, extend: false }, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Enter, area: AREA })
+        assert app.docs[0].buf.stops == [4]
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops.len() == 2 && app.watch.stops[0].lines == [3] && app.watch.stops[1].lines == [4]
+        // Uno más en el texto que está como estaba sí le llega.
+        let _ = send(mut app, .Open(b.clone()))
+        app.docs[1].buf.toggle_stop(0)
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops.len() == 2 && app.watch.stops[0].lines == [3] && app.watch.stops[1].lines == [0, 4]
+        all_over(mut app)
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops[0].lines == [4]
+    }
+}
+
+test "debugger: las teclas piden lo que se puede hacer, y nada más" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        for step in [Step.Over, Step.Into, Step.Out] { let _ = send(mut app, .Bug(.Drive(.Some(step)))) }
+        let _ = send(mut app, .Bug(.Drive(.None)))
+        let _ = send(mut app, .Bug(.TypedSend))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.len() == 1 && app.watch.orders[0] is .Start
+        app.watch.orders.clear()
+        go_on(mut app)
+        // Mientras corre se puede poner en pausa, y escribirle.
+        let _ = send(mut app, .Bug(.Drive(.Some(.Over))))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.len() == 1 && app.watch.orders[0] is .Pause
+        app.watch.orders.clear()
+        let _ = send(mut app, .Bug(.TypedEdit(ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: "ñandú" })))
+        let _ = send(mut app, .Bug(.TypedSend))
+        let _ = send(mut app, .Bug(.TypedEnd))
+        if std.os.windows() { assert app.watch.orders.is_empty() } else {
+            assert app.watch.orders.len() == 2 && app.watch.orders[0] is .Type(first) && first == "ñandú\n"
+            assert app.watch.orders[1] is .Type(last) && last == "\u{4}" && app.sight.typed.value.is_empty()
+        }
+        app.watch.orders.clear()
+        halted_at(mut app, [Call { name: "f", path: .None, line: 0, ref: 0 }])
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Drive(.Some(.Out))))
+        let _ = send(mut app, .Bug(.Drive(.None)))
+        assert app.watch.orders.len() == 2 && app.watch.orders[0] is .Step(.Out) && app.watch.orders[1] is .Go
+        // Mientras tanto no empieza nada más.
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .None
+    }
+}
+
+test "debugger: al pararse en una línea que está a la vista, el código se queda donde está" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let text = ""
+        for i in 0..200 { text.push("line ${i}\n") }
+        std.sys.write_text(a, text)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.watch.room = LINE * 10.0
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].top = LINE * 20.0
+        for line in [20u64, 25, 29] {
+            halted_at(mut app, [Call { name: "f", path: .Some(a.clone()), line, ref: 0 }])
+            assert app.docs[0].top == LINE * 20.0 && app.docs[0].buf.caret.line == line
+        }
+        for line in [30u64, 19, 199, 0] {
+            app.docs[0].top = LINE * 20.0
+            halted_at(mut app, [Call { name: "f", path: .Some(a.clone()), line, ref: 0 }])
+            let y = line.to_f32() * LINE - app.docs[0].top
+            assert app.docs[0].buf.caret.line == line && y >= 0.0 && y + LINE <= app.watch.room
+        }
+        // Una línea que no tiene el texto, y un archivo que no está.
+        halted_at(mut app, [Call { name: "f", path: .Some(a.clone()), line: 5000, ref: 0 }])
+        halted_at(mut app, [Call { name: "f", path: .Some(t.join("gone.blood")?), line: 1, ref: 0 }])
+        assert app.docs.len() == 1 && app.docs[0].buf.caret.line == 0 && drawn(app) > 0
+    }
+}
+
+test "debugger: la función a la vista está en la lista, y debajo quien la llamó" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" } }
+        for (many, at, top) in [(3u64, 0u64, 0u64), (12, 0, 0), (12, 3, 0), (12, 4, 1), (12, 8, 5), (12, 11, 8)] {
+            app.watch.phase = .Stopped
+            app.watch.turns += 1
+            app.watch.calls = [Call { name: "f${i}", path: .None, line: 0, ref: 0 } for i in 0..many]
+            app.watch.at = .Some(at)
+            keep_up(mut app, true)
+            assert app.sight.calls_top == top && drawn(app) > 0
+            // Quien la llamó, si alguien lo hizo, también está entre las que se dibujan.
+            assert at >= top && std.num.min<u64>(at + 1, many - 1) < top + CALL_ROWS
+        }
+    }
+}
+
+test "debugger: el recuadro de una variable dice su tipo y su valor entero, dentro de lo razonable" {
+    let short = tip_lines(VarRow { depth: 0, name: "n", text: "3", kind: "i64" }, 40)
+    assert short.len() == 2 && short[0].text == "n: i64" && short[1].text == "3"
+    assert tip_lines(VarRow { depth: 0, name: "", text: "…" }, 40).is_empty()
+    let long = ""
+    for _ in 0..500 { long.push("ñandú ") }
+    let cut = tip_lines(VarRow { depth: 0, name: "n", text: long.clone(), kind: "str" }, 40)
+    assert cut.len() == 12 && cut[11].text == "…"
+    for l in cut { assert std.text.char_count(l.text) <= 40 }
+    assert cut_to("ñandú", 5) == "ñandú" && cut_to("ñandú", 4) == "ñan…" && cut_to("", 4).is_empty()
+}
+
+test "el Python que necesita el depurador de Windows se busca donde lo deja su instalador" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for name in ["Python311", "Python39", "Python311-32", "Python311-arm64", "Python3", "Python27", "Pythonesque", "Launcher"] { std.sys.Fs.create_dir(t.join(name)?)? }
+        // Un archivo con ese nombre no es una carpeta con un Python.
+        std.sys.write_text(t.join("Python312")?, "")?
+        let all = with_pythons("C:\\one;C:\\two", [t.join("nowhere")?, t.path().clone()])
+        // Lo que tenía el PATH va primero, como estaba.
+        let (new, old) = (t.join("Python311")?, t.join("Python39")?)
+        assert all == "C:\\one;C:\\two;${new};${old}" || all == "C:\\one;C:\\two;${old};${new}"
+        assert with_pythons("", []) == "" && with_pythons("C:\\one", []) == "C:\\one"
+    }
+}

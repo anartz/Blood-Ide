@@ -23,21 +23,15 @@ if [ "$(uname)" = Darwin ]; then
     escape() { sys 'key code 53'; }
     en_todo() { sys 'keystroke "f" using {command down, shift down}'; }
     ejecutar() { sys 'key code 96'; }
+    depurar() { sys 'key code 97'; }
+    para_aqui() { sys 'key code 101'; }
+    paso() { sys 'keystroke "'"'"'" using command down'; }
     izquierda() { sys 'key code 123'; }
     definicion() { sys 'key code 111'; }
-    raton=$(mktemp -d)/raton
-    clang -x c - -framework ApplicationServices -o "$raton" <<'C'
-#include <ApplicationServices/ApplicationServices.h>
-#include <unistd.h>
-int main(int n, char **v) {
-    CGPoint at = CGPointMake(atof(v[1]), atof(v[2]));
-    CGEventType steps[] = { kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp };
-    for (int i = 0; i < 3; i++) {
-        CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(NULL, steps[i], at, kCGMouseButtonLeft));
-        usleep(150000);
-    }
-}
-C
+    # El puntero lo mueve un programa de Blood, que se compila aquí.
+    mano=$(mktemp -d)/mano
+    cp -R "$(dirname "$0")/mano" "$mano"
+    (cd "$mano" && blood build mano.main -o clic)
     # Un clic en un punto de la ventana, contado desde su esquina de arriba a la izquierda, o desde el lado contrario si es negativo.
     clic() {
         local x=$1 y=$2 izq arriba ancho alto
@@ -46,7 +40,7 @@ C
         [ -n "$alto" ] || falla "no hay ventana en la que hacer clic"
         [ "$x" -ge 0 ] || x=$((ancho + x))
         [ "$y" -ge 0 ] || y=$((alto + y))
-        "$raton" $((izq + x)) $((arriba + y)); sleep 0.4
+        "$mano/clic" $((izq + x)) $((arriba + y)) || falla "no se pudo mover el puntero"; sleep 0.4
     }
     guardar_con_raton() { clic 160 51; }
     portapapeles() { pbpaste; }
@@ -61,6 +55,9 @@ else
     escape() { tecla Escape; }
     en_todo() { tecla ctrl+shift+f; }
     ejecutar() { tecla F5; }
+    depurar() { tecla F6; }
+    para_aqui() { tecla F9; }
+    paso() { tecla F10; }
     izquierda() { tecla Left; }
     definicion() { tecla F12; }
     clic() {
@@ -153,15 +150,33 @@ if [ "${3:-}" = con-compilador ]; then
     done
     [[ "$dicho" == *"El total es 42"* ]] || falla "F5 no ejecutó el ejemplo; la salida dice: $dicho"
     for _ in $(seq 60); do [ -n "$(en_marcha)" ] || break; sleep 1; done
+    # El programa con el depurador: parado donde va a escribir, luego un paso, luego hasta el final.
+    orden f; escribe "write_out("; escape; para_aqui; foto 5-punto
+    depurar
+    depurado() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
+    for _ in $(seq 180); do sleep 1; sigue; [ -z "$(depurado)" ] || break; done
+    [ -n "$(depurado)" ] || falla "F6 no arrancó el programa con el depurador; la salida dice: $(clic -35 -234; portapapeles)"
+    sleep 8; clic -35 -234; foto 6-parado
+    dicho=$(portapapeles)
+    [ -n "$(depurado)" ] || falla "el programa no esperó en el punto de parada; la salida dice: $dicho"
+    [[ "$dicho" == *'--symbols'* && "$dicho" != *"El total es"* ]] || falla "el programa no se paró en el punto de parada; la salida dice: $dicho"
+    paso; sleep 3; clic -35 -234; foto 7-paso
+    dicho=$(portapapeles)
+    [[ "$dicho" == *"El total es 42"* ]] || falla "el paso no ejecutó la línea; la salida dice: $dicho"
+    [ -n "$(depurado)" ] || falla "el programa no esperó después del paso"
+    ejecutar
+    for _ in $(seq 30); do sleep 1; [ -n "$(depurado)$(en_marcha)" ] || break; done
+    [ -z "$(depurado)$(en_marcha)" ] || falla "queda algo del depurador después de terminar el programa: $(ps -o pid,args -p "$(echo $(depurado) $(en_marcha) | tr ' ' ,)")"
+    foto 8-terminado
     # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
     servidor=$(servidores)
     [ -n "$servidor" ] || falla "no está el servidor de lenguaje"
-    orden f; escribe "suma(Punto { x: 40"; escape; izquierda; definicion; sleep 6; foto 5-definicion
+    orden f; escribe "suma(Punto { x: 40"; escape; izquierda; definicion; sleep 6; foto 9-definicion
     escribe "mi_"; orden s; sleep 1
     grep -q "pub fn mi_suma(p" "$main" || falla "F12 no fue a la definición"
     sleep 1
 fi
-foto 6-final
+foto 10-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
@@ -183,7 +198,7 @@ if [ "$(uname)" = Darwin ]; then
     done
     [ -n "$pid" ] || falla "con doble clic no arranca"
     sleep 3
-    foto 7-elegir
+    foto 11-elegir
     # En un equipo lento el panel puede perder alguna tecla: se repite mientras la carpeta no se abra.
     titulo=
     for intento in 1 2 3; do
@@ -199,7 +214,7 @@ if [ "$(uname)" = Darwin ]; then
         kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo al elegir carpeta"
         echo "intento $intento: ventanas [$titulo], delante: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
-    foto 8-elegida
+    foto 12-elegida
     [[ "$titulo" == *"proyecto — Fleam"* ]] || falla "no abrió la carpeta elegida: [$titulo]"
     orden q
 fi

@@ -1,0 +1,1274 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La conversación con un depurador, en el protocolo que hablan tanto `gdb` como `lldb-dap`: lo que se
+/// le dice y lo que se saca de lo que dice. Aquí no hay ningún proceso y nada espera: lo que va al
+/// depurador sale en `out`, y lo que viene de él entra en `back`.
+///
+/// Lo que diga se toma con cuidado. Un mensaje demasiado largo se deja pasar sin guardarlo, un nivel
+/// de variables se lista de cien en cien, un texto se lee hasta cierto tamaño, y un valor solo se
+/// enseña cuando se sabe que es lo que dice ser: véase `values.blood`.
+namespace ide
+
+/// Cuántas variables de un nivel se listan.
+pub const MOST_VARS: u64 = 100
+/// Cuántas llamadas de la pila se piden.
+pub const MOST_CALLS: u64 = 64
+/// Un mensaje del depurador que pase de este tamaño se salta sin guardarlo.
+const MOST_PACKET: u64 = 8 * 1024 * 1024
+/// Una parada tiene como mucho este número de cosas que se pueden abrir: a partir de ahí no se abre nada más.
+const MOST_NODES: u64 = 50000
+
+/// Qué depurador responde, en lo que se distinguen a la hora de decirles las cosas.
+@derive(Copy, Eq, Show)
+pub enum Speaks { Gdb, Lldb }
+
+/// Las líneas de un archivo en las que parar, contadas desde cero como las cuenta el editor.
+pub struct Stops { path: str, lines: Vec<u64> }
+
+/// Dónde está de verdad un punto de parada: la línea que se pidió y, si el depurador lo aceptó, la
+/// línea en la que para, que puede estar más abajo. Las dos desde cero.
+@derive(Copy, Eq, Show)
+pub struct Placed { asked: u64, line: Option<u64> }
+
+/// Una función en marcha: primero la más interior y luego quien la llamó. `line` cuenta desde cero, y
+/// `path` no está cuando el depurador no conoce el archivo del código. Al preguntar por `ref` da lo
+/// que recibió la función y lo que tiene.
+pub struct Call { name: str, path: Option<str>, line: u64, ref: u64 }
+
+/// Algo que tiene una función, o una parte de algo. `text` es lo que vale, listo para enseñarse, y
+/// `kind`, su tipo como lo escribe Blood. Si `known` es falso, el texto no es su valor: dice por qué
+/// no se puede enseñar. Al preguntar por `ref` da sus partes; si es cero, no tiene.
+pub struct Var { name: str, text: str, kind: str = "", ref: u64 = 0, known: bool = true }
+
+/// Por qué se ha parado un programa.
+@derive(Eq, Show)
+pub enum Halt {
+    Breakpoint
+    Step
+    Pause
+    /// Iba a terminar con una trampa de Blood: cuál.
+    Trap(str)
+    /// Lo ha parado el sistema o el depurador, y esto es lo que dice el depurador.
+    Signal(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Over, Into, Out }
+
+/// Dónde está el programa.
+@derive(Copy, Eq, Show)
+pub enum Status { Starting, Running, Stopped, Over }
+
+/// Lo que tiene que decir el depurador. La ventana solo ve esto.
+pub enum Report {
+    /// Algo que enseñar según llega: lo que escribió el programa, si `program`, o el compilador.
+    Output { bytes: Vec<u8>, program: bool }
+    /// Dónde están de verdad los puntos de parada de un archivo, en el orden en que se dieron.
+    Marked { path: str, lines: Vec<Placed> }
+    Running
+    /// Se ha parado. `at` es cuál de las llamadas tiene código que enseñar, si alguna lo tiene.
+    Stopped { why: Halt, calls: Vec<Call>, at: Option<u64> }
+    /// Lo que se pidió con `open`: las variables que hay bajo `of`, y si hay más que estas.
+    Vars { of: u64, vars: Vec<Var>, more: bool }
+    /// El programa ha terminado, con este código si se sabe.
+    Ended { code: Option<i64> }
+    /// No se ha podido seguir depurando, y por qué.
+    Failed { why: Trouble }
+}
+
+/// Qué ejecutar y cómo.
+pub struct Launch {
+    program: str
+    cwd: str
+    args: Vec<str> = []
+    /// Lo que el programa encuentra a su alrededor, como `CLAVE=VALOR`.
+    env: Vec<str> = []
+    /// La terminal en la que lee y escribe, si tiene una del editor.
+    tty: Option<str> = .None
+    /// La carpeta donde está el código, como la llama el editor y como la escribió el compilador en el
+    /// programa: la segunda no lleva enlaces.
+    ours: str = ""
+    theirs: str = ""
+    /// El `long` de C tiene ahí 64 bits, como en Linux y Mac.
+    wide: bool = true
+}
+
+/// Un mensaje del depurador, hasta donde se lee.
+@derive(std.Json)
+struct Packet {
+    @std.Json(rename: "type", omit_empty: true) kind: str = ""
+    @std.Json(omit_empty: true) event: str = ""
+    @std.Json(omit_empty: true) command: str = ""
+    request_seq: u64 = 0
+    seq: u64 = 0
+    success: bool = false
+    @std.Json(omit_empty: true) message: str = ""
+    @std.Json(raw: true, omit_empty: true) body: str
+}
+
+/// Lo que el depurador dice que sabe hacer, de lo que importa aquí.
+@derive(std.Json, Copy)
+struct Skills {
+    @std.Json(rename: "supportsConfigurationDoneRequest") ready: bool = false
+    @std.Json(rename: "supportsFunctionBreakpoints") functions: bool = false
+    @std.Json(rename: "supportsReadMemoryRequest") memory: bool = false
+}
+
+@derive(std.Json, Copy)
+struct TheirPlace {
+    verified: bool = false
+    id: u64 = 0
+    line: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirPlaces { @std.Json(omit_empty: true) breakpoints: Vec<TheirPlace> = [] }
+
+@derive(std.Json, Copy)
+struct TheirChange { breakpoint: TheirPlace }
+
+@derive(std.Json)
+struct TheirStop {
+    @std.Json(omit_empty: true) reason: str = ""
+    @std.Json(omit_empty: true) description: str = ""
+    @std.Json(omit_empty: true) text: str = ""
+    @std.Json(rename: "threadId") thread: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirFile { @std.Json(omit_empty: true) path: str = "" }
+
+@derive(std.Json)
+struct TheirCall {
+    id: u64 = 0
+    @std.Json(omit_empty: true) name: str = ""
+    line: u64 = 0
+    @std.Json(omit_empty: true) source: Option<TheirFile> = .None
+    @std.Json(rename: "instructionPointerReference", omit_empty: true) pc: str = ""
+}
+
+/// Dónde se paró un programa: la función y la línea, a qué profundidad de llamadas, y las
+/// instrucciones exactas en las que estaban ella y quien la llamó.
+@derive(Eq)
+struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u64 }
+
+@derive(std.Json)
+struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
+
+@derive(std.Json, Copy)
+struct TheirThread { id: u64 }
+
+@derive(std.Json)
+struct TheirThreads { @std.Json(omit_empty: true) threads: Vec<TheirThread> = [] }
+
+@derive(std.Json)
+struct TheirScope {
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(rename: "presentationHint", omit_empty: true) hint: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirScopes { @std.Json(omit_empty: true) scopes: Vec<TheirScope> = [] }
+
+@derive(std.Json)
+struct TheirVar {
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(omit_empty: true) value: str = ""
+    @std.Json(rename: "type", omit_empty: true) kind: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+    @std.Json(rename: "namedVariables") named: u64 = 0
+    @std.Json(rename: "indexedVariables") indexed: u64 = 0
+    @std.Json(rename: "memoryReference", omit_empty: true) place: str = ""
+}
+
+@derive(std.Json)
+struct TheirVars { @std.Json(omit_empty: true) variables: Vec<TheirVar> = [] }
+
+@derive(std.Json)
+struct TheirValue {
+    @std.Json(omit_empty: true) result: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+    @std.Json(rename: "indexedVariables") indexed: u64 = 0
+    @std.Json(rename: "memoryReference", omit_empty: true) place: str = ""
+}
+
+@derive(std.Json)
+struct TheirBytes { @std.Json(omit_empty: true) data: str = "" }
+
+@derive(std.Json)
+struct TheirOutput {
+    @std.Json(omit_empty: true) category: str = ""
+    @std.Json(omit_empty: true) output: str = ""
+}
+
+@derive(std.Json, Copy)
+struct TheirExit { @std.Json(rename: "exitCode") code: i64 = 0 }
+
+@derive(std.Json, Copy)
+struct TheirProcess { @std.Json(rename: "systemProcessId") pid: u64 = 0 }
+
+/// Algo que se puede abrir para ver lo que hay dentro.
+enum Node {
+    /// Una llamada: lo que recibió y lo que tiene.
+    Scope { frame: u64 }
+    /// Lo que el depurador guarda con un número suyo: `count` cosas, si dijo cuántas, y `path` es cómo se
+    /// le pregunta por ello con su nombre, si se puede.
+    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool }
+    /// Tantos valores seguidos en la memoria del programa, cada uno del tipo que el depurador llama `of`.
+    Items { at: u64, len: u64, of: str, frame: u64 }
+}
+
+/// Para qué se hizo una petición: su respuesta se toma según eso.
+@derive(Copy)
+enum Errand {
+    Hello
+    Launch
+    /// Que eso es todo, dicho a `gdb` antes de hablarle del programa.
+    Early
+    Ready
+    Traps
+    Stops { file: u64, turn: u64 }
+    Stack { stop: u64 }
+    Threads { stop: u64 }
+    Scopes { list: u64 }
+    Level { list: u64, part: u64 }
+    Elems { list: u64 }
+    Probe { list: u64, row: u64 }
+    Inner { list: u64, row: u64 }
+    Where { list: u64, row: u64 }
+    Cell { list: u64, row: u64 }
+    Text { list: u64, row: u64, at: u64, len: u64, whole: u64 }
+    Go
+    Bye
+    Nothing
+}
+
+/// Una petición en camino.
+@derive(Copy)
+struct Owed { seq: u64, errand: Errand }
+
+/// Lo último que se dijo de los puntos de parada de un archivo, y lo que respondió el depurador.
+struct Sent {
+    path: str
+    lines: Vec<u64> = []
+    ids: Vec<u64> = []
+    got: Vec<Option<u64>> = []
+    /// Cuenta lo que se dice de este archivo: una respuesta a algo anterior no se toma.
+    turn: u64 = 0
+    /// Lo que tiene el depurador no es lo que se quiere.
+    stale: bool = false
+}
+
+/// Una variable mientras se averigua cómo es.
+struct Draft {
+    var: Var
+    /// El nombre que le da el depurador a su tipo, su número para lo que hay dentro, cuántas cosas dice
+    /// que hay y dónde está en memoria.
+    theirs: str
+    r: u64
+    count: u64
+    row: bool
+    place: Option<u64> = .None
+    /// Cómo se le pregunta por ella al depurador con su nombre.
+    path: str = ""
+}
+
+/// Un nivel de variables que se está juntando.
+struct Listing {
+    id: u64
+    of: u64
+    frame: u64
+    /// Las respuestas que faltan: está listo cuando no queda ninguna.
+    waiting: u64 = 0
+    rows: Vec<Draft> = []
+    /// Las de cada parte de una llamada, que pueden venir en cualquier orden, y si la parte es lo que la
+    /// llamada tiene, y no lo que recibió.
+    parts: Vec<Vec<Draft>> = []
+    own: Vec<bool> = []
+    more: bool = false
+    /// Cómo se le pregunta al depurador por aquello de lo que es la lista, y qué clase de cosa es.
+    path: str = ""
+    row: bool = false
+    pointer: bool = false
+    scope: bool = false
+    /// Los valores están seguidos en memoria, cada uno de este tipo, a partir de este sitio.
+    items: Option<(u64, str)> = .None
+}
+
+/// La conversación con el depurador, sin su proceso.
+pub struct Talk {
+    speaks: Speaks
+    lang: Lang = .En
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuánto de `out` ha salido ya.
+    priv gone: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Lo que dice ya no se entiende.
+    broken: bool = false
+    status: Status = .Starting
+    /// Ha respondido al saludo.
+    greeted: bool = false
+    /// El número que le da el sistema al programa, cuando el depurador lo dice. Cero hasta entonces.
+    pid: u64 = 0
+    /// Lo último que dijo el depurador para que lo lea una persona: por qué no hace nada, cuando lo dice.
+    note: str = ""
+    priv launch: Launch
+    priv skills: Skills = Skills {}
+    /// Ha dicho que ya se le puede decir dónde parar, y se le ha dicho todo lo que había.
+    priv primed: bool = false
+    priv set: bool = false
+    /// Se ha pedido el programa, y el depurador dice que ya está ahí.
+    priv asked: bool = false
+    priv started: bool = false
+    /// Se le ha dicho una vez más que eso es todo, después del programa.
+    priv urged: bool = false
+    priv seq: u64 = 1
+    priv owed: Vec<Owed> = []
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv skip: u64 = 0
+    priv reports: Vec<Report> = []
+    /// Los puntos de parada que se quieren, y lo que se ha dicho de cada archivo.
+    priv want: Vec<Stops> = []
+    priv sent: Vec<Sent> = []
+    /// Este depurador no acepta puntos de parada mientras corre el programa.
+    priv shy: bool = false
+    /// El programa se ha parado solo para decirle algo al depurador, y sigue por sí mismo.
+    priv hush: bool = false
+    /// Una pausa que pidió la ventana está en camino.
+    priv pausing: bool = false
+    /// La última petición que hizo seguir al programa, hasta que el depurador la contesta; y si hay una
+    /// pausa esperando esa respuesta.
+    priv going: u64 = 0
+    priv due: bool = false
+    /// El depurador dice que el programa se ha parado, y se le ha pedido la pila: que se avise a la
+    /// ventana depende de dónde.
+    priv held: bool = false
+    /// Dónde estaba la última vez que se le dijo a la ventana que se había parado.
+    priv seen: Option<Halted> = .None
+    /// Cuenta las paradas: lo que se preguntó en una no sirve en la siguiente.
+    priv stop: u64 = 0
+    priv thread: u64 = 0
+    priv reason: TheirStop = TheirStop {}
+    priv nodes: Vec<Node> = []
+    priv lists: Vec<Listing> = []
+    priv next_list: u64 = 1
+    priv code: Option<i64> = .None
+    /// Se le ha dicho que termine.
+    priv leaving: bool = false
+}
+
+fn key_text(mut out: std.bytes.Bytes, key: str, text: str) {
+    out.push_str("\"${key}\":")
+    quote(mut out, text)
+}
+
+fn key_texts(mut out: std.bytes.Bytes, key: str, texts: Vec<str>) {
+    out.push_str("\"${key}\":[")
+    for i in 0..texts.len() {
+        if i > 0 { out.push_str(",") }
+        quote(mut out, texts[i])
+    }
+    out.push_str("]")
+}
+
+/// Envía una petición con lo que haya en `body` como argumentos, y recuerda para qué era.
+fn Talk.ask(mut t: Talk, command: str, errand: Errand) {
+    let message = std.bytes.Bytes.with_capacity(t.body.len() + 96)
+    message.push_str("{\"seq\":${t.seq},\"type\":\"request\",\"command\":\"${command}\"")
+    if !t.body.is_empty() {
+        message.push_str(",\"arguments\":")
+        message.push_bytes(t.body.view_of())
+    }
+    message.push_str("}")
+    t.body.clear()
+    t.out.push_str("Content-Length: ${message.len()}\r\n\r\n")
+    t.out.push_bytes(message.view_of())
+    t.owed.push(Owed { seq: t.seq, errand })
+    t.seq += 1
+}
+
+/// Lo que se le dice a `lldb` antes de arrancar el programa: dónde lee y escribe, que enseñe los bytes
+/// como números, y que no toque lo que traigan la carpeta del programa o sus símbolos.
+fn lldb_setup(tty: Option<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "settings set target.load-script-from-symbol-file false",
+        "settings set target.load-cwd-lldbinit false",
+        "type format add --format unsigned 'unsigned char'",
+        "type format add --format decimal 'signed char'",
+    ]
+    if tty is .Some(path) { for way in ["input", "output", "error"] { out.push("settings set target.${way}-path ${path}") } }
+    out
+}
+
+/// Una conversación con nadie: lo que hay antes de que haya un depurador.
+pub fn Talk.idle() -> Talk { Talk { speaks: .Gdb, launch: Launch { program: "", cwd: "" }, status: .Over } }
+
+pub fn Talk.new(speaks: Speaks, move launch: Launch, lang: Lang) -> Talk {
+    // `gdb` no admite puntos de parada mientras corre el programa.
+    let t = Talk { speaks, lang, launch: move launch, shy: speaks is .Gdb }
+    // Las líneas desde uno, los archivos por su ruta y ningún archivo de arranque de nadie.
+    t.body.push_str("{\"clientID\":\"fleam\",\"clientName\":\"Fleam Code Editor\",\"adapterID\":\"fleam\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\",\"supportsVariableType\":true,\"supportsMemoryReferences\":true,\"supportsVariablePaging\":true,\"sourceInitFile\":false}")
+    t.ask("initialize", .Hello)
+    t
+}
+
+/// Lo que falta por escribirle al depurador, como mucho `most` bytes.
+pub fn Talk.pending(t: Talk, most: u64) -> [u8] { t.out.view_range(t.gone, std.num.min<u64>(t.out.len(), t.gone.saturating_add(most))) }
+
+/// Los primeros `n` bytes de lo pendiente ya se han escrito.
+pub fn Talk.wrote(mut t: Talk, n: u64) {
+    t.gone = t.gone.saturating_add(n)
+    if t.gone >= t.out.len() {
+        t.out.clear()
+        t.gone = 0
+    }
+}
+
+/// Cómo llama el depurador a un archivo del editor, y al revés.
+fn Talk.theirs(t: Talk, path: str) -> str {
+    if t.launch.ours.is_empty() || t.launch.ours == t.launch.theirs { return path.clone() }
+    moved(path, t.launch.ours, t.launch.theirs) ?? path.clone()
+}
+
+fn Talk.ours(t: Talk, path: str) -> str {
+    if t.launch.ours.is_empty() || t.launch.ours == t.launch.theirs { return path.clone() }
+    moved(path, t.launch.theirs, t.launch.ours) ?? path.clone()
+}
+
+fn Talk.send_launch(mut t: Talk) {
+    t.body.push_str("{")
+    key_text(mut t.body, "program", t.launch.program)
+    t.body.push_str(",")
+    key_text(mut t.body, "cwd", t.launch.cwd)
+    t.body.push_str(",")
+    key_texts(mut t.body, "args", t.launch.args)
+    if t.speaks is .Gdb {
+        // Los toma como todo el entorno del programa, por su nombre.
+        t.body.push_str(",\"env\":{")
+        let first = true
+        let seen: std.Set<str> = std.Set.new()
+        for e in t.launch.env {
+            let eq = std.text.find(e, "=") catch { NotFound {} => continue }
+            if eq == 0 || !seen.insert(e[0..eq].clone()) { continue }
+            if !first { t.body.push_str(",") }
+            first = false
+            quote(mut t.body, e[0..eq])
+            t.body.push_str(":")
+            quote(mut t.body, e[eq + 1..e.len()])
+        }
+        t.body.push_str("}")
+    } else {
+        t.body.push_str(",")
+        key_texts(mut t.body, "env", t.launch.env)
+        t.body.push_str(",")
+        key_texts(mut t.body, "initCommands", lldb_setup(t.launch.tty))
+        t.body.push_str(",\"stopOnEntry\":false")
+    }
+    t.body.push_str("}")
+    t.ask("launch", .Launch)
+    t.asked = true
+}
+
+/// Le dice al depurador los puntos de parada de un archivo.
+fn Talk.send_stops(mut t: Talk, file: u64) {
+    t.sent[file].turn += 1
+    t.sent[file].stale = false
+    t.body.push_str("{\"source\":{")
+    key_text(mut t.body, "path", t.theirs(t.sent[file].path))
+    t.body.push_str("},\"breakpoints\":[")
+    for i in 0..t.sent[file].lines.len() {
+        if i > 0 { t.body.push_str(",") }
+        t.body.push_str("{\"line\":${t.sent[file].lines[i].saturating_add(1)}}")
+    }
+    t.body.push_str("]}")
+    t.ask("setBreakpoints", .Stops { file, turn: t.sent[file].turn })
+}
+
+/// Cuando ha respondido al saludo y ha dicho que se le puede decir dónde parar: los puntos de parada, el
+/// programa y que eso es todo. A `lldb` no se le puede decir dónde parar antes de que conozca el programa,
+/// así que se le habla primero de él. A `gdb` se le habla de él lo último, y cada versión lo arranca en
+/// un momento distinto:
+///
+/// - la 14, cuando oye que eso es todo, después del programa;
+/// - la 15, en cuanto se le habla del programa. Lo ejecuta dentro de esa petición, y lo que le llega
+///   antes de que la petición haya empezado espera a que el programa vuelva a pararse: si entonces se le
+///   dice que eso es todo, no contesta a nada más, ni a una pausa, mientras corre el programa;
+/// - la 16 y posteriores, como la 14, y toman por un error oírlo antes del programa.
+///
+/// Así que se le dice que eso es todo antes del programa, que la 14 y la 15 lo dejan pasar, y otra vez
+/// después solo si le sentó mal (`Early`) o si el programa no llega (`urge`).
+fn Talk.settle(mut t: Talk) {
+    if !t.greeted || !t.primed || t.set { return }
+    t.set = true
+    if t.skills.functions {
+        t.body.push_str("{\"breakpoints\":[")
+        for i in 0..TRAPS.len() {
+            if i > 0 { t.body.push_str(",") }
+            t.body.push_str("{\"name\":\"__blood_trap_${TRAPS[i]}\"}")
+        }
+        t.body.push_str("]}")
+        t.ask("setFunctionBreakpoints", .Traps)
+    }
+    t.sync()
+    if t.speaks is .Lldb {
+        if t.skills.ready { t.ask("configurationDone", .Ready) }
+        return
+    }
+    if t.skills.ready { t.ask("configurationDone", .Early) }
+    t.send_launch()
+}
+
+/// Se le ha pedido el programa a `gdb` y no ha dicho que esté, ni se le ha dicho dos veces que
+/// eso es todo.
+pub fn Talk.waits(t: Talk) -> bool { t.speaks is .Gdb && t.asked && !t.started && !t.urged && t.skills.ready && t.status is .Starting }
+
+/// Le dice a `gdb` una vez más que eso es todo, para el que solo arranca el programa entonces. Se
+/// llama cuando el programa no ha llegado un rato después de pedirlo: a esas alturas, al que ya lo
+/// hubiera arrancado no le hace daño.
+pub fn Talk.urge(mut t: Talk) {
+    if !t.waits() { return }
+    t.urged = true
+    t.ask("configurationDone", .Ready)
+}
+
+/// Los puntos de parada que tiene que haber, por archivo: todos, cada vez. Un archivo que no está en la
+/// lista no tiene ninguno.
+pub fn Talk.stops(mut t: Talk, all: Vec<Stops>) {
+    t.want.clear()
+    for s in all { if !s.lines.is_empty() { t.want.push(Stops { path: s.path.clone(), lines: s.lines.clone() }) } }
+    t.sync()
+}
+
+/// Le dice al depurador lo que ha cambiado en los puntos de parada, si se le puede decir ahora.
+fn Talk.sync(mut t: Talk) {
+    if !t.set || t.status is .Over || t.leaving { return }
+    // A `gdb` no se le dice nada entre que se le pide el programa y que está: ver `settle`.
+    if t.speaks is .Gdb && t.asked && !t.started { return }
+    for w in t.want {
+        let at = t.sent.len()
+        for i in 0..t.sent.len() { if t.sent[i].path == w.path { at = i } }
+        if at == t.sent.len() { t.sent.push(Sent { path: w.path.clone(), stale: true }) }
+        if t.sent[at].lines != w.lines {
+            t.sent[at].lines = w.lines.clone()
+            t.sent[at].stale = true
+        }
+    }
+    for i in 0..t.sent.len() {
+        let path = t.sent[i].path.clone()
+        let wanted = t.want.any { w => w.path == path }
+        if !t.sent[i].lines.is_empty() && !wanted {
+            t.sent[i].lines = []
+            t.sent[i].stale = true
+        }
+    }
+    let stale = t.sent.any { s => s.stale }
+    if !stale { return }
+    if t.status is .Running && !t.held && t.shy {
+        // Hay que pararlo un momento para decírselo, y sigue enseguida.
+        if !t.hush && !t.pausing {
+            t.hush = true
+            t.send_pause()
+        }
+        return
+    }
+    for i in 0..t.sent.len() { if t.sent[i].stale { t.send_stops(i) } }
+}
+
+/// El programa sigue.
+pub fn Talk.go(mut t: Talk) {
+    if !(t.status is .Stopped) { return }
+    t.send_on("continue")
+    t.resumed()
+}
+
+/// Una línea más: por encima de sus llamadas, dentro de la primera, o hasta salir a quien llamó.
+pub fn Talk.step(mut t: Talk, how: Step) {
+    if !(t.status is .Stopped) { return }
+    t.send_on(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" })
+    t.resumed()
+}
+
+/// Hace seguir al programa, y recuerda que el depurador aún tiene que contestar.
+fn Talk.send_on(mut t: Talk, command: str) {
+    t.going = t.seq
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask(command, .Go)
+}
+
+/// Pide al depurador que pare el programa: ya, o en cuanto haya contestado a lo que lo hizo seguir.
+/// `gdb` deja una pausa que le llega en el mismo aliento que eso para cuando el programa se pare
+/// solo la próxima vez, que no es ninguna pausa.
+fn Talk.send_pause(mut t: Talk) {
+    t.due = t.going != 0
+    if t.due { return }
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask("pause", .Nothing)
+}
+
+pub fn Talk.pause(mut t: Talk) {
+    if !(t.status is .Running) || t.pausing { return }
+    t.pausing = true
+    // Vale con una que ya iba de camino para decirle algo al depurador.
+    if t.hush { t.hush = false; return }
+    t.send_pause()
+}
+
+/// Le dice al depurador que termine el programa y termine él. Aquí no se espera a lo que haga con eso.
+pub fn Talk.leave(mut t: Talk) {
+    if t.leaving { return }
+    t.leaving = true
+    t.body.push_str("{\"terminateDebuggee\":true}")
+    t.ask("disconnect", .Bye)
+}
+
+/// Corre otra vez: lo que se supiera de dónde se había parado ya no sirve.
+fn Talk.resumed(mut t: Talk) {
+    let was = t.status
+    t.held = false
+    t.status = .Running
+    t.stop += 1
+    t.nodes.clear()
+    t.lists.clear()
+    if was is .Stopped && !t.hush { t.reports.push(.Running) }
+}
+
+fn Talk.node(mut t: Talk, move n: Node) -> u64 {
+    if t.nodes.len() >= MOST_NODES { return 0 }
+    t.nodes.push(move n)
+    t.nodes.len()
+}
+
+/// Pide lo que hay bajo `ref`: la respuesta llega después, como `Vars`.
+pub fn Talk.open(mut t: Talk, ref: u64) {
+    if !(t.status is .Stopped) || ref == 0 || ref > t.nodes.len() {
+        t.reports.push(.Vars { of: ref, vars: [], more: false })
+        return
+    }
+    let id = t.next_list
+    t.next_list += 1
+    let list = Listing { id, of: ref, frame: 0 }
+    let node = t.nodes[ref - 1].clone()
+    match node {
+        .Scope { frame } => {
+            list.frame = frame
+            list.scope = true
+            t.body.push_str("{\"frameId\":${frame}}")
+            t.ask("scopes", .Scopes { list: id })
+        }
+        .Theirs { r, frame, count, path, row, pointer } => {
+            list.frame = frame
+            list.path = path.clone()
+            list.row = row
+            list.pointer = pointer
+            list.more = count > MOST_VARS
+            // Pedirle a `gdb` más de los que hay es un error; `lldb` da los que hay, y no siempre dice cuántos
+            // van a ser.
+            let most = if t.speaks is .Lldb && row { MOST_VARS + 1 } else if count > MOST_VARS { MOST_VARS } else { 0 }
+            if most > 0 { t.body.push_str("{\"variablesReference\":${r},\"start\":0,\"count\":${most}}") } else { t.body.push_str("{\"variablesReference\":${r}}") }
+            t.ask("variables", .Level { list: id, part: 0 })
+        }
+        .Items { at, len, of, frame } => {
+            list.frame = frame
+            list.row = true
+            list.more = len > MOST_VARS
+            list.items = .Some((at, of.clone()))
+            let n = std.num.min<u64>(len, MOST_VARS)
+            let what = if t.speaks is .Gdb { "*(${of} *)${hex(at)}@${n}" } else { "*(${of} (*)[${n}])${hex(at)}" }
+            t.body.push_str("{")
+            key_text(mut t.body, "expression", what)
+            t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+            t.ask("evaluate", .Elems { list: id })
+        }
+    }
+    list.waiting = 1
+    t.lists.push(move list)
+}
+
+fn Talk.list(t: Talk, id: u64) -> Option<u64> {
+    for i in 0..t.lists.len() { if t.lists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Pide leer `count` bytes de la memoria del programa. Falso si este depurador no tiene cómo.
+fn Talk.peek(mut t: Talk, at: u64, count: u64, frame: u64, errand: Errand) -> bool {
+    if t.skills.memory {
+        t.body.push_str("{\"memoryReference\":\"${hex(at)}\",\"offset\":0,\"count\":${count}}")
+        t.ask("readMemory", errand)
+        return true
+    }
+    if !(t.speaks is .Lldb) { return false }
+    // Uno más antiguo la lee con una orden suya.
+    t.body.push_str("{\"expression\":\"`memory read --force --format x --size 1 --count ${count} ${hex(at)}\",\"frameId\":${frame},\"context\":\"repl\"}")
+    t.ask("evaluate", errand)
+    true
+}
+
+/// Los bytes que vienen en la respuesta a `peek`, si son los que se pidieron.
+fn Talk.peeked(t: Talk, body: str, at: u64, count: u64) -> Option<Vec<u8>> {
+    if t.skills.memory {
+        let got = (try std.json.decode<TheirBytes>(body)).ok()?
+        let bytes = (try std.enc.base64_decode_vec(got.data, .Standard)).ok()?
+        return if bytes.len() == count { .Some(bytes) } else { .None }
+    }
+    let got = (try std.json.decode<TheirValue>(body)).ok()?
+    read_bytes(got.result, at, count)
+}
+
+fn Talk.unknown(t: Talk, en: str, es: str) -> str { "(${t.lang.say(en, es)})" }
+
+fn Talk.no_text(t: Talk) -> str { t.unknown("its text cannot be read", "no se puede leer su texto") }
+
+fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+/// Una cantidad escrita con cifras.
+fn count_in(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+/// Si un tipo es un número de un byte, y con signo.
+fn byte_kind(kind: str) -> Option<bool> { if kind == "u8" { .Some(false) } else if kind == "i8" { .Some(true) } else { .None } }
+
+/// El tipo de cosas que están seguidas, a partir del de lo que las señala: `struct Point *` es `struct Point`.
+fn pointed(kind: str) -> Option<str> {
+    let t = kind.trim()
+    if !t.ends_with("*") { return .None }
+    let of = t[0..t.len() - 1].trim()
+    if is_type_name(of) { .Some(of.clone()) } else { .None }
+}
+
+/// Las primeras filas de lo que tiene un nivel, como las dio el depurador. `scope` dice que son lo que
+/// tiene una llamada, donde se dejan fuera los nombres del propio compilador.
+fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
+    let out: Vec<Draft> = []
+    for i in 0..vars.len() {
+        let v = vars[i]
+        if out.len() >= MOST_VARS { break }
+        if list.scope && v.name.starts_with("__") { continue }
+        // Uno llama a lo que está seguido `0`, `1`; el otro, `[0]`, `[1]`.
+        let plain = v.name.len() > 0 && v.name.len() < 20 && count_in(v.name).is_some()
+        let name = if plain { "[${v.name}]" } else { v.name.clone() }
+        let kind = blood_type(v.kind, t.speaks, t.launch.wide)
+        let path = if list.items is .Some((at, of)) {
+            if t.speaks is .Gdb && plain { "((${of} *)${hex(at)})[${v.name}]" } else { "" }
+        } else if list.scope {
+            if is_name(v.name) { v.name.clone() } else { "" }
+        } else if list.path.is_empty() { "" }
+        else if list.row && plain { "${list.path}[${v.name}]" }
+        else if list.pointer { "(*${list.path})" }
+        else if is_name(v.name) { "${list.path}.${v.name}" }
+        else { "" }
+        let place: Option<u64> = if t.speaks is .Lldb { first_of(address(v.place), located(v.value, v.kind)) } else { .None }
+        let count = std.num.max<u64>(v.named, v.indexed)
+        out.push(Draft { var: Var { name: move name, text: v.value.clone(), kind: move kind }, theirs: v.kind.clone(), r: v.r, count, row: v.indexed > 0, place, path: move path })
+    }
+    out
+}
+
+/// Toma las filas de un nivel hasta donde se pueda saber sin preguntar, y pregunta por el resto.
+fn Talk.study(mut t: Talk, at: u64) {
+    let frame = t.lists[at].frame
+    let id = t.lists[at].id
+    for i in 0..t.lists[at].rows.len() {
+        let d = t.lists[at].rows[i]
+        let (theirs, r, count, row, place, path) = (d.theirs.clone(), d.r, d.count, d.row, d.place, d.path.clone())
+        let kind = d.var.kind.clone()
+        let text = d.var.text.clone()
+        if kind == "str" {
+            // Su texto está en memoria, donde el depurador no lo busca.
+            t.lists[at].rows[i].var.text = t.no_text()
+            t.lists[at].rows[i].var.known = false
+            if place is .Some(p) {
+                if t.peek(p, 24, frame, .Cell { list: id, row: i }) { t.lists[at].waiting += 1 }
+            } else if t.speaks is .Gdb && !path.is_empty() {
+                t.body.push_str("{")
+                key_text(mut t.body, "expression", "&${path}")
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+                t.ask("evaluate", .Where { list: id, row: i })
+                t.lists[at].waiting += 1
+            }
+            continue
+        }
+        if r == 0 {
+            // Un número, o lo que escribe el depurador cuando no puede llegar a él.
+            if text.starts_with("<") { t.lists[at].rows[i].var.known = false }
+            if byte_kind(kind) is .Some(signed) { if byte_number(text, signed) is .Some(n) { t.lists[at].rows[i].var.text = move n } }
+            continue
+        }
+        if row || kind.ends_with("]") {
+            t.lists[at].rows[i].var.text = ""
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false })
+            continue
+        }
+        if theirs.trim().ends_with("*") {
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true })
+            continue
+        }
+        // Algo con partes, o algo de lo que Blood no dice nada: lo que tiene dentro lo aclara.
+        t.lists[at].rows[i].var.text = ""
+        t.body.push_str("{\"variablesReference\":${r}}")
+        t.ask("variables", .Probe { list: id, row: i })
+        t.lists[at].waiting += 1
+    }
+}
+
+/// Lo que un `Vec`, un trozo o lo que los contiene dicen: dónde están sus cosas, cuántas y cuántas caben.
+fn row_of(vars: Vec<TheirVar>, speaks: Speaks) -> Option<(u64, u64, Option<u64>, str)> {
+    if vars.len() < 2 || vars.len() > 3 || vars[0].name != "ptr" || vars[1].name != "len" { return .None }
+    if vars.len() == 3 && vars[2].name != "cap" { return .None }
+    // Adónde señala va primero en lo que se escribe de él; puede seguir un texto, si señala a bytes.
+    let word = vars[0].value.split(" ")
+    let said: Option<u64> = if word.len() > 0 { address(word[0]) } else { .None }
+    let at = (if speaks is .Gdb { first_of(address(vars[0].place), said) } else { said })?
+    let len = count_in(vars[1].value)?
+    let room: Option<u64> = if vars.len() == 3 { .Some(count_in(vars[2].value)?) } else { .None }
+    .Some((at, len, room, vars[0].kind.clone()))
+}
+
+/// Enseña una fila como tantas cosas, que se pueden abrir, si lo que dice de sí misma puede ser.
+fn Talk.as_items(mut t: Talk, at: u64, i: u64, found: (u64, u64, Option<u64>, str)) {
+    let (place, len, room, kind) = (found.0, found.1, found.2, found.3.clone())
+    let frame = t.lists[at].frame
+    // Más de las que caben, o algunas y en ninguna parte: aún no se le ha dado un valor, o no es uno.
+    let fits = if room is .Some(r) { r == 0 || (len <= r && r < (1 << 48)) } else { true }
+    if !fits || len >= (1 << 48) || (len > 0 && place == 0) {
+        t.lists[at].rows[i].var.text = t.unknown("this is not a valid value: it may not have one yet", "no es un valor válido: puede que aún no tenga uno")
+        t.lists[at].rows[i].var.known = false
+        return
+    }
+    t.lists[at].rows[i].var.text = if len == 1 { t.lang.say("1 item", "1 elemento") } else { t.lang.say("${len} items", "${len} elementos") }
+    if len == 0 { return }
+    if pointed(kind) is .Some(of) { t.lists[at].rows[i].var.ref = t.node(.Items { at: place, len, of: move of, frame }) } else {
+        let none = t.unknown("of a type with no name: they cannot be listed", "de un tipo sin nombre: no se pueden listar")
+        t.lists[at].rows[i].var.text.push(" ${none}")
+    }
+}
+
+/// Una respuesta menos que esperar; cuando no queda ninguna, se da la lista.
+fn Talk.settled(mut t: Talk, at: u64) {
+    t.lists[at].waiting = t.lists[at].waiting.saturating_sub(1)
+    if t.lists[at].waiting > 0 { return }
+    let list = t.lists.remove(at) catch { NotFound {} => return }
+    let vars: Vec<Var> = []
+    for d in list.rows { vars.push(Var { name: d.var.name.clone(), text: d.var.text.clone(), kind: d.var.kind.clone(), ref: d.var.ref, known: d.var.known }) }
+    t.reports.push(.Vars { of: list.of, vars: move vars, more: list.more })
+}
+
+/// La respuesta a una petición sobre una lista, que puede que ya no se quiera.
+fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
+    let (id, row) = match errand {
+        .Scopes { list } | .Elems { list } => (list, 0u64)
+        .Level { list, .. } => (list, 0u64)
+        .Probe { list, row } | .Inner { list, row } | .Where { list, row } | .Cell { list, row } => (list, row)
+        .Text { list, row, .. } => (list, row)
+        _ => return
+    }
+    let .Some(at) = t.list(id) else { return }
+    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. }) { return }
+    let frame = t.lists[at].frame
+    match errand {
+        .Scopes { .. } => {
+            let scopes: Option<TheirScopes> = if ok { (try std.json.decode<TheirScopes>(body)).ok() } else { .None }
+            let part: u64 = 0
+            for s in (scopes ?? TheirScopes {}).scopes {
+                // Lo que recibió y lo que tiene; no los registros de la máquina ni las variables de todo el programa.
+                let wanted = s.hint == "arguments" || s.hint == "locals" || s.name == "Arguments" || s.name == "Locals"
+                if !wanted || s.r == 0 || part >= 4 { continue }
+                t.body.push_str("{\"variablesReference\":${s.r}}")
+                t.ask("variables", .Level { list: id, part })
+                t.lists[at].parts.push([])
+                t.lists[at].own.push(s.hint == "locals" || s.name == "Locals")
+                t.lists[at].waiting += 1
+                part += 1
+            }
+        }
+        .Level { part, .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            let got = (vars ?? TheirVars {}).variables
+            if got.len() > MOST_VARS { t.lists[at].more = true }
+            let drafts = t.drafts(got, t.lists[at])
+            if t.lists[at].scope {
+                // `gdb` da lo que tiene una llamada desde lo último que se declaró hasta lo primero.
+                if t.speaks is .Gdb && part < t.lists[at].own.len() && t.lists[at].own[part] { drafts.reverse() }
+                if part < t.lists[at].parts.len() { t.lists[at].parts[part] = move drafts }
+                // Cada parte se estudia cuando han llegado todas, para que las filas conserven sus números.
+                if t.lists[at].waiting == 1 {
+                    let parts = std.mem.take(mut t.lists[at].parts)
+                    for p in move parts { for d in move p { if t.lists[at].rows.len() < MOST_VARS { t.lists[at].rows.push(move d) } else { t.lists[at].more = true } } }
+                    t.study(at)
+                }
+            } else {
+                t.lists[at].rows = move drafts
+                t.study(at)
+            }
+        }
+        .Elems { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let r = if value is .Some(v) { v.r } else { 0 }
+            if r != 0 {
+                t.body.push_str("{\"variablesReference\":${r}}")
+                t.ask("variables", .Level { list: id, part: 0 })
+                t.lists[at].waiting += 1
+            } else {
+                // El depurador no quiso leerlas: dice por qué, y eso es todo lo que hay que enseñar.
+                let why = t.unknown("the debugger cannot list them: ${brief_to(said, 120)}", "el depurador no puede listarlos: ${brief_to(said, 120)}")
+                t.lists[at].rows.push(Draft { var: Var { name: "", text: move why, known: false }, theirs: "", r: 0, count: 0, row: false })
+            }
+        }
+        .Probe { .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            let got = (vars ?? TheirVars {}).variables
+            let d = t.lists[at].rows[row]
+            let (r, count, path) = (d.r, d.count, d.path.clone())
+            if !ok {
+                t.lists[at].rows[row].var.text = t.unknown("the debugger cannot read it", "el depurador no puede leerlo")
+                t.lists[at].rows[row].var.known = false
+            } else if got.is_empty() {
+                // En el programa solo están escritos su nombre y su tamaño: un enum, un `Option`, una tupla.
+                t.lists[at].rows[row].var.text = t.unknown("Blood does not describe this type to debuggers yet", "Blood aún no describe este tipo a los depuradores")
+                t.lists[at].rows[row].var.known = false
+            } else if got.len() == 1 && got[0].name == "items" && got[0].r != 0 && blood_type(got[0].kind, .Gdb, true) == "buf" {
+                // Un `Vec`: lo que contiene está un paso más adentro.
+                t.body.push_str("{\"variablesReference\":${got[0].r}}")
+                t.ask("variables", .Inner { list: id, row })
+                t.lists[at].waiting += 1
+            } else if row_of(got, t.speaks) is .Some(found) {
+                t.as_items(at, row, found)
+            } else {
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+            }
+        }
+        .Inner { .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            if row_of((vars ?? TheirVars {}).variables, t.speaks) is .Some(found) { t.as_items(at, row, found) } else {
+                let d = t.lists[at].rows[row]
+                let (r, count, path) = (d.r, d.count, d.path.clone())
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+            }
+        }
+        .Where { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let place: Option<u64> = if value is .Some(v) { first_of(address(v.place), address(v.result)) } else { .None }
+            if place is .Some(p) {
+                t.lists[at].rows[row].place = .Some(p)
+                if t.peek(p, 24, frame, .Cell { list: id, row }) { t.lists[at].waiting += 1 }
+            }
+        }
+        .Cell { .. } => {
+            let place = t.lists[at].rows[row].place ?? 0
+            let bytes = if ok { t.peeked(body, place, 24) ?? [] } else { [] }
+            match cell_of(bytes) {
+                .Here { len } => {
+                    if quoted(bytes[0..len], len) is .Some(text) {
+                        t.lists[at].rows[row].var.text = move text
+                        t.lists[at].rows[row].var.known = true
+                    }
+                }
+                .There { at: far, len } => {
+                    if len == 0 {
+                        t.lists[at].rows[row].var.text = "\"\""
+                        t.lists[at].rows[row].var.known = true
+                    } else {
+                        let n = std.num.min<u64>(len, MOST_TEXT)
+                        if t.peek(far, n, frame, .Text { list: id, row, at: far, len: n, whole: len }) { t.lists[at].waiting += 1 }
+                    }
+                }
+                .Odd => {
+                    if bytes.len() == 24 { t.lists[at].rows[row].var.text = t.unknown("this is not a valid text: it may not have a value yet", "no es un texto válido: puede que aún no tenga valor") }
+                }
+            }
+        }
+        .Text { at: far, len, whole, .. } => {
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, far, len) } else { .None }
+            if bytes is .Some(b) {
+                if quoted(b, whole) is .Some(text) {
+                    t.lists[at].rows[row].var.text = move text
+                    t.lists[at].rows[row].var.known = true
+                } else {
+                    t.lists[at].rows[row].var.text = t.unknown("${whole} bytes that are not text", "${whole} bytes que no son texto")
+                }
+            }
+        }
+        _ => ()
+    }
+    t.settled(at)
+}
+
+/// Por qué se paró, según lo que dice el depurador y la función en la que se paró.
+fn Talk.why(t: Talk, first: str) -> Halt {
+    if trap_kind(first) is .Some(kind) { return .Trap(move kind) }
+    let r = t.reason
+    let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
+    if r.reason == "step" { return .Step }
+    if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
+    if r.reason == "pause" || (t.pausing && t.paused()) { return .Pause }
+    .Signal(if said.is_empty() { r.reason.clone() } else { move said })
+}
+
+/// Si el depurador dice que el programa se paró como lo dice cuando se le pide una pausa. `gdb`
+/// lo llama pausa; `lldb` dice que lo paró una señal, la que usa para parar programas. Cualquier otra
+/// señal es cosa del propio programa, aunque llegue con una pausa en camino.
+fn Talk.paused(t: Talk) -> bool {
+    let r = t.reason
+    if r.reason == "pause" { return true }
+    t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
+}
+
+/// El programa se ha parado y esta es su pila: se avisa a la ventana, salvo que solo esté más adelante
+/// en la línea de la que se le avisó la última vez.
+///
+/// `lldb` pone un punto de parada en cada tramo de las instrucciones de una línea, y una línea de Blood
+/// suele estar en varios, con lo que llama entre medias: al seguir desde una línea así se pararía en ella
+/// una y otra vez. `gdb` solo se para en el primer tramo, y esto también.
+fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
+    t.held = false
+    let here: Option<Halted> = if calls.len() > 0 {
+        let file = if calls[0].source is .Some(s) { s.path.clone() } else { "" }
+        .Some(Halted { name: calls[0].name.clone(), path: move file, line: calls[0].line, depth: calls.len(), pc: address(calls[0].pc) ?? 0, caller: if calls.len() > 1 { address(calls[1].pc) ?? 0 } else { 0 } })
+    } else { .None }
+    if t.reason.reason == "breakpoint" && !t.pausing && here is .Some(h) && t.seen is .Some(s) {
+        let further = h.pc != s.pc && h.pc != 0 && s.pc != 0 && h.line > 0 && Halted { pc: s.pc, ..h.clone() } == s
+        if further {
+            t.send_on("continue")
+            return
+        }
+    }
+    t.seen = move here
+    t.status = .Stopped
+    let out: Vec<Call> = []
+    let at: Option<u64> = .None
+    let first = if calls.len() > 0 { calls[0].name.clone() } else { "" }
+    for c in calls {
+        if out.len() >= MOST_CALLS { break }
+        let file = if c.source is .Some(s) { s.path.clone() } else { "" }
+        let path: Option<str> = if !file.is_empty() && is_abs(file) && c.line > 0 { .Some(t.ours(normalize(file))) } else { .None }
+        if at is .None && path is .Some(_) { at = .Some(out.len()) }
+        let ref = t.node(.Scope { frame: c.id })
+        out.push(Call { name: short_name(c.name), path: move path, line: c.line.saturating_sub(1), ref })
+    }
+    let why = t.why(first)
+    t.pausing = false
+    t.reports.push(.Stopped { why: move why, calls: move out, at })
+}
+
+fn Talk.ask_stack(mut t: Talk) {
+    t.body.push_str("{\"threadId\":${t.thread},\"startFrame\":0,\"levels\":${MOST_CALLS}}")
+    t.ask("stackTrace", .Stack { stop: t.stop })
+}
+
+/// Cómo están los puntos de parada de todos los archivos, cuando ya está el programa para tenerlos.
+fn Talk.mark(mut t: Talk, file: u64) {
+    if !t.started { return }
+    let s = t.sent[file]
+    let lines: Vec<Placed> = []
+    for i in 0..s.lines.len() { lines.push(Placed { asked: s.lines[i], line: if i < s.got.len() { s.got[i] } else { .None } }) }
+    t.reports.push(.Marked { path: s.path.clone(), lines: move lines })
+}
+
+/// El programa ya está: desde ahora se dice según llega lo que se sabe de los puntos de parada.
+fn Talk.begun(mut t: Talk) {
+    if t.started { return }
+    t.started = true
+    if t.status is .Starting { t.status = .Running }
+    t.reports.push(.Running)
+    for i in 0..t.sent.len() { t.mark(i) }
+    // Ahora se le dice a `gdb` lo que se guardó mientras arrancaba el programa.
+    t.sync()
+}
+
+fn Talk.answer(mut t: Talk, m: Packet) {
+    let at = t.owed.len()
+    for i in 0..t.owed.len() { if t.owed[i].seq == m.request_seq { at = i } }
+    if at == t.owed.len() { return }
+    let errand = (t.owed.remove(at) catch { NotFound {} => return }).errand
+    match errand {
+        .Hello => {
+            if !m.success {
+                t.fail("The debugger refused to start: ${m.message}", "El depurador se ha negado a empezar: ${m.message}")
+                return
+            }
+            t.skills = (try std.json.decode<Skills>(m.body)).ok() ?? Skills {}
+            t.greeted = true
+            if t.speaks is .Lldb { t.send_launch() }
+            t.settle()
+        }
+        .Launch => {
+            if !m.success {
+                t.fail("The debugger could not start the program: ${m.message}", "El depurador no ha podido arrancar el programa: ${m.message}")
+                return
+            }
+            // `gdb` responde antes incluso de haber leído el programa: ya dirá cuándo está.
+            if t.speaks is .Lldb { t.begun() }
+        }
+        .Early => {
+            if !m.success && !t.urged {
+                t.urged = true
+                t.ask("configurationDone", .Ready)
+            }
+        }
+        .Stops { file, turn } => {
+            if file >= t.sent.len() || t.sent[file].turn != turn { return }
+            if !m.success {
+                // No acepta que se le diga mientras corre el programa: se para para eso, o se le dice en la próxima parada.
+                if m.message == "notStopped" {
+                    t.shy = true
+                    t.sent[file].stale = true
+                    t.sync()
+                }
+                return
+            }
+            let places = (try std.json.decode<TheirPlaces>(m.body)).ok() ?? TheirPlaces {}
+            t.sent[file].ids = []
+            t.sent[file].got = []
+            for i in 0..t.sent[file].lines.len() {
+                let p = if i < places.breakpoints.len() { places.breakpoints[i] } else { TheirPlace {} }
+                t.sent[file].ids.push(p.id)
+                t.sent[file].got.push(if p.verified && p.line > 0 { .Some(p.line - 1) } else { .None })
+            }
+            t.mark(file)
+        }
+        .Stack { stop } => {
+            if stop != t.stop || !t.held { return }
+            let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
+            t.stopped((stack ?? TheirStack {}).calls)
+        }
+        .Threads { stop } => {
+            if stop != t.stop || !t.held { return }
+            let threads: Option<TheirThreads> = if m.success { (try std.json.decode<TheirThreads>(m.body)).ok() } else { .None }
+            let all = (threads ?? TheirThreads {}).threads
+            if all.len() > 0 { t.thread = all[0].id }
+            t.ask_stack()
+        }
+        .Go => {
+            let last = m.request_seq == t.going
+            if last { t.going = 0 }
+            // No pudo seguir: sigue donde estaba, y se le dice otra vez a la ventana.
+            if !m.success && t.status is .Running && !t.held && m.message != "notStopped" {
+                t.held = true
+                t.due = false
+                t.seen = .None
+                t.stop += 1
+                t.ask_stack()
+            } else if last && t.due && t.status is .Running && !t.held {
+                t.send_pause()
+            }
+        }
+        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
+        .Ready | .Traps | .Bye | .Nothing => ()
+    }
+}
+
+fn Talk.fail(mut t: Talk, en: str, es: str) {
+    if t.status is .Over { return }
+    t.status = .Over
+    t.reports.push(.Failed { why: Trouble { en: en.clone(), es: es.clone() } })
+}
+
+/// Guarda la última línea de lo que escribe el depurador para las personas.
+fn Talk.remember(mut t: Talk, text: str) {
+    let lines = text.trim().split("\n")
+    if lines.len() > 0 && !lines[lines.len() - 1].trim().is_empty() { t.note = brief_to(lines[lines.len() - 1], 200) }
+}
+
+fn Talk.happened(mut t: Talk, m: Packet) {
+    if m.event == "initialized" {
+        t.primed = true
+        t.settle()
+    } else if m.event == "output" {
+        let .Some(o) = (try std.json.decode<TheirOutput>(m.body)).ok() else { return }
+        // Con una terminal propia el programa escribe ahí, y aquí solo habla el depurador.
+        let theirs = t.launch.tty is .None && (o.category == "stdout" || o.category == "stderr")
+        if theirs { t.reports.push(.Output { bytes: std.bytes.of_str(o.output), program: true }) } else { t.remember(o.output) }
+    } else if m.event == "process" {
+        if (try std.json.decode<TheirProcess>(m.body)).ok() is .Some(p) { t.pid = p.pid }
+        t.begun()
+    } else if m.event == "breakpoint" {
+        let .Some(c) = (try std.json.decode<TheirChange>(m.body)).ok() else { return }
+        if c.breakpoint.id == 0 { return }
+        for f in 0..t.sent.len() {
+            for i in 0..t.sent[f].ids.len() {
+                if t.sent[f].ids[i] != c.breakpoint.id || i >= t.sent[f].got.len() { continue }
+                let now: Option<u64> = if c.breakpoint.verified && c.breakpoint.line > 0 { .Some(c.breakpoint.line - 1) } else { .None }
+                // Uno que ya ha encontrado se queda donde dijo, si no dice nada nuevo.
+                if c.breakpoint.verified && c.breakpoint.line == 0 { continue }
+                if t.sent[f].got[i] != now {
+                    t.sent[f].got[i] = now
+                    t.mark(f)
+                }
+            }
+        }
+    } else if m.event == "stopped" {
+        if t.status is .Over { return }
+        t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        // A la ventana solo se le dice cuando se sabe dónde: hasta entonces es como si corriera.
+        if t.status is .Stopped { t.resumed() }
+        t.held = true
+        t.going = 0
+        t.due = false
+        t.begun()
+        t.stop += 1
+        if t.reason.thread != 0 { t.thread = t.reason.thread }
+        // A la ventana solo se le calla la parada que se pidió: cualquier otra es del propio programa.
+        let quiet = t.hush && t.paused()
+        t.hush = false
+        // Lo que esperaba a que se parase se dice ahora.
+        t.sync()
+        if quiet && !t.pausing {
+            t.held = false
+            t.send_on("continue")
+            return
+        }
+        if t.thread == 0 { t.ask("threads", .Threads { stop: t.stop }) } else { t.ask_stack() }
+    } else if m.event == "continued" {
+        t.held = false
+        if t.status is .Stopped { t.resumed() }
+    } else if m.event == "exited" {
+        if (try std.json.decode<TheirExit>(m.body)).ok() is .Some(e) { t.code = .Some(e.code) }
+    } else if m.event == "terminated" {
+        if t.status is .Over { return }
+        t.status = .Over
+        t.lists.clear()
+        t.reports.push(.Ended { code: t.code })
+    }
+}
+
+/// Lee los mensajes enteros que haya en `back` y devuelve lo que significan para la ventana.
+pub fn Talk.read(mut t: Talk) -> Vec<Report> {
+    let at: u64 = 0
+    while !t.broken {
+        let n = t.back.len()
+        if t.skip > 0 {
+            let cut = std.num.min<u64>(t.skip, n - at)
+            t.skip -= cut
+            at += cut
+            if t.skip > 0 { break }
+        }
+        let end = std.bytes.find(t.back.view_of(), at, n, "\r\n\r\n")
+        // Una cabecera es una línea o dos: más que eso es otra cosa.
+        if end - at > 512 { t.broken = true }
+        if end == n || t.broken { break }
+        let .Some(len) = length_in(t.back.view_range(at, end)) else { t.broken = true; break }
+        if len > MOST_PACKET {
+            at = end + 4
+            t.skip = len
+            continue
+        }
+        if n - (end + 4) < len { break }
+        let message = (try std.json.decode_bytes<Packet>(t.back.view_range(end + 4, end + 4 + len))).ok()
+        at = end + 4 + len
+        let .Some(m) = message else { continue }
+        if m.kind == "response" { t.answer(m) } else if m.kind == "event" { t.happened(m) } else if m.kind == "request" {
+            // Pide algo al editor. Aquí no se hace nada de lo que pueda pedir, y hay que decírselo.
+            let reply = std.bytes.Bytes.new()
+            reply.push_str("{\"seq\":${t.seq},\"type\":\"response\",\"request_seq\":${m.seq},\"success\":false,")
+            key_text(mut reply, "command", m.command)
+            reply.push_str(",\"message\":\"not supported\"}")
+            t.seq += 1
+            t.out.push_str("Content-Length: ${reply.len()}\r\n\r\n")
+            t.out.push_bytes(reply.view_of())
+        }
+    }
+    t.back.consume(std.num.min<u64>(at, t.back.len()))
+    std.mem.take(mut t.reports)
+}

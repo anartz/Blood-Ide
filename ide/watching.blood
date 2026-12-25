@@ -1,0 +1,501 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El aspecto del depurador en la ventana. Mientras se depura un programa, la columna de la izquierda
+/// puede enseñar las funciones en marcha y lo que tienen, en lugar de los archivos; los botones de
+/// comprobar, probar y ejecutar dejan su sitio a los que hacen seguir el programa; y el código enseña
+/// dónde está parado.
+namespace ide
+
+/// El alto de una fila de las listas, y el de sus títulos.
+const ROW: f32 = 20.0
+const HEAD: f32 = 26.0
+/// Cuántas de las funciones en marcha están a la vista a la vez.
+const CALL_ROWS: u64 = 5
+/// Hasta qué profundidad se sigue lo que hay dentro de lo que hay, y cuántas filas puede haber: un
+/// depurador que diga que algo está dentro de sí mismo no pasa de ahí.
+const MOST_DEPTH: u64 = 24
+const MOST_ROWS: u64 = 5000
+/// El alto de la línea para escribirle al programa.
+const TYPED: f32 = 34.0
+
+/// Lo que enseña una fila de las variables. `path` es cómo se llegó a ella, por nombres, para que lo
+/// desplegado siga así mientras el programa va de línea en línea.
+pub struct VarRow { depth: u64, name: str, text: str, kind: str = "", ref: u64 = 0, open: bool = false, known: bool = true, path: str = "" }
+
+/// La fila bajo el puntero: cuál, a qué altura de la ventana, y desde cuándo.
+@derive(Copy, Eq)
+pub struct Tip { row: u64, y: f32, since: u64 = 0, told: bool = false }
+
+/// Cómo se enseña un punto de parada: como se puso; como el aro que deja donde se pidió, cuando el
+/// depurador lo ha movido; o como uno para el que el programa no tiene código.
+@derive(Copy, Eq, Show)
+pub enum Sign { Full, Ring, Empty }
+
+/// Lo que enseñan del depurador el margen y el código de un documento.
+pub struct Signs {
+    stops: Vec<(u64, Sign)> = []
+    /// La línea donde está parado el programa, si está en este documento, y la línea de la función a la
+    /// vista, si es otra.
+    here: Option<u64> = .None
+    outer: Option<u64> = .None
+}
+
+/// Lo que se puede hacer con el depurador en la ventana.
+pub enum Bug {
+    /// Empieza a depurar o, si el programa está corriendo, lo pone en pausa.
+    Debug
+    /// Hace seguir al programa: hasta que se pare solo, o un paso.
+    Drive(Option<Step>)
+    /// Enseña el depurador en la columna de la izquierda, o los archivos.
+    Side { shown: bool }
+    CallPick(u64)
+    CallScroll(u64)
+    /// Despliega una variable, o la pliega.
+    VarPick(u64)
+    VarScroll(u64)
+    /// El puntero llegó a una variable, con el sitio donde acaba su fila, o se ha ido; y se ha quedado quieto en ella.
+    VarOver { row: Option<u64>, y: f32 }
+    TipRest
+    /// Lo que se escribe para el programa: un cambio, enviarlo, y decir que no hay más.
+    TypedEdit(ui.FieldChange)
+    TypedSend
+    TypedEnd
+}
+
+/// Lo que la ventana guarda del depurador para ella.
+pub struct Sight {
+    /// La columna de la izquierda enseña el depurador en lugar de los archivos.
+    shown: bool = false
+    /// Cuál de los dos se ha elegido a mano, si se ha elegido alguno.
+    chosen: Option<bool> = .None
+    /// Lo que valía `Watch.turns` cuando se puso esto al día por última vez, cero en una sesión que acaba
+    /// de empezar, y la función que estaba a la vista.
+    turns: u64 = 0
+    of: str = ""
+    /// Lo que está desplegado.
+    unfolded: Vec<str> = []
+    /// Lo que se ha pedido desde que se paró el programa.
+    asked: Vec<u64> = []
+    calls_top: u64 = 0
+    vars_top: u64 = 0
+    tip: Option<Tip> = .None
+    /// Lo que se está escribiendo para el programa.
+    typed: ui.TextField = ui.TextField {}
+    /// El texto de cada documento cuando se compiló el programa, por su versión.
+    built: Vec<(str, u64)> = []
+}
+
+/// Si se está depurando un programa.
+pub fn App.debugging(app: App) -> bool { !(app.watch.phase is .Idle) }
+
+/// Si hay un programa al que se le pueda escribir. En Windows el depurador no le da terminal.
+pub fn App.can_type(app: App) -> bool { !std.os.windows() && app.watch.phase is .Running | .Stopped }
+
+/// Añade lo que hay bajo un número, y debajo lo que esté desplegado.
+fn add_rows(mut out: Vec<VarRow>, w: Watch, s: Sight, l: Lang, of: u64, depth: u64, path: str) {
+    let .Some(i) = w.level(of) else {
+        out.push(VarRow { depth, name: "", text: "…", known: false })
+        return
+    }
+    let level = w.levels[i]
+    if level.vars.is_empty() { out.push(VarRow { depth, name: "", text: l.say("(nothing)", "(nada)"), known: false }) }
+    for k in 0..level.vars.len() {
+        if out.len() >= MOST_ROWS { return }
+        let v = level.vars[k]
+        // Dos pueden llamarse igual: una variable y otra de un bloque interior.
+        let twin: u64 = 0
+        for j in 0..k { if level.vars[j].name == v.name { twin += 1 } }
+        let at = "${path}\n${v.name}${if twin > 0 { "\t${twin}" } else { "" }}"
+        let open = v.ref != 0 && depth < MOST_DEPTH && s.unfolded.contains(at)
+        out.push(VarRow { depth, name: v.name.clone(), text: one_line(v.text), kind: v.kind.clone(), ref: v.ref, open, known: v.known, path: at.clone() })
+        if open { add_rows(mut out, w, s, l, v.ref, depth + 1, at) }
+    }
+    if level.more { out.push(VarRow { depth, name: "", text: l.say("Only the first ${level.vars.len()} are listed", "Solo se listan los ${level.vars.len()} primeros"), known: false }) }
+}
+
+fn one_line(text: str) -> str { if text.contains("\n") { std.text.replace(text, "\n", " ") } else { text.clone() } }
+
+/// Las filas de lo que tiene la función a la vista.
+pub fn App.rows(app: App) -> Vec<VarRow> {
+    let out: Vec<VarRow> = []
+    let .Some(i) = app.watch.at else { return out }
+    if i >= app.watch.calls.len() { return out }
+    let c = app.watch.calls[i]
+    if c.ref != 0 { add_rows(mut out, app.watch, app.sight, app.lang, c.ref, 0, c.name) }
+    out
+}
+
+/// Pide lo que está desplegado y no se ha pedido desde que se paró el programa.
+pub fn ask_open(mut app: App) {
+    if !(app.watch.phase is .Stopped) { return }
+    let .Some(i) = app.watch.at else { return }
+    if i >= app.watch.calls.len() { return }
+    let wanted: Vec<u64> = [app.watch.calls[i].ref]
+    for r in app.rows() { if r.open { wanted.push(r.ref) } }
+    for ref in wanted {
+        if ref == 0 || app.watch.level(ref) is .Some(_) || app.sight.asked.contains(ref) { continue }
+        app.sight.asked.push(ref)
+        app.watch.ask(.Open(ref))
+    }
+}
+
+/// Deja que el depurador haga su trabajo y pone al día lo que se ve de él. Devuelve si hay que volver a
+/// dibujar la ventana. `room` es el alto del código en la ventana.
+pub fn watch_over(mut app: App, mut bug: Debugger, room: f32, now: u64) -> bool needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let before = app.debugging()
+    app.watch.stops = app.breakpoints()
+    app.watch.room = room
+    let said = debug(mut app, mut bug, now)
+    keep_up(mut app, before)
+    said
+}
+
+/// Pone lo que se ve del depurador como está él ahora. `before` dice si se estaba usando.
+pub fn keep_up(mut app: App, before: bool) {
+    if !app.debugging() {
+        if before { app.sight = Sight {} }
+        return
+    }
+    if !before {
+        app.sight = Sight {}
+        for d in app.docs { app.sight.built.push((d.path.clone(), d.buf.rev)) }
+    }
+    if app.watch.turns != app.sight.turns {
+        app.sight.turns = app.watch.turns
+        app.sight.asked.clear()
+        app.sight.tip = .None
+        if app.watch.phase is .Stopped {
+            app.sight.shown = app.sight.chosen ?? true
+            // La función a la vista está en la lista, esté dentro de lo que esté, y con quien la llamó debajo.
+            app.sight.calls_top = ((app.watch.at ?? 0) + 2).saturating_sub(CALL_ROWS)
+            let name = if app.watch.at is .Some(i) && i < app.watch.calls.len() { app.watch.calls[i].name.clone() } else { "" }
+            if name != app.sight.of {
+                app.sight.vars_top = 0
+                app.sight.of = move name
+            }
+            // Lo que tiene la función a la vista ya se ha pedido.
+            if app.watch.at is .Some(i) && i < app.watch.calls.len() { app.sight.asked.push(app.watch.calls[i].ref) }
+        }
+    }
+    ask_open(mut app)
+}
+
+/// Todos los puntos de parada que hay, por archivo. Los de un texto que no es el que se compiló se
+/// quedan como estaban: sus líneas son ahora otras.
+pub fn App.breakpoints(app: App) -> Vec<Stops> {
+    let out: Vec<Stops> = []
+    for d in app.docs {
+        let changed = app.debugging() && app.sight.built.any { b => b.0 == d.path && b.1 != d.buf.rev }
+        if !changed {
+            if !d.buf.stops.is_empty() { out.push(Stops { path: d.path.clone(), lines: d.buf.stops.clone() }) }
+            continue
+        }
+        for s in app.watch.stops { if s.path == d.path { out.push(s.clone()) } }
+    }
+    for s in app.stops { out.push(s.clone()) }
+    out
+}
+
+/// Lo que enseña un documento del depurador.
+pub fn App.signs(app: App, i: u64) -> Signs {
+    let d = app.docs[i]
+    let out = Signs {}
+    let put: Option<u64> = if app.debugging() { for k in 0..app.watch.marked.len() { if app.watch.marked[k].path == d.path { break .Some(k) } } else { .None } } else { .None }
+    for line in d.buf.stops {
+        // Hasta que el depurador habla de él, no se sabe nada de él.
+        let sign: Sign = .Full
+        if put is .Some(k) {
+            for p in app.watch.marked[k].lines {
+                if p.asked != line { continue }
+                match p.line {
+                    .None => { sign = .Empty }
+                    .Some(real) => if real != line {
+                        sign = .Ring
+                        out.stops.push((real, .Full))
+                    }
+                }
+            }
+        }
+        out.stops.push((line, sign))
+    }
+    if app.watch.phase is .Stopped && app.watch.at is .Some(at) {
+        let calls = app.watch.calls
+        // Donde está parado es el código más interior que haya para enseñar: una trampa es una función aparte, sin código.
+        let first = for k in 0..calls.len() { if calls[k].path is .Some(_) { break k } } else { 0 }
+        if first < calls.len() && calls[first].path is .Some(p) && p == d.path { out.here = .Some(calls[first].line) }
+        if at > first && at < calls.len() && calls[at].path is .Some(p) && p == d.path { out.outer = .Some(calls[at].line) }
+    }
+    out
+}
+
+/// Cómo enseña una línea del margen su punto de parada, si lo tiene: uno que se para ahí va por encima de uno que no.
+pub fn Signs.at(s: Signs, line: u64) -> Option<Sign> {
+    let found: Option<Sign> = .None
+    for (at, sign) in s.stops { if at == line && !(found == .Some(.Full)) { found = .Some(sign) } }
+    found
+}
+
+/// Cómo están las cosas, para la barra de estado.
+pub fn App.standing(app: App) -> str {
+    let l = app.lang
+    match app.watch.phase {
+        .Idle => ""
+        .Building => l.say("Building…", "Compilando…")
+        .Preparing | .Starting => l.say("Starting the debugger…", "Arrancando el depurador…")
+        .Running => l.say("Running", "En marcha")
+        .Ending => l.say("Ending…", "Terminando…")
+        .Stopped => match app.watch.why {
+            .Some(.Breakpoint) => l.say("Stopped at a breakpoint", "Detenido en un punto de parada")
+            .Some(.Step) | .None => l.say("Stopped", "Detenido")
+            .Some(.Pause) => l.say("Paused", "En pausa")
+            .Some(.Trap(what)) => l.say("Stopped: the program was about to fail (${what})", "Detenido: el programa iba a fallar (${what})")
+            .Some(.Signal(what)) => l.say("Stopped: ${what}", "Detenido: ${what}")
+        }
+    }
+}
+
+/// Cómo se llaman las teclas que hacen seguir al programa.
+fn drive_key(what: Step) -> str {
+    if std.os.macos() { return match what { .Over => "⌘'", .Into => "⌘;", .Out => "⇧⌘;" } }
+    match what { .Over => "F10", .Into => "F11", .Out => "F11" }
+}
+
+/// Los botones mientras se depura un programa, en el sitio de los que ponen algo en marcha.
+fn draw_drive(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    let shift = l.say("Shift+", "Mayús+")
+    let stopped = app.watch.phase is .Stopped
+    let going = app.watch.phase is .Running
+    let st = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !stopped }
+    if going { ui.kit.button(mut v, "pause", l.say("Pause  F6", "Pausa  F6"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, .Dark, .Bug(.Debug)) }
+        else { ui.kit.button(mut v, "go", l.say("Continue  F5", "Continuar  F5"), ui.kit.ButtonStyle { kind: .Primary, ..st }, .Dark, .Bug(.Drive(.None))) }
+    ui.kit.button(mut v, "over", "${l.say("Next", "Siguiente")}  ${drive_key(.Over)}", st, .Dark, .Bug(.Drive(.Some(.Over))))
+    ui.kit.button(mut v, "into", "${l.say("Into", "Entrar")}  ${drive_key(.Into)}", st, .Dark, .Bug(.Drive(.Some(.Into))))
+    ui.kit.button(mut v, "out", "${l.say("Out", "Salir")}  ${if std.os.macos() { "" } else { shift }}${drive_key(.Out)}", st, .Dark, .Bug(.Drive(.Some(.Out))))
+}
+
+/// Las teclas del depurador, esté donde esté el teclado.
+fn drive_keys(app: App, mut v: ui.View<Msg>) {
+    v.key(.F { n: 6u8 }, ui.Mods {}, .Bug(.Debug))
+    v.key(.F { n: 9u8 }, ui.Mods {}, .Breakpoint { y: .None })
+    if !app.debugging() { return }
+    v.key(.F { n: 10u8 }, ui.Mods {}, .Bug(.Drive(.Some(.Over))))
+    v.key(.F { n: 11u8 }, ui.Mods {}, .Bug(.Drive(.Some(.Into))))
+    v.key(.F { n: 11u8 }, ui.Mods { shift: true }, .Bug(.Drive(.Some(.Out))))
+    // En un Mac el sistema se queda F11 para él.
+    if std.os.macos() {
+        v.key(.Char { ch: 39u32 }, ui.Mods { cmd: true }, .Bug(.Drive(.Some(.Over))))
+        v.key(.Char { ch: 59u32 }, ui.Mods { cmd: true }, .Bug(.Drive(.Some(.Into))))
+        v.key(.Char { ch: 59u32 }, ui.Mods { cmd: true, shift: true }, .Bug(.Drive(.Some(.Out))))
+        v.key(.Char { ch: 92u32 }, ui.Mods { cmd: true }, if app.watch.phase is .Running { .Bug(.Debug) } else { .Bug(.Drive(.None)) })
+    }
+}
+
+/// Enseña un texto en una fila de una lista, en `w` de ancho, cortado si no cabe. Devuelve dónde acaba.
+fn paint_cut(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, cell: f32, color: u32) -> f32 {
+    let room = ((w - x) / cell).to_i64()
+    if room < 2 || text.is_empty() { return x }
+    let shown = cut_to(text, room.to_u64())
+    let wide = v.measure_text(shown, code_font())
+    let _ = v.paint_text(shown, ui.PaintText { at: ui.Rect.new(x, y + DROP, w - x, ROW), color: rgb(color), font: code_font() })
+    x + wide
+}
+
+/// Un texto con `most` caracteres como mucho.
+fn cut_to(text: str, most: u64) -> str {
+    // Un byte es una casilla como poco: un texto corto no hace falta contarlo.
+    if text.len() <= most || std.text.char_count(text) <= most { return text.clone() }
+    let out = ""
+    let n: u64 = 0
+    for c in text.chars() {
+        if n + 1 >= most { break }
+        out.push_char(c)
+        n += 1
+    }
+    "${out}…"
+}
+
+fn list_title(mut v: ui.View<Msg>, key: str, text: str) {
+    let st = v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 6.0) })
+    v.text_box(key, text, .Fill, .Fixed { pt: HEAD }, st)
+}
+
+/// Las funciones en marcha, primero la más interior, y lo que tiene la que está a la vista.
+fn draw_watch(app: App, mut v: ui.View<Msg>, h: f32, cell: f32) {
+    let l = app.lang
+    if !(app.watch.phase is .Stopped) {
+        let st = v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 10.0) })
+        v.text_box("standing", app.standing(), .Fill, .Fill, st)
+        return
+    }
+    list_title(mut v, "calls-title", l.say("Running functions", "Funciones en marcha"))
+    let calls = app.watch.calls
+    let shown = std.num.min<u64>(std.num.max<u64>(calls.len(), 1), CALL_ROWS)
+    let calls_h = shown.to_f32() * ROW + 2.0
+    let calls_max = calls.len().saturating_sub(shown)
+    let calls_top = std.num.min<u64>(app.sight.calls_top, calls_max)
+    let clip = v.style(ui.Style { clip_children: true })
+    v.stack("calls", ui.Box { w: .Fill, h: .Fixed { pt: calls_h }, style: clip }) { mut v =>
+        for i in calls_top..std.num.min<u64>(calls_top + shown + 1, calls.len()) {
+            let y = (i - calls_top).to_f32() * ROW
+            let c = calls[i]
+            if app.watch.at == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, SIDE, ROW), fill: rgb(0x2f4870u32) }) }
+            let place = if c.path is .Some(path) { "${short(path)}:${c.line.saturating_add(1)}" } else { "" }
+            // El sitio va siempre entero, a la derecha: lo que se corta son los nombres.
+            let wide = place.len().to_f32() * cell
+            let _ = paint_cut(mut v, c.name, 12.0, y, SIDE - wide - 12.0, cell, if c.path is .None { 0x8b8b95u32 } else { 0xe4e4e7u32 })
+            let _ = paint_cut(mut v, place, SIDE - wide - 8.0, y, SIDE, cell, 0x8b8b95u32)
+        }
+    }
+    let blocked = app.busy()
+    let n = calls.len()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Bug(.CallScroll(wheel_to(calls_top, dy, calls_max))))
+            .Down { button: .Left, .. } => {
+                let i = calls_top + (std.f32.max(e.y, 0.0) / ROW).to_u64()
+                if i < n { .Send(.Bug(.CallPick(i))) } else { .Pass }
+            }
+            _ => .Pass
+        }
+    }
+    ui.kit.divider_h(mut v, "d-vars", .Dark)
+    list_title(mut v, "vars-title", l.say("Variables", "Variables"))
+    let rows = app.rows()
+    let vars_h = std.f32.max(h - HEAD * 2.0 - calls_h - 1.0, ROW * 2.0)
+    let fit = (vars_h / ROW).to_u64()
+    let max = rows.len().saturating_sub(fit)
+    let top = std.num.min<u64>(app.sight.vars_top, max)
+    let over: Option<u64> = if app.sight.tip is .Some(t) { .Some(t.row) } else { .None }
+    v.stack("vars", ui.Box { w: .Fill, h: .Fixed { pt: vars_h }, style: clip }) { mut v =>
+        for i in top..std.num.min<u64>(top + fit + 1, rows.len()) {
+            let y = (i - top).to_f32() * ROW
+            let r = rows[i]
+            if over == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, SIDE, ROW), fill: rgb(0x27272au32) }) }
+            let x = 10.0 + r.depth.to_f32() * 12.0
+            if r.ref != 0 { let _ = paint_cut(mut v, if r.open { "▾" } else { "▸" }, x, y, SIDE, cell, 0xa1a1aau32) }
+            let end = paint_cut(mut v, r.name, x + 14.0, y, SIDE - 6.0, cell, 0x9cc9ffu32)
+            // De lo que solo se ve al desplegarlo, lo que es.
+            let text = if r.text.is_empty() { r.kind } else { r.text }
+            let _ = paint_cut(mut v, text, if r.name.is_empty() { end } else { end + cell }, y, SIDE - 6.0, cell, if r.known && !r.text.is_empty() { 0xd4d4d8u32 } else { 0x77777fu32 })
+        }
+    }
+    let count = rows.len()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        let i = top + (std.f32.max(e.y, 0.0) / ROW).to_u64()
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Bug(.VarScroll(wheel_to(top, dy, max))))
+            .Down { button: .Left, .. } => if i < count { .Send(.Bug(.VarPick(i))) } else { .Pass }
+            .Move => {
+                let next: Option<u64> = if i < count { .Some(i) } else { .None }
+                if next == over { .Pass } else { .Send(.Bug(.VarOver { row: next, y: e.rect.y + (i - top + 1).to_f32() * ROW })) }
+            }
+            .Leave => if over is .Some(_) { .Send(.Bug(.VarOver { row: .None, y: 0.0 })) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+/// Lo que hay que decir de una variable cuando el puntero se queda en ella: su tipo y su valor entero.
+pub fn tip_lines(r: VarRow, cols: u64) -> Vec<CardLine> {
+    let out: Vec<CardLine> = []
+    if r.name.is_empty() { return out }
+    add_wrapped(mut out, if r.kind.is_empty() { r.name.clone() } else { "${r.name}: ${r.kind}" }, .Code, cols)
+    if !r.text.is_empty() { add_wrapped(mut out, r.text, .Plain, cols) }
+    if out.len() > 12 {
+        out.truncate(11)
+        out.push(CardLine { text: "…", look: .Plain })
+    }
+    out
+}
+
+/// El recuadro de la variable bajo el puntero, sobre el código que tiene al lado.
+fn draw_tip(app: App, mut v: ui.View<Msg>, cell: f32) {
+    let .Some(t) = app.sight.tip else { return }
+    if !t.told || !app.sight.shown || !(app.watch.phase is .Stopped) { return }
+    let rows = app.rows()
+    if t.row >= rows.len() { return }
+    let room = v.width() - SIDE - 24.0
+    let lines = tip_lines(rows[t.row], std.num.clamp<u64>((room / cell).to_u64().saturating_sub(2), 16, 84))
+    if lines.is_empty() { return }
+    let cols: u64 = 8
+    for line in lines { cols = std.num.max<u64>(cols, std.text.char_count(line.text)) }
+    let (w, h) = ((cols + 2).to_f32() * cell, lines.len().to_f32() * LINE + 4.0)
+    let y = std.f32.max(std.f32.min(t.y - ROW, v.height() - STATUS - h - 4.0), 0.0)
+    v.stack("tip", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(SIDE + 4.0, y, w, h), fill: rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: rgb(0x3f3f46u32) })
+        let painter = Painter.new("blood")
+        let spans: Vec<syntax.Span> = []
+        let parts: Vec<Part> = []
+        for k in 0..lines.len() {
+            let s = Slot { y: y + 2.0 + k.to_f32() * LINE, left: PAD - SIDE - 4.0 - cell, first: 0, last: cols, cell }
+            if lines[k].look is .Code {
+                painter.line(lines[k].text, mut spans, mut parts)
+                paint_parts(mut v, lines[k].text, parts, s)
+            } else { let _ = paint_span(mut v, lines[k].text, 0, lines[k].text.len(), 0, s, rgb(0xb4b4bcu32)) }
+        }
+    }
+}
+
+/// La línea para escribirle al programa, debajo de lo que él escribe.
+fn draw_typed(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    v.row("typed", ui.Box { w: .Fill, h: .Fixed { pt: TYPED }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: v.style(ui.Style { bg: .Some(rgb(0x111113u32)) }) }) { mut v =>
+        let st = input_style(mut v, v.scope_id().child("line"), app.sight.typed.value.is_empty())
+        v.text_field("line", l.say("Type for the program and press Enter", "Escribe para el programa y pulsa Intro"), app.sight.typed, ui.FieldSpec { h: .Fixed { pt: 26.0 }, style: st }) { move change => .Bug(.TypedEdit(move change)) }
+        v.on_key(.Enter, ui.Mods {}, .Bug(.TypedSend))
+        // Como en una terminal, Ctrl+D dice que no hay más.
+        v.on_key(.Char { ch: 100u32 }, if std.os.macos() { ui.Mods { ctrl: true } } else { ui.Mods { cmd: true } }, .Bug(.TypedEnd))
+    }
+}
+
+/// Responde a lo que se hace con el depurador en la ventana.
+pub fn on_bug(mut app: App, move what: Bug) needs { ui.WindowHost, std.sys.Fs } {
+    match move what {
+        .Debug => {
+            app.notice = ""
+            if !app.debugging() { app.watch.ask(.Start) } else if app.watch.phase is .Running { app.watch.ask(.Pause) }
+        }
+        .Drive(how) => {
+            if !(app.watch.phase is .Stopped) { return }
+            app.watch.ask(if how is .Some(step) { .Step(step) } else { .Go })
+        }
+        .Side { shown } => {
+            if !app.debugging() { return }
+            app.sight.shown = shown
+            app.sight.chosen = .Some(shown)
+        }
+        .CallScroll(top) => { app.sight.calls_top = top }
+        .CallPick(i) => {
+            if !(app.watch.phase is .Stopped) || i >= app.watch.calls.len() { return }
+            app.watch.at = .Some(i)
+            app.sight.vars_top = 0
+            show_call(mut app)
+            ask_open(mut app)
+        }
+        .VarScroll(top) => {
+            app.sight.vars_top = top
+            app.sight.tip = .None
+        }
+        .VarPick(i) => {
+            app.sight.tip = .None
+            let rows = app.rows()
+            if i >= rows.len() || rows[i].ref == 0 { return }
+            let path = rows[i].path.clone()
+            if rows[i].open { app.sight.unfolded.retain { p => p != path } } else { app.sight.unfolded.push(path) }
+            ask_open(mut app)
+        }
+        .VarOver { row, y } => { app.sight.tip = if row is .Some(i) { .Some(Tip { row: i, y, since: ui.WindowHost.now_ns() }) } else { .None } }
+        .TipRest => { if app.sight.tip is .Some(t) { app.sight.tip = .Some(Tip { told: true, ..t }) } }
+        .TypedEdit(change) => { let _ = app.sight.typed.apply_change(change) }
+        .TypedSend => {
+            if !app.can_type() { return }
+            app.watch.ask(.Type("${app.sight.typed.value}\n"))
+            app.sight.typed = ui.TextField {}
+            app.out_follow = true
+        }
+        .TypedEnd => { if app.can_type() { app.watch.ask(.Type("\u{4}")) } }
+    }
+}
