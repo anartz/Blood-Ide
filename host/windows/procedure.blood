@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The window's procedure: Windows calls it with everything that happens to the window.
+namespace host.windows
+
+/// The lower 16 bits, that may say a number less than 0.
+fn low_half(n: i64) -> f32 {
+    let v = n & 0xFFFF
+    (if v >= 0x8000 { v - 0x10000 } else { v }).to_f32()
+}
+
+/// What the procedure answers a message with, or nothing when Windows is to do as it would by itself.
+fn answer(window: u64, cell: u64, kind: u32, w: u64, l: i64) -> Option<i64> needs { Win, C, Calls, std.Unsafe } {
+    let f = match facts(cell) {
+        .Some(f) => f
+        // Left to itself, Windows ends a window that is asked to close.
+        .None => return if kind == WM_CLOSE { .Some(0) } else { .None }
+    }
+    if f.closing { return if kind == WM_CLOSE { .Some(0) } else { .None } }
+    if kind == WM_MOUSEMOVE || kind == WM_LBUTTONDOWN || kind == WM_LBUTTONUP {
+        pointer(window, cell, f, kind, l)
+        return .Some(0)
+    }
+    if kind == WM_MOUSELEAVE { change(cell, .Tracked { on: false }); return .Some(0) }
+    if kind == WM_MOUSEWHEEL || kind == WM_MOUSEHWHEEL {
+        // A notch is 120, and 24 points.
+        let points = low_half((w >> 16).to_i64()) / 120.0 * 24.0
+        let _ = note(cell, if kind == WM_MOUSEWHEEL { host.event(host.EV_SCROLL, held_mods(), 0, host.fp16(points), now_ns()) } else { host.event(host.EV_SCROLL, held_mods(), host.fp16(0.0 - points), 0, now_ns()) })
+        return .Some(0)
+    }
+    if kind == WM_SETCURSOR {
+        // Over the edges and the title bar the pointer is Windows' business.
+        if (l & 0xFFFF) != 1 { return .None }
+        let _ = Win.set_cursor(f.cursor)
+        return .Some(1)
+    }
+    if kind == WM_KEYDOWN || kind == WM_SYSKEYDOWN { return if key_down(cell, w.to_u32(), l, kind == WM_SYSKEYDOWN) { .Some(0) } else { .None } }
+    if kind == WM_KEYUP || kind == WM_SYSKEYUP {
+        tell_mods(cell, held_mods(), now_ns())
+        return if kind == WM_KEYUP { .Some(0) } else { .None }
+    }
+    if kind == WM_CHAR { typed(cell, (w & 0xFFFFFFFF).to_u32(), l); return .Some(0) }
+    if kind == WM_UNICHAR {
+        // Whoever sends 0xFFFF asks whether this message is understood.
+        if w == 0xFFFF { return .Some(1) }
+        typed(cell, (w & 0xFFFFFFFF).to_u32(), l)
+        return .Some(0)
+    }
+    if kind == WM_SIZE {
+        let (pw, ph) = ((l & 0xFFFF).to_i32(), ((l >> 16) & 0xFFFF).to_i32())
+        // Minimised, it keeps the size it will come back with.
+        if w != 1 && pw != 0 && ph != 0 { sized(cell, pw, ph) }
+        return .Some(0)
+    }
+    if kind == WM_PAINT { painted(window, cell); return .Some(0) }
+    if kind == WM_ERASEBKGND { return .Some(1) }
+    if kind == WM_GETMINMAXINFO {
+        if f.min_w <= 0.0 && f.min_h <= 0.0 { return .None }
+        least(f, l.to_u64())
+        return .Some(0)
+    }
+    if kind == WM_DPICHANGED { rescaled(window, cell, ((w >> 16) & 0xFFFF).to_u32(), l.to_u64()); return .Some(0) }
+    if kind == WM_SETFOCUS || kind == WM_KILLFOCUS { focus(cell, kind == WM_SETFOCUS); return .Some(0) }
+    if kind == WM_CLOSE { let _ = note(cell, host.event(host.EV_QUIT, 0u32, 0, 0, now_ns())); return .Some(0) }
+    // Alt alone would open a menu this window does not have, and stop the window until another key;
+    // Alt and the space bar open the window's own.
+    if kind == WM_SYSCOMMAND { return if (w & 0xFFF0) == 0xF100 && l != 32 { .Some(0) } else { .None } }
+    // And Alt with a letter would beep, for want of that menu.
+    if kind == WM_MENUCHAR { return .Some(0x10000) }
+    if kind == WM_SETTINGCHANGE {
+        if is_colors(l.to_u64()) { let _ = paint_title(window, f.light) }
+        return .Some(0)
+    }
+    .None
+}
+
+/// The pointer moves, or its main button goes down or up. `l` is where, in pixels, in two halves that
+/// may be less than 0: a drag leaves the window.
+fn pointer(window: u64, cell: u64, f: Facts, kind: u32, l: i64) needs { Win, std.Unsafe } {
+    let what = host.EV_MOVE
+    if kind == WM_LBUTTONDOWN {
+        let _ = Win.set_capture(window)
+        what = host.EV_DOWN
+    } else if kind == WM_LBUTTONUP {
+        if Win.capture() == window { let _ = Win.release_capture() }
+        what = host.EV_UP
+    } else { watch_leave(window, cell) }
+    let x = low_half(l) / f.scale
+    let y = low_half(l >> 16) / f.scale
+    let _ = note(cell, host.event(what, held_mods(), host.fp16(x), host.fp16(y), now_ns()))
+}
+
+/// Has Windows say when the pointer leaves the window: it says so once each time it is asked.
+fn watch_leave(window: u64, cell: u64) needs { Win, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let asked = post.mail[0].tracked
+    post.mail[0].tracked = true
+    std.hot.box_restore<Post>(move lease, move post)
+    if asked { return }
+    let ask = Track { size: 24u32, flags: 2u32, window, hover: 0u32, spare: 0u32 }
+    if Win.track(mut ask) == 0 { change(cell, .Tracked { on: false }) }
+}
+
+fn focus(cell: u64, on: bool) needs { Win, std.Unsafe } {
+    let ts = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if !on { post.mail[0].half = 0u16 }
+    if post.mail[0].facts.focused != on {
+        post.mail[0].facts.focused = on
+        let _ = post.mail[0].inbox.push(host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, ts))
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_procedure")
+pub fn on_message(window: u64, kind: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Sys } {
+        if kind == WM_NCCREATE {
+            // `CREATESTRUCTW` begins with what was given to `CreateWindowExW` last: the cell.
+            let _ = Win.set_long(window, USERDATA, word(l.to_u64(), 0))
+            return Win.default(window, kind, w, l)
+        }
+        let cell = Win.long(window, USERDATA)
+        // The first message comes before the cell does.
+        if cell == 0 { return Win.default(window, kind, w, l) }
+        let said = provide { Calls } { answer(window, cell, kind, w, l) }
+        said ?? Win.default(window, kind, w, l)
+    }
+}

@@ -3,7 +3,7 @@
 # Copyright (C) 2026 anartz
 # Brings Blood's own packages that the IDE uses, among them its window library, to `pkg/`, and applies
 # the fixes in `patches/`. It can be repeated: it does nothing if they are already there.
-# The window library comes with one host for each system. The systems in `ours` have theirs written
+# The window library comes with one host for each system. Those in `ours`, by its own names, are written
 # in this repository, in `host/`: for them Blood's is not brought, and the library's list of what it
 # is made of is the one kept in `patches/ui-package.blood`, which no longer names it.
 set -euo pipefail
@@ -12,8 +12,8 @@ version=v0.0.19
 commit=2d107f1
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-fixes=(intel-gpu win-clipboard)
-ours=(linux)
+fixes=(intel-gpu)
+ours=(linux win)
 mark="$version ${ours[*]} $({ for f in "${fixes[@]}"; do cat "patches/$f.patch"; done; cat patches/ui-package.blood; } | cksum)"
 [ "$(cat pkg/.version 2>/dev/null || true)" != "$mark" ] || exit 0
 

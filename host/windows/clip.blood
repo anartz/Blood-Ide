@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The clipboard: text, as UTF-16 in memory that Windows keeps.
+namespace host.windows
+
+/// Text in UTF-16, as the clipboard names it.
+const UNICODE_TEXT: u32 = 13u32
+
+/// Opens the clipboard. Only one program has it at a time, and whatever keeps a history of it takes
+/// it right after every copy: a refusal is a matter of milliseconds, so it is asked for up to 200 ms.
+fn open_clipboard(win: u64) -> bool needs { Win } {
+    for _ in 0u64..20 {
+        if Win.open_clipboard(win) != 0 { return true }
+        Win.sleep(10u32)
+    }
+    false
+}
+
+pub fn clip_write(cell: u64, text: [u8]) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if text.len > 2147483647 { return 0 }
+    let n = if text.len == 0 { 0 } else { Win.to_wide(UTF8, 0u32, text, text.len.to_i32(), 0, 0) }
+    if text.len > 0 && n <= 0 { return 0 }
+    // Memory that can move, filled with zeros: the text ends in one.
+    let h = Win.global_alloc(0x42u32, (n.to_u64() + 1) * 2)
+    if h == 0 { return 0 }
+    let at = Win.global_lock(h)
+    let put = at != 0 && (n == 0 || Win.to_wide(UTF8, 0u32, text, text.len.to_i32(), at, n) == n)
+    if at != 0 { let _ = Win.global_unlock(h) }
+    if !put || !open_clipboard(f.win) {
+        let _ = Win.global_free(h)
+        return 0
+    }
+    // Once taken, the memory is Windows'.
+    let ok = Win.empty_clipboard() != 0 && Win.set_clipboard(UNICODE_TEXT, h) != 0
+    if !ok { let _ = Win.global_free(h) }
+    let _ = Win.close_clipboard()
+    if ok { 1 } else { 0 }
+}
+
+/// Copies the clipboard's text to `out`, whole letters up to its end, and returns how many bytes it
+/// took; with no room at all in `out`, how many it would take.
+pub fn clip_read(cell: u64, mut out: [u8]) -> u64 needs { Win, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if !open_clipboard(f.win) { return 0 }
+    let n: u64 = 0
+    let h = Win.clipboard(UNICODE_TEXT)
+    if h != 0 {
+        let room = Win.global_size(h) / 2
+        let at = if room > 0 { Win.global_lock(h) } else { 0 }
+        if at != 0 {
+            let units: u64 = 0
+            while units < room && units < 2147483647 && u16_at(at, units * 2) != 0u16 { units += 1 }
+            if units > 0 { n = read_units(at, units.to_i32(), mut out) }
+            let _ = Win.global_unlock(h)
+        }
+    }
+    let _ = Win.close_clipboard()
+    n
+}
+
+fn read_units(at: u64, units: i32, mut out: [u8]) -> u64 needs { Win, C, std.Unsafe } {
+    let need = Win.to_bytes(UTF8, 0u32, at, units, 0, 0, 0, 0)
+    if need <= 0 { return 0 }
+    if out.len == 0 { return need.to_u64() }
+    let all = C.calloc(need.to_u64(), 1)
+    if all == 0 { return 0 }
+    let got = Win.to_bytes(UTF8, 0u32, at, units, all, need, 0, 0).to_u64()
+    let n = std.num.min<u64>(got, out.len)
+    // Not in the middle of a letter.
+    if n < got { while n > 0 && (u8_at(all, n) & 0xC0u8) == 0x80u8 { n -= 1 } }
+    if n > 0 { let _ = C.take(mut out, all, n) }
+    C.free(all)
+    n
+}

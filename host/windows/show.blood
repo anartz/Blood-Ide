@@ -1,0 +1,76 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Draws the frames, and puts on the window what has changed of the canvas. The canvas is laid out
+/// as Windows wants a picture, so nothing is copied on the way.
+namespace host.windows
+
+/// Shows a rectangle of the canvas, in pixels.
+fn blit(s: Shell, d: host.Damage) needs { Win } {
+    let (w, h) = (s.canvas.w, s.canvas.h)
+    let (x1, y1) = (std.num.min<u64>(d.x1, w), std.num.min<u64>(d.y1, h))
+    if d.x0 >= x1 || d.y0 >= y1 { return }
+    let dc = Win.dc(s.win)
+    if dc == 0 { return }
+    // Only the rows that changed are described: a part of a picture whose first row is the top one
+    // would be counted from its bottom.
+    let rows = y1 - d.y0
+    let head = BitmapHeader { size: 40u32, width: w.to_i32(), height: 0 - rows.to_i32(), planes: 1u16, bits: 32u16, compression: 0u32, image_size: 0u32, x_per_m: 0, y_per_m: 0, used: 0u32, important: 0u32 }
+    let _ = Win.blit(dc, d.x0.to_i32(), d.y0.to_i32(), (x1 - d.x0).to_u32(), rows.to_u32(), d.x0.to_i32(), 0, 0u32, rows.to_u32(), s.canvas.px.view_of()[d.y0 * w..y1 * w], head, 0u32)
+    let _ = Win.release_dc(s.win, dc)
+}
+
+/// Shows again what Windows has asked for, if the window's work is in its box and it has drawn anything.
+fn show_owed(window: u64) needs { Win, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let d = take_owed(slot.shell[0].cell)
+    if slot.shell[0].tally.frames > 0 { blit(slot.shell[0], d) }
+    std.hot.box_restore<Slot>(move lease, move slot)
+}
+
+/// Draws a frame and shows what changed of it. Returns the microseconds it took, never 0 when shown.
+pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], flags: u64, sidebar_w: f32) -> u64 needs { Win, C, std.Unsafe } {
+    let .Some(f) = facts(s.cell) else { return 0 }
+    if (flags & 8) != 0 { return 0 }
+    let active = (flags & 1) != 0
+    if !f.visible {
+        if !active { change(s.cell, .Animating { on: false, next: 0 }) }
+        return 0
+    }
+    let t0 = now_ns()
+    animate(s.cell, active, t0)
+    s.canvas.resize(std.f32.round(f.w_pt.to_f32() * f.scale).to_u64(), std.f32.round(f.h_pt.to_f32() * f.scale).to_u64(), f.scale)
+    s.text.set_scale(f.scale)
+    s.text.begin_frame()
+    s.runs.clear()
+    s.glyphs.clear()
+    s.text.shape_runs(runs, text, clips, mut s.runs, mut s.glyphs)
+    if s.text.atlas.epoch != s.atlas_epoch {
+        s.atlas_epoch = s.text.atlas.epoch
+        s.canvas.forget()
+    }
+    let ts = now_ns()
+    let d = s.canvas.paint(quads, clips, s.runs.view_of(), s.glyphs.view_of(), s.text.atlas.px.view_of(), sidebar_w)
+    let t1 = now_ns()
+    blit(s, host.joined(d, take_owed(s.cell)))
+    let t2 = now_ns()
+    s.tally.frames += 1
+    s.tally.shape_ns += ts - t0
+    s.tally.paint_ns += t1 - ts
+    s.tally.show_ns += t2 - t1
+    s.tally.tiles += d.tiles
+    s.tally.undrawn += s.canvas.skipped
+    s.canvas.skipped = 0
+    // While something moves, no more frames than the screen shows. An edge being dragged does not wait.
+    if active && !f.in_live && !d.is_empty() { let _ = Win.dwm_flush() }
+    std.num.max<u64>((t2 - t0) / 1000, 1)
+}
+
+/// Starts or ends the ticks, as a frame says that something moves or not.
+fn animate(cell: u64, active: bool, now: u64) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if active && !post.mail[0].animating { post.mail[0].next_tick = now + host.TICK_NS }
+    post.mail[0].animating = active
+    std.hot.box_restore<Post>(move lease, move post)
+}
