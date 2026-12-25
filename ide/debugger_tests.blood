@@ -1198,3 +1198,116 @@ test "debugger: with lldb, a step after a pause is a step of the program's own c
         assert steps_home(mut d) == ""
     }
 }
+
+/// A breakpoint put while the program runs, here while it waits for something to be typed: the
+/// program is stopped for a moment to tell the debugger, and neither the window nor the
+/// program notices. Returns what was wrong, or nothing where nothing can be typed for it.
+fn marked_unseen(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => wrote_text(g).contains("name? ") || has_stopped(g) || is_done(g) }
+    if d.typing() {
+        w.unless("it runs, and waits to be answered: ${in_words(got)}", d.phase == .Running && !has_stopped(got))
+        got.clear()
+        let begun = std.sys.Clock.now()
+        d.mark([Stops { path: path.clone(), lines: [8] }])
+        let _ = pump(mut d, 10000, mut got) { g => marks_in(g).contains("8>") || has_stopped(g) || is_done(g) }
+        let took = (std.sys.Clock.now() - begun) / 1000000
+        // All the window hears of it is where the breakpoint is.
+        w.same("what the window is told", in_words(got), "marked main.blood: 8>8\n")
+        w.unless("within a moment (${took} ms), and it still runs", took < 2000 && d.phase == .Running)
+        got.clear()
+        let _ = d.type("Ana\n")
+        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+        // Nothing of what was typed went missing with that stop, and it stops where it was told.
+        let count = if std.os.windows() { "5" } else { "4" }
+        w.same("what it wrote", wrote_text(got), "Ana\ngot ${count}\ncareful\n")
+        w.has("it stops at the breakpoint", in_words(got), "stopped breakpoint at main.blood:8 in probe.main")
+        w.same("what it read", var_named(inside(mut d, call_named(got, "probe.main")), "got").text, count)
+    }
+    d.halt(std.sys.Clock.now())
+    got.clear()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.all
+}
+
+test "debugger: with gdb, a breakpoint put while the program runs is taken unseen, and nothing typed is lost" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert marked_unseen(mut d, path) == ""
+    }
+}
+
+test "debugger: with lldb, a breakpoint put while the program runs is taken unseen, and nothing typed is lost" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert marked_unseen(mut d, path) == ""
+    }
+}
+
+/// A step over a line that waits for something to be typed, and a breakpoint put while it
+/// waits: the step still ends on the next line. `lldb` is told of the breakpoint at once; `gdb`
+/// would lose the step with the stop that takes, so it is told when the step ends.
+fn step_kept(mut d: Debugger, path: str, at_once: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("the first stop", in_words(got), "stopped breakpoint at main.blood:5 in probe.main")
+    if d.typing() && d.phase is .Stopped {
+        got.clear()
+        d.step(.Over)
+        // It is reading now, and stays so until something is typed.
+        let _ = pump(mut d, 400, mut got) { g => has_stopped(g) || is_done(g) }
+        w.same("the step is under way", in_words(got), "running\n")
+        got.clear()
+        d.mark([Stops { path: path.clone(), lines: [5, 9] }])
+        let _ = pump(mut d, 1500, mut got) { g => marks_in(g).contains("9>") || has_stopped(g) || is_done(g) }
+        w.same("what is told of the breakpoint meanwhile", in_words(got), if at_once { "marked main.blood: 5>5 9>9\n" } else { "" })
+        w.unless("it still runs", d.phase == .Running)
+        let _ = d.type("Ana\n")
+        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+        let words = in_words(got)
+        w.unless("the step ends on the next line, and the breakpoint is in place: ${words}", words.contains("marked main.blood: 5>5 9>9\n") && words.contains("stopped step at main.blood:6 in probe.main"))
+        // And the new breakpoint is one like any other.
+        got.clear()
+        d.go()
+        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+        w.has("on to the breakpoint that was put", in_words(got), "stopped breakpoint at main.blood:9 in probe.main")
+    }
+    d.halt(std.sys.Clock.now())
+    got.clear()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.all
+}
+
+test "debugger: with gdb, a step under way is not lost to a breakpoint put meanwhile" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert step_kept(mut d, path, false) == ""
+    }
+}
+
+test "debugger: with lldb, a step under way is not lost to a breakpoint put meanwhile" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert step_kept(mut d, path, true) == ""
+    }
+}

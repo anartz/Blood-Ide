@@ -370,12 +370,14 @@ pub struct Talk {
     /// The breakpoints that are wanted, and what has been said of each file.
     priv want: Vec<Stops> = []
     priv sent: Vec<Sent> = []
-    /// This debugger does not take breakpoints while the program runs.
-    priv shy: bool = false
+    /// The debugger has been told all there was to tell before the program runs, and let it go.
+    priv freed: bool = false
     /// The program has been stopped only to tell the debugger something, and goes on by itself.
     priv hush: bool = false
     /// A pause the window asked for is on its way.
     priv pausing: bool = false
+    /// A pause has been asked of the debugger, and the program has not stopped since.
+    priv pressed: bool = false
     /// The request that last sent the program on, until the debugger answers it; and whether a
     /// pause waits for that answer.
     priv going: u64 = 0
@@ -491,8 +493,7 @@ pub fn plain_for_lldb(path: str) -> bool {
 pub fn Talk.idle() -> Talk { Talk { speaks: .Gdb, launch: Launch { program: "", cwd: "" }, status: .Over } }
 
 pub fn Talk.new(speaks: Speaks, move launch: Launch, lang: Lang) -> Talk {
-    // `gdb` takes no breakpoints while the program runs.
-    let t = Talk { speaks, lang, launch: move launch, shy: speaks is .Gdb }
+    let t = Talk { speaks, lang, launch: move launch }
     // Lines from one, files by their path, and no start-up file of anybody's.
     t.body.push_str("{\"clientID\":\"fleam\",\"clientName\":\"Fleam Code Editor\",\"adapterID\":\"fleam\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\",\"supportsVariableType\":true,\"supportsMemoryReferences\":true,\"supportsVariablePaging\":true,\"sourceInitFile\":false}")
     t.ask("initialize", .Hello)
@@ -599,6 +600,7 @@ fn Talk.settle(mut t: Talk) {
         t.ask("setFunctionBreakpoints", .Traps)
     }
     t.sync()
+    t.freed = true
     if t.speaks is .Lldb {
         if t.skills.ready { t.ask("configurationDone", .Ready) }
         return
@@ -652,8 +654,16 @@ fn Talk.sync(mut t: Talk) {
     }
     let stale = t.sent.any { s => s.stale }
     if !stale { return }
-    if t.status is .Running && !t.held && t.shy {
-        // It has to be stopped for a moment to be told, and goes on at once.
+    if t.freed && t.status is .Running && !t.held {
+        // No debugger is told of a breakpoint while the program runs: it is stopped for a moment
+        // to be told, and goes on at once. `gdb` will not hear of one otherwise. `lldb` will, but
+        // it writes the breakpoint into the running program before it has it on its own list,
+        // and a program that comes to it in between is not known to have stopped at one: it is
+        // told as a signal, and on Windows it would go on from the middle of an instruction.
+        //
+        // A step that is under way goes on after that stop with `lldb`. With `gdb` it would be
+        // lost, and the program would run on: there it is told when the step ends.
+        if t.speaks is .Gdb && t.stride is .Some(_) { return }
         if !t.hush && !t.pausing {
             t.hush = true
             t.send_pause()
@@ -701,6 +711,21 @@ fn Talk.send_on(mut t: Talk, command: str) {
 fn Talk.send_pause(mut t: Talk) {
     t.due = t.going != 0
     if t.due { return }
+    t.pressed = true
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask("pause", .Nothing)
+}
+
+/// A pause has been asked of the debugger, for the window or to tell it something, and the
+/// program still runs.
+pub fn Talk.wants_pause(t: Talk) -> bool { t.pressed && (t.pausing || t.hush) && t.status is .Running && !t.held && !t.due }
+
+/// Asks for that pause again. `lldb` answers what sends the program on before the program
+/// counts as running for it, and a pause that reaches it in between is answered and not done.
+/// It is asked again when `lldb` says the program runs, and by the session if a while goes by
+/// with no stop. Asked of a program that has stopped meanwhile, it does nothing.
+pub fn Talk.insist(mut t: Talk) {
+    if !t.wants_pause() { return }
     t.body.push_str("{\"threadId\":${t.thread}}")
     t.ask("pause", .Nothing)
 }
@@ -1533,11 +1558,11 @@ fn Talk.answer(mut t: Talk, m: Packet) {
         .Stops { file, turn } => {
             if file >= t.sent.len() || t.sent[file].turn != turn { return }
             if !m.success {
-                // It will not be told while the program runs: it is stopped for it, or told at the next stop.
+                // It would not be told because the program runs after all: it is stopped for it
+                // now, or told at the next stop.
                 if m.message == "notStopped" {
-                    t.shy = true
                     t.sent[file].stale = true
-                    t.sync()
+                    if t.status is .Running && !t.held { t.sync() }
                 }
                 return
             }
@@ -1667,6 +1692,7 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         t.held = true
         t.going = 0
         t.due = false
+        t.pressed = false
         t.begun()
         t.stop += 1
         if t.reason.thread != 0 { t.thread = t.reason.thread }
@@ -1688,6 +1714,9 @@ fn Talk.happened(mut t: Talk, m: Packet) {
     } else if m.event == "continued" {
         t.held = false
         if t.status is .Stopped { t.resumed() }
+        // Only now does the program run for `lldb`: a pause it was asked for before this, it may
+        // have answered and not done.
+        if t.speaks is .Lldb { t.insist() }
     } else if m.event == "exited" {
         if (try std.json.decode<TheirExit>(m.body)).ok() is .Some(e) { t.code = .Some(e.code) }
     } else if m.event == "terminated" {
