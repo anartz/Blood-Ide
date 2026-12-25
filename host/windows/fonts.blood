@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Where the letters come from. `ui` names a face by its slot: the first seven are the system's own,
+/// regular, medium, semibold and bold of its sans, its monospace, its light sans and its monospace
+/// once more for figures in columns; from 16 on they are the program's, each a family or a font file.
+/// What a slot's face lacks DirectWrite finds in another font, so the faces in use are more than
+/// the slots', and they have a table of their own.
+namespace host.windows
+
+const FACE_SLOTS: u64 = 256
+/// The first slot a program may fill.
+const USER_SLOT: u64 = 16
+/// How many faces can be in use at once.
+const FACES: u64 = 256
+
+/// What fills a slot. An empty one has no face.
+@derive(Copy)
+struct Font {
+    /// The family's name as Windows wants it, in the C library's memory: DirectWrite looks for what
+    /// the face lacks starting from it. 0 for a family with no name, which gets no such help.
+    family: u64
+    weight: u32
+    /// The fonts the family is among when they are a file's, and 0 for the system's.
+    fonts: u64
+    face: u64
+    metrics: FontMetrics
+}
+
+const NO_METRICS: FontMetrics = FontMetrics { units: 0u16, ascent: 0u16, descent: 0u16, gap: 0i16, cap: 0u16, x_height: 0u16, under_at: 0i16, under: 0u16, strike_at: 0i16, strike: 0u16 }
+const NO_FONT: Font = Font { family: 0, weight: 400u32, fonts: 0, face: 0, metrics: NO_METRICS }
+
+/// A face in use, and how many times as large as asked its letters are drawn: 1, but for some of the
+/// fonts DirectWrite falls back on. Its place in the table, counted from 1, is the number a shaped
+/// letter and the atlas know it by.
+@derive(Copy)
+struct Face { com: u64, scale: f32 }
+
+/// A size in pixels as the atlas keeps it, in quarters: never under 6 pixels.
+fn quarters(px: f32) -> u32 {
+    let q = std.f32.round(px * 4.0)
+    if q < 24.0 { 24u32 } else if q > 65535.0 { 65535u32 } else { q.to_u32() }
+}
+
+/// The size, in quarters of a pixel, this face is drawn at in a line of size `line`.
+fn Face.quarters(f: Face, line: u32) -> u32 { if f.scale == 1.0 { line } else { quarters(line.to_f32() * 0.25 * f.scale) } }
+
+/// The weights `ui` names, as DirectWrite numbers them.
+fn weight_of(w: u64) -> u32 { 400u32 + (std.num.min<u64>(w, 3) * 100).to_u32() }
+
+fn metrics_of(face: u64) -> FontMetrics needs { Dw, std.Unsafe } {
+    let m = NO_METRICS
+    Dw.metrics(method(face, METRICS), face, mut m)
+    m
+}
+
+/// The face of a family nearest to a weight, upright and of normal width; its first if DirectWrite matches none. 0 if it has none.
+fn face_of(family: u64, weight: u32) -> u64 needs { Dw, std.Unsafe } {
+    let font = 0u64
+    if Dw.matching(method(family, MATCHING_FONT), family, weight, 5u32, 0u32, mut font) < 0 || font == 0 {
+        if Dw.nth(method(family, FONT), family, 0u32, mut font) < 0 || font == 0 { return 0 }
+    }
+    let face = 0u64
+    if Dw.make(method(font, FACE), font, mut face) < 0 { face = 0 }
+    let_go(font)
+    face
+}
+
+/// The name of a family, in English if it has one, as Windows wants it and in the C library's memory. 0 if it has none.
+fn name_of(family: u64) -> u64 needs { Dw, C, std.Unsafe } {
+    let names = 0u64
+    if Dw.make(method(family, NAMES), family, mut names) < 0 || names == 0 { return 0 }
+    defer let_go(names)
+    if Dw.count(method(names, NAME_COUNT), names) == 0u32 { return 0 }
+    let (index, exists) = (0u32, 0i32)
+    let english = wide("en-us")
+    if english == 0 || Dw.find(method(names, FIND_LANGUAGE), names, english, mut index, mut exists) < 0 || exists == 0 { index = 0u32 }
+    C.free(english)
+    let len = 0u32
+    if Dw.text_len(method(names, NAME_LEN), names, index, mut len) < 0 || len == 0u32 { return 0 }
+    let name = C.calloc(len.to_u64() + 1, 2)
+    if name != 0 && Dw.text(method(names, NAME), names, index, name, len + 1u32) < 0 {
+        C.free(name)
+        return 0
+    }
+    name
+}
+
+/// A family of `fonts` by its name, at a weight. The slot keeps `family`, the name in the C library's
+/// memory; with no such family there is no slot, and the name is still the caller's.
+fn font_of_family(fonts: u64, family: u64, weight: u32) -> Option<Font> needs { Dw, std.Unsafe } {
+    let (index, exists) = (0u32, 0i32)
+    if Dw.find(method(fonts, FIND_FAMILY), fonts, family, mut index, mut exists) < 0 || exists == 0 { return .None }
+    let found = 0u64
+    if Dw.nth(method(fonts, FAMILY), fonts, index, mut found) < 0 || found == 0 { return .None }
+    let face = face_of(found, weight)
+    let_go(found)
+    if face == 0 { return .None }
+    .Some(Font { family, weight, fonts: 0, face, metrics: metrics_of(face) })
+}
+
+/// The first family of `fonts`, whatever it is called.
+fn font_of_first(fonts: u64, weight: u32) -> Option<Font> needs { Dw, C, std.Unsafe } {
+    let first = 0u64
+    if Dw.count(method(fonts, FAMILIES), fonts) == 0u32 || Dw.nth(method(fonts, FAMILY), fonts, 0u32, mut first) < 0 || first == 0 { return .None }
+    defer let_go(first)
+    let face = face_of(first, weight)
+    if face == 0 { return .None }
+    .Some(Font { family: name_of(first), weight, fonts: 0, face, metrics: metrics_of(face) })
+}
+
+/// The first family of a font file. `path` is its name as Windows wants it.
+fn font_of_file(factory: u64, path: u64, weight: u32) -> Option<Font> needs { Dw, C, std.Unsafe } {
+    let file = 0u64
+    if Dw.file(method(factory, FONT_FILE), factory, path, 0, mut file) < 0 || file == 0 { return .None }
+    defer let_go(file)
+    let plain = 0u64
+    if Dw.make(method(factory, SET_BUILDER), factory, mut plain) < 0 || plain == 0 { return .None }
+    // Only a later kind of builder takes a file whole.
+    let builder = 0u64
+    let asked = Dw.also(method(plain, 0), plain, FILE_BUILDER, mut builder)
+    let_go(plain)
+    if asked < 0 || builder == 0 { return .None }
+    defer let_go(builder)
+    if Dw.add(method(builder, ADD_FILE), builder, file) < 0 { return .None }
+    let set = 0u64
+    if Dw.make(method(builder, FONT_SET), builder, mut set) < 0 || set == 0 { return .None }
+    let fonts = 0u64
+    let made = Dw.make_of(method(factory, FONTS_OF_SET), factory, set, mut fonts)
+    let_go(set)
+    if made < 0 || fonts == 0 { return .None }
+    let .Some(found) = font_of_first(fonts, weight) else {
+        let_go(fonts)
+        return .None
+    }
+    .Some(Font { fonts, ..found })
+}
+
+/// Lets go of what a slot holds.
+fn Font.end(s: Font) needs { Dw, C, std.Unsafe } {
+    let_go(s.face)
+    let_go(s.fonts)
+    C.free(s.family)
+}
+
+/// Whether a face is named by a file and not by its family: it has a folder, a drive, or the ending of a font file.
+fn is_file(spec: str) -> bool {
+    let n = spec.len()
+    for i in 0..n { if spec.byte(i) == '/' || spec.byte(i) == '\\' { return true } }
+    if n >= 2 && spec.byte(1) == ':' { return true }
+    if n < 4 || spec.byte(n - 4) != '.' { return false }
+    let (a, b, c) = (spec.byte(n - 3) | 0x20u8, spec.byte(n - 2) | 0x20u8, spec.byte(n - 1) | 0x20u8)
+    (a == 't' && b == 't' && (c == 'f' || c == 'c')) || (a == 'o' && b == 't' && c == 'f')
+}
