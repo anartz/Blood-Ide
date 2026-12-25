@@ -1216,8 +1216,9 @@ test "dap: una pausa que Windows da en un hilo suyo se enseña como una pausa, e
     // Lo que se haga después se le hace a ese hilo, y lo que tiene se puede mirar.
     l.open(calls_in(got)[1])
     assert dap_lines(mut l) == "scopes {\"frameId\":4}\n"
+    // Ahí está en el código del sistema, así que el paso empieza saliendo al del programa.
     l.step(.Over)
-    assert dap_lines(mut l) == "next {\"threadId\":6}\n"
+    assert dap_lines(mut l) == "stepOut {\"threadId\":6}\n"
     // Si ninguno está en el código del programa, se enseña el primero de los suyos.
     let m = started(.Lldb, launch_of("/b/prog"), [])
     let _ = dap_out(mut m)
@@ -1362,4 +1363,177 @@ test "dap: aquello a lo que se llega por una referencia se enseña como la propi
     let _ = dap_ok(mut l, asked[2].seq, "{\"variables\":[${a_var("&n", "27", "unsigned long long", 0, "")}]}")
     let got = dap_ok(mut l, asked[3].seq, "{\"variables\":[${a_var("&b", "'\\\\xff'", "unsigned char", 0, "")}]}")
     assert in_words(got) == "vars p=:Point+ word=\"hi\":str n=27:u64 b=255:u8 gone=(the debugger cannot read it)?:i64 times=4:u64\n"
+}
+
+/// Un paso termina con esta pila: lo que se le dice de él a la ventana, y lo que se le pide después al depurador.
+fn step_ends(mut t: Talk, calls: str) -> str {
+    let told = in_words(stop_at(mut t, "step", calls))
+    "${told}${dap_lines(mut t)}"
+}
+
+/// Una pila en `probe.main`, en una línea, con lo que haya encima.
+fn in_main(above: str, line: u64) -> str { "${above}${a_frame(2, "probe.main", "/p/main.blood", line)},${a_frame(3, "main", "", 0)}" }
+
+/// Una llamada a la biblioteca de Blood, donde su código está en el disco y donde no.
+fn in_library(name: str) -> str { "${a_frame(9, name, "/b/std/core.blood", 46)}," }
+
+test "dap: un paso que entra en una línea que llama a la biblioteca sigue hasta volver al programa" {
+    // Un depurador que entra en la biblioteca se le diga lo que se le diga, como `lldb` en Windows.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    assert in_words(stop_at(mut l, "breakpoint", in_main("", 48))) == "stopped breakpoint at main.blood:47 in probe.main main\n"
+    l.step(.Into)
+    assert in_words(l.read()) == "running\n" && dap_lines(mut l) == "stepIn {\"threadId\":7}\n"
+    // En la biblioteca: fuera de ella, y a la ventana no se le dice nada.
+    assert step_ends(mut l, in_main(in_library("std.Show_for_str"), 48)) == "stepOut {\"threadId\":7}\n" && l.status == .Running
+    // De vuelta en la línea en la que empezó: a entrar en lo siguiente que llama la línea.
+    assert step_ends(mut l, in_main("", 48)) == "stepIn {\"threadId\":7}\n"
+    // Lo mismo con el nombre que Blood escribe para el enlazador, que es el que dan algunos depuradores.
+    assert step_ends(mut l, in_main(in_library("blood$$std.Show_for_bool_37d85c2a9636e48e74f8102c884b14ac9bfa69048d5a37$$11111111111111111111111111111111"), 48)) == "stepOut {\"threadId\":7}\n"
+    assert step_ends(mut l, in_main("", 48)) == "stepIn {\"threadId\":7}\n"
+    // En la línea siguiente el paso ha terminado, y esa es la única parada de la que se entera la ventana.
+    assert step_ends(mut l, in_main("", 49)) == "stopped step at main.blood:48 in probe.main main\n" && l.status == .Stopped
+    // El siguiente paso empieza de nuevo: al entrar en una función del programa termina enseguida.
+    l.step(.Into)
+    let _ = l.read()
+    let _ = dap_out(mut l)
+    assert step_ends(mut l, in_main("${a_frame(5, "probe.down", "/p/main.blood", 3)},", 49)) == "stopped step at main.blood:2 in probe.down probe.main main\n"
+}
+
+test "dap: de vuelta de la biblioteca, un paso que entra pasa a lo siguiente que llama la línea" {
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut l, "breakpoint", in_main("", 48))
+    l.step(.Into)
+    let _ = l.read()
+    assert step_ends(mut l, in_main(in_library("std.Show_for_str"), 48)) == "stepOut {\"threadId\":7}\n"
+    assert step_ends(mut l, in_main("", 48)) == "stepIn {\"threadId\":7}\n"
+    // Una función del programa, llamada desde la misma línea: ahí se para.
+    assert step_ends(mut l, in_main("${a_frame(5, "probe.down", "/p/main.blood", 3)},", 48)) == "stopped step at main.blood:2 in probe.down probe.main main\n"
+    // Un paso por encima que termina en su misma línea ha terminado: no se manda otra vez.
+    l.step(.Out)
+    let _ = l.read()
+    assert dap_lines(mut l) == "stepOut {\"threadId\":7}\n"
+    assert step_ends(mut l, in_main("", 48)) == "stopped step at main.blood:47 in probe.main main\n"
+    l.step(.Over)
+    let _ = l.read()
+    assert dap_lines(mut l) == "next {\"threadId\":7}\n"
+    assert step_ends(mut l, in_main("", 48)) == "stopped step at main.blood:47 in probe.main main\n"
+}
+
+test "dap: un paso desde dentro de la biblioteca sale primero al código del programa" {
+    // Pausado mientras duerme: el código del sistema, el de la biblioteca y después el del programa.
+    let deep = "${a_frame(11, "__GI___clock_nanosleep", "", 0)},${a_frame(12, "std.sys.Clock.Live.sleep", "std/sys.blood", 80)},${a_frame(13, "probe.tick", "/p/main.blood", 4)},"
+    let mid = "${a_frame(12, "std.sys.Clock.Live.sleep", "std/sys.blood", 80)},${a_frame(13, "probe.tick", "/p/main.blood", 4)},"
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        // Por encima: fuera, fuera, y donde vuelve ya es la línea siguiente: ese es el paso.
+        let t = started(speaks, launch_of("/b/prog"), [])
+        assert in_words(stop_at(mut t, "pause", in_main(deep, 11))) == "stopped pause at main.blood:3 in __GI___clock_nanosleep std.sys.Clock.Live.sleep probe.tick probe.main main\n"
+        t.step(.Over)
+        assert in_words(t.read()) == "running\n" && dap_lines(mut t) == "stepOut {\"threadId\":7}\n"
+        assert step_ends(mut t, in_main(mid, 11)) == "stepOut {\"threadId\":7}\n"
+        assert step_ends(mut t, in_main("${a_frame(13, "probe.tick", "/p/main.blood", 5)},", 11)) == "stopped step at main.blood:4 in probe.tick probe.main main\n"
+        // De vuelta en la línea en la que estaba, la línea está por terminar: ahora el paso en sí.
+        let u = started(speaks, launch_of("/b/prog"), [])
+        let _ = stop_at(mut u, "pause", in_main(mid, 11))
+        u.step(.Into)
+        let _ = u.read()
+        assert dap_lines(mut u) == "stepOut {\"threadId\":7}\n"
+        assert step_ends(mut u, in_main("${a_frame(13, "probe.tick", "/p/main.blood", 4)},", 11)) == "stepIn {\"threadId\":7}\n"
+        assert step_ends(mut u, in_main("${a_frame(13, "probe.tick", "/p/main.blood", 5)},", 11)) == "stopped step at main.blood:4 in probe.tick probe.main main\n"
+        // Salir es salir de la función del programa en la que estaba, vuelva a la parte de la línea que vuelva.
+        let v = started(speaks, launch_of("/b/prog"), [])
+        let _ = stop_at(mut v, "pause", in_main(mid, 11))
+        v.step(.Out)
+        let _ = v.read()
+        assert dap_lines(mut v) == "stepOut {\"threadId\":7}\n"
+        assert step_ends(mut v, in_main("${a_frame(13, "probe.tick", "/p/main.blood", 5)},", 11)) == "stepOut {\"threadId\":7}\n"
+        assert step_ends(mut v, in_main("", 11)) == "stopped step at main.blood:10 in probe.main main\n"
+    }
+}
+
+test "dap: un paso que deja el código del programa por lo que lo llamó sigue saliendo hasta el programa" {
+    // Una función del programa que llama la biblioteca, como es lo que se le da a un `map`.
+    let g = started(.Gdb, launch_of("/b/prog"), [])
+    let called = "${a_frame(21, "probe.each", "/p/main.blood", 7)},${a_frame(22, "std.Vec.map", "std/vec.blood", 30)},"
+    let _ = stop_at(mut g, "breakpoint", in_main(called, 12))
+    g.step(.Out)
+    let _ = g.read()
+    assert dap_lines(mut g) == "stepOut {\"threadId\":7}\n"
+    assert step_ends(mut g, in_main("${a_frame(22, "std.Vec.map", "std/vec.blood", 31)},", 12)) == "stepOut {\"threadId\":7}\n"
+    assert step_ends(mut g, in_main("", 12)) == "stopped step at main.blood:11 in probe.main main\n"
+    // Pasado el final del código del programa no queda nada de él adonde volver: se cuenta tal como es.
+    g.step(.Over)
+    let _ = g.read()
+    let _ = dap_out(mut g)
+    assert step_ends(mut g, "${a_frame(3, "main", "", 0)},${a_frame(4, "__libc_start_call_main", "", 0)}") == "stopped step at nowhere in main __libc_start_call_main\n"
+    // Y desde ahí un paso es solo lo que se pidió.
+    g.step(.Over)
+    let _ = g.read()
+    assert dap_lines(mut g) == "next {\"threadId\":7}\n"
+}
+
+test "dap: de un paso que nunca vuelve al programa se dice al final dónde está, y de cualquier otra parada enseguida" {
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut l, "breakpoint", in_main("", 48))
+    l.step(.Into)
+    let _ = l.read()
+    // Un depurador que termina todos los pasos en la biblioteca: después de tantos, se le dice a la ventana.
+    let spent: u64 = 0
+    let told = ""
+    while told.is_empty() && spent < 1000 {
+        told = in_words(stop_at(mut l, "step", in_main(in_library("std.Show_for_str"), 48)))
+        if told.is_empty() { spent += 1 }
+    }
+    assert spent == 400 && told == "stopped step at main.blood:47 in std.Show_for_str probe.main main\n"
+    // Un punto de parada por el camino es una parada como otra cualquiera, y termina el paso.
+    let m = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut m, "breakpoint", in_main("", 48))
+    m.step(.Into)
+    let _ = m.read()
+    assert step_ends(mut m, in_main(in_library("std.Show_for_str"), 48)) == "stepOut {\"threadId\":7}\n"
+    assert in_words(stop_at(mut m, "breakpoint", in_main(in_library("std.Show_for_str"), 48))) == "stopped breakpoint at main.blood:47 in std.Show_for_str probe.main main\n"
+    assert dap_out(mut m).len() == 0
+    // Una pausa que se pide mientras da el paso se concede en el siguiente de los pasos.
+    let n = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut n, "breakpoint", in_main("", 48))
+    n.step(.Into)
+    let _ = n.read()
+    n.pause()
+    assert in_words(stop_at(mut n, "step", in_main(in_library("std.Show_for_str"), 48))) == "stopped step at main.blood:47 in std.Show_for_str probe.main main\n"
+    // Un paso que el depurador no quiere dar deja el programa donde estaba, y eso se dice.
+    let g = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut g, "pause", in_main(in_library("std.Show_for_str"), 48))
+    g.step(.Over)
+    let _ = g.read()
+    let out = dap_out(mut g)
+    assert out.len() == 1 && out[0].command == "stepOut"
+    assert dap_no(mut g, out[0].seq, "\\\"finish\\\" not meaningful in the outermost frame.").len() == 0
+    let again = dap_out(mut g)
+    assert again.len() == 1 && again[0].command == "stackTrace"
+    assert in_words(dap_ok(mut g, again[0].seq, "{\"stackFrames\":[${in_main(in_library("std.Show_for_str"), 48)}]}")) == "stopped pause at main.blood:47 in std.Show_for_str probe.main main\n"
+}
+
+test "dap: donde hay que mirar en una parada es el código propio del programa, también si el de la biblioteca está en el disco" {
+    // Como en Windows, donde una función de la biblioteca tiene un sitio que el editor podría enseñar.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let got = stop_at(mut l, "exception", "${a_frame(1, "std.rt.trap_bounds", "/b/std/rt.blood", 9)},${a_frame(2, "std.Vec.at", "/b/std/vec.blood", 40)},${in_main("${a_frame(5, "probe.pick", "/p/main.blood", 4)},", 20)}")
+    assert in_words(got) == "stopped signal exception at main.blood:3 in std.rt.trap_bounds std.Vec.at probe.pick probe.main main\n"
+    // Sin nada del programa en ella, la primera que tenga un sitio.
+    let m = started(.Lldb, launch_of("/b/prog"), [])
+    assert in_words(stop_at(mut m, "exception", "${a_frame(1, "nowhere", "", 0)},${a_frame(2, "std.Vec.at", "/b/std/vec.blood", 40)}")) == "stopped signal exception at vec.blood:39 in nowhere std.Vec.at\n"
+    // Va por la carpeta, no por el nombre: el código de otro paquete que no está en el proyecto
+    // no es del programa, y el de la biblioteca sí, para quien la tenga en el proyecto.
+    let n = started(.Lldb, launch_of("/b/prog"), [])
+    assert in_words(stop_at(mut n, "breakpoint", "${a_frame(1, "other.help", "/b/other/help.blood", 9)},${a_frame(2, "std.Vec.map", "/p/std/vec.blood", 40)},${in_main("", 20)}")) == "stopped breakpoint at vec.blood:39 in other.help std.Vec.map probe.main main\n"
+    // Si el depurador escribe la carpeta a su manera, de modo que no haya nada en ella, la
+    // biblioteca se reconoce por su nombre.
+    let o = started(.Lldb, Launch { ours: "/elsewhere", theirs: "/elsewhere", ..launch_of("/b/prog") }, [])
+    assert in_words(stop_at(mut o, "exception", "${a_frame(1, "std.rt.trap_bounds", "/b/std/rt.blood", 9)},${in_main("", 20)}")) == "stopped signal exception at main.blood:19 in std.rt.trap_bounds probe.main main\n"
+}
+
+test "dap: un archivo está en la carpeta del proyecto tal como escribe sus rutas cada sistema" {
+    assert under("/p/main.blood", "/p", false) && under("/p", "/p", false) && under("/p/src/a.blood", "/p", false)
+    assert !under("/pp/main.blood", "/p", false) && !under("/P/main.blood", "/p", false) && !under("/", "/p", false) && !under("/p/a", "", false)
+    // Windows no distingue las mayúsculas, ni una barra de la otra.
+    assert under("c:\\users\\me\\p\\main.blood", "C:\\Users\\Me\\p", true) && under("C:/Users/Me/p/src/a.blood", "C:\\Users\\Me\\p", true)
+    assert under("C:\\Users\\Me\\P", "C:\\Users\\Me\\p", true) && !under("C:\\Users\\Me\\pp\\a.blood", "C:\\Users\\Me\\p", true) && !under("D:\\Users\\Me\\p\\a.blood", "C:\\Users\\Me\\p", true)
 }

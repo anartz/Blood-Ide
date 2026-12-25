@@ -167,6 +167,11 @@ struct TheirCall {
 @derive(Eq)
 struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u64 }
 
+/// Dónde está el código propio del programa en una parada: la más interna de sus llamadas, la línea
+/// en la que está y cuántas llamadas hay desde ella hacia abajo.
+@derive(Eq)
+struct Footing { name: str, path: str, line: u64, depth: u64 }
+
 @derive(std.Json)
 struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
 
@@ -384,6 +389,20 @@ pub struct Talk {
     priv stop: u64 = 0
     priv thread: u64 = 0
     priv reason: TheirStop = TheirStop {}
+    /// En la última parada que se le dijo a la ventana: dónde estaba el código propio del programa, si
+    /// alguna de sus llamadas estaba en él, y si lo estaba la más interna.
+    priv footing: Option<Footing> = .None
+    priv inner: bool = false
+    /// Un paso que pidió la ventana y que no ha terminado, y dónde estaba el código propio del programa
+    /// cuando empezó. Un paso puede llevarse varios de los del depurador: primero salir de la biblioteca,
+    /// si empezó ahí, y salir otra vez cada vez que uno entre en ella. `taken` dice que el paso en sí ya
+    /// se ha mandado, `outward` que el último que se mandó era para salir de la biblioteca, `spent`
+    /// cuántos no se le han contado a la ventana.
+    priv stride: Option<Step> = .None
+    priv began: Option<Footing> = .None
+    priv taken: bool = false
+    priv outward: bool = false
+    priv spent: u64 = 0
     /// Los hilos que quedan por mirar buscando uno que esté en el código del programa, la pila que se
     /// enseña si no lo está ninguno, con su hilo, y si la parada es la pausa que se pidió.
     priv kin: Vec<u64> = []
@@ -438,8 +457,9 @@ fn lldb_setup(launch: Launch) -> Vec<str> {
         "settings set target.detach-on-error false",
         // Con ellas, una variable llamada `long` o `new` estropea todo lo que se pregunte mientras esté a la vista.
         "settings set target.experimental.inject-local-vars false",
-        // Entrar en una línea no entra en la biblioteca de Blood, cuyo código no tiene el editor.
-        "settings set target.process.thread.step-avoid-regexp ^std\\.",
+        // Un paso que entra en una línea no entra en la biblioteca de Blood, ni por su nombre ni por el
+        // que Blood escribe para el enlazador. Donde esto no se cumple, lo hace `Talk.strides`.
+        "settings set target.process.thread.step-avoid-regexp ^(blood[$$])?std[.]",
         "type format add --format unsigned 'unsigned char'",
         "type format add --format decimal 'signed char'",
         "type format add --format decimal char",
@@ -648,10 +668,21 @@ pub fn Talk.go(mut t: Talk) {
     t.resumed()
 }
 
+/// Cómo se le pide al depurador un paso de cada clase.
+fn step_word(how: Step) -> str { match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" } }
+
 /// Una línea más: por encima de sus llamadas, dentro de la primera, o hasta salir a quien llamó.
+/// Es un paso del código propio del programa: si el programa está dentro de la biblioteca, en algo
+/// que llamó su código, primero se le saca a su código. Véase `Talk.strides`.
 pub fn Talk.step(mut t: Talk, how: Step) {
     if !(t.status is .Stopped) { return }
-    t.send_on(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" })
+    t.stride = .Some(how)
+    t.began = t.footing.clone()
+    t.spent = 0
+    // Fuera de su código y con algo de él debajo: salir hasta él. En cualquier otro sitio, el paso en sí.
+    t.taken = t.inner || t.footing is .None
+    t.outward = !t.taken
+    t.send_on(if t.taken { step_word(how) } else { "stepOut" })
     t.resumed()
 }
 
@@ -1244,9 +1275,93 @@ fn Talk.broke_in(t: Talk, calls: Vec<TheirCall>) -> bool {
     calls.any { c => c.name.contains("DbgUiRemoteBreakin") }
 }
 
-/// Si alguna llamada de una pila está en código que el editor puede enseñar.
-fn in_sight(calls: Vec<TheirCall>) -> bool {
-    calls.any { c => if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+/// `path` es la carpeta `dir` o está dentro. Windows no distingue mayúsculas ni sus dos barras.
+fn under(path: str, dir: str, windows: bool = std.os.windows()) -> bool {
+    if dir.is_empty() { return false }
+    if !windows { return path == dir || within(path, dir, false) }
+    let (p, d) = (std.text.lower(path).replace("/", "\\"), std.text.lower(dir).replace("/", "\\"))
+    p == d || within(p, d, true)
+}
+
+/// Si una llamada tiene un sitio que el editor podría enseñar.
+fn has_place(c: TheirCall) -> bool { if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+
+/// Qué llamadas de una pila están en el código propio del programa: las que están en un archivo de la
+/// carpeta del proyecto. La biblioteca de Blood también tiene archivos donde su código está en el
+/// disco, y no son del programa. Si ninguna llamada está en la carpeta tal como la escribe el
+/// depurador, son las que tienen un sitio y por su nombre no son de la biblioteca.
+fn Talk.mine(t: Talk, calls: Vec<TheirCall>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    out.reserve(calls.len())
+    let some = false
+    for c in calls {
+        let file = if c.source is .Some(s) { normalize(s.path) } else { "" }
+        let inside = has_place(c) && (under(file, t.launch.theirs) || under(file, t.launch.ours))
+        if inside { some = true }
+        out.push(inside)
+    }
+    if some { return out }
+    for i in 0..calls.len() { out[i] = has_place(calls[i]) && !short_name(calls[i].name).starts_with("std.") }
+    out
+}
+
+/// Si alguna llamada de una pila está en el código propio del programa.
+fn Talk.in_sight(t: Talk, calls: Vec<TheirCall>) -> bool { t.mine(calls).any { m => m } }
+
+/// Dónde está el código propio del programa en una pila, si algo de ella lo es: su llamada más interna ahí.
+fn Talk.footing_of(t: Talk, calls: Vec<TheirCall>) -> Option<Footing> {
+    let mine = t.mine(calls)
+    for i in 0..calls.len() {
+        if !mine[i] { continue }
+        let file = if calls[i].source is .Some(s) { s.path.clone() } else { "" }
+        return .Some(Footing { name: calls[i].name.clone(), path: move file, line: calls[i].line, depth: calls.len() - i })
+    }
+    .None
+}
+
+/// Los pasos del depurador que puede llevarse, como mucho, uno de la ventana: una línea puede llamar a
+/// la biblioteca muchas veces. Se puede pausar o terminar en cualquiera de ellos.
+const MOST_STRIDES: u64 = 400
+
+/// Ha terminado un paso y aquí es donde está: si con él termina el paso de la ventana. Si no,
+/// se manda el siguiente de los pasos del depurador y a la ventana no se le cuenta este.
+///
+/// Un depurador entra en la biblioteca cuando el programa la llama, y sale del código del programa
+/// a lo que lo llamó. A cada uno se le puede decir que no lo haga, por los nombres de las funciones de
+/// la biblioteca, y se le dice; pero eso no se cumple en todas partes, y una pausa deja al programa
+/// bien dentro de la biblioteca la mitad de las veces. Así que se hace aquí, por dónde termina cada
+/// paso: al que termina en la biblioteca, con código del programa debajo, le sigue uno para salir de
+/// ella; de vuelta en la línea en la que empezó un paso que entra, sigue hasta entrar en la siguiente
+/// llamada de esa línea; y un paso que empezó en la biblioteca es el que se pidió solo cuando el programa
+/// vuelve a su propio código, en la línea en la que estaba, porque en otra línea el paso ya ha terminado.
+fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
+    let .Some(how) = t.stride else { return false }
+    if t.reason.reason != "step" || t.pausing || calls.is_empty() || t.spent >= MOST_STRIDES { return false }
+    let now = t.footing_of(calls)
+    // Si la llamada más interna es del propio programa.
+    let home = if now is .Some(f) { f.depth == calls.len() } else { false }
+    let next = if !home {
+        // En la biblioteca. Sin código del programa debajo no hay adónde volver.
+        if now is .None { return false }
+        t.outward = true
+        "stepOut"
+    } else if !t.taken {
+        // De vuelta en su código. Salir de la función en la que estaba queda por hacer; de una línea, solo si
+        // sigue en ella.
+        if !(how is .Out) && now != t.began { return false }
+        t.taken = true
+        t.outward = false
+        step_word(how)
+    } else if how is .Into && t.outward && now == t.began {
+        t.outward = false
+        "stepIn"
+    } else {
+        return false
+    }
+    t.spent += 1
+    t.held = false
+    t.send_on(next)
+    true
 }
 
 /// El programa se ha parado y esta es la pila del hilo en el que el depurador dice que se ha parado.
@@ -1287,12 +1402,13 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     // Una pausa puede pillar al programa en un hilo que no tiene nada de su código: se busca
     // otro, para que lo que se enseñe sea por dónde va el programa.
     let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
-    if paused && !in_sight(calls) {
+    if paused && !t.in_sight(calls) {
         t.spare = calls.clone()
         t.spare_of = t.thread
         t.ask("threads", .Kin { stop: t.stop })
         return
     }
+    if t.strides(calls) { return }
     t.seen = move here
     t.tell(calls)
 }
@@ -1301,17 +1417,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
 fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
     t.held = false
     t.status = .Stopped
+    t.stride = .None
+    t.footing = t.footing_of(calls)
+    t.inner = if t.footing is .Some(f) { f.depth == calls.len() } else { false }
+    let mine = t.mine(calls)
     let out: Vec<Call> = []
+    // Dónde mirar: la llamada más interna del código propio del programa o, si no hay ninguna, la
+    // más interna que tenga un sitio.
     let at: Option<u64> = .None
+    let shown: Option<u64> = .None
     let first = if calls.len() > 0 { calls[0].name.clone() } else { "" }
-    for c in calls {
+    for i in 0..calls.len() {
         if out.len() >= MOST_CALLS { break }
+        let c = calls[i]
         let file = if c.source is .Some(s) { s.path.clone() } else { "" }
         let path: Option<str> = if !file.is_empty() && is_abs(file) && c.line > 0 { .Some(t.ours(normalize(file))) } else { .None }
-        if at is .None && path is .Some(_) { at = .Some(out.len()) }
+        if shown is .None && path is .Some(_) { shown = .Some(out.len()) }
+        if at is .None && mine[i] { at = .Some(out.len()) }
         let ref = t.node(.Scope { frame: c.id })
         out.push(Call { name: short_name(c.name), path: move path, line: c.line.saturating_sub(1), ref })
     }
+    if at is .None { at = shown }
     let why = t.why(first)
     t.pausing = false
     t.own = false
@@ -1453,7 +1579,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
             let calls = (stack ?? TheirStack {}).calls
             let thread = t.kin.remove(0) ?? 0
-            if in_sight(calls) {
+            if t.in_sight(calls) {
                 // Por aquí va el programa: se enseña, y lo que se haga después se le hace a él.
                 t.thread = thread
                 t.kin.clear()
@@ -1476,6 +1602,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
                 t.held = true
                 t.due = false
                 t.seen = .None
+                t.stride = .None
                 t.stop += 1
                 t.ask_stack()
             } else if last && t.due && t.status is .Running && !t.held {
