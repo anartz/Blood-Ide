@@ -1,0 +1,1167 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The conversation with a debugger, in the protocol that `gdb` and `lldb-dap` both speak: what it
+/// is told, and what is made of what it says. There is no process here and nothing waits: what
+/// goes to the debugger comes out in `out`, and what comes from it goes into `back`.
+///
+/// Whatever it says is taken with care. A message that is too long is let through without keeping
+/// it, a level of variables is listed a hundred at a time, a text is read up to a size, and a
+/// value is only shown when it is known to be what it says: see `values.blood`.
+namespace ide
+
+/// How many variables of one level are listed.
+pub const MOST_VARS: u64 = 100
+/// How many calls of the stack are asked for.
+pub const MOST_CALLS: u64 = 64
+/// A message from the debugger over this size is skipped without keeping it.
+const MOST_PACKET: u64 = 8 * 1024 * 1024
+/// A stop has at most this many things that can be opened: past that, nothing more opens.
+const MOST_NODES: u64 = 50000
+
+/// Which debugger answers, where they differ in what they have to be told.
+@derive(Copy, Eq, Show)
+pub enum Speaks { Gdb, Lldb }
+
+/// The lines of a file to stop at, counted from zero as the editor counts them.
+pub struct Stops { path: str, lines: Vec<u64> }
+
+/// Where a breakpoint really is: the line that was asked for and, if the debugger took it, the
+/// one it stops at, which may be further down. Both from zero.
+@derive(Copy, Eq, Show)
+pub struct Placed { asked: u64, line: Option<u64> }
+
+/// A function that is running: the innermost first, then whoever called it. `line` is from zero,
+/// and `path` is nothing for code whose file the debugger does not know. Asking for `ref` gives
+/// what the function was given and what it has.
+pub struct Call { name: str, path: Option<str>, line: u64, ref: u64 }
+
+/// Something a function has, or a part of something. `text` is what it is worth, ready to show,
+/// and `kind` its type as Blood writes it. If `known` is false the text is not its value: it says
+/// why it cannot be shown. Asking for `ref` gives its parts; zero, it has none.
+pub struct Var { name: str, text: str, kind: str = "", ref: u64 = 0, known: bool = true }
+
+/// Why a program has stopped.
+@derive(Eq, Show)
+pub enum Halt {
+    Breakpoint
+    Step
+    Pause
+    /// It was about to end with a trap of Blood's: which one.
+    Trap(str)
+    /// The system or the debugger stopped it, and this is what the debugger says of it.
+    Signal(str)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Step { Over, Into, Out }
+
+/// Where the program is.
+@derive(Copy, Eq, Show)
+pub enum Status { Starting, Running, Stopped, Over }
+
+/// What the debugger has to say. The window only ever sees these.
+pub enum Report {
+    /// Something to show as it comes: what the program wrote, if `program`, or the compiler.
+    Output { bytes: Vec<u8>, program: bool }
+    /// Where the breakpoints of a file really are, in the order they were given.
+    Marked { path: str, lines: Vec<Placed> }
+    Running
+    /// It has stopped. `at` is which of the calls has code to show, if any has.
+    Stopped { why: Halt, calls: Vec<Call>, at: Option<u64> }
+    /// What was asked for with `open`: the variables under `of`, and whether there are more than these.
+    Vars { of: u64, vars: Vec<Var>, more: bool }
+    /// The program has ended, with this code if it is known.
+    Ended { code: Option<i64> }
+    /// Debugging could not go on, and why.
+    Failed { why: Trouble }
+}
+
+/// What to run and how.
+pub struct Launch {
+    program: str
+    cwd: str
+    args: Vec<str> = []
+    /// What the program finds around it, as `KEY=VALUE`.
+    env: Vec<str> = []
+    /// The terminal it reads and writes, if it has one of the editor's.
+    tty: Option<str> = .None
+    /// The folder the code is in, as the editor calls it and as the compiler wrote it in the
+    /// program: the second has no links in it.
+    ours: str = ""
+    theirs: str = ""
+    /// C's `long` has 64 bits there, as on Linux and Mac.
+    wide: bool = true
+}
+
+/// A message from the debugger, as far as it is read.
+@derive(std.Json)
+struct Packet {
+    @std.Json(rename: "type", omit_empty: true) kind: str = ""
+    @std.Json(omit_empty: true) event: str = ""
+    @std.Json(omit_empty: true) command: str = ""
+    request_seq: u64 = 0
+    seq: u64 = 0
+    success: bool = false
+    @std.Json(omit_empty: true) message: str = ""
+    @std.Json(raw: true, omit_empty: true) body: str
+}
+
+/// What the debugger says it can do, of what matters here.
+@derive(std.Json, Copy)
+struct Skills {
+    @std.Json(rename: "supportsConfigurationDoneRequest") ready: bool = false
+    @std.Json(rename: "supportsFunctionBreakpoints") functions: bool = false
+    @std.Json(rename: "supportsReadMemoryRequest") memory: bool = false
+}
+
+@derive(std.Json)
+struct TheirPlace {
+    verified: bool = false
+    id: u64 = 0
+    line: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirPlaces { @std.Json(omit_empty: true) breakpoints: Vec<TheirPlace> = [] }
+
+@derive(std.Json)
+struct TheirChange { breakpoint: TheirPlace }
+
+@derive(std.Json)
+struct TheirStop {
+    @std.Json(omit_empty: true) reason: str = ""
+    @std.Json(omit_empty: true) description: str = ""
+    @std.Json(omit_empty: true) text: str = ""
+    @std.Json(rename: "threadId") thread: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirFile { @std.Json(omit_empty: true) path: str = "" }
+
+@derive(std.Json)
+struct TheirCall {
+    id: u64 = 0
+    @std.Json(omit_empty: true) name: str = ""
+    line: u64 = 0
+    @std.Json(omit_empty: true) source: Option<TheirFile> = .None
+}
+
+@derive(std.Json)
+struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
+
+@derive(std.Json)
+struct TheirThread { id: u64 }
+
+@derive(std.Json)
+struct TheirThreads { @std.Json(omit_empty: true) threads: Vec<TheirThread> = [] }
+
+@derive(std.Json)
+struct TheirScope {
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(rename: "presentationHint", omit_empty: true) hint: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+}
+
+@derive(std.Json)
+struct TheirScopes { @std.Json(omit_empty: true) scopes: Vec<TheirScope> = [] }
+
+@derive(std.Json)
+struct TheirVar {
+    @std.Json(omit_empty: true) name: str = ""
+    @std.Json(omit_empty: true) value: str = ""
+    @std.Json(rename: "type", omit_empty: true) kind: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+    @std.Json(rename: "namedVariables") named: u64 = 0
+    @std.Json(rename: "indexedVariables") indexed: u64 = 0
+    @std.Json(rename: "memoryReference", omit_empty: true) place: str = ""
+}
+
+@derive(std.Json)
+struct TheirVars { @std.Json(omit_empty: true) variables: Vec<TheirVar> = [] }
+
+@derive(std.Json)
+struct TheirValue {
+    @std.Json(omit_empty: true) result: str = ""
+    @std.Json(rename: "variablesReference") r: u64 = 0
+    @std.Json(rename: "indexedVariables") indexed: u64 = 0
+    @std.Json(rename: "memoryReference", omit_empty: true) place: str = ""
+}
+
+@derive(std.Json)
+struct TheirBytes { @std.Json(omit_empty: true) data: str = "" }
+
+@derive(std.Json)
+struct TheirOutput {
+    @std.Json(omit_empty: true) category: str = ""
+    @std.Json(omit_empty: true) output: str = ""
+}
+
+@derive(std.Json)
+struct TheirExit { @std.Json(rename: "exitCode") code: i64 = 0 }
+
+@derive(std.Json)
+struct TheirProcess { @std.Json(rename: "systemProcessId") pid: u64 = 0 }
+
+/// Something that can be opened to see what is in it.
+enum Node {
+    /// A call: what it was given and what it has.
+    Scope { frame: u64 }
+    /// What the debugger keeps under a number of its own: `count` things if it said how many,
+    /// and `path` is how the debugger is asked for it by name, if it can be.
+    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool }
+    /// So many values in a row in the program's memory, each of the type the debugger calls `of`.
+    Items { at: u64, len: u64, of: str, frame: u64 }
+}
+
+/// What a request was made for: its answer is taken accordingly.
+@derive(Copy)
+enum Errand {
+    Hello
+    Launch
+    Ready
+    Traps
+    Stops { file: u64, turn: u64 }
+    Stack { stop: u64 }
+    Threads { stop: u64 }
+    Scopes { list: u64 }
+    Level { list: u64, part: u64 }
+    Elems { list: u64 }
+    Probe { list: u64, row: u64 }
+    Inner { list: u64, row: u64 }
+    Where { list: u64, row: u64 }
+    Cell { list: u64, row: u64 }
+    Text { list: u64, row: u64, at: u64, len: u64, whole: u64 }
+    Go
+    Hush
+    Bye
+    Nothing
+}
+
+/// A request on its way.
+struct Owed { seq: u64, errand: Errand }
+
+/// What a file's breakpoints were last said to be, and what the debugger answered.
+struct Sent {
+    path: str
+    lines: Vec<u64> = []
+    ids: Vec<u64> = []
+    got: Vec<Option<u64>> = []
+    /// Counts what is said about this file: an answer to something older is not taken.
+    turn: u64 = 0
+    /// What the debugger has is not what is wanted.
+    stale: bool = false
+}
+
+/// A variable while it is being found out about.
+struct Draft {
+    var: Var
+    /// The debugger's name for its type, its number for what is in it, how many it says there are
+    /// and where it is in memory.
+    theirs: str
+    r: u64
+    count: u64
+    row: bool
+    place: Option<u64> = .None
+    /// How the debugger is asked for it by name.
+    path: str = ""
+    /// It is shown, with the others, when the list is ready.
+    hidden: bool = false
+}
+
+/// A level of variables that is being put together.
+struct Listing {
+    id: u64
+    of: u64
+    frame: u64
+    /// The answers still to come: it is ready when there are none.
+    waiting: u64 = 0
+    rows: Vec<Draft> = []
+    /// Those of each part of a call, which may come in any order, and whether the part is what
+    /// the call has, as against what it was given.
+    parts: Vec<Vec<Draft>> = []
+    own: Vec<bool> = []
+    more: bool = false
+    /// How the debugger is asked for what the list is of, and what kind of thing that is.
+    path: str = ""
+    row: bool = false
+    pointer: bool = false
+    scope: bool = false
+    /// The values are in a row in memory, each of this type, from this place on.
+    items: Option<(u64, str)> = .None
+}
+
+/// The conversation with the debugger, without its process.
+pub struct Talk {
+    speaks: Speaks
+    lang: Lang = .En
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// How much of `out` has already gone.
+    priv gone: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What it says cannot be understood any more.
+    broken: bool = false
+    status: Status = .Starting
+    /// It has answered the greeting.
+    greeted: bool = false
+    /// The number the system gives the program, once the debugger says it. Zero until then.
+    pid: u64 = 0
+    /// The last thing the debugger said for people to read: why it does nothing, when it says so.
+    note: str = ""
+    priv launch: Launch
+    priv skills: Skills = Skills {}
+    /// It has said it can be told where to stop, and has been told all there was to tell.
+    priv primed: bool = false
+    priv set: bool = false
+    /// The program has been asked for, and the debugger says it is there.
+    priv started: bool = false
+    priv seq: u64 = 1
+    priv owed: Vec<Owed> = []
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv skip: u64 = 0
+    priv reports: Vec<Report> = []
+    /// The breakpoints that are wanted, and what has been said of each file.
+    priv want: Vec<Stops> = []
+    priv sent: Vec<Sent> = []
+    /// This debugger does not take breakpoints while the program runs.
+    priv shy: bool = false
+    /// The program has been stopped only to tell the debugger something, and goes on by itself.
+    priv hush: bool = false
+    /// A pause the window asked for is on its way.
+    priv pausing: bool = false
+    /// Counts the stops: what was asked in one is of no use in the next.
+    priv stop: u64 = 0
+    priv thread: u64 = 0
+    priv reason: TheirStop = TheirStop {}
+    priv nodes: Vec<Node> = []
+    priv lists: Vec<Listing> = []
+    priv next_list: u64 = 1
+    priv code: Option<i64> = .None
+    /// It has been told to end.
+    priv leaving: bool = false
+}
+
+fn key_text(mut out: std.bytes.Bytes, key: str, text: str) {
+    out.push_str("\"${key}\":")
+    quote(mut out, text)
+}
+
+fn key_texts(mut out: std.bytes.Bytes, key: str, texts: Vec<str>) {
+    out.push_str("\"${key}\":[")
+    for i in 0..texts.len() {
+        if i > 0 { out.push_str(",") }
+        quote(mut out, texts[i])
+    }
+    out.push_str("]")
+}
+
+/// Sends a request with what is in `body` as its arguments, and remembers what it was for.
+fn Talk.ask(mut t: Talk, command: str, errand: Errand) {
+    let message = std.bytes.Bytes.with_capacity(t.body.len() + 96)
+    message.push_str("{\"seq\":${t.seq},\"type\":\"request\",\"command\":\"${command}\"")
+    if !t.body.is_empty() {
+        message.push_str(",\"arguments\":")
+        message.push_bytes(t.body.view_of())
+    }
+    message.push_str("}")
+    t.body.clear()
+    t.out.push_str("Content-Length: ${message.len()}\r\n\r\n")
+    t.out.push_bytes(message.view_of())
+    t.owed.push(Owed { seq: t.seq, errand })
+    t.seq += 1
+}
+
+/// What `lldb` is told before it starts the program: where the program reads and writes, to show
+/// bytes as numbers, and to leave alone whatever the program's folder or its symbols bring.
+fn lldb_setup(tty: Option<str>) -> Vec<str> {
+    let out: Vec<str> = [
+        "settings set target.load-script-from-symbol-file false",
+        "settings set target.load-cwd-lldbinit false",
+        "type format add --format unsigned 'unsigned char'",
+        "type format add --format decimal 'signed char'",
+    ]
+    if tty is .Some(path) { for way in ["input", "output", "error"] { out.push("settings set target.${way}-path ${path}") } }
+    out
+}
+
+/// A conversation with nobody: what there is before there is a debugger.
+pub fn Talk.idle() -> Talk { Talk { speaks: .Gdb, launch: Launch { program: "", cwd: "" }, status: .Over } }
+
+pub fn Talk.new(speaks: Speaks, move launch: Launch, lang: Lang) -> Talk {
+    let t = Talk { speaks, lang, launch: move launch }
+    // Lines from one, files by their path, and no start-up file of anybody's.
+    t.body.push_str("{\"clientID\":\"fleam\",\"clientName\":\"Fleam Code Editor\",\"adapterID\":\"fleam\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\",\"supportsVariableType\":true,\"supportsMemoryReferences\":true,\"supportsVariablePaging\":true,\"sourceInitFile\":false}")
+    t.ask("initialize", .Hello)
+    t
+}
+
+/// What is still to be written to the debugger, `most` bytes of it at most.
+pub fn Talk.pending(t: Talk, most: u64) -> [u8] { t.out.view_range(t.gone, std.num.min<u64>(t.out.len(), t.gone.saturating_add(most))) }
+
+/// The first `n` bytes of what was pending have been written.
+pub fn Talk.wrote(mut t: Talk, n: u64) {
+    t.gone = t.gone.saturating_add(n)
+    if t.gone >= t.out.len() {
+        t.out.clear()
+        t.gone = 0
+    }
+}
+
+/// What the debugger calls a file of the editor's, and the other way round.
+fn Talk.theirs(t: Talk, path: str) -> str {
+    if t.launch.ours.is_empty() || t.launch.ours == t.launch.theirs { return path.clone() }
+    moved(path, t.launch.ours, t.launch.theirs) ?? path.clone()
+}
+
+fn Talk.ours(t: Talk, path: str) -> str {
+    if t.launch.ours.is_empty() || t.launch.ours == t.launch.theirs { return path.clone() }
+    moved(path, t.launch.theirs, t.launch.ours) ?? path.clone()
+}
+
+fn Talk.send_launch(mut t: Talk) {
+    t.body.push_str("{")
+    key_text(mut t.body, "program", t.launch.program)
+    t.body.push_str(",")
+    key_text(mut t.body, "cwd", t.launch.cwd)
+    t.body.push_str(",")
+    key_texts(mut t.body, "args", t.launch.args)
+    if t.speaks is .Gdb {
+        // It takes them as the program's only environment, by name.
+        t.body.push_str(",\"env\":{")
+        let first = true
+        let seen: std.Set<str> = std.Set.new()
+        for e in t.launch.env {
+            let eq = std.text.find(e, "=") catch { NotFound {} => continue }
+            if eq == 0 || !seen.insert(e[0..eq].clone()) { continue }
+            if !first { t.body.push_str(",") }
+            first = false
+            quote(mut t.body, e[0..eq])
+            t.body.push_str(":")
+            quote(mut t.body, e[eq + 1..e.len()])
+        }
+        t.body.push_str("}")
+    } else {
+        t.body.push_str(",")
+        key_texts(mut t.body, "env", t.launch.env)
+        t.body.push_str(",")
+        key_texts(mut t.body, "initCommands", lldb_setup(t.launch.tty))
+        t.body.push_str(",\"stopOnEntry\":false")
+    }
+    t.body.push_str("}")
+    t.ask("launch", .Launch)
+}
+
+/// Tells the debugger the breakpoints of one file.
+fn Talk.send_stops(mut t: Talk, file: u64) {
+    t.sent[file].turn += 1
+    t.sent[file].stale = false
+    t.body.push_str("{\"source\":{")
+    key_text(mut t.body, "path", t.theirs(t.sent[file].path))
+    t.body.push_str("},\"breakpoints\":[")
+    for i in 0..t.sent[file].lines.len() {
+        if i > 0 { t.body.push_str(",") }
+        t.body.push_str("{\"line\":${t.sent[file].lines[i] + 1}}")
+    }
+    t.body.push_str("]}")
+    t.ask("setBreakpoints", .Stops { file, turn: t.sent[file].turn })
+}
+
+/// Once it has answered the greeting and said it can be told where to stop: the breakpoints, the
+/// program and that this is all. `gdb` starts the program the moment it is told of it, so it is
+/// told last; `lldb` cannot be told where to stop before it knows the program, so it is told first.
+fn Talk.settle(mut t: Talk) {
+    if !t.greeted || !t.primed || t.set { return }
+    t.set = true
+    if t.skills.functions {
+        t.body.push_str("{\"breakpoints\":[")
+        for i in 0..TRAPS.len() {
+            if i > 0 { t.body.push_str(",") }
+            t.body.push_str("{\"name\":\"__blood_trap_${TRAPS[i]}\"}")
+        }
+        t.body.push_str("]}")
+        t.ask("setFunctionBreakpoints", .Traps)
+    }
+    t.sync()
+    if t.speaks is .Gdb { t.send_launch() }
+    if t.skills.ready { t.ask("configurationDone", .Ready) }
+}
+
+/// The breakpoints there are to be, by file: all of them, each time. A file that is not in the
+/// list has none.
+pub fn Talk.stops(mut t: Talk, all: Vec<Stops>) {
+    t.want.clear()
+    for s in all { if !s.lines.is_empty() { t.want.push(Stops { path: s.path.clone(), lines: s.lines.clone() }) } }
+    t.sync()
+}
+
+/// Tells the debugger what has changed in the breakpoints, if it can be told now.
+fn Talk.sync(mut t: Talk) {
+    if !t.set || t.status is .Over || t.leaving { return }
+    for w in t.want {
+        let at = t.sent.len()
+        for i in 0..t.sent.len() { if t.sent[i].path == w.path { at = i } }
+        if at == t.sent.len() { t.sent.push(Sent { path: w.path.clone(), stale: true }) }
+        if t.sent[at].lines != w.lines {
+            t.sent[at].lines = w.lines.clone()
+            t.sent[at].stale = true
+        }
+    }
+    for i in 0..t.sent.len() {
+        let path = t.sent[i].path.clone()
+        let wanted = t.want.any { w => w.path == path }
+        if !t.sent[i].lines.is_empty() && !wanted {
+            t.sent[i].lines = []
+            t.sent[i].stale = true
+        }
+    }
+    let stale = t.sent.any { s => s.stale }
+    if !stale { return }
+    if t.status is .Running && t.shy {
+        // It has to be stopped for a moment to be told, and goes on at once.
+        if !t.hush && !t.pausing {
+            t.hush = true
+            t.body.push_str("{\"threadId\":${t.thread}}")
+            t.ask("pause", .Hush)
+        }
+        return
+    }
+    for i in 0..t.sent.len() { if t.sent[i].stale { t.send_stops(i) } }
+}
+
+/// The program goes on.
+pub fn Talk.go(mut t: Talk) {
+    if !(t.status is .Stopped) { return }
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask("continue", .Go)
+    t.resumed()
+}
+
+/// One line more: over the calls in it, into the first of them, or out to whoever called this.
+pub fn Talk.step(mut t: Talk, how: Step) {
+    if !(t.status is .Stopped) { return }
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" }, .Go)
+    t.resumed()
+}
+
+pub fn Talk.pause(mut t: Talk) {
+    if !(t.status is .Running) || t.pausing { return }
+    t.pausing = true
+    // One that was on its way to tell the debugger something will do.
+    if t.hush { t.hush = false; return }
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask("pause", .Nothing)
+}
+
+/// Tells the debugger to end the program and itself. What it does with that is not waited for here.
+pub fn Talk.leave(mut t: Talk) {
+    if t.leaving { return }
+    t.leaving = true
+    t.body.push_str("{\"terminateDebuggee\":true}")
+    t.ask("disconnect", .Bye)
+}
+
+/// It is running again: whatever was known of where it had stopped is of no use.
+fn Talk.resumed(mut t: Talk) {
+    let was = t.status
+    t.status = .Running
+    t.stop += 1
+    t.nodes.clear()
+    t.lists.clear()
+    if was is .Stopped && !t.hush { t.reports.push(.Running) }
+}
+
+fn Talk.node(mut t: Talk, move n: Node) -> u64 {
+    if t.nodes.len() >= MOST_NODES { return 0 }
+    t.nodes.push(move n)
+    t.nodes.len()
+}
+
+/// Asks for what is under `ref`: the answer comes later, as `Vars`.
+pub fn Talk.open(mut t: Talk, ref: u64) {
+    if !(t.status is .Stopped) || ref == 0 || ref > t.nodes.len() {
+        t.reports.push(.Vars { of: ref, vars: [], more: false })
+        return
+    }
+    let id = t.next_list
+    t.next_list += 1
+    let list = Listing { id, of: ref, frame: 0 }
+    let node = t.nodes[ref - 1].clone()
+    match node {
+        .Scope { frame } => {
+            list.frame = frame
+            list.scope = true
+            t.body.push_str("{\"frameId\":${frame}}")
+            t.ask("scopes", .Scopes { list: id })
+        }
+        .Theirs { r, frame, count, path, row, pointer } => {
+            list.frame = frame
+            list.path = path.clone()
+            list.row = row
+            list.pointer = pointer
+            list.more = count > MOST_VARS
+            // Asking `gdb` for more than there are is an error; `lldb` gives what there is, and
+            // does not always say how many that will be.
+            let most = if t.speaks is .Lldb && row { MOST_VARS + 1 } else if count > MOST_VARS { MOST_VARS } else { 0 }
+            if most > 0 { t.body.push_str("{\"variablesReference\":${r},\"start\":0,\"count\":${most}}") } else { t.body.push_str("{\"variablesReference\":${r}}") }
+            t.ask("variables", .Level { list: id, part: 0 })
+        }
+        .Items { at, len, of, frame } => {
+            list.frame = frame
+            list.row = true
+            list.more = len > MOST_VARS
+            list.items = .Some((at, of.clone()))
+            let n = std.num.min<u64>(len, MOST_VARS)
+            let what = if t.speaks is .Gdb { "*(${of} *)${hex(at)}@${n}" } else { "*(${of} (*)[${n}])${hex(at)}" }
+            t.body.push_str("{")
+            key_text(mut t.body, "expression", what)
+            t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+            t.ask("evaluate", .Elems { list: id })
+        }
+    }
+    list.waiting = 1
+    t.lists.push(move list)
+}
+
+fn Talk.list(t: Talk, id: u64) -> Option<u64> {
+    for i in 0..t.lists.len() { if t.lists[i].id == id { return .Some(i) } }
+    .None
+}
+
+/// Asks to read `count` bytes of the program's memory. False if this debugger has no way to.
+fn Talk.peek(mut t: Talk, at: u64, count: u64, frame: u64, errand: Errand) -> bool {
+    if t.skills.memory {
+        t.body.push_str("{\"memoryReference\":\"${hex(at)}\",\"offset\":0,\"count\":${count}}")
+        t.ask("readMemory", errand)
+        return true
+    }
+    if !(t.speaks is .Lldb) { return false }
+    // An older one reads it with a command of its own.
+    t.body.push_str("{\"expression\":\"`memory read --force --format x --size 1 --count ${count} ${hex(at)}\",\"frameId\":${frame},\"context\":\"repl\"}")
+    t.ask("evaluate", errand)
+    true
+}
+
+/// The bytes in the answer to `peek`, if they are the ones asked for.
+fn Talk.peeked(t: Talk, body: str, at: u64, count: u64) -> Option<Vec<u8>> {
+    if t.skills.memory {
+        let got = (try std.json.decode<TheirBytes>(body)).ok()?
+        let bytes = (try std.enc.base64_decode_vec(got.data, .Standard)).ok()?
+        return if bytes.len() == count { .Some(bytes) } else { .None }
+    }
+    let got = (try std.json.decode<TheirValue>(body)).ok()?
+    read_bytes(got.result, at, count)
+}
+
+fn Talk.unknown(t: Talk, en: str, es: str) -> str { "(${t.lang.say(en, es)})" }
+
+fn Talk.no_text(t: Talk) -> str { t.unknown("its text cannot be read", "no se puede leer su texto") }
+
+fn first_of(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+/// A count written in digits.
+fn count_in(text: str) -> Option<u64> {
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => return .None, std.Overflow { .. } => return .None }
+    .Some(n)
+}
+
+/// Whether a type is a number of one byte, and with a sign.
+fn byte_kind(kind: str) -> Option<bool> { if kind == "u8" { .Some(false) } else if kind == "i8" { .Some(true) } else { .None } }
+
+/// The type the things in a row have, from that of what points at them: `struct Point *` is `struct Point`.
+fn pointed(kind: str) -> Option<str> {
+    let t = kind.trim()
+    if !t.ends_with("*") { return .None }
+    let of = t[0..t.len() - 1].trim()
+    if is_type_name(of) { .Some(of.clone()) } else { .None }
+}
+
+/// The first rows of what a level holds, as the debugger gave them. `scope` says they are what a
+/// call has, where the compiler's own names are left out.
+fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
+    let out: Vec<Draft> = []
+    for i in 0..vars.len() {
+        let v = vars[i]
+        if out.len() >= MOST_VARS { break }
+        if list.scope && v.name.starts_with("__") { continue }
+        // One names what is in a row `0`, `1`; the other `[0]`, `[1]`.
+        let plain = v.name.len() > 0 && v.name.len() < 20 && count_in(v.name).is_some()
+        let name = if plain { "[${v.name}]" } else { v.name.clone() }
+        let kind = blood_type(v.kind, t.speaks is .Lldb, t.launch.wide)
+        let path = if list.items is .Some((at, of)) {
+            if t.speaks is .Gdb && plain { "((${of} *)${hex(at)})[${v.name}]" } else { "" }
+        } else if list.scope {
+            if is_name(v.name) { v.name.clone() } else { "" }
+        } else if list.path.is_empty() { "" }
+        else if list.row && plain { "${list.path}[${v.name}]" }
+        else if list.pointer { "(*${list.path})" }
+        else if is_name(v.name) { "${list.path}.${v.name}" }
+        else { "" }
+        let place: Option<u64> = if t.speaks is .Lldb { first_of(address(v.place), located(v.value, v.kind)) } else { .None }
+        let count = std.num.max<u64>(v.named, v.indexed)
+        out.push(Draft { var: Var { name: move name, text: v.value.clone(), kind: move kind }, theirs: v.kind.clone(), r: v.r, count, row: v.indexed > 0, place, path: move path })
+    }
+    out
+}
+
+/// Takes the rows of a level as far as can be told without asking, and asks for the rest.
+fn Talk.study(mut t: Talk, at: u64) {
+    let frame = t.lists[at].frame
+    let id = t.lists[at].id
+    for i in 0..t.lists[at].rows.len() {
+        let d = t.lists[at].rows[i]
+        let (theirs, r, count, row, place, path) = (d.theirs.clone(), d.r, d.count, d.row, d.place, d.path.clone())
+        let kind = d.var.kind.clone()
+        let text = d.var.text.clone()
+        if kind == "str" {
+            // Its text is in memory, where the debugger does not look for it.
+            t.lists[at].rows[i].var.text = t.no_text()
+            t.lists[at].rows[i].var.known = false
+            if place is .Some(p) {
+                if t.peek(p, 24, frame, .Cell { list: id, row: i }) { t.lists[at].waiting += 1 }
+            } else if t.speaks is .Gdb && !path.is_empty() {
+                t.body.push_str("{")
+                key_text(mut t.body, "expression", "&${path}")
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"watch\"}")
+                t.ask("evaluate", .Where { list: id, row: i })
+                t.lists[at].waiting += 1
+            }
+            continue
+        }
+        if r == 0 {
+            // A number, or what the debugger writes when it cannot get at one.
+            if text.starts_with("<") { t.lists[at].rows[i].var.known = false }
+            if byte_kind(kind) is .Some(signed) { if byte_number(text, signed) is .Some(n) { t.lists[at].rows[i].var.text = move n } }
+            continue
+        }
+        if row || kind.ends_with("]") {
+            t.lists[at].rows[i].var.text = ""
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false })
+            continue
+        }
+        if theirs.trim().ends_with("*") {
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true })
+            continue
+        }
+        // Something with parts, or something Blood says nothing of: what it has inside tells.
+        t.lists[at].rows[i].var.text = ""
+        t.body.push_str("{\"variablesReference\":${r}}")
+        t.ask("variables", .Probe { list: id, row: i })
+        t.lists[at].waiting += 1
+    }
+}
+
+/// What a `Vec`, a slice or what holds them says: where its things are, how many and how many fit.
+fn row_of(vars: Vec<TheirVar>, speaks: Speaks) -> Option<(u64, u64, Option<u64>, str)> {
+    if vars.len() < 2 || vars.len() > 3 || vars[0].name != "ptr" || vars[1].name != "len" { return .None }
+    if vars.len() == 3 && vars[2].name != "cap" { return .None }
+    // Where it points comes first in what is written of it; a text may follow, if it points at bytes.
+    let word = vars[0].value.split(" ")
+    let said: Option<u64> = if word.len() > 0 { address(word[0]) } else { .None }
+    let at = (if speaks is .Gdb { first_of(address(vars[0].place), said) } else { said })?
+    let len = count_in(vars[1].value)?
+    let room: Option<u64> = if vars.len() == 3 { .Some(count_in(vars[2].value)?) } else { .None }
+    .Some((at, len, room, vars[0].kind.clone()))
+}
+
+/// Shows a row as so many things, to be opened, if what it says of itself can be.
+fn Talk.as_items(mut t: Talk, at: u64, i: u64, found: (u64, u64, Option<u64>, str)) {
+    let (place, len, room, kind) = (found.0, found.1, found.2, found.3.clone())
+    let frame = t.lists[at].frame
+    // More than fit, or some and nowhere: it has not been given a value yet, or is not one.
+    let fits = if room is .Some(r) { r == 0 || (len <= r && r < (1 << 48)) } else { true }
+    if !fits || len >= (1 << 48) || (len > 0 && place == 0) {
+        t.lists[at].rows[i].var.text = t.unknown("this is not a valid value: it may not have one yet", "no es un valor válido: puede que aún no tenga uno")
+        t.lists[at].rows[i].var.known = false
+        return
+    }
+    t.lists[at].rows[i].var.text = if len == 1 { t.lang.say("1 item", "1 elemento") } else { t.lang.say("${len} items", "${len} elementos") }
+    if len == 0 { return }
+    if pointed(kind) is .Some(of) { t.lists[at].rows[i].var.ref = t.node(.Items { at: place, len, of: move of, frame }) } else {
+        let none = t.unknown("of a type with no name: they cannot be listed", "de un tipo sin nombre: no se pueden listar")
+        t.lists[at].rows[i].var.text.push(" ${none}")
+    }
+}
+
+/// One answer less to wait for; with none left, the list is given.
+fn Talk.settled(mut t: Talk, at: u64) {
+    t.lists[at].waiting = t.lists[at].waiting.saturating_sub(1)
+    if t.lists[at].waiting > 0 { return }
+    let list = t.lists.remove(at) catch { NotFound {} => return }
+    let vars: Vec<Var> = []
+    for d in list.rows { if !d.hidden { vars.push(Var { name: d.var.name.clone(), text: d.var.text.clone(), kind: d.var.kind.clone(), ref: d.var.ref, known: d.var.known }) } }
+    t.reports.push(.Vars { of: list.of, vars: move vars, more: list.more })
+}
+
+/// The answer to a request about a list, which may no longer be wanted.
+fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
+    let (id, row) = match errand {
+        .Scopes { list } | .Elems { list } => (list, 0u64)
+        .Level { list, .. } => (list, 0u64)
+        .Probe { list, row } | .Inner { list, row } | .Where { list, row } | .Cell { list, row } => (list, row)
+        .Text { list, row, .. } => (list, row)
+        _ => return
+    }
+    let .Some(at) = t.list(id) else { return }
+    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. }) { return }
+    let frame = t.lists[at].frame
+    match errand {
+        .Scopes { .. } => {
+            let scopes: Option<TheirScopes> = if ok { (try std.json.decode<TheirScopes>(body)).ok() } else { .None }
+            let part: u64 = 0
+            for s in (scopes ?? TheirScopes {}).scopes {
+                // What it was given and what it has; not the machine's registers or the whole program's variables.
+                let wanted = s.hint == "arguments" || s.hint == "locals" || s.name == "Arguments" || s.name == "Locals"
+                if !wanted || s.r == 0 || part >= 4 { continue }
+                t.body.push_str("{\"variablesReference\":${s.r}}")
+                t.ask("variables", .Level { list: id, part })
+                t.lists[at].parts.push([])
+                t.lists[at].own.push(s.hint == "locals" || s.name == "Locals")
+                t.lists[at].waiting += 1
+                part += 1
+            }
+        }
+        .Level { part, .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            let got = (vars ?? TheirVars {}).variables
+            if got.len() > MOST_VARS { t.lists[at].more = true }
+            let drafts = t.drafts(got, t.lists[at])
+            if t.lists[at].scope {
+                // `gdb` gives what a call has from the last that was declared to the first.
+                if t.speaks is .Gdb && part < t.lists[at].own.len() && t.lists[at].own[part] { drafts.reverse() }
+                if part < t.lists[at].parts.len() { t.lists[at].parts[part] = move drafts }
+                // Each part is studied when all have come, so that the rows keep their numbers.
+                if t.lists[at].waiting == 1 {
+                    let parts = std.mem.take(mut t.lists[at].parts)
+                    for p in move parts { for d in move p { if t.lists[at].rows.len() < MOST_VARS { t.lists[at].rows.push(move d) } else { t.lists[at].more = true } } }
+                    t.study(at)
+                }
+            } else {
+                t.lists[at].rows = move drafts
+                t.study(at)
+            }
+        }
+        .Elems { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let r = if value is .Some(v) { v.r } else { 0 }
+            if r != 0 {
+                t.body.push_str("{\"variablesReference\":${r}}")
+                t.ask("variables", .Level { list: id, part: 0 })
+                t.lists[at].waiting += 1
+            } else {
+                // The debugger would not read them: it says why, and that is all there is to show.
+                let why = t.unknown("the debugger cannot list them: ${brief_to(said, 120)}", "el depurador no puede listarlos: ${brief_to(said, 120)}")
+                t.lists[at].rows.push(Draft { var: Var { name: "", text: move why, known: false }, theirs: "", r: 0, count: 0, row: false })
+            }
+        }
+        .Probe { .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            let got = (vars ?? TheirVars {}).variables
+            let d = t.lists[at].rows[row]
+            let (r, count, path) = (d.r, d.count, d.path.clone())
+            if !ok {
+                t.lists[at].rows[row].var.text = t.unknown("the debugger cannot read it", "el depurador no puede leerlo")
+                t.lists[at].rows[row].var.known = false
+            } else if got.is_empty() {
+                // Only its name and size are written in the program: an enum, an `Option`, a tuple.
+                t.lists[at].rows[row].var.text = t.unknown("Blood does not describe this type to debuggers yet", "Blood aún no describe este tipo a los depuradores")
+                t.lists[at].rows[row].var.known = false
+            } else if got.len() == 1 && got[0].name == "items" && got[0].r != 0 && blood_type(got[0].kind, false, true) == "buf" {
+                // A `Vec`: what it holds is one step further in.
+                t.body.push_str("{\"variablesReference\":${got[0].r}}")
+                t.ask("variables", .Inner { list: id, row })
+                t.lists[at].waiting += 1
+            } else if row_of(got, t.speaks) is .Some(found) {
+                t.as_items(at, row, found)
+            } else {
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+            }
+        }
+        .Inner { .. } => {
+            let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
+            if row_of((vars ?? TheirVars {}).variables, t.speaks) is .Some(found) { t.as_items(at, row, found) } else {
+                let d = t.lists[at].rows[row]
+                let (r, count, path) = (d.r, d.count, d.path.clone())
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false })
+            }
+        }
+        .Where { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let place: Option<u64> = if value is .Some(v) { first_of(address(v.place), address(v.result)) } else { .None }
+            if place is .Some(p) {
+                t.lists[at].rows[row].place = .Some(p)
+                if t.peek(p, 24, frame, .Cell { list: id, row }) { t.lists[at].waiting += 1 }
+            }
+        }
+        .Cell { .. } => {
+            let place = t.lists[at].rows[row].place ?? 0
+            let bytes = if ok { t.peeked(body, place, 24) ?? [] } else { [] }
+            match cell_of(bytes) {
+                .Here { len } => {
+                    if quoted(bytes[0..len], len) is .Some(text) {
+                        t.lists[at].rows[row].var.text = move text
+                        t.lists[at].rows[row].var.known = true
+                    }
+                }
+                .There { at: far, len } => {
+                    if len == 0 {
+                        t.lists[at].rows[row].var.text = "\"\""
+                        t.lists[at].rows[row].var.known = true
+                    } else {
+                        let n = std.num.min<u64>(len, MOST_TEXT)
+                        if t.peek(far, n, frame, .Text { list: id, row, at: far, len: n, whole: len }) { t.lists[at].waiting += 1 }
+                    }
+                }
+                .Odd => {
+                    if bytes.len() == 24 { t.lists[at].rows[row].var.text = t.unknown("this is not a valid text: it may not have a value yet", "no es un texto válido: puede que aún no tenga valor") }
+                }
+            }
+        }
+        .Text { at: far, len, whole, .. } => {
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, far, len) } else { .None }
+            if bytes is .Some(b) {
+                if quoted(b, whole) is .Some(text) {
+                    t.lists[at].rows[row].var.text = move text
+                    t.lists[at].rows[row].var.known = true
+                } else {
+                    t.lists[at].rows[row].var.text = t.unknown("${whole} bytes that are not text", "${whole} bytes que no son texto")
+                }
+            }
+        }
+        _ => ()
+    }
+    t.settled(at)
+}
+
+/// Why it stopped, from what the debugger says and the function it stopped in.
+fn Talk.why(t: Talk, first: str) -> Halt {
+    if trap_kind(first) is .Some(kind) { return .Trap(move kind) }
+    let r = t.reason
+    let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
+    if r.reason == "step" { return .Step }
+    if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
+    // One of them says of a pause that a signal stopped the program.
+    if r.reason == "pause" || t.pausing { return .Pause }
+    .Signal(if said.is_empty() { r.reason.clone() } else { move said })
+}
+
+/// The program has stopped and this is its stack: the window is told.
+fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
+    let out: Vec<Call> = []
+    let at: Option<u64> = .None
+    let first = if calls.len() > 0 { calls[0].name.clone() } else { "" }
+    for c in calls {
+        if out.len() >= MOST_CALLS { break }
+        let file = if c.source is .Some(s) { s.path.clone() } else { "" }
+        let path: Option<str> = if !file.is_empty() && is_abs(file) && c.line > 0 { .Some(t.ours(normalize(file))) } else { .None }
+        if at is .None && path is .Some(_) { at = .Some(out.len()) }
+        let ref = t.node(.Scope { frame: c.id })
+        out.push(Call { name: short_name(c.name), path: move path, line: c.line.saturating_sub(1), ref })
+    }
+    let why = t.why(first)
+    t.pausing = false
+    t.reports.push(.Stopped { why: move why, calls: move out, at })
+}
+
+fn Talk.ask_stack(mut t: Talk) {
+    t.body.push_str("{\"threadId\":${t.thread},\"startFrame\":0,\"levels\":${MOST_CALLS}}")
+    t.ask("stackTrace", .Stack { stop: t.stop })
+}
+
+/// All the files' breakpoints as they stand, once the program is there to have them.
+fn Talk.mark(mut t: Talk, file: u64) {
+    if !t.started { return }
+    let s = t.sent[file]
+    let lines: Vec<Placed> = []
+    for i in 0..s.lines.len() { lines.push(Placed { asked: s.lines[i], line: if i < s.got.len() { s.got[i] } else { .None } }) }
+    t.reports.push(.Marked { path: s.path.clone(), lines: move lines })
+}
+
+/// The program is there: from now on what is known of the breakpoints is told as it comes.
+fn Talk.begun(mut t: Talk) {
+    if t.started { return }
+    t.started = true
+    if t.status is .Starting { t.status = .Running }
+    t.reports.push(.Running)
+    for i in 0..t.sent.len() { t.mark(i) }
+}
+
+fn Talk.answer(mut t: Talk, m: Packet) {
+    let at = t.owed.len()
+    for i in 0..t.owed.len() { if t.owed[i].seq == m.request_seq { at = i } }
+    if at == t.owed.len() { return }
+    let errand = (t.owed.remove(at) catch { NotFound {} => return }).errand
+    match errand {
+        .Hello => {
+            if !m.success {
+                t.fail("The debugger refused to start: ${m.message}", "El depurador se ha negado a empezar: ${m.message}")
+                return
+            }
+            t.skills = (try std.json.decode<Skills>(m.body)).ok() ?? Skills {}
+            t.greeted = true
+            if t.speaks is .Lldb { t.send_launch() }
+            t.settle()
+        }
+        .Launch => {
+            if !m.success {
+                t.fail("The debugger could not start the program: ${m.message}", "El depurador no ha podido arrancar el programa: ${m.message}")
+                return
+            }
+            // `gdb` answers before it has even read the program: it says when the program is there.
+            if t.speaks is .Lldb { t.begun() }
+        }
+        .Stops { file, turn } => {
+            if file >= t.sent.len() || t.sent[file].turn != turn { return }
+            if !m.success {
+                // It will not be told while the program runs: it is stopped for it, or told at the next stop.
+                if m.message == "notStopped" {
+                    t.shy = true
+                    t.sent[file].stale = true
+                    t.sync()
+                }
+                return
+            }
+            let places = (try std.json.decode<TheirPlaces>(m.body)).ok() ?? TheirPlaces {}
+            t.sent[file].ids = []
+            t.sent[file].got = []
+            for i in 0..t.sent[file].lines.len() {
+                let p = if i < places.breakpoints.len() { places.breakpoints[i] } else { TheirPlace {} }
+                t.sent[file].ids.push(p.id)
+                t.sent[file].got.push(if p.verified && p.line > 0 { .Some(p.line - 1) } else { .None })
+            }
+            t.mark(file)
+        }
+        .Stack { stop } => {
+            if stop != t.stop || !(t.status is .Stopped) { return }
+            let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
+            t.stopped((stack ?? TheirStack {}).calls)
+        }
+        .Threads { stop } => {
+            if stop != t.stop || !(t.status is .Stopped) { return }
+            let threads: Option<TheirThreads> = if m.success { (try std.json.decode<TheirThreads>(m.body)).ok() } else { .None }
+            let all = (threads ?? TheirThreads {}).threads
+            if all.len() > 0 { t.thread = all[0].id }
+            t.ask_stack()
+        }
+        .Go => {
+            // It could not go on: it is still where it was, and the window is told so again.
+            if !m.success && t.status is .Running && m.message != "notStopped" {
+                t.status = .Stopped
+                t.stop += 1
+                t.ask_stack()
+            }
+        }
+        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
+        .Ready | .Traps | .Hush | .Bye | .Nothing => ()
+    }
+}
+
+fn Talk.fail(mut t: Talk, en: str, es: str) {
+    if t.status is .Over { return }
+    t.status = .Over
+    t.reports.push(.Failed { why: Trouble { en: en.clone(), es: es.clone() } })
+}
+
+/// Keeps the last line of what the debugger writes for people.
+fn Talk.remember(mut t: Talk, text: str) {
+    let lines = text.trim().split("\n")
+    if lines.len() > 0 && !lines[lines.len() - 1].trim().is_empty() { t.note = brief_to(lines[lines.len() - 1], 200) }
+}
+
+fn Talk.happened(mut t: Talk, m: Packet) {
+    if m.event == "initialized" {
+        t.primed = true
+        t.settle()
+    } else if m.event == "output" {
+        let .Some(o) = (try std.json.decode<TheirOutput>(m.body)).ok() else { return }
+        // With a terminal of its own the program writes there, and this is only the debugger talking.
+        let theirs = t.launch.tty is .None && (o.category == "stdout" || o.category == "stderr")
+        if theirs { t.reports.push(.Output { bytes: std.bytes.of_str(o.output), program: true }) } else { t.remember(o.output) }
+    } else if m.event == "process" {
+        if (try std.json.decode<TheirProcess>(m.body)).ok() is .Some(p) { t.pid = p.pid }
+        t.begun()
+    } else if m.event == "breakpoint" {
+        let .Some(c) = (try std.json.decode<TheirChange>(m.body)).ok() else { return }
+        if c.breakpoint.id == 0 { return }
+        for f in 0..t.sent.len() {
+            for i in 0..t.sent[f].ids.len() {
+                if t.sent[f].ids[i] != c.breakpoint.id || i >= t.sent[f].got.len() { continue }
+                let now: Option<u64> = if c.breakpoint.verified && c.breakpoint.line > 0 { .Some(c.breakpoint.line - 1) } else { .None }
+                // One it has already found stays where it said, if it says nothing new.
+                if c.breakpoint.verified && c.breakpoint.line == 0 { continue }
+                if t.sent[f].got[i] != now {
+                    t.sent[f].got[i] = now
+                    t.mark(f)
+                }
+            }
+        }
+    } else if m.event == "stopped" {
+        if t.status is .Over { return }
+        t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        t.begun()
+        t.status = .Stopped
+        t.stop += 1
+        t.nodes.clear()
+        t.lists.clear()
+        if t.reason.thread != 0 { t.thread = t.reason.thread }
+        let quiet = t.hush && (t.reason.reason == "pause" || t.reason.reason == "signal" || t.reason.reason == "exception")
+        t.hush = false
+        // What was waiting for it to stop is told now.
+        t.sync()
+        if quiet && !t.pausing {
+            t.body.push_str("{\"threadId\":${t.thread}}")
+            t.ask("continue", .Go)
+            t.status = .Running
+            return
+        }
+        if t.thread == 0 { t.ask("threads", .Threads { stop: t.stop }) } else { t.ask_stack() }
+    } else if m.event == "continued" {
+        if t.status is .Stopped { t.resumed() }
+    } else if m.event == "exited" {
+        if (try std.json.decode<TheirExit>(m.body)).ok() is .Some(e) { t.code = .Some(e.code) }
+    } else if m.event == "terminated" {
+        if t.status is .Over { return }
+        t.status = .Over
+        t.lists.clear()
+        t.reports.push(.Ended { code: t.code })
+    }
+}
+
+/// Reads the whole messages there are in `back` and returns what they mean for the window.
+pub fn Talk.read(mut t: Talk) -> Vec<Report> {
+    let at: u64 = 0
+    while !t.broken {
+        let n = t.back.len()
+        if t.skip > 0 {
+            let cut = std.num.min<u64>(t.skip, n - at)
+            t.skip -= cut
+            at += cut
+            if t.skip > 0 { break }
+        }
+        let end = std.bytes.find(t.back.view_of(), at, n, "\r\n\r\n")
+        // A header is a line or two: more than that is something else.
+        if end - at > 512 { t.broken = true }
+        if end == n || t.broken { break }
+        let .Some(len) = length_in(t.back.view_range(at, end)) else { t.broken = true; break }
+        if len > MOST_PACKET {
+            at = end + 4
+            t.skip = len
+            continue
+        }
+        if n - (end + 4) < len { break }
+        let message = (try std.json.decode_bytes<Packet>(t.back.view_range(end + 4, end + 4 + len))).ok()
+        at = end + 4 + len
+        let .Some(m) = message else { continue }
+        if m.kind == "response" { t.answer(m) } else if m.kind == "event" { t.happened(m) } else if m.kind == "request" {
+            // It asks the editor for something. Nothing it could ask for is done here, and it has to be told.
+            let reply = std.bytes.Bytes.new()
+            reply.push_str("{\"seq\":${t.seq},\"type\":\"response\",\"request_seq\":${m.seq},\"success\":false,")
+            key_text(mut reply, "command", m.command)
+            reply.push_str(",\"message\":\"not supported\"}")
+            t.seq += 1
+            t.out.push_str("Content-Length: ${reply.len()}\r\n\r\n")
+            t.out.push_bytes(reply.view_of())
+        }
+    }
+    t.back.consume(std.num.min<u64>(at, t.back.len()))
+    std.mem.take(mut t.reports)
+}
