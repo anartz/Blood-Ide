@@ -37,8 +37,9 @@ const FROM_CORE: u8 = 3
 const FROM_TEXT: u8 = 4
 
 // Memory of the system's, kept for what its libraries read: the vector and the description of a
-// request sent by hand and the request itself, two sets of names for a keymap, and the text of
-// the names twice: the one the keymap in use was made from, and the one last read.
+// request sent by hand and the request itself, two sets of names for a keymap, the text of the
+// server's names twice (the one the keymap in use was made from, and the one last read), and the
+// rules and model of the US keymap.
 const AT_VECTOR: u64 = 0
 const AT_REQUEST_KIND: u64 = 64
 const AT_REQUEST: u64 = 96
@@ -46,7 +47,8 @@ const AT_NAMES: u64 = 128
 const AT_US_NAMES: u64 = 168
 const AT_TEXT: u64 = 256
 const AT_READ: u64 = 1280
-const SCRATCH: u64 = 2304
+const AT_US_TEXT: u64 = 2304
+const SCRATCH: u64 = 2560
 const TEXT_MAX: u64 = 1023
 
 /// What is known of the keyboard.
@@ -57,10 +59,11 @@ pub struct Keys {
     map: u64
     state: u64
     from: u8
-    /// A US keymap and a state of it, where a chord looks a key up when its own layout has no
-    /// Latin letter for it.
+    /// A US keymap and a state of it, made the first time a chord needs them: on a layout with no
+    /// Latin letters, in a keymap that has no layout with them.
     us_map: u64
     us: u64
+    us_tried: bool
     /// The sequence being composed (a dead key, the Compose key), 0 with no table of them, and
     /// whether the last key went into it: its repeats type nothing.
     compose: u64
@@ -158,13 +161,13 @@ pub fn Keys.new() -> Keys needs { Xkb, C, std.Unsafe } {
         }
     }
     let k = Keys {
-        ctx, map: 0, state: 0, from: FROM_NOTHING, us_map: 0, us: 0, compose, held: false, full: false
+        ctx, map: 0, state: 0, from: FROM_NOTHING, us_map: 0, us: 0, us_tried: false, compose, held: false, full: false
         rel_key: 0u8, rel_time: 0u32, has_rel: false
         conn: 0, root: 0u32, xkb: false, xkb_major: 0u8, xkb_event: 0u8, device: 0u8, lib_keymap: 0, names_atom: 0u32, names_len: 0, watching: false
         scratch: C.calloc(1, SCRATCH), stale: false, spare_key: 0u8, spare: [0u32; 4]
         core: 0, core_per: 0u8, key_min: 0u8, key_max: 0u8, num_mask: 0u32, switch_mask: 0u32, lock_kind: 0u8, by_core: false, core_sym: 0u32, core_mask: 0u32
     }
-    k.us_keymap(0, 0)
+    k.us_names(0, 0)
     k
 }
 
@@ -179,27 +182,32 @@ pub fn Keys.close(move k: Keys) needs { Xkb, C } {
     if k.scratch != 0 { C.free(k.scratch) }
 }
 
-/// The US keymap of a set of rules and a model (the defaults for 0): the keys are then numbered as
-/// the server numbers them.
-fn Keys.us_keymap(mut k: Keys, rules: u64, model: u64) needs { Xkb, std.Unsafe } {
-    if k.ctx == 0 || k.scratch == 0 { return }
+/// The names of the US keymap of some rules and a model (the system's own for 0): the keys are
+/// then numbered as the server numbers them.
+fn Keys.us_names(k: Keys, rules: u64, model: u64) needs { std.Unsafe } {
+    if k.scratch == 0 { return }
     let names = k.scratch + AT_US_NAMES
     poke64(names, rules)
     poke64(names + 8, model)
     poke64(names + 16, c"us".as_ptr())
     poke64(names + 24, 0)
     poke64(names + 32, c"".as_ptr())
-    let map = Xkb.keymap_from_names(k.ctx, names, 0)
-    if map == 0 { return }
+}
+
+/// A state of the US keymap, 0 when there is no making one.
+fn Keys.us_state(mut k: Keys) -> u64 needs { Xkb } {
+    if k.us != 0 || k.us_tried || k.ctx == 0 || k.scratch == 0 { return k.us }
+    k.us_tried = true
+    let map = Xkb.keymap_from_names(k.ctx, k.scratch + AT_US_NAMES, 0)
+    if map == 0 { return 0 }
     let state = Xkb.state_new(map)
     if state == 0 {
         Xkb.keymap_unref(map)
-        return
+        return 0
     }
-    if k.us != 0 { Xkb.state_unref(k.us) }
-    if k.us_map != 0 { Xkb.keymap_unref(k.us_map) }
     k.us_map = map
     k.us = state
+    state
 }
 
 /// Puts a keymap in the place of the one in use. False, and nothing changes, when it is none.
@@ -344,7 +352,7 @@ fn types_latin(map: u64, probe: u64, layout: u32) -> bool needs { Xkb } {
 /// with or without Shift. On a layout that has no Latin letters the key is read instead on the
 /// first layout of the keymap that has them, and with none on a US keyboard: Ctrl+C is then the
 /// same key whatever the layout in use. `mask` is what is held.
-fn Keys.chord_char(k: Keys, key: u32, sym: u32, mask: u32) -> u32 needs { Xkb } {
+fn Keys.chord_char(mut k: Keys, key: u32, sym: u32, mask: u32) -> u32 needs { Xkb } {
     let ch = lower_ascii(Xkb.sym_to_utf32(sym))
     if k.state == 0 || k.map == 0 { return ch }
     let probe = Xkb.state_new(k.map)
@@ -359,9 +367,10 @@ fn Keys.chord_char(k: Keys, key: u32, sym: u32, mask: u32) -> u32 needs { Xkb } 
             let _ = Xkb.update_mask(probe, mask, 0u32, 0u32, 0u32, 0u32, layout)
             found = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(probe, key)))
         }
-        if !other && k.us != 0 {
-            let _ = Xkb.update_mask(k.us, mask, 0u32, 0u32, 0u32, 0u32, 0u32)
-            found = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(k.us, key)))
+        let us = if other { 0 } else { k.us_state() }
+        if us != 0 {
+            let _ = Xkb.update_mask(us, mask, 0u32, 0u32, 0u32, 0u32, 0u32)
+            found = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(us, key)))
         }
     }
     Xkb.state_unref(probe)
@@ -636,10 +645,19 @@ pub fn Keys.open(conn: u64, root: u32) -> Keys needs { Xcb, Xkb, C, std.Unsafe }
         // The server's rules and model say how its keys are numbered: the US keymap follows them.
         let text: [u8; 1024] = [0u8; 1024]
         let len = k.read_names(mut text)
-        if len > 0 {
-            let at = k.put_names(text, len, AT_READ)
-            k.us_keymap(at[0], at[1])
+        let starts = name_starts(text, len)
+        let kept: [u64; 2] = [0; 2]
+        for i in 0..2u64 {
+            let to = k.scratch + AT_US_TEXT + i * 128
+            let n: u64 = 0
+            while starts[i] + n < len && n < 127 && text[starts[i] + n] != 0u8 {
+                poke8(to + n, text[starts[i] + n])
+                n += 1
+            }
+            poke8(to + n, 0u8)
+            if n > 0 { kept[i] = to }
         }
+        k.us_names(kept[0], kept[1])
     }
     k.reload()
     k
@@ -702,21 +720,23 @@ pub fn Keys.heed(mut k: Keys, ev: u64, kind: u8) needs { Xcb, C, std.Unsafe } {
         let device = u8_at(ev, 8)
         if what == 0u8 {
             // A new keyboard: only the core one matters, under its old number or its new one.
-            if device != k.device && u8_at(ev, 9) != k.device { return }
+            if k.device != 0u8 && device != k.device && u8_at(ev, 9) != k.device { return }
             let changed = u16_at(ev, 16)
             if (changed & 4u16) != 0u16 && device != 0u8 { k.device = device }
             if (changed & 5u16) != 0u16 {
                 k.stale = true
                 k.spare_key = 0u8
             }
-        } else if what == 1u8 && device == k.device {
+        } else if what == 1u8 && (k.device == 0u8 || device == k.device) {
             // The same keyboard with something changed: `xmodmap`, or a key bound to be typed with.
             k.stale = true
             k.spare_key = 0u8
             if (u16_at(ev, 10) & 2u16) != 0u16 && u8_at(ev, 17) == 1u8 { k.take_spare(u8_at(ev, 16)) }
         }
     } else if kind == 34u8 {
-        if k.from == FROM_CORE && u8_at(ev, 4) != 2u8 { k.stale = true }
+        // The core protocol's own news of the keys and the modifiers (not the pointer's buttons),
+        // for a server that has no XKB events to tell them with.
+        if k.xkb_event == 0u8 && u8_at(ev, 4) != 2u8 { k.stale = true }
     } else if kind == 28u8 {
         if k.watching && u32_at(ev, 4) == k.root && u32_at(ev, 8) == k.names_atom && u8_at(ev, 16) == 0u8 { k.stale = true }
     }
@@ -730,9 +750,11 @@ fn Keys.take_spare(mut k: Keys, key: u8) needs { Xcb, C, std.Unsafe } {
     let per = u8_at(row, 1).to_u64()
     let plain = per > 0 && per <= u32_at(row, 4).to_u64()
     k.spare = [0u32; 4]
-    for i in 0..per {
-        let sym = u32_at(row, 32 + i * 4)
-        if i < 4 { k.spare[i] = sym } else if sym != 0u32 { plain = false }
+    if plain {
+        for i in 0..per {
+            let sym = u32_at(row, 32 + i * 4)
+            if i < 4 { k.spare[i] = sym } else if sym != 0u32 { plain = false }
+        }
     }
     C.free(row)
     if plain { k.spare_key = key }
