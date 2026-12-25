@@ -8,10 +8,17 @@
 /// terminal the bytes come as they are, a line shows before it ends, and the program can read.
 /// Linux and Mac have them. Windows has none to give this way, and there the debugger would open
 /// a console over the editor and hand the program the editor's own conversation with it to read:
-/// the program is given two files to write to instead (`Outputs`), and an empty one to read.
+/// the program is given two files to write to instead (`Outputs`), and a pipe of the editor's to
+/// read from, or an empty file if the pipe cannot be had.
 namespace ide
 
-/// What the system has for it, and for ending a program with those it started.
+/// How Windows is told who may open something: a size, where the rule is, and whether whatever
+/// the editor starts gets it too.
+@repr(C) @derive(Copy)
+struct WinSecurity { size: u32, rule: u64, inherit: i32 }
+
+/// What the system has for it, and for ending a program with those it started. The functions
+/// that Blood's own library also calls are declared here with the very shapes it gives them.
 pub extern service UnixSys {
     @target(os = "linux", os = "macos")
     fn grant(fd: i32) -> i32 = "grantpt"
@@ -21,6 +28,20 @@ pub extern service UnixSys {
     fn name(fd: i32, mut out: [u8]) -> i32 = "ptsname_r"
     @target(os = "linux", os = "macos")
     fn signal(pid: i32, sig: i32) -> i32 = "kill"
+    @target(os = "windows")
+    fn rule(@ptr text: [u8], revision: u32, mut out: u64, size: std.ffi.Ptr<u8>) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+    @target(os = "windows")
+    fn release(at: u64) -> u64 = "LocalFree"
+    @target(os = "windows")
+    fn pipe(@ptr name: [u8], open: u32, mode: u32, most: u32, out_room: u32, in_room: u32, wait: u32, how: WinSecurity) -> std.ffi.Ptr<u8> = "CreateNamedPipeA"
+    @target(os = "windows")
+    fn put(pipe: std.ffi.Ptr<u8>, @ptr bytes: [u8], count: u32, mut wrote: u32, over: std.ffi.Ptr<u8>) -> i32 = "WriteFile"
+    @target(os = "windows")
+    fn listen(pipe: u64, over: std.ffi.Ptr<u8>) -> i32 = "ConnectNamedPipe"
+    @target(os = "windows")
+    fn last() -> u32 = "GetLastError"
+    @target(os = "windows")
+    fn shut(handle: u64) -> i32 = "CloseHandle"
 }
 
 /// Opening a terminal must not make it the one that rules the editor.
@@ -114,15 +135,46 @@ pub struct Outputs {
     priv err: Option<std.os.Fd> = .None
     priv out_at: u64 = 0
     priv err_at: u64 = 0
-    /// What the debugger is told for each. What the program reads is a file too, with nothing
-    /// in it: a name the system keeps for that would be one more thing to go wrong.
+    /// The editor's end of the pipe the program reads from, on Windows, while there is one.
+    priv pipe: Option<std.ffi.Ptr<u8>> = .None
+    /// What the debugger is told for each. Without a pipe, what the program reads is a file with
+    /// nothing in it: a name the system keeps for that would be one more thing to go wrong.
     input: str
     output: str
     errors: str
+    /// There is somewhere to write what is typed for the program.
+    typing: bool = false
+}
+
+/// A pipe for the program to read from, which nobody but its owner can open, and its name; or
+/// nothing if Windows will not make one. It never waits: what does not fit is not written.
+fn win_pipe() -> Option<(std.ffi.Ptr<u8>, str)> needs { UnixSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    // Only whoever owns it, which is whoever runs the editor.
+    let text = std.bytes.of_str("D:P(A;;GA;;;OW)")
+    text.push(0u8)
+    let rule: u64 = 0
+    if UnixSys.rule(text, 1u32, mut rule, std.ffi.Ptr.null<u8>()) == 0i32 || rule == 0 { return .None }
+    let made: Option<(std.ffi.Ptr<u8>, str)> = .None
+    for turn in 0..4u64 {
+        let name = "\\\\.\\pipe\\fleam-${std.perf.thread_id()}-${std.perf.now_ns()}-${turn}"
+        let named = std.bytes.of_str(name)
+        named.push(0u8)
+        // Written to from here only, the first and only one of its name, of bytes, without
+        // waiting, and not to be reached from another machine.
+        let pipe = UnixSys.pipe(named, 0x00080002u32, 0x00000009u32, 1u32, 65536u32, 0u32, 0u32, WinSecurity { size: 24u32, rule, inherit: 0i32 })
+        if !pipe.is_null() && pipe.raw() != std.u64.MAX {
+            made = .Some((pipe, move name))
+            break
+        }
+    }
+    let _ = UnixSys.release(rule)
+    made
 }
 
 /// Three empty files in `dir`, or nothing if they cannot be made or cannot be named to a debugger.
-pub fn Outputs.open(dir: str) -> Option<Outputs> needs { std.sys.Fs } {
+/// On Windows what the program reads is a pipe instead of the first, when one can be had.
+pub fn Outputs.open(dir: str) -> Option<Outputs> needs { std.sys.Fs, UnixSys } {
     let (input, output, errors) = (std.path.join(dir, "fleam-in"), std.path.join(dir, "fleam-out"), std.path.join(dir, "fleam-err"))
     if !plain_for_lldb(input) || !plain_for_lldb(output) || !plain_for_lldb(errors) { return .None }
     // Emptied, and left closed until the program is there: the debugger opens them unhindered.
@@ -133,7 +185,37 @@ pub fn Outputs.open(dir: str) -> Option<Outputs> needs { std.sys.Fs } {
             .Err(_) => return .None
         }
     }
+    if win_pipe() is .Some((pipe, name)) { return .Some(Outputs { pipe: .Some(pipe), input: move name, output: move output, errors: move errors, typing: true }) }
     .Some(Outputs { input: move input, output: move output, errors: move errors })
+}
+
+/// Whether somebody has opened the pipe to read from it. The debugger does it for the program
+/// when it starts it; if it has not, what the program reads is not the editor's to say.
+pub fn Outputs.taken(f: Outputs) -> bool needs { UnixSys } {
+    if !(std.os.target() is .Windows) { return false }
+    let .Some(pipe) = f.pipe else { return false }
+    // A pipe that does not wait answers at once: no, and why. That somebody is there is one of
+    // the reasons (535), and that somebody was and has gone is another (232).
+    if UnixSys.listen(pipe.raw(), std.ffi.Ptr.null<u8>()) != 0i32 { return true }
+    let why = UnixSys.last()
+    why == 535u32 || why == 232u32
+}
+
+/// Gives the program something to read. Returns how much of it was taken: the rest is for later,
+/// if the program is not reading or nobody has the pipe yet.
+pub fn Outputs.write(f: Outputs, bytes: [u8]) -> u64 needs { UnixSys } {
+    if !(std.os.target() is .Windows) || bytes.is_empty() { return 0 }
+    let .Some(pipe) = f.pipe else { return 0 }
+    let wrote: u32 = 0
+    let ok = UnixSys.put(pipe, bytes, std.num.min<u64>(bytes.len(), 65536).to_u32(), mut wrote, std.ffi.Ptr.null<u8>())
+    if ok == 0i32 { 0 } else { std.num.min<u64>(wrote.to_u64(), bytes.len()) }
+}
+
+/// The program has nothing more to read: it finds the end.
+pub fn Outputs.finish(mut f: Outputs) needs { UnixSys } {
+    f.typing = false
+    let .Some(pipe) = std.mem.take(mut f.pipe) else { return }
+    if std.os.target() is .Windows { let _ = UnixSys.shut(pipe.raw()) }
 }
 
 /// Adds to `into` what there is in a file from `at` on, `most` bytes at most, and moves `at`.
@@ -172,7 +254,8 @@ pub fn Outputs.weight(f: Outputs) -> u64 needs { std.sys.Fs } {
     all
 }
 
-pub fn Outputs.close(move f: Outputs) needs { std.sys.Fs } {
+pub fn Outputs.close(move f: Outputs) needs { std.sys.Fs, UnixSys } {
+    f.finish()
     let Outputs { out, err, .. } = move f
     if move out is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
     if move err is .Some(fd) { std.sys.Fs.close(move fd) ?? () }

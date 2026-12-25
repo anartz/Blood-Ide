@@ -337,6 +337,11 @@ pub struct Debugger {
     priv reports: Vec<Report> = []
     /// What was typed for the program and it has not read yet.
     priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Where it reads from a pipe: the last byte typed, whether the end of it all has been typed,
+    /// and whether the pipe has been looked at to see that the debugger gave it to the program.
+    priv key: u8 = 0
+    priv shut: bool = false
+    priv seen: bool = false
     priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
     /// When to come back without being called.
     priv next: Option<u64> = .None
@@ -369,11 +374,36 @@ pub fn Debugger.open(mut d: Debugger, ref: u64) {
     if d.live { d.talk.open(ref) } else { d.reports.push(.Vars { of: ref, vars: [], more: false }) }
 }
 
+/// What is typed for a program that reads from a pipe, as a console of Windows would hand it
+/// over: each line ends as Windows ends them, and the byte that says there is no more (4, which
+/// is what Ctrl+D sends) is not passed on. `last` is the byte before these. Returns whether that
+/// byte was there: nothing after it counts.
+pub fn as_console(bytes: [u8], mut out: std.bytes.Bytes, mut last: u8) -> bool {
+    for b in bytes {
+        if b == 4u8 { return true }
+        if b == '\n' && last != '\r' { out.push_byte('\r') }
+        out.push_byte(b)
+        last = b
+    }
+    false
+}
+
 /// Gives the program something to read, as if it were typed. False if there is no way to: it is
-/// not running, or it has no terminal of the editor's.
+/// not running, it has nowhere of the editor's to read from, or it has been told there is no more.
+///
+/// A terminal shows what is typed on it and knows what ends a line and what ends them all. Where
+/// the program reads from a pipe instead, that is done here.
 pub fn Debugger.type(mut d: Debugger, bytes: [u8]) -> bool {
-    if !d.live || d.tty is .None || d.typed.len() + bytes.len() > MOST_TYPED { return false }
-    d.typed.push_bytes(bytes)
+    if !d.live || d.typed.len() + bytes.len().saturating_mul(2) > MOST_TYPED { return false }
+    if d.tty is .Some(_) {
+        d.typed.push_bytes(bytes)
+        return true
+    }
+    let piped = if d.outputs is .Some(f) { f.typing } else { false }
+    if !piped || d.shut { return false }
+    let from = d.typed.len()
+    d.shut = as_console(bytes, mut d.typed, mut d.key)
+    if d.typed.len() > from { d.reports.push(.Output { bytes: d.typed.view_range(from, d.typed.len()).to_vec(), program: true }) }
     true
 }
 
@@ -389,8 +419,11 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.last = .None
     d.labelled = false
     d.typed.clear()
+    d.key = 0
+    d.shut = false
     d.phase = .Ending
     d.until = now
+    d.next = .Some(now)
     if d.plan.adapters.is_empty() { d.fail(no_adapter()); return }
     std.sys.Fs.make_dir_all(d.plan.dir) catch {
         std.sys.IoError { kind, .. } => {
@@ -437,7 +470,7 @@ fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
     if std.mem.replace(mut d.tty, .Some(move t)) is .Some(old) { Terminal.close(move old) }
 }
 
-fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { std.sys.Fs } {
+fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { std.sys.Fs, UnixSys } {
     if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
 }
 
@@ -566,7 +599,10 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     // Where the program reads and writes: a terminal of the editor's, or files where there is none.
     let apart = d.plan.files && speaks is .Lldb
     if apart {
-        if d.outputs is .None { if Outputs.open(d.plan.dir) is .Some(f) { d.hold_outputs(move f) } }
+        if d.outputs is .None {
+            d.seen = false
+            if Outputs.open(d.plan.dir) is .Some(f) { d.hold_outputs(move f) }
+        }
         if d.outputs is .None {
             // Without them the debugger would give the program a console over the editor, and
             // the editor's own conversation with the debugger to read.
@@ -621,7 +657,7 @@ fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sy
 }
 
 /// What the program has written on its terminal, and what was typed for it.
-fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc } {
+fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, UnixSys } {
     d.piece.clear()
     if std.mem.take(mut d.tty) is .Some(t) {
         if !d.typed.is_empty() {
@@ -632,9 +668,27 @@ fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc } 
         d.hold_tty(move t)
     } else if std.mem.take(mut d.outputs) is .Some(f) {
         // Not before the debugger has opened them for the program.
-        if !(d.talk.status is .Starting) || !d.live { let _ = f.read(mut d.piece, MOST_OUTPUT) }
+        let there = !(d.talk.status is .Starting) || !d.live
+        if there { let _ = f.read(mut d.piece, MOST_OUTPUT) }
+        // The debugger opens the pipe for the program when it starts it. If nobody has it, the
+        // program reads from wherever the debugger does, which is what the editor tells it.
+        let unread = f.typing && there && d.live && !d.seen && !f.taken()
+        if f.typing && there { d.seen = true }
+        if f.typing && d.seen && !unread {
+            if !d.typed.is_empty() {
+                let n = f.write(d.typed.view_of())
+                d.typed.consume(std.num.min<u64>(n, d.typed.len()))
+            }
+            if d.shut && d.typed.is_empty() { f.finish() }
+        }
         let flood = d.live && d.last is .None && f.weight() > d.plan.most_written
         d.hold_outputs(move f)
+        if unread && d.last is .None {
+            d.fail(Trouble {
+                en: "The program was ended: the debugger did not give it the editor's pipe to read from, and it could have read what the editor says to the debugger."
+                es: "Se ha terminado el programa: el depurador no le ha dado para leer la tubería del editor, y podría haber leído lo que el editor le dice al depurador."
+            })
+        }
         if flood {
             d.fail(Trouble {
                 en: "The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files."

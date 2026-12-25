@@ -153,7 +153,7 @@ fn gather(mut f: Outputs, mut got: std.bytes.Bytes, ms: u64, most: u64, done: st
 }
 
 test "outputs: what a program writes to its files is read as they grow, each in its order and no more than asked" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, UnixSys } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
@@ -161,7 +161,9 @@ test "outputs: what a program writes to its files is read as they grow, each in 
         std.sys.Fs.write(t.join("fleam-out")?, std.bytes.of_str("old"))?
         let .Some(f) = Outputs.open(t.path()) else { assert false; return }
         defer Outputs.close(move f)
+        // With no pipe to give, what the program reads is the first of them, and nothing can be typed for it.
         assert f.input == t.join("fleam-in")? && f.output == t.join("fleam-out")? && f.errors == t.join("fleam-err")?
+        assert !f.typing && !f.taken() && f.write("x") == 0
         assert (std.sys.Fs.read_text(f.input) ?? "?") == "" && (std.sys.Fs.read_text(f.output) ?? "?") == ""
         let got = std.bytes.Bytes.new()
         assert f.read(mut got, 4096) == 0 && got.is_empty()
@@ -186,14 +188,14 @@ test "outputs: what a program writes to its files is read as they grow, each in 
 }
 
 /// Whether the files can be made in a folder.
-fn can_open(dir: str) -> bool needs { std.sys.Fs } {
+fn can_open(dir: str) -> bool needs { std.sys.Fs, UnixSys } {
     let .Some(f) = Outputs.open(dir) else { return false }
     Outputs.close(move f)
     true
 }
 
 test "outputs: where the files cannot be made there are none" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, UnixSys } {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         assert !can_open(t.join("no such folder")?)
@@ -201,5 +203,34 @@ test "outputs: where the files cannot be made there are none" {
         let odd = t.join("a\nb")?
         std.sys.Fs.make_dir_all(odd) ?? ()
         assert !can_open(odd) && can_open(t.path())
+    }
+}
+
+test "outputs: on Windows what is typed reaches whoever reads the pipe, and so does its end" {
+    provide { std.sys.Host, UnixSys } {
+        if !std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let .Some(f) = Outputs.open(t.path()) else { assert false; return }
+        defer Outputs.close(move f)
+        // There is a pipe, with a name of its own, and nobody has it yet: nothing is written.
+        assert f.typing && f.input.starts_with("\\\\.\\pipe\\fleam-") && plain_for_lldb(f.input) && !f.taken()
+        // A program that reads it as what it is given to read, as a debugged one does.
+        let cmd = std.sys.Command { program: "cmd", args: ["/c", "findstr x < ${f.input}"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+        defer std.sys.IoChild.abort(move child)
+        wait_until(10000) { f.taken() }
+        assert f.taken()
+        let text = "one x\r\ntwo\r\nxyz\r\n"
+        assert f.write(text) == text.len()
+        // It waits for more until it is told there is none.
+        f.finish()
+        assert !f.typing && f.write("more") == 0
+        let got = std.bytes.Bytes.new()
+        let begun = std.sys.Clock.now()
+        while !has(got, "xyz") && std.sys.Clock.now() - begun < 10000000000 {
+            let _ = child.read_stdout_within(mut got, 100000000) ?? 0
+        }
+        assert std.text.from_utf8_lossy(got.view_of()).replace("\r", "") == "one x\nxyz\n"
     }
 }
