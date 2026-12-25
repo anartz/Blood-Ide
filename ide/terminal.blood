@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A terminal of the editor's own for the program that is being debugged: what the program writes
+/// is read here as it comes, and what is typed for it is written here.
+///
+/// A debugger has its own way to pass on what a program writes, as text: `gdb` stops passing it at
+/// the first byte that is not UTF-8, and the program hangs when the pipe behind it fills. On a
+/// terminal the bytes come as they are, a line shows before it ends, and the program can read.
+/// Linux and Mac have them; elsewhere there is none, and the debugger's way is all there is.
+namespace ide
+
+/// What the system has for it, and for ending a program with those it started.
+pub extern service UnixSys {
+    @target(os = "linux", os = "macos")
+    fn grant(fd: i32) -> i32 = "grantpt"
+    @target(os = "linux", os = "macos")
+    fn unlock(fd: i32) -> i32 = "unlockpt"
+    @target(os = "linux", os = "macos")
+    fn name(fd: i32, mut out: [u8]) -> i32 = "ptsname_r"
+    @target(os = "linux", os = "macos")
+    fn signal(pid: i32, sig: i32) -> i32 = "kill"
+}
+
+/// Opening a terminal must not make it the one that rules the editor.
+const NO_RULE: i32 = if std.os.linux() { 256 } else { 131072 }
+/// The request that gives a terminal its size.
+const SET_SIZE: u64 = if std.os.linux() { 0x5414 } else { 0x80087467 }
+
+pub struct Terminal {
+    /// The editor's end and the program's. The second is kept open here too: what a program wrote
+    /// last would be lost on some systems if nobody held it when the program ends.
+    priv ours: std.os.Fd
+    priv theirs: std.os.Fd
+    /// What the program's end is called, such as `/dev/pts/3`.
+    path: str
+}
+
+/// A terminal of `rows` by `cols`, or nothing if the system has none to give.
+pub fn Terminal.open(rows: u16, cols: u16) -> Option<Terminal> needs { std.os.Libc, UnixSys } {
+    if std.os.target() is .Windows { return .None }
+    if std.os.target() is .Wasm { return .None }
+    let ours = std.os.open("/dev/ptmx", std.os.O_RDWR | NO_RULE | std.os.O_NONBLOCK, 0) catch { std.os.Errno { .. } => return .None }
+    let raw = ours.borrow().raw_fd()
+    let name: Vec<u8> = Vec.filled(128, 0u8)
+    if UnixSys.grant(raw) != 0i32 || UnixSys.unlock(raw) != 0i32 || UnixSys.name(raw, mut name) != 0i32 {
+        std.os.close_quiet(move ours)
+        return .None
+    }
+    let end = std.bytes.find_byte(name, 0, name.len(), 0u8)
+    let path = (try std.text.from_utf8_slice(name[0..end])).ok() ?? ""
+    // Only a plain path: it goes into what the debugger is told.
+    let plain = path.starts_with("/dev/") && path.len() < 64 && !path.contains(" ") && !path.contains("\"") && !path.contains("'") && !path.contains("\\")
+    if !plain {
+        std.os.close_quiet(move ours)
+        return .None
+    }
+    let opened = try std.os.open(path, std.os.O_RDWR | NO_RULE, 0)
+    let theirs = match move opened {
+        .Ok(fd) => fd
+        .Err(_) => {
+            std.os.close_quiet(move ours)
+            return .None
+        }
+    }
+    let size = std.os.SockValue { bytes: [0u8; 128] }
+    size.bytes[0] = (rows & 255u16).to_u8()
+    size.bytes[1] = (rows >> 8u16).to_u8()
+    size.bytes[2] = (cols & 255u16).to_u8()
+    size.bytes[3] = (cols >> 8u16).to_u8()
+    // If it is not given, programs find a terminal of no size.
+    let _ = try std.os.Libc.ioctl(raw, SET_SIZE, mut size)
+    .Some(Terminal { ours: move ours, theirs: move theirs, path: move path })
+}
+
+/// Adds to `into` what the program has written, `most` bytes at most, without waiting for more.
+/// Returns how much that was.
+pub fn Terminal.read(t: Terminal, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.os.Libc } {
+    if most == 0 { return 0 }
+    let piece = std.bytes.Bytes.zeroed(std.num.min<u64>(most, 65536))
+    let raw = t.ours.borrow().raw_fd()
+    let got: u64 = 0
+    while got < most {
+        let want = std.num.min<u64>(piece.len(), most - got)
+        // Nothing to read, or nothing at all on the other side: either way, no more for now.
+        let n = try { std.os.Libc.read(raw, mut piece.slice_mut(0, want))? } catch { std.os.Errno { .. } => 0i64 }
+        if n <= 0 { break }
+        into.push_bytes(piece.view_range(0, std.num.min<u64>(n.to_u64(), want)))
+        got += n.to_u64()
+    }
+    got
+}
+
+/// Gives the program something to read, as if it were typed. Returns how much of it was taken:
+/// the rest is for later, if the program is not reading.
+pub fn Terminal.write(t: Terminal, bytes: [u8]) -> u64 needs { std.os.Libc } {
+    if bytes.is_empty() { return 0 }
+    let n = try { std.os.Libc.write(t.ours.borrow().raw_fd(), bytes)? } catch { std.os.Errno { .. } => 0i64 }
+    std.num.max<i64>(n, 0).to_u64()
+}
+
+pub fn Terminal.close(move t: Terminal) needs { std.os.Libc } {
+    let Terminal { ours, theirs, .. } = move t
+    std.os.close_quiet(move theirs)
+    std.os.close_quiet(move ours)
+}
+
+/// Ends a program at once, with whatever it started that is still in its group: a debugger gives
+/// the program it runs a group of its own.
+pub fn end_group(pid: u64) needs { UnixSys, std.sys.Process } {
+    if pid <= 1 || pid >= 2147483648 { return }
+    if std.os.target() is .Windows {
+        std.sys.Process.kill(pid, 9) ?? ()
+        return
+    }
+    if std.os.target() is .Wasm { return }
+    let _ = UnixSys.signal(0i32 - pid.to_i32(), 9)
+    let _ = UnixSys.signal(pid.to_i32(), 9)
+}
