@@ -1,0 +1,850 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The conversation with a debugger, with no debugger: what it is told and in which order, what is
+/// made of what it says, and that nothing it says, however wrong, does any harm.
+namespace ide
+
+/// A request as it goes out.
+@derive(std.Json)
+struct Wired {
+    seq: u64 = 0
+    @std.Json(omit_empty: true) command: str = ""
+    @std.Json(raw: true, omit_empty: true) arguments: str
+}
+
+/// The requests the conversation has ready to send, taken out of it.
+fn dap_out(mut t: Talk) -> Vec<Wired> {
+    let out: Vec<Wired> = []
+    let text = std.text.from_utf8_lossy(t.pending(t.out.len()))
+    t.wrote(t.out.len())
+    let at: u64 = 0
+    while at < text.len() {
+        let end = text.find_from("\r\n\r\n", at) ?? text.len()
+        let len = std.num.parse_u64(text[at + 16..end]) ?? 0
+        if (try std.json.decode<Wired>(text[end + 4..end + 4 + len])).ok() is .Some(w) { out.push(move w) }
+        at = end + 4 + len
+    }
+    out
+}
+
+/// The same, as one line each: the command and what goes with it.
+fn dap_lines(mut t: Talk) -> str {
+    let out = ""
+    for w in dap_out(mut t) { out.push("${w.command} ${w.arguments}\n") }
+    out
+}
+
+/// The number of the last request of a kind among those that went out.
+fn seq_of(sent: Vec<Wired>, command: str) -> u64 {
+    let seq: u64 = 0
+    for w in sent { if w.command == command { seq = w.seq } }
+    seq
+}
+
+/// The number of the request that has `part` in what goes with it.
+fn seq_with(sent: Vec<Wired>, part: str) -> u64 {
+    let seq: u64 = 0
+    for w in sent { if w.arguments.contains(part) { seq = w.seq } }
+    seq
+}
+
+fn dap_in(mut t: Talk, body: str) -> Vec<Report> {
+    t.back.push_str(framed(body))
+    t.read()
+}
+
+/// The debugger answers a request, with this in it.
+fn dap_ok(mut t: Talk, seq: u64, body: str) -> Vec<Report> { dap_in(mut t, "{\"seq\":0,\"type\":\"response\",\"request_seq\":${seq},\"success\":true,\"command\":\"x\",\"body\":${body}}") }
+
+/// It refuses one, and says why.
+fn dap_no(mut t: Talk, seq: u64, why: str) -> Vec<Report> { dap_in(mut t, "{\"seq\":0,\"type\":\"response\",\"request_seq\":${seq},\"success\":false,\"command\":\"x\",\"message\":\"${why}\"}") }
+
+/// It says something has happened.
+fn dap_event(mut t: Talk, name: str, body: str) -> Vec<Report> { dap_in(mut t, "{\"seq\":0,\"type\":\"event\",\"event\":\"${name}\",\"body\":${body}}") }
+
+/// What both debuggers answer to the greeting, as far as it matters.
+const ABLE: str = "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true,\"supportsReadMemoryRequest\":true}"
+
+fn launch_of(program: str) -> Launch { Launch { program: program.clone(), cwd: "/p", env: ["HOME=/h", "A=1"], ours: "/p", theirs: "/p" } }
+
+/// A conversation in which the program has been started and runs: greeted, told everything.
+fn started(speaks: Speaks, move launch: Launch, stops: Vec<Stops>) -> Talk {
+    let t = Talk.new(speaks, move launch, .En)
+    t.stops(stops)
+    let hello = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(hello, "initialize"), ABLE)
+    let _ = dap_event(mut t, "initialized", "{}")
+    let told = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(told, "launch"), "{}")
+    let _ = dap_event(mut t, "process", "{\"systemProcessId\":4242}")
+    t
+}
+
+fn a_call(id: u64, name: str, path: str, line: u64, pc: str) -> str {
+    let file = if path.is_empty() { "" } else { ",\"source\":{\"name\":\"x\",\"path\":\"${path}\"}" }
+    "{\"id\":${id},\"name\":\"${name}\",\"line\":${line},\"column\":0,\"instructionPointerReference\":\"${pc}\"${file}}"
+}
+
+/// The program stops, for this reason, with this stack. Returns what the window is told.
+fn stop_at(mut t: Talk, reason: str, calls: str) -> Vec<Report> {
+    let _ = dap_out(mut t)
+    let first = dap_event(mut t, "stopped", "{\"reason\":\"${reason}\",\"threadId\":7,\"allThreadsStopped\":true}")
+    let sent = dap_out(mut t)
+    let stack = seq_of(sent, "stackTrace")
+    if stack == 0 { return first }
+    first.append_move(dap_ok(mut t, stack, "{\"stackFrames\":[${calls}]}"))
+    first
+}
+
+/// A conversation in which the program has stopped in `probe.main`, with the number of that call.
+fn halted(speaks: Speaks) -> (Talk, u64) {
+    let t = started(speaks, launch_of("/b/prog"), [])
+    let got = stop_at(mut t, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+    let ref: u64 = 0
+    for r in got { if r is .Stopped { calls, .. } { if calls.len() > 0 { ref = calls[0].ref } } }
+    (t, ref)
+}
+
+fn a_var(name: str, value: str, kind: str, r: u64, more: str) -> str { "{\"name\":\"${name}\",\"value\":\"${value}\",\"type\":\"${kind}\",\"variablesReference\":${r}${more}}" }
+
+/// Opens the call and answers with these variables as what it has. Returns the requests that follow.
+fn open_with(mut t: Talk, ref: u64, vars: str) -> Vec<Wired> {
+    t.open(ref)
+    let scopes = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(scopes, "scopes"), "{\"scopes\":[{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":50,\"expensive\":false},{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":51,\"expensive\":false}]}")
+    let level = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(level, "variables"), "{\"variables\":[${vars}]}")
+    dap_out(mut t)
+}
+
+/// The same, when nothing more has to be asked: what the window is told of them.
+fn open_plain(mut t: Talk, ref: u64, vars: str) -> str {
+    t.open(ref)
+    let scopes = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(scopes, "scopes"), "{\"scopes\":[{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":50}]}")
+    let level = dap_out(mut t)
+    in_words(dap_ok(mut t, seq_of(level, "variables"), "{\"variables\":[${vars}]}"))
+}
+
+test "dap: it is greeted first, and told nothing until it answers" {
+    let t = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    t.stops([Stops { path: "/p/main.blood", lines: [3] }])
+    let first = dap_out(mut t)
+    assert first.len() == 1 && first[0].command == "initialize" && first[0].seq == 1
+    // Lines from one, paths as they are, types and places in memory wanted, and nobody's start-up files.
+    for part in ["\"linesStartAt1\":true", "\"pathFormat\":\"path\"", "\"supportsVariableType\":true", "\"supportsMemoryReferences\":true", "\"sourceInitFile\":false"] { assert first[0].arguments.contains(part) }
+    assert !t.greeted && t.status == .Starting
+    t.go()
+    t.pause()
+    t.step(.Over)
+    t.open(1)
+    // Nothing to open yet: the window is told so, and the debugger is asked nothing.
+    assert dap_out(mut t).len() == 0 && in_words(t.read()) == "vars\n"
+    // That it can be told where to stop is not enough: it has not answered yet.
+    assert dap_event(mut t, "initialized", "{}").len() == 0 && dap_out(mut t).len() == 0
+    assert in_words(dap_ok(mut t, 1, ABLE)) == "" && t.greeted
+    assert dap_out(mut t).len() == 4
+}
+
+test "dap: gdb is told the breakpoints before the program, lldb the program first" {
+    let stops: Vec<Stops> = [Stops { path: "/p/a b.blood", lines: [0, 41] }, Stops { path: "/p/ñ.blood", lines: [7] }, Stops { path: "/p/none.blood", lines: [] }]
+    // `gdb` starts the program the moment it hears of it.
+    let g = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    g.stops(stops)
+    let _ = dap_ok(mut g, 1, ABLE)
+    let _ = dap_out(mut g)
+    let _ = dap_event(mut g, "initialized", "{}")
+    let said = dap_out(mut g)
+    assert [w.command.clone() for w in said] == ["setFunctionBreakpoints", "setBreakpoints", "setBreakpoints", "launch", "configurationDone"]
+    assert said[1].arguments == "{\"source\":{\"path\":\"/p/a b.blood\"},\"breakpoints\":[{\"line\":1},{\"line\":42}]}"
+    assert said[2].arguments == "{\"source\":{\"path\":\"/p/ñ.blood\"},\"breakpoints\":[{\"line\":8}]}"
+    assert said[3].arguments == "{\"program\":\"/b/prog\",\"cwd\":\"/p\",\"args\":[],\"env\":{\"HOME\":\"/h\",\"A\":\"1\"}}"
+    // The traps of Blood's runtime are where it stops by itself.
+    assert said[0].arguments.starts_with("{\"breakpoints\":[{\"name\":\"__blood_trap_arena_out_of_memory\"},") && said[0].arguments.contains("{\"name\":\"__blood_trap_bounds_check\"}")
+    // `lldb` cannot be told where to stop before it knows the program.
+    let l = Talk.new(.Lldb, Launch { tty: .Some("/dev/pts/3"), ..launch_of("/b/prog") }, .En)
+    l.stops(stops)
+    let _ = dap_out(mut l)
+    let _ = dap_ok(mut l, 1, ABLE)
+    let first = dap_out(mut l)
+    assert first.len() == 1 && first[0].command == "launch"
+    assert first[0].arguments.starts_with("{\"program\":\"/b/prog\",\"cwd\":\"/p\",\"args\":[],\"env\":[\"HOME=/h\",\"A=1\"],\"initCommands\":[")
+    // It runs the program on the editor's terminal, shows bytes as numbers and loads nothing the folder brings.
+    for part in ["settings set target.output-path /dev/pts/3", "settings set target.input-path /dev/pts/3", "settings set target.error-path /dev/pts/3", "type format add --format unsigned 'unsigned char'", "settings set target.load-cwd-lldbinit false", "\"stopOnEntry\":false"] { assert first[0].arguments.contains(part) }
+    let _ = dap_event(mut l, "initialized", "{}")
+    assert [w.command.clone() for w in dap_out(mut l)] == ["setFunctionBreakpoints", "setBreakpoints", "setBreakpoints", "configurationDone"]
+    // Whichever comes first, the answer or the word that it is ready.
+    let early = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+    let _ = dap_event(mut early, "initialized", "{}")
+    let _ = dap_ok(mut early, 1, ABLE)
+    assert [w.command.clone() for w in dap_out(mut early)] == ["initialize", "launch", "setFunctionBreakpoints", "configurationDone"]
+    // One that cannot do something is not asked for it: an older `lldb` ends at a request it does not know.
+    let old = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut old, 1, "{}")
+    let _ = dap_event(mut old, "initialized", "{}")
+    assert [w.command.clone() for w in dap_out(mut old)] == ["initialize", "launch"]
+}
+
+test "dap: the program's surroundings go to gdb once each, and anything in a path is written safely" {
+    let launch = Launch { program: "/b/pro \"g\"\\ñ", cwd: "/p\n", args: ["a b", "\"c\""], env: ["A=1", "A=2", "=odd", "NOEQUALS", "B=x=y", "Ñ=€\t"] }
+    let t = Talk.new(.Gdb, move launch, .En)
+    let _ = dap_ok(mut t, 1, ABLE)
+    let _ = dap_event(mut t, "initialized", "{}")
+    let said = dap_out(mut t)
+    let args = said[seq_of(said, "launch") - 1].arguments.clone()
+    assert args == "{\"program\":\"/b/pro \\\"g\\\"\\\\ñ\",\"cwd\":\"/p\\n\",\"args\":[\"a b\",\"\\\"c\\\"\"],\"env\":{\"A\":\"1\",\"B\":\"x=y\",\"Ñ\":\"€\\t\"}}"
+    // And what goes out is always something that can be read back.
+    assert (try std.json.decode<Wired>("{\"seq\":1,\"command\":\"launch\",\"arguments\":${args}}")).is_ok()
+}
+
+test "dap: where each breakpoint really is, told once the program is there" {
+    let t = Talk.new(.Gdb, Launch { ours: "/link/p", theirs: "/real/p", ..launch_of("/b/prog") }, .En)
+    t.stops([Stops { path: "/link/p/main.blood", lines: [9, 20, 30] }, Stops { path: "/elsewhere/x.blood", lines: [1] }])
+    let _ = dap_out(mut t)
+    let _ = dap_ok(mut t, 1, ABLE)
+    let _ = dap_event(mut t, "initialized", "{}")
+    let said = dap_out(mut t)
+    // The file is called as the compiler wrote it in the program, which has no links in it.
+    assert said[1].arguments.starts_with("{\"source\":{\"path\":\"/real/p/main.blood\"}") && said[2].arguments.starts_with("{\"source\":{\"path\":\"/elsewhere/x.blood\"}")
+    // `gdb` does not know the program yet: nothing is said of what it cannot place so far.
+    assert dap_ok(mut t, said[1].seq, "{\"breakpoints\":[{\"id\":1,\"verified\":false,\"reason\":\"pending\"},{\"id\":2,\"verified\":false},{\"id\":3,\"verified\":false}]}").len() == 0
+    assert dap_ok(mut t, said[2].seq, "{\"breakpoints\":[{\"id\":4,\"verified\":false}]}").len() == 0
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":1,\"verified\":true,\"line\":10}}").len() == 0
+    // One was moved down to where there is code, and one has no code at all.
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":2,\"verified\":true,\"line\":23}}").len() == 0
+    assert in_words(dap_event(mut t, "process", "{\"systemProcessId\":77}")) == "running\nmarked main.blood: 9>9 20>22 30>no\nmarked x.blood: 1>no\n" && t.pid == 77 && t.status == .Running
+    // From then on, as it comes.
+    assert in_words(dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":3,\"verified\":true,\"line\":31}}")) == "marked main.blood: 9>9 20>22 30>30\n"
+    // Said again as it was, or of one that is nobody's: nothing new.
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":3,\"verified\":true,\"line\":31}}").len() == 0
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"new\",\"breakpoint\":{\"id\":99,\"verified\":true,\"line\":1}}").len() == 0
+    assert dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"verified\":true,\"line\":1}}").len() == 0
+    // It no longer finds one.
+    assert in_words(dap_event(mut t, "breakpoint", "{\"reason\":\"changed\",\"breakpoint\":{\"id\":1,\"verified\":false}}")) == "marked main.blood: 9>no 20>22 30>30\n"
+}
+
+test "dap: only what changes in the breakpoints is told again, and a file with none left is told so" {
+    let t = started(.Lldb, launch_of("/b/prog"), [Stops { path: "/p/a.blood", lines: [1] }, Stops { path: "/p/b.blood", lines: [2] }])
+    let _ = dap_out(mut t)
+    t.stops([Stops { path: "/p/a.blood", lines: [1] }, Stops { path: "/p/b.blood", lines: [2] }])
+    assert dap_out(mut t).len() == 0
+    t.stops([Stops { path: "/p/a.blood", lines: [1, 5] }, Stops { path: "/p/c.blood", lines: [0] }])
+    let said = dap_out(mut t)
+    assert [w.arguments.clone() for w in said] == ["{\"source\":{\"path\":\"/p/a.blood\"},\"breakpoints\":[{\"line\":2},{\"line\":6}]}", "{\"source\":{\"path\":\"/p/b.blood\"},\"breakpoints\":[]}", "{\"source\":{\"path\":\"/p/c.blood\"},\"breakpoints\":[{\"line\":1}]}"]
+    // An answer about what a file had before is not taken for what it has now.
+    t.stops([Stops { path: "/p/a.blood", lines: [8] }])
+    let newer = dap_out(mut t)
+    assert dap_ok(mut t, said[0].seq, "{\"breakpoints\":[{\"id\":1,\"verified\":true,\"line\":2},{\"id\":2,\"verified\":true,\"line\":6}]}").len() == 0
+    assert in_words(dap_ok(mut t, newer[0].seq, "{\"breakpoints\":[{\"id\":3,\"verified\":true,\"line\":9}]}")) == "marked a.blood: 8>8\n"
+    // Fewer answers than lines, or none: those are not placed. A line no file has does no harm.
+    t.stops([Stops { path: "/p/a.blood", lines: [8, 9, std.u64.MAX] }])
+    let odd = dap_out(mut t)
+    assert odd[0].arguments.ends_with("{\"line\":18446744073709551615}]}")
+    assert in_words(dap_ok(mut t, odd[0].seq, "{\"breakpoints\":[{\"id\":3,\"verified\":true,\"line\":9}]}")) == "marked a.blood: 8>8 9>no 18446744073709551615>no\n"
+    t.stops([Stops { path: "/p/a.blood", lines: [8] }])
+    let last = dap_out(mut t)
+    assert in_words(dap_ok(mut t, last[0].seq, "{}")) == "marked a.blood: 8>no\n" && dap_no(mut t, 9999, "what").len() == 0
+}
+
+test "dap: a debugger that takes no breakpoints while the program runs is stopped for a moment, unseen" {
+    let t = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut t)
+    t.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let tried = dap_out(mut t)
+    assert tried.len() == 1 && tried[0].command == "setBreakpoints"
+    // It says no: the program is paused, told, and sent on its way, and the window hears only of the breakpoint.
+    assert dap_no(mut t, tried[0].seq, "notStopped").len() == 0
+    let paused = dap_out(mut t)
+    assert paused.len() == 1 && paused[0].command == "pause" && t.status == .Running
+    assert dap_event(mut t, "stopped", "{\"reason\":\"pause\",\"threadId\":1}").len() == 0 && t.status == .Running
+    let told = dap_out(mut t)
+    assert [w.command.clone() for w in told] == ["setBreakpoints", "continue"]
+    assert in_words(dap_ok(mut t, told[0].seq, "{\"breakpoints\":[{\"id\":1,\"verified\":true,\"line\":5}]}")) == "marked a.blood: 4>4\n"
+    assert dap_ok(mut t, told[1].seq, "{}").len() == 0 && t.status == .Running
+    // The next change does not even try: it is known by now.
+    t.stops([])
+    assert [w.command.clone() for w in dap_out(mut t)] == ["pause"]
+    // If the window asks for a pause meanwhile, that stop is for it to see.
+    t.pause()
+    assert dap_out(mut t).len() == 0
+    let seen = stop_at(mut t, "pause", a_call(1, "probe.main", "/p/a.blood", 3, "0x10"))
+    assert in_words(seen) == "stopped pause at a.blood:2 in probe.main\n" && t.status == .Stopped
+    // And while it is stopped it is simply told.
+    t.stops([Stops { path: "/p/a.blood", lines: [6] }])
+    assert [w.command.clone() for w in dap_out(mut t)] == ["setBreakpoints"]
+    // If it stops for its own reasons before the pause arrives, it is a stop like any other, and it is told then.
+    let u = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut u)
+    u.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let first = dap_out(mut u)
+    let _ = dap_no(mut u, first[0].seq, "notStopped")
+    let _ = dap_out(mut u)
+    let _ = dap_event(mut u, "stopped", "{\"reason\":\"breakpoint\",\"threadId\":1}")
+    assert [w.command.clone() for w in dap_out(mut u)] == ["setBreakpoints", "stackTrace"]
+}
+
+test "dap: a stop is told with its stack, named and placed as the editor does" {
+    let t = started(.Lldb, Launch { ours: "/link/p", theirs: "/real/p", ..launch_of("/b/prog") }, [])
+    let _ = dap_out(mut t)
+    assert dap_event(mut t, "stopped", "{\"reason\":\"breakpoint\",\"description\":\"breakpoint 1.1\",\"threadId\":7}").len() == 0
+    // Until its stack is known the window is not told, and it is as if it ran.
+    assert t.status == .Running
+    let asked = dap_out(mut t)
+    assert asked.len() == 1 && asked[0].command == "stackTrace" && asked[0].arguments == "{\"threadId\":7,\"startFrame\":0,\"levels\":64}"
+    let calls = "${a_call(5, "blood$$probe_probe.sum$$555a2c5d67a407dc49995bd2733e3dbf", "/real/p/main.blood", 21, "0x10")},${a_call(6, "probe.main", "/real/p/src/../main.blood", 46, "0x20")},${a_call(7, "std.rt.start", "std/rt/start.blood", 9, "0x30")},${a_call(8, "main", "", 0, "0x40")}"
+    let got = dap_ok(mut t, asked[0].seq, "{\"stackFrames\":[${calls}]}")
+    assert in_words(got) == "stopped breakpoint at main.blood:20 in probe.sum probe.main std.rt.start main\n" && t.status == .Stopped
+    let .Stopped { calls: stack, at, .. } = got[0] else { assert false; return }
+    // Lines from zero; the file as the editor knows it; none for code whose file is not known for sure.
+    assert at == .Some(0) && stack[0].path == .Some("/link/p/main.blood") && stack[0].line == 20 && stack[1].path == .Some("/link/p/main.blood") && stack[1].line == 45
+    assert stack[2].path is .None && stack[3].path is .None && stack[3].line == 0
+    assert stack[0].ref != 0 && stack[1].ref != stack[0].ref && stack[3].ref != 0
+    // With no code of the program anywhere in the stack, there is no place to show.
+    t.go()
+    let none = stop_at(mut t, "exception", a_call(1, "abort", "", 0, "0x1"))
+    assert in_words(none) == "running\nstopped signal exception at nowhere in abort\n"
+    // If it does not say which thread, it is asked.
+    t.go()
+    let _ = dap_out(mut t)
+    let u = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut u)
+    let _ = dap_event(mut u, "stopped", "{\"reason\":\"step\"}")
+    let threads = dap_out(mut u)
+    assert threads.len() == 1 && threads[0].command == "threads"
+    let _ = dap_ok(mut u, threads[0].seq, "{\"threads\":[{\"id\":3,\"name\":\"x\"},{\"id\":4,\"name\":\"y\"}]}")
+    assert dap_lines(mut u) == "stackTrace {\"threadId\":3,\"startFrame\":0,\"levels\":64}\n"
+}
+
+test "dap: why it stopped" {
+    let cases: Vec<(str, str, str)> = [
+        ("breakpoint", "probe.main", "breakpoint"), ("function breakpoint", "probe.main", "breakpoint"), ("step", "probe.main", "step"), ("pause", "probe.main", "pause"),
+        ("breakpoint", "__blood_trap_bounds_check", "trap bounds_check"), ("function breakpoint", "__blood_trap_division_by_zero", "trap division_by_zero"),
+        ("signal", "probe.main", "signal signal"), ("exception", "probe.main", "signal exception"),
+    ]
+    for (reason, name, want) in cases {
+        let t = started(.Gdb, launch_of("/b/prog"), [])
+        let got = stop_at(mut t, reason, "${a_call(1, name, "", 0, "0x1")},${a_call(2, "probe.pick", "/p/main.blood", 7, "0x2")}")
+        // A trap is shown where the program's own code was.
+        assert in_words(got) == "stopped ${want} at main.blood:6 in ${name} probe.pick\n"
+    }
+    // What the debugger says of a signal is passed on, and a pause that it calls a signal is a pause.
+    let t = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut t)
+    let _ = dap_event(mut t, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSEGV: address not mapped\",\"threadId\":1}")
+    let asked = dap_out(mut t)
+    assert in_words(dap_ok(mut t, asked[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 3, "0x1")}]}")) == "stopped signal signal SIGSEGV: address not mapped at main.blood:2 in probe.main\n"
+    t.go()
+    t.pause()
+    assert dap_lines(mut t) == "continue {\"threadId\":1}\npause {\"threadId\":1}\n"
+    let _ = dap_event(mut t, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":1}")
+    let again = dap_out(mut t)
+    assert in_words(dap_ok(mut t, again[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 3, "0x1")}]}")) == "stopped pause at main.blood:2 in probe.main\n"
+}
+
+test "dap: further along the same line is not another stop" {
+    let t = started(.Lldb, launch_of("/b/prog"), [])
+    let stack = "${a_call(2, "main", "", 0, "0x900")}"
+    assert in_words(stop_at(mut t, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146bd")},${stack}")) == "stopped breakpoint at main.blood:47 in probe.main main\n"
+    t.go()
+    // The same line of the same call, at other instructions: it goes on without a word.
+    assert in_words(stop_at(mut t, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146d7")},${stack}")) == "running\n" && t.status == .Running
+    assert dap_lines(mut t) == "continue {\"threadId\":7}\n"
+    assert stop_at(mut t, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146f0")},${stack}").len() == 0 && dap_lines(mut t) == "continue {\"threadId\":7}\n"
+    // The same instructions again is the loop coming round: a stop.
+    assert in_words(stop_at(mut t, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146bd")},${stack}")) == "stopped breakpoint at main.blood:47 in probe.main main\n"
+    // Another line, another function, deeper, called from elsewhere, or not a breakpoint: stops, all of them.
+    for other in ["${a_call(1, "probe.main", "/p/main.blood", 49, "0x146d7")},${stack}", "${a_call(1, "probe.other", "/p/main.blood", 48, "0x146d7")},${stack}",
+        "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146d7")},${a_call(3, "probe.main", "/p/main.blood", 48, "0x146bd")},${stack}", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146d7")},${a_call(2, "main", "", 0, "0x901")}"] {
+        let u = started(.Lldb, launch_of("/b/prog"), [])
+        let _ = stop_at(mut u, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146bd")},${stack}")
+        u.go()
+        assert in_words(stop_at(mut u, "breakpoint", other)).contains("stopped breakpoint at main.blood:4")
+    }
+    let v = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = stop_at(mut v, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146bd")},${stack}")
+    v.step(.Over)
+    assert in_words(stop_at(mut v, "step", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146d7")},${stack}")) == "running\nstopped step at main.blood:47 in probe.main main\n"
+    // If the window asked for a pause, it is told wherever that is.
+    v.go()
+    v.pause()
+    assert in_words(stop_at(mut v, "breakpoint", "${a_call(1, "probe.main", "/p/main.blood", 48, "0x146f0")},${stack}")).contains("stopped breakpoint at main.blood:47")
+}
+
+test "dap: going on, a line at a time, and pausing" {
+    let (t, ref) = halted(.Gdb)
+    let _ = dap_out(mut t)
+    t.step(.Over)
+    t.step(.Into)
+    t.go()
+    // One thing at a time: once it is on its way, the rest is not sent after it.
+    assert dap_lines(mut t) == "next {\"threadId\":7}\n" && t.status == .Running
+    t.open(ref)
+    assert in_words(t.read()) == "running\nvars\n" && dap_out(mut t).len() == 0
+    let _ = stop_at(mut t, "step", a_call(1, "probe.main", "/p/main.blood", 49, "0x1004"))
+    t.step(.Into)
+    assert dap_lines(mut t) == "stepIn {\"threadId\":7}\n"
+    let _ = stop_at(mut t, "step", a_call(1, "probe.sum", "/p/main.blood", 18, "0x2000"))
+    t.step(.Out)
+    assert dap_lines(mut t) == "stepOut {\"threadId\":7}\n"
+    t.pause()
+    t.pause()
+    assert dap_lines(mut t) == "pause {\"threadId\":7}\n"
+    // It says it could not go on: it is where it was, and the window is told so again.
+    let _ = stop_at(mut t, "pause", a_call(1, "probe.sum", "/p/main.blood", 18, "0x2000"))
+    t.go()
+    let went = dap_out(mut t)
+    assert in_words(dap_no(mut t, went[0].seq, "the process is gone")) == "running\n"
+    let back = dap_out(mut t)
+    assert back.len() == 1 && back[0].command == "stackTrace"
+    assert in_words(dap_ok(mut t, back[0].seq, "{\"stackFrames\":[${a_call(1, "probe.sum", "/p/main.blood", 18, "0x2000")}]}")) == "stopped pause at main.blood:17 in probe.sum\n"
+    // The debugger itself says it goes on.
+    assert in_words(dap_event(mut t, "continued", "{\"threadId\":7,\"allThreadsContinued\":true}")) == "running\n" && t.status == .Running
+}
+
+test "dap: what a call has, with Blood's names and in the order it was written" {
+    let (g, ref) = halted(.Gdb)
+    g.open(ref)
+    let scopes = dap_out(mut g)
+    assert scopes.len() == 1 && scopes[0].arguments == "{\"frameId\":1000}"
+    // What it was given, what it has, and the registers of the machine, which nobody asked about.
+    let _ = dap_ok(mut g, scopes[0].seq, "{\"scopes\":[{\"name\":\"Arguments\",\"presentationHint\":\"arguments\",\"variablesReference\":1},{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":2},{\"name\":\"Registers\",\"presentationHint\":\"registers\",\"variablesReference\":3}]}")
+    let levels = dap_out(mut g)
+    assert [w.arguments.clone() for w in levels] == ["{\"variablesReference\":1}", "{\"variablesReference\":2}"]
+    // `gdb` gives what it has from the last declared to the first, and they may answer in any order.
+    let locals = "${a_var("__fmt0", "", "struct str", 9, "")},${a_var("ratio", "1.5", "f64", 0, "")},${a_var("minus", "-7", "i32", 0, "")},${a_var("small", "200 '\\\\310'", "u8", 0, "")},${a_var("neg", "-3 '\\\\375'", "i8", 0, "")}"
+    assert dap_ok(mut g, levels[1].seq, "{\"variables\":[${locals}]}").len() == 0
+    let got = dap_ok(mut g, levels[0].seq, "{\"variables\":[${a_var("times", "4", "u64", 0, "")},${a_var("on", "true", "bool", 0, "")}]}")
+    assert in_words(got) == "vars times=4:u64 on=true:bool neg=-3:i8 small=200:u8 minus=-7:i32 ratio=1.5:f64\n"
+    // `lldb` has C's names for numbers, shows a byte as a letter if it is not told otherwise, and gives them in order.
+    let (l, at) = halted(.Lldb)
+    let vars = "${a_var("small", "'\\\\xc8'", "unsigned char", 0, "")},${a_var("n", "200", "unsigned char", 0, "")},${a_var("minus", "-7", "int", 0, "")},${a_var("big", "5", "unsigned long", 0, "")},${a_var("ratio", "1.5", "double", 0, "")},${a_var("f", "2", "float", 0, "")},${a_var("__idx0", "1", "long", 0, "")}"
+    assert open_plain(mut l, at, vars) == "vars small=200:u8 n=200:u8 minus=-7:i32 big=5:u64 ratio=1.5:f64 f=2:f32\n"
+    // What a debugger writes when it cannot get at a value is not a value.
+    assert open_plain(mut l, at, "${a_var("x", "<error: variable not available>", "int", 0, "")},${a_var("y", "<optimized out>", "long", 0, "")}") == "vars x=<error: variable not available>?:i32 y=<optimized out>?:i64\n"
+    // A byte written some way that is not known stays as it was written.
+    assert open_plain(mut l, at, a_var("c", "U+0041", "unsigned char", 0, "")) == "vars c=U+0041:u8\n"
+    // No call, no variables; and one that says nothing has none.
+    assert in_words(dap_no(mut l, { l.open(at); seq_of(dap_out(mut l), "scopes") }, "no frame")) == "vars\n"
+}
+
+test "dap: a text is read from the program's memory, and shown only if it is one" {
+    let (l, at) = halted(.Lldb)
+    // `lldb` says where each value is: the 24 bytes are read from there.
+    let asked = open_with(mut l, at, "${a_var("word", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7FFC10\"")},${a_var("n", "1", "int", 0, "")}")
+    assert asked.len() == 1 && asked[0].command == "readMemory" && asked[0].arguments == "{\"memoryReference\":\"0x7ffc10\",\"offset\":0,\"count\":24}"
+    // Elsewhere, five bytes of it: they are read too, and only then is it shown.
+    assert dap_ok(mut l, asked[0].seq, "{\"address\":\"0x7ffc10\",\"data\":\"${std.enc.base64_str(cell(4096, 5, 0), .Standard)}\"}").len() == 0
+    let text = dap_out(mut l)
+    assert text.len() == 1 && text[0].arguments == "{\"memoryReference\":\"0x1000\",\"offset\":0,\"count\":5}"
+    assert in_words(dap_ok(mut l, text[0].seq, "{\"address\":\"0x1000\",\"data\":\"${std.enc.base64_str("añil", .Standard)}\"}")) == "vars word=\"añil\":str n=1:i32\n"
+    // One kept in its own bytes needs nothing more; an empty one neither.
+    let short = open_with(mut l, at, a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    assert in_words(dap_ok(mut l, short[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("hello"), .Standard)}\"}")) == "vars s=\"hello\":str\n"
+    let empty = open_with(mut l, at, a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    assert in_words(dap_ok(mut l, empty[0].seq, "{\"data\":\"${std.enc.base64_str(cell(0, 0, 0), .Standard)}\"}")) == "vars s=\"\":str\n"
+    // A long one is read up to a size, and says how long it is.
+    let long = open_with(mut l, at, a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    let _ = dap_ok(mut l, long[0].seq, "{\"data\":\"${std.enc.base64_str(cell(4096, 5000000, 5000064), .Standard)}\"}")
+    let part = dap_out(mut l)
+    assert part[0].arguments == "{\"memoryReference\":\"0x1000\",\"offset\":0,\"count\":1024}"
+    let shown = in_words(dap_ok(mut l, part[0].seq, "{\"data\":\"${std.enc.base64_str(std.text.repeat("ab", 512), .Standard)}\"}"))
+    assert shown.starts_with("vars s=\"abab") && shown.ends_with("abab\"… (5000000 bytes):str\n")
+}
+
+test "dap: bytes that are not a text are never shown as one" {
+    let (l, at) = halted(.Lldb)
+    let var = a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\"")
+    let no_text = "vars s=(its text cannot be read)?:str\n"
+    // Not laid out as a `str`: more than it has room for, or the mark of an `Option` that is `None`.
+    for bad in [cell(4096, 65, 64), cell(4096, 5, 0xC000_0000_0000_0000), cell(0, 5, 0)] {
+        let asked = open_with(mut l, at, var)
+        assert in_words(dap_ok(mut l, asked[0].seq, "{\"data\":\"${std.enc.base64_str(bad, .Standard)}\"}")) == "vars s=(this is not a valid text: it may not have a value yet)?:str\n"
+    }
+    // Its bytes cannot be read, are fewer than were asked for, are too many, or are not what was asked at all.
+    for answer in ["{\"data\":\"\"}", "{}", "{\"data\":\"AAAA\"}", "{\"data\":\"!!not base64!!\"}", "{\"data\":\"${std.enc.base64_str(Vec.filled(25, 0u8), .Standard)}\"}", "[]", "7"] {
+        let asked = open_with(mut l, at, var)
+        assert in_words(dap_ok(mut l, asked[0].seq, answer)) == no_text
+    }
+    let refused = open_with(mut l, at, var)
+    assert in_words(dap_no(mut l, refused[0].seq, "memory read failed for 0x7ffc10")) == no_text
+    // The text itself cannot be read, or is cut short, or is not UTF-8.
+    for (answer, want) in [("{\"data\":\"${std.enc.base64_str("abc", .Standard)}\"}", no_text.clone()), ("{}", no_text.clone()), ("{\"data\":\"${std.enc.base64_str([255u8, 254u8, 0u8, 1u8, 2u8], .Standard)}\"}", "vars s=(5 bytes that are not text)?:str\n")] {
+        let asked = open_with(mut l, at, var)
+        let _ = dap_ok(mut l, asked[0].seq, "{\"data\":\"${std.enc.base64_str(cell(4096, 5, 0), .Standard)}\"}")
+        let text = dap_out(mut l)
+        assert in_words(dap_ok(mut l, text[0].seq, answer)) == want
+    }
+    let gone = open_with(mut l, at, var)
+    let _ = dap_ok(mut l, gone[0].seq, "{\"data\":\"${std.enc.base64_str(cell(4096, 5, 0), .Standard)}\"}")
+    let text = dap_out(mut l)
+    assert in_words(dap_no(mut l, text[0].seq, "memory read failed")) == no_text
+    // A debugger that says no place for it, or one that cannot read memory at all: it is said, not made up.
+    assert open_plain(mut l, at, a_var("s", "", "str", 4, "")) == no_text
+}
+
+test "dap: gdb is asked where a text is by its name, and only by a plain one" {
+    let (g, at) = halted(.Gdb)
+    let asked = open_with(mut g, at, "${a_var("word", "", "struct str", 5, ",\"namedVariables\":0")},${a_var("x #2", "", "struct str", 6, ",\"namedVariables\":0")}")
+    // The second is hidden behind another of the same name: it cannot be asked for, and is not.
+    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == "{\"expression\":\"&word\",\"frameId\":1000,\"context\":\"watch\"}"
+    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"0x7ffc10\",\"type\":\"struct str *\",\"memoryReference\":\"0x7ffc10\",\"variablesReference\":8}")
+    let read = dap_out(mut g)
+    assert read[0].arguments == "{\"memoryReference\":\"0x7ffc10\",\"offset\":0,\"count\":24}"
+    assert in_words(dap_ok(mut g, read[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("first"), .Standard)}\"}")) == "vars x #2=(its text cannot be read)?:str word=\"first\":str\n"
+    // If it does not know the name after all, nothing is read.
+    let again = open_with(mut g, at, a_var("word", "", "struct str", 5, ""))
+    assert in_words(dap_no(mut g, again[0].seq, "No symbol \\\"word\\\" in current context.")) == "vars word=(its text cannot be read)?:str\n"
+    // A name that is more than a name never reaches what the debugger is asked to work out.
+    for name in ["a)+$$_shell(\\\"x\\\")", "a b", "a.b", "1a", "", "ñ"] {
+        assert open_plain(mut g, at, a_var(name, "", "struct str", 5, "")).contains("=(its text cannot be read)?:str")
+    }
+}
+
+test "dap: an older lldb reads memory with a command of its own, and is believed only if it is what was asked" {
+    let t = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut t, 1, "{\"supportsConfigurationDoneRequest\":true,\"supportsFunctionBreakpoints\":true}")
+    let _ = dap_event(mut t, "initialized", "{}")
+    let _ = dap_event(mut t, "process", "{\"systemProcessId\":4242}")
+    let got = stop_at(mut t, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+    let .Stopped { calls, .. } = got[got.len() - 1] else { assert false; return }
+    let at = calls[0].ref
+    // It says where a value is in how it writes it.
+    let asked = open_with(mut t, at, a_var("word", "str @ 0x7ffc10", "str", 4, ""))
+    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == "{\"expression\":\"`memory read --force --format x --size 1 --count 24 0x7ffc10\",\"frameId\":1000,\"context\":\"repl\"}"
+    let bytes = inline_cell("hi")
+    let lines = "(lldb) memory read --force --format x --size 1 --count 24 0x7ffc10\\n0x7ffc10:"
+    for i in 0..8 { lines.push(" ${hex(bytes[i].to_u64())}") }
+    lines.push("\\n0x7ffc18:")
+    for i in 8..16 { lines.push(" ${hex(bytes[i].to_u64())}") }
+    lines.push("\\n0x7ffc20:")
+    for i in 16..24 { lines.push(" ${hex(bytes[i].to_u64())}") }
+    assert in_words(dap_ok(mut t, asked[0].seq, "{\"result\":\"${lines}\\n\",\"variablesReference\":0}")) == "vars word=\"hi\":str\n"
+    // From another place, or with a complaint: not believed.
+    let other = open_with(mut t, at, a_var("word", "str @ 0x7ffc10", "str", 4, ""))
+    assert in_words(dap_ok(mut t, other[0].seq, "{\"result\":\"${lines.replace("0x7ffc10:", "0x7ffc11:")}\\n\"}")) == "vars word=(its text cannot be read)?:str\n"
+    let failed = open_with(mut t, at, a_var("word", "str @ 0x7ffc10", "str", 4, ""))
+    assert in_words(dap_ok(mut t, failed[0].seq, "{\"result\":\"error: memory read failed for 0x7ffc10\\n\"}")) == "vars word=(its text cannot be read)?:str\n"
+    // `gdb` without a way to read memory has none at all: it is not asked.
+    let g = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut g, 1, "{\"supportsConfigurationDoneRequest\":true}")
+    let _ = dap_event(mut g, "initialized", "{}")
+    let _ = dap_event(mut g, "process", "{}")
+    let stop = stop_at(mut g, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+    let .Stopped { calls: gc, .. } = stop[stop.len() - 1] else { assert false; return }
+    let where = open_with(mut g, gc[0].ref, a_var("word", "", "struct str", 5, ""))
+    assert in_words(dap_ok(mut g, where[0].seq, "{\"result\":\"0x7ffc10\",\"memoryReference\":\"0x7ffc10\"}")) == "vars word=(its text cannot be read)?:str\n" && dap_out(mut g).len() == 0
+}
+
+test "dap: structures, what Blood does not describe, arrays and pointers" {
+    let (g, at) = halted(.Gdb)
+    let vars = "${a_var("bag", "", "struct Bag", 10, ",\"namedVariables\":5")},${a_var("pair", "", "struct {...}", 11, ",\"namedVariables\":0")},${a_var("best", "", "struct Option_Point", 12, ",\"namedVariables\":0")},${a_var("names", "", "struct str [2]", 13, ",\"indexedVariables\":2")},${a_var("p", "0x5000", "struct Point *", 14, ",\"namedVariables\":1,\"memoryReference\":\"0x5000\"")}"
+    let probes = open_with(mut g, at, vars)
+    // What has parts, or may have, is looked into; an array and a pointer say what they are.
+    assert [w.arguments.clone() for w in probes] == ["{\"variablesReference\":12}", "{\"variablesReference\":11}", "{\"variablesReference\":10}"]
+    assert dap_ok(mut g, seq_with(probes, ":11}"), "{\"variables\":[]}").len() == 0 && dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[]}").len() == 0
+    let got = dap_ok(mut g, seq_with(probes, ":10}"), "{\"variables\":[${a_var("name", "", "struct str", 20, "")},${a_var("on", "true", "bool", 0, "")}]}")
+    let none = "(Blood does not describe this type to debuggers yet)?"
+    assert in_words(got) == "vars p=0x5000:Point *+ names=:[str; 2]+ best=${none}:Option_Point pair=${none}: bag=:Bag+\n"
+    let rows = vars_in(got)
+    // A structure opens into its fields, each asked for by its full name.
+    let fields = { g.open(var_named(rows, "bag").ref); dap_out(mut g) }
+    assert fields[0].arguments == "{\"variablesReference\":10}"
+    let _ = dap_ok(mut g, fields[0].seq, "{\"variables\":[${a_var("name", "", "struct str", 20, "")}]}")
+    assert dap_lines(mut g) == "evaluate {\"expression\":\"&bag.name\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    // An array into what it holds, with its places numbered as the code numbers them.
+    let items = { g.open(var_named(rows, "names").ref); dap_out(mut g) }
+    let _ = dap_ok(mut g, items[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 30, "")},${a_var("1", "7", "u64", 0, "")}]}")
+    assert dap_lines(mut g) == "evaluate {\"expression\":\"&names[0]\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    // A pointer into what it points at.
+    let target = { g.open(var_named(rows, "p").ref); dap_out(mut g) }
+    let _ = dap_ok(mut g, target[0].seq, "{\"variables\":[${a_var("value", "", "struct str", 40, "")}]}")
+    assert dap_lines(mut g) == "evaluate {\"expression\":\"&(*p)\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    // A debugger that refuses to say what something has inside: it is said so.
+    let (l, lat) = halted(.Lldb)
+    let asked = open_with(mut l, lat, a_var("bag", "Bag @ 0x10", "Bag", 10, ""))
+    assert in_words(dap_no(mut l, asked[0].seq, "invalid reference")) == "vars bag=(the debugger cannot read it)?:Bag\n"
+}
+
+test "dap: a Vec is shown as so many things, which are listed a hundred at a time" {
+    let (g, at) = halted(.Gdb)
+    let probes = open_with(mut g, at, "${a_var("points", "", "struct Vec_Point", 10, ",\"namedVariables\":1")},${a_var("empty", "", "struct Vec_Point", 11, ",\"namedVariables\":1")},${a_var("raw", "", "struct buf", 12, ",\"namedVariables\":3")}")
+    let buf = "${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "250", "u64", 0, "")},${a_var("cap", "256", "u64", 0, "")}"
+    let _ = dap_ok(mut g, seq_with(probes, ":10}"), "{\"variables\":[${a_var("items", "", "struct buf", 20, ",\"namedVariables\":3")}]}")
+    let _ = dap_ok(mut g, seq_with(probes, ":11}"), "{\"variables\":[${a_var("items", "", "struct buf", 22, ",\"namedVariables\":3")}]}")
+    let _ = dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[${a_var("ptr", "0x6000 \\\"abc\\\"", "u8 *", 23, ",\"memoryReference\":\"0x6000\"")},${a_var("len", "1", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
+    let inner = dap_out(mut g)
+    assert inner.len() == 2
+    let _ = dap_ok(mut g, seq_with(inner, ":20}"), "{\"variables\":[${buf}]}")
+    let got = dap_ok(mut g, seq_with(inner, ":22}"), "{\"variables\":[${a_var("ptr", "0x0", "struct Point *", 21, ",\"memoryReference\":\"0x0\"")},${a_var("len", "0", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
+    // What a call has comes from `gdb` last declared first, and is shown the other way round.
+    assert in_words(got) == "vars raw=1 item:buf+ empty=0 items:Vec_Point points=250 items:Vec_Point+\n"
+    // Opened, the first hundred are asked for, as an array of that type in memory; and it says there are more.
+    let rows = vars_in(got)
+    let first = { g.open(var_named(rows, "points").ref); dap_out(mut g) }
+    assert first[0].command == "evaluate" && first[0].arguments == "{\"expression\":\"*(struct Point *)0x5000@100\",\"frameId\":1000,\"context\":\"watch\"}"
+    let _ = dap_ok(mut g, first[0].seq, "{\"result\":\"\",\"variablesReference\":60,\"indexedVariables\":100}")
+    let list = dap_out(mut g)
+    assert list[0].arguments == "{\"variablesReference\":60}"
+    let shown = dap_ok(mut g, list[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 61, "")},${a_var("1", "5", "u64", 0, "")}]}")
+    assert dap_lines(mut g) == "evaluate {\"expression\":\"&((struct Point *)0x5000)[0]\",\"frameId\":1000,\"context\":\"watch\"}\n" && shown.len() == 0
+    // `lldb` writes the same another way.
+    let (l, lat) = halted(.Lldb)
+    let lp = open_with(mut l, lat, a_var("v", "Vec_u8 @ 0x10", "Vec_u8", 10, ""))
+    let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
+    let li = dap_out(mut l)
+    let lgot = dap_ok(mut l, li[0].seq, "{\"variables\":[${a_var("ptr", "0x0000000000005000 \\\"abc\\\"", "unsigned char *", 21, ",\"memoryReference\":\"0x10\"")},${a_var("len", "3", "unsigned long", 0, "")},${a_var("cap", "8", "unsigned long", 0, "")}]}")
+    assert in_words(lgot) == "vars v=3 items:Vec_u8+\n"
+    l.open(vars_in(lgot)[0].ref)
+    assert dap_lines(mut l) == "evaluate {\"expression\":\"*(unsigned char (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"
+}
+
+test "dap: a Vec that says of itself what cannot be is not opened" {
+    let (g, at) = halted(.Gdb)
+    let cases: Vec<(str, str, str, str)> = [
+        // More than fit, some and nowhere, or a count no memory holds: it may not have a value yet.
+        ("0x5000", "9", "4", "(this is not a valid value: it may not have one yet)?"), ("0x0", "3", "4", "(this is not a valid value: it may not have one yet)?"),
+        ("0x5000", "281474976710656", "0", "(this is not a valid value: it may not have one yet)?"), ("0x5000", "5", "281474976710656", "(this is not a valid value: it may not have one yet)?"),
+        // One made by the compiler, never freed, has no room of its own.
+        ("0x5000", "3", "0", "3 items"), ("0x5000", "1", "1", "1 item"),
+    ]
+    for (ptr, len, cap, want) in cases {
+        let probes = open_with(mut g, at, a_var("v", "", "struct Vec_Point", 10, ",\"namedVariables\":1"))
+        let _ = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
+        let inner = dap_out(mut g)
+        let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", ptr, "struct Point *", 21, ",\"memoryReference\":\"${ptr}\"")},${a_var("len", len, "u64", 0, "")},${a_var("cap", cap, "u64", 0, "")}]}"))
+        assert got.starts_with("vars v=${want}:Vec_Point")
+    }
+    // What it holds has a type with no name, or one that is more than a name: counted, not listed.
+    for kind in ["struct {...} *", "struct Point **", "struct a)b *"] {
+        let probes = open_with(mut g, at, a_var("v", "", "struct Vec_x", 10, ""))
+        let _ = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
+        let inner = dap_out(mut g)
+        let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", kind, 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")},${a_var("cap", "2", "u64", 0, "")}]}"))
+        assert got == "vars v=2 items (of a type with no name: they cannot be listed):Vec_x\n"
+    }
+    // The debugger will not list them: what it says is shown instead.
+    let probes = open_with(mut g, at, a_var("v", "", "struct buf", 10, ""))
+    let got = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")}]}")
+    let listing = { g.open(vars_in(got)[0].ref); dap_out(mut g) }
+    assert in_words(dap_no(mut g, listing[0].seq, "No symbol \\\"Point\\\" in current context.")) == "vars =(the debugger cannot list them: No symbol \"Point\" in current context.)?:\n"
+}
+
+test "dap: a level with too many things shows the first hundred and says there are more" {
+    let (g, at) = halted(.Gdb)
+    let many = ""
+    for i in 0..150 { many.push("${if i > 0 { "," } else { "" }}${a_var("v${i}", "${i}", "u64", 0, "")}") }
+    let got = open_plain(mut g, at, many)
+    // The hundred that `gdb` gives first are the last that were declared: those are the ones kept.
+    assert got.starts_with("vars v99=99:u64 v98=98:u64 ") && got.ends_with(" v1=1:u64 v0=0:u64 …\n")
+    // An array that says how many it has is asked for a hundred: `gdb` takes asking for more than there are as an error.
+    let got = dap_ok(mut g, { g.open(at); let s = dap_out(mut g); let _ = dap_ok(mut g, s[0].seq, "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":50}]}"); seq_of(dap_out(mut g), "variables") }, "{\"variables\":[${a_var("big", "", "u8 [5000]", 70, ",\"indexedVariables\":5000")},${a_var("small", "", "u8 [3]", 71, ",\"indexedVariables\":3")}]}")
+    let rows = vars_in(got)
+    g.open(var_named(rows, "big").ref)
+    g.open(var_named(rows, "small").ref)
+    let asked = dap_out(mut g)
+    assert [w.arguments.clone() for w in asked] == ["{\"variablesReference\":70,\"start\":0,\"count\":100}", "{\"variablesReference\":71}"]
+    assert in_words(dap_ok(mut g, asked[0].seq, "{\"variables\":[${a_var("0", "1 '\\\\001'", "u8", 0, "")}]}")) == "vars [0]=1:u8 …\n"
+    // `lldb` does not always say: it is asked for one more than is shown.
+    let (l, lat) = halted(.Lldb)
+    let lgot = dap_ok(mut l, { l.open(lat); let s = dap_out(mut l); let _ = dap_ok(mut l, s[0].seq, "{\"scopes\":[{\"name\":\"Locals\",\"variablesReference\":50}]}"); seq_of(dap_out(mut l), "variables") }, "{\"variables\":[${a_var("big", "unsigned char[5000] @ 0x10", "unsigned char[5000]", 70, "")}]}")
+    l.open(vars_in(lgot)[0].ref)
+    assert dap_lines(mut l) == "variables {\"variablesReference\":70,\"start\":0,\"count\":101}\n"
+}
+
+test "dap: what was known of a stop is of no use once the program goes on" {
+    let (t, at) = halted(.Lldb)
+    let asked = open_with(mut t, at, a_var("word", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    t.go()
+    let _ = dap_out(mut t)
+    // The answer comes late: nobody is told, and nothing more is asked because of it.
+    assert in_words(dap_ok(mut t, asked[0].seq, "{\"data\":\"${std.enc.base64_str(cell(4096, 5, 0), .Standard)}\"}")) == "running\n" && dap_out(mut t).len() == 0
+    // Its numbers open nothing, now or at the next stop, where they are others.
+    t.open(at)
+    assert in_words(t.read()) == "vars\n"
+    let next = stop_at(mut t, "step", a_call(1001, "probe.main", "/p/main.blood", 49, "0x1004"))
+    let .Stopped { calls, .. } = next[next.len() - 1] else { assert false; return }
+    t.open(calls[0].ref + 1)
+    assert in_words(t.read()) == "vars\n" && dap_out(mut t).len() == 0
+    t.open(calls[0].ref)
+    assert dap_lines(mut t) == "scopes {\"frameId\":1001}\n"
+    // And a stack that answers for a stop that is over is not a stop.
+    let _ = dap_event(mut t, "stopped", "{\"reason\":\"step\",\"threadId\":7}")
+    let stale = dap_out(mut t)
+    let _ = dap_event(mut t, "continued", "{}")
+    assert dap_ok(mut t, stale[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 49, "0x1")}]}").len() == 0 && t.status == .Running
+}
+
+test "dap: what the program writes comes through the debugger only when it has no terminal of the editor's" {
+    let plain = started(.Lldb, launch_of("/b/prog"), [])
+    assert in_words(dap_event(mut plain, "output", "{\"category\":\"stdout\",\"output\":\"añil\\r\\n\"}")) == "out añil|\n"
+    assert in_words(dap_event(mut plain, "output", "{\"category\":\"stderr\",\"output\":\"oops\\n\"}")) == "out oops|\n"
+    // What the debugger says for itself is kept for when it fails, the last line of it.
+    assert dap_event(mut plain, "output", "{\"category\":\"console\",\"output\":\"Running initCommands:\\n(lldb) settings set x\\n\"}").len() == 0 && plain.note == "(lldb) settings set x"
+    assert dap_event(mut plain, "output", "{\"category\":\"important\",\"output\":\"\\n\"}").len() == 0 && plain.note == "(lldb) settings set x"
+    assert dap_event(mut plain, "output", "{\"output\":\"no category\"}").len() == 0 && plain.note == "no category"
+    // With a terminal, the program writes there: this is only ever the debugger.
+    let own = started(.Gdb, Launch { tty: .Some("/dev/pts/3"), ..launch_of("/b/prog") }, [])
+    assert dap_event(mut own, "output", "{\"category\":\"stdout\",\"output\":\"warning: Error disabling address space randomization\\n\"}").len() == 0
+    assert own.note == "warning: Error disabling address space randomization"
+}
+
+test "dap: how it ends" {
+    let t = started(.Gdb, launch_of("/b/prog"), [])
+    assert dap_event(mut t, "exited", "{\"exitCode\":3}").len() == 0 && t.status == .Running
+    assert in_words(dap_event(mut t, "terminated", "{}")) == "ended 3\n" && t.status == .Over
+    // Once it is over nothing more is told, whatever comes.
+    assert dap_event(mut t, "terminated", "{}").len() == 0 && dap_event(mut t, "stopped", "{\"reason\":\"step\",\"threadId\":1}").len() == 0
+    t.go()
+    t.stops([Stops { path: "/p/a.blood", lines: [1] }])
+    let _ = dap_out(mut t)
+    // It is told to end the program and itself, once.
+    t.leave()
+    t.leave()
+    assert dap_lines(mut t) == "disconnect {\"terminateDebuggee\":true}\n"
+    // Without saying how: it has ended, and the code is not known. A code below zero is a code.
+    let u = started(.Lldb, launch_of("/b/prog"), [])
+    assert in_words(dap_event(mut u, "terminated", "{}")) == "ended -\n"
+    let v = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_event(mut v, "exited", "{\"exitCode\":-1}")
+    assert in_words(dap_in(mut v, "{\"type\":\"event\",\"event\":\"terminated\"}")) == "ended -1\n"
+    // It refuses the greeting, or cannot start the program: debugging cannot go on, and why.
+    let w = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+    assert in_words(dap_no(mut w, 1, "no")) == "failed The debugger refused to start: no\n" && w.status == .Over
+    let x = Talk.new(.Lldb, launch_of("/b/none"), .En)
+    let _ = dap_ok(mut x, 1, ABLE)
+    let sent = dap_out(mut x)
+    assert in_words(dap_no(mut x, seq_of(sent, "launch"), "'/b/none' does not exist")) == "failed The debugger could not start the program: '/b/none' does not exist\n"
+    // `gdb` answers at once whatever happens next: that is not the program being there.
+    let y = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut y, 1, ABLE)
+    let _ = dap_event(mut y, "initialized", "{}")
+    let said = dap_out(mut y)
+    assert dap_ok(mut y, seq_of(said, "launch"), "null").len() == 0 && y.status == .Starting
+    // And says that the program runs where it should stand still: no matter.
+    assert dap_no(mut y, seq_of(said, "configurationDone"), "notStopped").len() == 0 && y.status == .Starting
+}
+
+test "dap: what it asks of the editor is refused, so that it does not wait" {
+    let t = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut t)
+    assert dap_in(mut t, "{\"seq\":31,\"type\":\"request\",\"command\":\"runInTerminal\",\"arguments\":{\"args\":[\"x\"]}}").len() == 0
+    let text = std.text.from_utf8_lossy(t.pending(t.out.len()))
+    assert text.ends_with(",\"type\":\"response\",\"request_seq\":31,\"success\":false,\"command\":\"runInTerminal\",\"message\":\"not supported\"}")
+    // Things it says that mean nothing here are let go by.
+    for body in ["{\"type\":\"event\",\"event\":\"module\",\"body\":{\"reason\":\"new\"}}", "{\"type\":\"event\",\"event\":\"thread\",\"body\":{\"reason\":\"started\",\"threadId\":1}}", "{\"type\":\"event\"}", "{\"type\":\"other\"}", "{}", "{\"type\":\"response\",\"request_seq\":424242,\"success\":true}"] {
+        assert dap_in(mut t, body).len() == 0 && !t.broken
+    }
+}
+
+test "dap: messages cut anywhere are read the same" (seed: u64) {
+    verify.property(seed: seed, trials: 60) { mut t =>
+        let stream = ""
+        for body in ["{\"type\":\"event\",\"event\":\"process\",\"body\":{\"systemProcessId\":9}}", "{\"type\":\"event\",\"event\":\"output\",\"body\":{\"category\":\"stdout\",\"output\":\"añil €\\n\"}}", "{\"type\":\"event\",\"event\":\"exited\",\"body\":{\"exitCode\":2}}", "{\"type\":\"event\",\"event\":\"terminated\"}"] { stream.push(framed(body)) }
+        let whole = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+        whole.back.push_str(stream)
+        let want = in_words(whole.read())
+        let cut = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+        let got: Vec<Report> = []
+        let at: u64 = 0
+        while at < stream.len() {
+            let n = std.num.min<u64>(1 + t.pick(40), stream.len() - at)
+            cut.back.push_bytes(std.bytes.of_str(stream)[at..at + n])
+            got.append_move(cut.read())
+            at += n
+        }
+        in_words(got) == want && want == "running\nout añil €|\nended 2\n" && !cut.broken && cut.back.len() == 0
+    }
+}
+
+test "dap: a message that is too big is let through without keeping it, and nonsense ends the conversation" {
+    let t = started(.Lldb, launch_of("/b/prog"), [])
+    // Sixteen megabytes of one message: nothing of it is kept while it goes by, and the next is read.
+    t.back.push_str("Content-Length: 16000000\r\n\r\n")
+    assert t.read().len() == 0
+    let chunk = std.text.repeat("x", 1000000)
+    for _ in 0..16 {
+        t.back.push_str(chunk)
+        assert t.read().len() == 0 && t.back.len() == 0
+    }
+    assert in_words(dap_event(mut t, "terminated", "{}")) == "ended -\n" && !t.broken
+    // What is not a message at all: it is not understood any more, and nothing is done with it.
+    for junk in ["blood trap: bounds_check in x.blood:1\r\n\r\n", "Content-Length: many\r\n\r\n", "Content-Length: -5\r\n\r\n", std.text.repeat("a", 600)] {
+        let u = started(.Gdb, launch_of("/b/prog"), [])
+        u.back.push_str(junk)
+        assert u.read().len() == 0 && u.broken
+        // Whatever follows is not read.
+        assert dap_event(mut u, "terminated", "{}").len() == 0
+    }
+}
+
+/// Something a debugger might say, right or wrong, about anything at all.
+fn any_message(mut t: std.Tape, seq: u64) -> str {
+    let texts = ["", "x", "str", "struct str", "0x10", "0x", "-1", "18446744073709551616", "__blood_trap_x", "blood$$a_a.b$$1385efe1c06c9d7bc6fb87440245ecbe", "\\\"", "ñ€", "str @ 0x10", "ptr", "len", "cap", "items", "struct buf", "u8 *", "[0]", "0", "notStopped", "AAAA", "breakpoint", "pause", "step", "stdout", "/p/main.blood", "a b", "struct Point *", "u8 [3]", "'\\\\xc8'", "200 'x'"]
+    let numbers = ["0", "1", "7", "24", "100", "101", "5000", "4294967296", "18446744073709551615", "-1", "1.5", "true", "null", "\"7\"", "[]", "{}"]
+    let keys = ["reason", "description", "text", "threadId", "stackFrames", "id", "name", "line", "source", "path", "instructionPointerReference", "scopes", "presentationHint", "variablesReference", "variables", "value", "type", "namedVariables", "indexedVariables", "memoryReference", "result", "data", "category", "output", "exitCode", "systemProcessId", "breakpoints", "breakpoint", "verified", "threads", "supportsReadMemoryRequest", "supportsFunctionBreakpoints", "supportsConfigurationDoneRequest"]
+    let body = "{"
+    for i in 0..t.pick(7) {
+        if i > 0 { body.push(",") }
+        body.push("\"${keys[t.pick(keys.len())]}\":")
+        match t.pick(5) {
+            0 => body.push(numbers[t.pick(numbers.len())])
+            1 => body.push("\"${texts[t.pick(texts.len())]}\"")
+            2 => {
+                // A list of things, each with a few of the same keys.
+                body.push("[")
+                for k in 0..t.pick(4) {
+                    if k > 0 { body.push(",") }
+                    body.push("{\"${keys[t.pick(keys.len())]}\":${numbers[t.pick(numbers.len())]},\"${keys[t.pick(keys.len())]}\":\"${texts[t.pick(texts.len())]}\",\"name\":\"${texts[t.pick(texts.len())]}\",\"value\":\"${texts[t.pick(texts.len())]}\",\"type\":\"${texts[t.pick(texts.len())]}\",\"variablesReference\":${t.pick(3)}}")
+                }
+                body.push("]")
+            }
+            3 => body.push("{\"path\":\"${texts[t.pick(texts.len())]}\",\"id\":${numbers[t.pick(numbers.len())]},\"verified\":true,\"line\":${numbers[t.pick(numbers.len())]}}")
+            _ => body.push(numbers[t.pick(numbers.len())])
+        }
+    }
+    body.push("}")
+    let events = ["initialized", "stopped", "continued", "output", "process", "breakpoint", "exited", "terminated", "thread", "other"]
+    match t.pick(4) {
+        0 => "{\"type\":\"event\",\"event\":\"${events[t.pick(events.len())]}\",\"body\":${body}}"
+        1 => "{\"type\":\"response\",\"request_seq\":${seq},\"success\":true,\"body\":${body}}"
+        2 => "{\"type\":\"response\",\"request_seq\":${seq},\"success\":${t.pick(2) == 0},\"message\":\"${texts[t.pick(texts.len())]}\",\"body\":${body}}"
+        _ => "{\"type\":\"request\",\"seq\":${seq},\"command\":\"${texts[t.pick(texts.len())]}\"}"
+    }
+}
+
+test "dap: whatever a debugger says, in any order, the conversation goes on and stays within bounds" (seed: u64) {
+    verify.property(seed: seed, trials: 250) { mut t =>
+        let c = Talk.new(if t.pick(2) == 0 { .Gdb } else { .Lldb }, Launch { tty: if t.pick(2) == 0 { .Some("/dev/pts/1") } else { .None }, ..launch_of("/b/prog") }, .En)
+        c.stops([Stops { path: "/p/main.blood", lines: [1, 2] }])
+        let fine = true
+        let refs: Vec<u64> = [1]
+        for _ in 0..60 {
+            // The window does something, and the debugger answers anything to any of what is waiting.
+            match t.pick(9) {
+                0 => c.go()
+                1 => c.step(.Into)
+                2 => c.pause()
+                3 => c.open(refs[t.pick(refs.len())])
+                4 => c.stops(if t.pick(2) == 0 { [] } else { [Stops { path: "/p/x.blood", lines: [t.pick(50)] }] })
+                5 => c.leave()
+                _ => ()
+            }
+            let sent = dap_out(mut c)
+            let seq = if sent.len() > 0 && t.pick(3) > 0 { sent[t.pick(sent.len())].seq } else { t.pick(40) }
+            for r in dap_in(mut c, any_message(mut t, seq)) {
+                match r {
+                    .Stopped { calls, .. } => { for call in calls { refs.push(call.ref) }; fine = fine && calls.len() <= MOST_CALLS }
+                    .Vars { vars, .. } => {
+                        for v in vars { if v.ref != 0 && refs.len() < 50 { refs.push(v.ref) } }
+                        // Never more than a level holds, and a text that is not known to be the value says so.
+                        fine = fine && vars.len() <= MOST_VARS
+                        for v in vars { fine = fine && (v.known || v.text.starts_with("(") || v.text.starts_with("<") || v.ref != 0 || v.kind != "str") }
+                    }
+                    _ => ()
+                }
+            }
+            fine = fine && !c.broken
+        }
+        fine
+    }
+}
