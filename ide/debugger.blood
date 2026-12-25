@@ -292,6 +292,12 @@ fn utf8_locale() -> bool needs { std.sys.Env } {
     false
 }
 
+/// How far the reading of the program's files is, where it has files to write to: nobody reads
+/// them; they are read as they grow; all that is left in them has been asked for; or whoever reads
+/// them has been told to close them.
+@derive(Copy, Eq)
+enum Reading { No, On, Rest, Closing }
+
 /// What a session is doing.
 @derive(Copy, Eq, Show)
 pub enum Phase {
@@ -328,6 +334,8 @@ pub struct Debugger {
     priv types: Types = Types {}
     priv tty: Option<Terminal> = .None
     priv outputs: Option<Outputs> = .None
+    /// How far whoever looks after the pipes is with the files the program writes to.
+    priv reading: Reading = .No
     /// The tray shared with whoever looks after the debugger's pipes: `porter` here, unless a
     /// thread of its own does (`minded`).
     priv line: Line
@@ -500,7 +508,7 @@ fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
     if std.mem.replace(mut d.tty, .Some(move t)) is .Some(old) { Terminal.close(move old) }
 }
 
-fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { std.sys.Fs, UnixSys } {
+fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { UnixSys } {
     if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
 }
 
@@ -685,13 +693,14 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
 }
 
 /// Leaves a process to be looked after, or none, in place of the one there was, which is ended.
-fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sys.Process } {
+fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Fs } {
     if d.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
     if !d.minded { let _ = d.porter.carry(d.line) } else { d.line.ring() }
 }
 
-/// What the program has written on its terminal, and what was typed for it.
-fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, UnixSys } {
+/// What the program has written on its terminal, and what was typed for it. Where it has files
+/// instead, whoever looks after the pipes reads them, and `heard` picks that up.
+fn Debugger.terminal(mut d: Debugger) -> bool needs { std.os.Libc, UnixSys } {
     d.piece.clear()
     if std.mem.take(mut d.tty) is .Some(t) {
         if !d.typed.is_empty() {
@@ -703,7 +712,10 @@ fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, U
     } else if std.mem.take(mut d.outputs) is .Some(f) {
         // Not before the debugger has opened them for the program.
         let there = !(d.talk.status is .Starting) || !d.live
-        if there { let _ = f.read(mut d.piece, MOST_OUTPUT) }
+        if there && d.reading is .No {
+            d.line.read_files(f.output, f.errors)
+            d.reading = .On
+        }
         // The debugger opens the pipe for the program when it starts it. If nobody has it, the
         // program reads from wherever the debugger does, which is what the editor tells it.
         let unread = f.typing && there && d.live && !d.seen && !f.taken()
@@ -715,7 +727,6 @@ fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, U
             }
             if d.shut && d.typed.is_empty() { f.finish() }
         }
-        let flood = d.live && d.last is .None && f.weight() > d.plan.most_written
         d.hold_outputs(move f)
         if unread && d.last is .None {
             d.fail(Trouble {
@@ -723,16 +734,63 @@ fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, U
                 es: "Se ha terminado el programa: el depurador no le ha dado para leer la tubería del editor, y podría haber leído lo que el editor le dice al depurador."
             })
         }
-        if flood {
-            d.fail(Trouble {
-                en: "The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files."
-                es: "Se ha terminado el programa: había escrito más de un gigabyte, y aquí lo que escribe mientras se depura se guarda en archivos."
-            })
+    }
+    d.written()
+}
+
+/// Reports what the program has written, if there is anything in hand. Returns whether there was.
+fn Debugger.written(mut d: Debugger) -> bool {
+    if d.piece.is_empty() { return false }
+    d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: true })
+    true
+}
+
+/// What has been read from the program's files, where it has them. Returns whether there was
+/// any. To be called after `take`, and before what that brought is read: what the program wrote
+/// before it stopped is shown before it is said that it has.
+fn Debugger.heard(mut d: Debugger) -> bool {
+    if d.outputs is .None { return false }
+    d.piece.clear()
+    let weight = d.line.said(mut d.piece)
+    // Nothing holds a program back from filling a file, as a terminal would.
+    if d.live && d.last is .None && weight > d.plan.most_written {
+        d.fail(Trouble {
+            en: "The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files."
+            es: "Se ha terminado el programa: había escrito más de un gigabyte, y aquí lo que escribe mientras se depura se guarda en archivos."
+        })
+    }
+    let some = d.written()
+    if some && d.minded { d.line.ring() }
+    some
+}
+
+/// Once the program is over, has what is left in its files read, and then the files closed. Returns
+/// whether both are done, or have been given all the time there was for them.
+fn Debugger.read_out(mut d: Debugger, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if d.outputs is .None { return true }
+    loop {
+        if !d.minded { let _ = d.porter.carry(d.line) }
+        let more = d.heard()
+        let late = now >= d.until
+        if d.reading is .Closing {
+            if !d.line.has_files() || now >= d.until + LEAVE_NS {
+                d.reading = .No
+                return true
+            }
+        } else if late || (d.reading is .Rest && !more && d.line.all_told()) {
+            d.line.leave_files()
+            d.reading = .Closing
+        } else if !(d.reading is .Rest) {
+            // It may be over before anybody had begun to read.
+            if d.reading is .No { if d.outputs is .Some(f) { d.line.read_files(f.output, f.errors) } }
+            d.line.ask_rest()
+            d.reading = .Rest
+        }
+        if d.minded || more {
+            if d.minded { d.line.ring() }
+            return false
         }
     }
-    let n = d.piece.len()
-    if n > 0 { d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: true }) }
-    n > 0
 }
 
 /// Begins to end the session: the debugger is told to end the program and itself, and given a moment.
@@ -752,6 +810,7 @@ fn Debugger.debugging(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env
     d.talk.wrote(n)
     if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
     let left = d.line.take(mut d.talk.back, mut d.note)
+    if d.heard() { wrote = true }
     let reports = d.talk.read()
     let news = reports.len() > 0
     // A pause the debugger was asked for and has not given is asked for again.
@@ -913,6 +972,10 @@ fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
         d.next = .Some(now)
         return
     }
+    if !d.read_out(now) {
+        d.next = .Some(now + (if d.minded { 2000000 } else { 0 }))
+        return
+    }
     if std.mem.take(mut d.tty) is .Some(t) { Terminal.close(move t) }
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     d.clear()
@@ -986,6 +1049,13 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sy
     }
     while !d.strays(std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.millis(2)) }
     // What is open in the folder is closed before the folder goes.
+    d.line.leave_files()
+    let begun = std.sys.Clock.now()
+    loop {
+        if !d.minded { let _ = d.porter.carry(d.line) } else { d.line.ring() }
+        if !d.line.has_files() || std.sys.Clock.now().saturating_sub(begun) > LEAVE_NS { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
     d.clear()
@@ -997,8 +1067,7 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sy
     if move tty is .Some(t) { Terminal.close(move t) }
     if line.swap(.None) is .Some(old) { std.sys.IoChild.abort(move old) }
     if minded { line.quit() }
-    let Porter { child, .. } = move porter
-    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Porter.drop(move porter)
     Line.drop(move line)
 }
 

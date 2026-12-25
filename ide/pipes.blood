@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// The language server's process, and who looks after its pipes.
+/// A process the editor talks with, the language server or the debugger, and who looks after its pipes.
 ///
 /// A pipe is meant to be tried and never waited on. On Windows writing is not like that: what
 /// does not fit in the pipe waits until the other side reads, however long that takes, and a
 /// server that has stopped reading would hold the window with it. So on Windows a thread of its
 /// own writes and reads; everywhere, the window only leaves things on a tray and picks up what
-/// has been left there for it.
+/// has been left there for it. The files a program being debugged writes to there are read the
+/// same way: a disk with a lot to do may take a while to give what is in one.
 namespace ide
 
 /// How long a process whose pipes have closed is waited for, to know how it ended.
@@ -40,6 +41,20 @@ struct Tray {
     gone: bool = false
     /// How it ended, once that is known.
     exit: Option<std.sys.Exit> = .None
+    /// The files a program writes to, for the porter to read: their names, or none if it is to let
+    /// them go, and which ones they are.
+    output: str = ""
+    errors: str = ""
+    set: u64 = 0
+    /// What has been read from them, how much there is in them, read or not, and whether the
+    /// porter may have them open.
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    weight: u64 = 0
+    open: bool = false
+    /// How many times all there is in them has been asked for, and how many have been answered:
+    /// it was looked at after that, and there was nothing more.
+    asked: u64 = 0
+    told: u64 = 0
     /// Something is expected of it soon: the thread looks more often.
     eager: bool = false
     /// The thread is to end. It could not be started, if `refused`.
@@ -120,6 +135,50 @@ fn Line.take(l: Line, mut back: std.bytes.Bytes, mut note: str) -> Left {
     }
 }
 
+/// Has the porter read these files from now on.
+fn Line.read_files(l: Line, output: str, errors: str) {
+    l.with { mut t =>
+        t.output = output.clone()
+        t.errors = errors.clone()
+        t.set += 1
+        t.said.clear()
+        t.weight = 0
+        t.asked = 0
+        t.told = 0
+    }
+}
+
+/// Picks up what has been read from the files, and returns how much there is in them. Whatever the
+/// program wrote before the debugger said something is here by the time that can be picked up: it is
+/// to be called after `take`.
+fn Line.said(l: Line, mut into: std.bytes.Bytes) -> u64 {
+    l.with { mut t =>
+        into.push_bytes(t.said.view_of())
+        t.said.clear()
+        t.weight
+    }
+}
+
+/// Asks for all that is left in the files, once nobody writes to them any more.
+fn Line.ask_rest(l: Line) { l.with { mut t => t.asked += 1 } }
+
+/// Whether all that was asked for has been left on the tray.
+fn Line.all_told(l: Line) -> bool { l.with { mut t => t.told >= t.asked } }
+
+/// Has the porter close the files, and forgets what was left of them.
+fn Line.leave_files(l: Line) {
+    l.with { mut t =>
+        if t.output.is_empty() { return }
+        t.output = ""
+        t.errors = ""
+        t.set += 1
+        t.said.clear()
+    }
+}
+
+/// Whether the porter may still have the files open.
+fn Line.has_files(l: Line) -> bool { l.with { mut t => t.open } }
+
 /// Has the process's input closed once everything has been written to it, which is how a server
 /// ends on its own, and gives it up to `ns` to do so.
 fn Line.close_and_wait(l: Line, ns: u64) needs { std.sys.Clock } {
@@ -148,7 +207,7 @@ fn Line.quit(l: Line) needs { std.sys.Process } {
 /// There was no thread to be had: the window has to look after the pipes itself.
 pub fn Line.refused(l: Line) -> bool { l.with { mut t => t.refused } }
 
-/// Who holds the server's process and moves what there is between its pipes and the tray: the
+/// Who holds the process and moves what there is between its pipes and the tray: the
 /// window itself where a pipe can be tried, a thread where it cannot.
 struct Porter {
     child: Option<std.sys.IoChild> = .None
@@ -158,11 +217,67 @@ struct Porter {
     piece: std.bytes.Bytes = std.bytes.Bytes.new()
     back: std.bytes.Bytes = std.bytes.Bytes.new()
     errors: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The files being read and which ones they are, what this look has found in them, how much
+    /// there is, and what it answers.
+    files: Files = Files {}
+    set: u64 = 0
+    said: std.bytes.Bytes = std.bytes.Bytes.new()
+    weight: u64 = 0
+    told: u64 = 0
 }
 
-/// Moves what there is between the process and the tray. Only the writing may wait, and only on
-/// Windows. Returns whether anything moved.
-fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
+/// Reads what a program has added to its files, if there are any to read.
+fn Porter.look(mut p: Porter, l: Line) needs { std.sys.Fs } {
+    let (set, asked, room) = (0u64, 0u64, 0u64)
+    let next = Files {}
+    l.with { mut t =>
+        set = t.set
+        asked = t.asked
+        room = MOST_OUTPUT.saturating_sub(t.said.len())
+        if set != p.set {
+            next.output = t.output.clone()
+            next.errors = t.errors.clone()
+        }
+        // Said before they are opened: the window does not take them for closed meanwhile.
+        if !t.output.is_empty() { t.open = true }
+    }
+    if set != p.set {
+        p.set = set
+        std.mem.swap(mut p.files, mut next)
+    }
+    Files.close(move next)
+    p.said.clear()
+    let n = p.files.read(mut p.said, room)
+    p.weight = p.files.weight()
+    p.told = if n == 0 && room > 0 { asked } else { 0 }
+}
+
+/// Leaves on the tray what `look` found, if those files are still the ones that are meant.
+fn Porter.leave(p: Porter, mut t: Tray) {
+    if t.set != p.set { return }
+    t.said.push_bytes(p.said.view_of())
+    t.weight = p.weight
+    t.told = std.num.max<u64>(t.told, p.told)
+    t.open = !p.files.output.is_empty()
+}
+
+/// With no process there may still be files to finish reading. Returns whether there was anything in them.
+fn Porter.only_files(mut p: Porter, l: Line) -> bool needs { std.sys.Fs } {
+    p.look(l)
+    l.with { mut t => p.leave(mut t) }
+    !p.said.is_empty()
+}
+
+/// Gives back whatever it has.
+fn Porter.drop(move p: Porter) needs { std.sys.Process, std.sys.Fs } {
+    let Porter { child, files, .. } = move p
+    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Files.close(move files)
+}
+
+/// Moves what there is between the process and the tray, and from the files of a program to it.
+/// Only the writing and the files may wait, and only on Windows. Returns whether anything moved.
+fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process, std.sys.Fs } {
     // Another process, or none: it takes the place of the one there was, which is ended.
     let other: Option<std.sys.IoChild> = .None
     let turn = p.turn
@@ -176,8 +291,8 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
         std.mem.swap(mut p.child, mut other)
     }
     if move other is .Some(old) { std.sys.IoChild.abort(move old) }
-    if p.over { return false }
-    let .Some(c) = std.mem.take(mut p.child) else { return false }
+    if p.over { return p.only_files(l) }
+    let .Some(c) = std.mem.take(mut p.child) else { return p.only_files(l) }
     // Looked at before reading: once it has ended, this reading gets the rest.
     let ended = c.try_wait() ?? .None
     let done = ended is .Some(_)
@@ -230,7 +345,10 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
     p.over = !alive || done
     // Its pipes close a moment before it is known how it ended: that moment is waited for, once.
     if p.over && ended is .None { ended = c.wait_within(LAST_WORD) ?? .None }
+    // After what the debugger says and left at once with it: what the program wrote before a stop is there with the stop.
+    p.look(l)
     l.with { mut t =>
+        p.leave(mut t)
         if t.turn == p.turn {
             t.back.push_bytes(p.back.view_of())
             if !note.is_empty() { t.note = note.clone() }
@@ -241,13 +359,13 @@ fn Porter.carry(mut p: Porter, l: Line) -> bool needs { std.sys.Process } {
     p.back.clear()
     // There is never another one there to end, but it cannot be left to chance.
     if std.mem.replace(mut p.child, .Some(move c)) is .Some(old) { std.sys.IoChild.abort(move old) }
-    moved
+    moved || !p.said.is_empty()
 }
 
 /// Looks after the pipes until the window says it is leaving: what a thread of its own does.
 /// `from` is the thread that asked for it. With no thread to be had this runs on that same one,
 /// which must not stay here: it says so and goes back.
-pub fn mind(move l: Line, from: u64) needs { std.sys.Process } {
+pub fn mind(move l: Line, from: u64) needs { std.sys.Process, std.sys.Fs } {
     if std.perf.thread_id() == from {
         l.with { mut t => t.refused = true }
         Line.drop(move l)
@@ -265,7 +383,6 @@ pub fn mind(move l: Line, from: u64) needs { std.sys.Process } {
         if quit || std.tasks.scope_cancelled() { break }
         if !moved { l.nap(if eager { SHORT_NAP_NS } else { LONG_NAP_NS }) }
     }
-    let Porter { child, .. } = move p
-    if move child is .Some(c) { std.sys.IoChild.abort(move c) }
+    Porter.drop(move p)
     Line.drop(move l)
 }

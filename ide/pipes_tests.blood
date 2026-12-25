@@ -210,6 +210,131 @@ test "pipes: a process that does not read holds its thread, never the window" {
     }
 }
 
+/// Has the window pick up what there is in a program's files until `done` says so, for `ms` at most.
+/// Returns the longest a turn took, in nanoseconds, as `Turns` counts it.
+fn pick_up(l: Line, mut got: std.bytes.Bytes, ms: u64, done: std.bytes.Bytes -> bool from { done }) -> u64 needs { std.sys.Clock } {
+    let turns = Turns {}
+    let begun = std.sys.Clock.now()
+    loop {
+        let before = std.sys.Clock.now()
+        l.ring()
+        let _ = l.said(mut got)
+        turns.took(std.sys.Clock.now() - before)
+        if done(got) || std.sys.Clock.now() - begun > ms * 1000000 { return turns.longest() }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Whether the thread has closed the files, or does within two seconds.
+fn closes(l: Line) -> bool needs { std.sys.Clock } {
+    let begun = std.sys.Clock.now()
+    while l.has_files() && std.sys.Clock.now() - begun < 2000000000 {
+        l.ring()
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    !l.has_files()
+}
+
+/// Writes to a file from a place on, as a program that has it open does.
+fn adds(path: str, at: u64, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let file = std.sys.Fs.open(path, .ReadWrite) catch { std.sys.IoError { .. } => return false }
+    let n = std.sys.Fs.write_at(file, at, bytes) ?? 0
+    std.sys.Fs.close(move file) ?? ()
+    n == bytes.len()
+}
+
+fn goes(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.remove(path)) is .Ok(_) && stamp(path) is .None }
+
+fn puts(path: str, text: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.write(path, std.bytes.of_str(text))) is .Ok(_) }
+
+/// Whether a program can write to a file, which lets go whoever was waiting for that.
+fn writes_to(path: str) -> bool needs { std.sys.Process } {
+    let c = sh("printf x > '${path}'") catch { std.sys.IoError { .. } => return false }
+    let ended = c.wait_within(5000000000) ?? .None
+    std.sys.IoChild.abort(move c)
+    ended is .Some(_)
+}
+
+test "pipes: a program's files are read by the thread, whole and in order, and closed when told" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (out, err) = (t.join("out")?, t.join("err")?)
+        std.sys.Fs.write(out, std.bytes.of_str("one "))?
+        std.sys.Fs.write(err, std.bytes.of_str("oops "))?
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !line.refused()
+            let got = std.bytes.Bytes.new()
+            // Nobody has asked for any file: there is nothing to wait for.
+            assert !line.has_files() && line.all_told() && line.said(mut got) == 0
+            line.read_files(out, err)
+            let _ = pick_up(line, mut got, 5000) { g => g.len() >= 9 }
+            assert std.text.from_utf8_lossy(got.view_of()) == "one oops " && line.has_files()
+            // More than fits at a time: all of it comes, and only once all has been read is it said that there is no more.
+            let big: Vec<u8> = Vec.filled(1000000, 'x')
+            assert adds(out, 4, big)
+            line.ask_rest()
+            let whole = false
+            let _ = pick_up(line, mut got, 20000) { _g =>
+                whole = line.all_told()
+                whole
+            }
+            assert whole && got.len() == 1000009 && line.said(mut got) == 1000009
+            // Told to leave them, it closes them: on Windows a file that somebody has open does not go.
+            line.leave_files()
+            assert closes(line)
+            assert goes(out) && goes(err)
+            // Others with the same names are read from their beginning.
+            assert puts(out, "again")
+            got.clear()
+            line.read_files(out, err)
+            let _ = pick_up(line, mut got, 5000) { g => g.len() >= 5 }
+            assert std.text.from_utf8_lossy(got.view_of()) == "again"
+            // Leaving with them open leaves nobody holding them.
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        assert goes(out)
+        Line.drop(move line)
+    }
+}
+
+/// A file that waits, for as long as nobody writes to it, whoever opens it: what a slow disk does for a moment.
+test "pipes: a file that keeps whoever reads it waiting holds the thread, never the window" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (out, err) = (t.join("out")?, t.join("err")?)
+        let made = sh("mkfifo '${out}'")?
+        defer std.sys.IoChild.abort(move made)
+        assert (made.wait_within(5000000000) ?? .None) == .Some(.Code { code: 0u8 })
+        let line = Line.new()
+        let from = std.perf.thread_id()
+        scope {
+            let minder = fork { mind(move line.share(), from) }
+            assert !line.refused()
+            line.read_files(out, err)
+            line.ask_rest()
+            let got = std.bytes.Bytes.new()
+            let longest = pick_up(line, mut got, 400) { _g => false }
+            // The thread is in there: it has answered nothing, and told to leave it cannot yet.
+            assert longest < 50000000 && got.is_empty() && !line.all_told()
+            line.leave_files()
+            let _ = pick_up(line, mut got, 50) { _g => false }
+            assert line.has_files()
+            // Somebody writes: the thread is let go, and closes it.
+            assert writes_to(out) && closes(line)
+            line.quit()
+            std.tasks.Task.cancel(move minder)
+        }
+        Line.drop(move line)
+    }
+}
+
 /// How much of what the process has written waits on the tray a moment after there is `most` of
 /// it, or after five seconds without that much.
 fn piled(l: Line, most: u64) -> u64 needs { std.sys.Clock } {
@@ -265,7 +390,8 @@ test "pipes: how a process ended is known even if its pipes close a moment befor
         let note = ""
         let found = line.take(mut back, mut note)
         assert !found.alive && std.text.from_utf8_lossy(back.view_of()) == "last\n"
-        let Porter { child, .. } = move p
+        let Porter { child, files, .. } = move p
+        Files.close(move files)
         assert spare(move child) && found.exit == .Some(.Code(3u8))
         Line.drop(move line)
     }
