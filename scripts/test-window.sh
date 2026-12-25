@@ -23,6 +23,9 @@ if [ "$(uname)" = Darwin ]; then
     escape() { sys 'key code 53'; }
     everywhere() { sys 'keystroke "f" using {command down, shift down}'; }
     run() { sys 'key code 96'; }
+    debug() { sys 'key code 97'; }
+    stop_here() { sys 'key code 101'; }
+    step() { sys 'keystroke "'"'"'" using command down'; }
     left() { sys 'key code 123'; }
     definition() { sys 'key code 111'; }
     # The pointer is moved by a program of Blood's, built here.
@@ -52,6 +55,9 @@ else
     escape() { key Escape; }
     everywhere() { key ctrl+shift+f; }
     run() { key F5; }
+    debug() { key F6; }
+    stop_here() { key F9; }
+    step() { key F10; }
     left() { key Left; }
     definition() { key F12; }
     click() {
@@ -144,15 +150,33 @@ if [ "${3:-}" = with-compiler ]; then
     done
     [[ "$said" == *"The total is 42"* ]] || fail "F5 did not run the example; the output says: $said"
     for _ in $(seq 60); do [ -n "$(at_work)" ] || break; sleep 1; done
+    # The program under the debugger: stopped where it is about to write, then a step, then to its end.
+    shortcut f; write "write_out("; escape; stop_here; photo 5-breakpoint
+    debug
+    traced() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
+    for _ in $(seq 180); do sleep 1; there; [ -z "$(traced)" ] || break; done
+    [ -n "$(traced)" ] || fail "F6 did not start the program under the debugger; the output says: $(click -35 -234; clipboard)"
+    sleep 8; click -35 -234; photo 6-stopped
+    said=$(clipboard)
+    [ -n "$(traced)" ] || fail "the program did not wait at the breakpoint; the output says: $said"
+    [[ "$said" == *'--symbols'* && "$said" != *"The total is"* ]] || fail "the program did not stop at the breakpoint; the output says: $said"
+    step; sleep 3; click -35 -234; photo 7-stepped
+    said=$(clipboard)
+    [[ "$said" == *"The total is 42"* ]] || fail "the step did not run the line; the output says: $said"
+    [ -n "$(traced)" ] || fail "the program did not wait after the step"
+    run
+    for _ in $(seq 30); do sleep 1; [ -n "$(traced)$(at_work)" ] || break; done
+    [ -z "$(traced)$(at_work)" ] || fail "something of the debugger is still there after the program ended: $(ps -o pid,args -p "$(echo $(traced) $(at_work) | tr ' ' ,)")"
+    photo 8-ended
     # From where a function is used to where it is defined, which the language server knows.
     server=$(servers)
     [ -n "$server" ] || fail "the language server is not there"
-    shortcut f; write "sum(Point { x: 40"; escape; left; definition; sleep 6; photo 5-definition
+    shortcut f; write "sum(Point { x: 40"; escape; left; definition; sleep 6; photo 9-definition
     write "my_"; shortcut s; sleep 1
     grep -q "pub fn my_sum(p" "$main" || fail "F12 did not go to the definition"
     sleep 1
 fi
-photo 6-final
+photo 10-final
 shortcut q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || fail "the window did not close"
@@ -174,7 +198,7 @@ if [ "$(uname)" = Darwin ]; then
     done
     [ -n "$pid" ] || fail "it does not start with a double click"
     sleep 3
-    photo 7-choose
+    photo 11-choose
     # On a slow machine the panel may miss some keys: it is tried again while the folder does not open.
     title=
     for attempt in 1 2 3; do
@@ -190,7 +214,7 @@ if [ "$(uname)" = Darwin ]; then
         kill -0 "$pid" 2>/dev/null || fail "the IDE closed by itself while choosing a folder"
         echo "attempt $attempt: windows [$title], in front: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
-    photo 8-chosen
+    photo 12-chosen
     [[ "$title" == *"project — Fleam"* ]] || fail "it did not open the chosen folder: [$title]"
     shortcut q
 fi

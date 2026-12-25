@@ -81,14 +81,34 @@ try {
         # The button that copies the output says what the program wrote.
         Click -42 -241
         if (-not "$(Get-Clipboard -Raw)".Contains('The total is 42')) { Photo 'not-run'; throw "F5 did not run the program: $(Get-Clipboard -Raw)" }
+        # The program under the debugger: stopped where it is about to write, then a step, then to its end.
+        function Traced { Get-Process 'demo-main' -ErrorAction SilentlyContinue }
+        function Said { Set-Clipboard 'nothing'; Click -42 -241; "$(Get-Clipboard -Raw)" }
+        # What the IDE has running, other than the language server.
+        function AtWork { Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id)" | Where-Object { $_.CommandLine -notmatch ' lsp\s*$' -and $_.Name -ne 'conhost.exe' } }
+        Click 600 300
+        Keys '^f'; Keys 'write_out{(}'; Keys '{ESC}'; Keys '{F9}'; Photo '5-breakpoint'
+        Keys '{F6}'
+        foreach ($i in 1..180) { Start-Sleep 1; Alive; if (Traced) { break } }
+        if (-not (Traced)) { Photo 'not-debugged'; throw "F6 did not start the program under the debugger: $(Said)" }
+        Start-Sleep 8; $said = Said; Photo '6-stopped'
+        if (-not (Traced)) { throw "the program did not wait at the breakpoint: $said" }
+        if (-not $said.Contains('--symbols') -or $said.Contains('The total is')) { throw "the program did not stop at the breakpoint: $said" }
+        Keys '{F10}'; Start-Sleep 3; $said = Said; Photo '7-stepped'
+        if (-not $said.Contains('The total is 42')) { throw "the step did not run the line: $said" }
+        if (-not (Traced)) { throw 'the program did not wait after the step' }
+        Keys '{F5}'
+        foreach ($i in 1..30) { Start-Sleep 1; if (-not (Traced) -and -not (AtWork)) { break } }
+        if ((Traced) -or (AtWork)) { Photo 'not-ended'; throw "something of the debugger is still there after the program ended: $((AtWork).CommandLine)" }
+        Photo '8-ended'
         # From where a function is used to where it is defined, which the language server knows.
         if (-not (Servers $p.Id)) { Photo 'no-server'; throw 'the language server is not there' }
         Click 600 300
-        Keys '^f'; Keys 'sum{(}Point {{} x: 40'; Keys '{ESC}'; Keys '{LEFT}{F12}'; Start-Sleep 6; Photo '5-definition'
+        Keys '^f'; Keys 'sum{(}Point {{} x: 40'; Keys '{ESC}'; Keys '{LEFT}{F12}'; Start-Sleep 6; Photo '9-definition'
         Keys 'my_'; Keys '^s'; Start-Sleep 1
         if (-not ([IO.File]::ReadAllText($main).Contains('pub fn my_sum(p'))) { Photo 'not-defined'; throw 'F12 did not go to the definition' }
     }
-    Photo '6-final'
+    Photo '10-final'
     Alive
     if (-not $p.CloseMainWindow()) { throw 'there was no window to close' }
     if (-not $p.WaitForExit(5000)) { throw 'the window did not close' }
@@ -103,10 +123,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Photos\errors.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "it does not start with a double click: $(Get-Content -Raw "$Photos\errors.txt")" }
-    Photo '7-choose'
+    Photo '11-choose'
     Keys "$other{ENTER}"; Start-Sleep 2; Keys '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'project*') { break } }
-    Start-Sleep 2; Photo '8-chosen'
+    Start-Sleep 2; Photo '12-chosen'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'project*') { throw "it did not open the chosen folder: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'the second window did not close' }
