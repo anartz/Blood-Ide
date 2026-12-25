@@ -128,6 +128,31 @@ pub fn right(p: Point) -> i64 {
 }
 "#
 
+/// One that asks, writes what is not text, writes a lot and then goes past the end of a list.
+const ODD: str = r#"namespace probe
+
+fn pick(v: Vec<u64>, i: u64) -> u64 {
+    v[i]
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("name? ")?
+    let typed = std.bytes.Bytes.new()
+    let got = std.sys.Stdio.read_in(mut typed)?
+    std.sys.Stdio.write_out("got ${got}\n")?
+    let bad: Vec<u8> = [0xffu8, 0xfeu8, 'x', '\n']
+    std.sys.Stdio.write_out(bad)?
+    let i: u64 = 0
+    while i < 2000 {
+        std.sys.Stdio.write_out("line ${i} with some padding to make it longer: 0123456789 0123456789 0123456789\n")?
+        i += 1
+    }
+    let v: Vec<u64> = [1, 2, 3]
+    let last = pick(v, got + 3)
+    std.sys.Stdio.write_out("${last}\n")?
+}
+"#
+
 /// One that goes round until it is stopped.
 const SLOW: str = r#"namespace probe
 
@@ -895,5 +920,139 @@ test "debugger: with lldb, a signal that stops the program is named" {
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
         defer Debugger.stop(move d)
         assert signalled(mut d) == ""
+    }
+}
+
+/// The number of the process that started another, as the system tells it.
+fn started_by(pid: u64) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: "ps", args: ["-o", "ppid=", "-p", "${pid}"], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000 }
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return 0, std.sys.Nonzero { .. } => return 0 }
+    std.num.parse_u64(std.text.from_utf8_lossy(out.stdout).trim()) ?? 0
+}
+
+/// The debugger this very process started, found from the program it is debugging: whatever is
+/// above the program and was started by this process. No other debugger on the machine is that.
+fn own_debugger(program: u64) -> u64 needs { std.sys.Process } {
+    let me = std.sys.Process.pid().to_u64()
+    let at = program
+    for _ in 0..4 {
+        let above = started_by(at)
+        if above <= 1 || at <= 1 { return 0 }
+        if above == me { return if at == program { 0 } else { at } }
+        at = above
+    }
+    0
+}
+
+/// How many times a text is in another.
+fn times_in(text: str, part: str) -> u64 {
+    let (n, at) = (0u64, 0u64)
+    loop {
+        let i = text.find_from(part, at) ?? break
+        n += 1
+        at = i + part.len()
+    }
+    n
+}
+
+/// What is typed, what is not text and a flood of lines all come as the program wrote them,
+/// without holding the window; and when the program goes wrong it stops where it did.
+fn oddities(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => wrote_text(g).contains("name? ") || has_stopped(g) || is_done(g) }
+    let typing = d.typing()
+    let _ = d.type("Ana\n")
+    let longest = pump(mut d, 60000, mut got) { g => has_stopped(g) || is_done(g) }
+    let all = written(got)
+    let text = std.text.from_utf8_lossy(all.view_of()).replace("\r", "")
+    let count = if !typing { 0u64 } else if std.os.windows() { 5 } else { 4 }
+    w.unless("how it began: ${brief_to(text, 60)}", text.starts_with(if typing { "name? Ana\ngot ${count}\n" } else { "name? got 0\n" }))
+    // Two bytes that are not text, as they are.
+    let odd: Vec<u8> = [255u8, 254u8, 'x']
+    w.unless("the bytes that are not text came as they are", std.bytes.find(all.view_of(), 0, all.len(), odd) < all.len())
+    w.unless("every line of the flood came: ${times_in(text, "line ")} of 2000", times_in(text, "line ") == 2000 && text.contains("line 1999 with some padding"))
+    w.unless("nobody was held: ${longest} ms", longest < 200)
+    // Past the end of a list: it stops where it happened, with what it had there.
+    let words = in_words(got)
+    let from = words.find("stopped ") ?? words.len()
+    let stop = words[from..words.len()].clone()
+    w.unless("the trap: ${brief_to(stop, 200)}", stop.starts_with("stopped trap bounds") && stop.contains(" at main.blood:3 in ") && stop.contains(" probe.pick probe.main"))
+    let here = inside(mut d, call_named(got, "probe.pick"))
+    w.same("what it was asked for", "${show_var(var_named(here, "i"))} ${show_var(var_named(here, "v"))}", "i=${count + 3}:u64 v=${some_items(3, "Vec_u64")}")
+    // Sent on, it ends as it would have.
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.unless("the end: ${in_words(got)}", in_words(got).contains("ended"))
+    w.unless("nothing is left", d.phase == .Idle && d.pid() == 0)
+    w.all
+}
+
+test "debugger: with gdb, typed text, bytes that are not text and a flood come through, and a trap stops where it happened" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("odd")?, ODD)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert oddities(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, typed text, bytes that are not text and a flood come through, and a trap stops where it happened" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("odd")?, ODD)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert oddities(mut d) == ""
+    }
+}
+
+/// The debugger is ended from outside while the program runs: the program does not stay, and
+/// it is said what happened.
+fn orphaned(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    // The debugger this session started and the program it started, by their numbers: there may
+    // be other debuggers on the machine, and they are nobody's to end here.
+    let pid = d.pid()
+    let debugger = own_debugger(pid)
+    w.unless("it runs, under its debugger: ${pid} ${debugger}", d.phase == .Running && pid > 1 && debugger > 1 && debugger != pid && lives("${pid}") && lives("${debugger}"))
+    if debugger <= 1 || pid <= 1 || debugger == pid { return w.all }
+    got.clear()
+    let _ = UnixSys.signal(debugger.to_i32(), 9)
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.has("what is said", in_words(got), "failed The debugger ended unexpectedly, by signal 9")
+    wait_until(5000) { is_over("${pid}") }
+    w.unless("the program is gone, and nothing is left", is_over("${pid}") && d.phase == .Idle && d.pid() == 0 && d.wake() is .None)
+    w.all
+}
+
+test "debugger: with gdb, if the debugger is ended the program does not stay behind" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert orphaned(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, if the debugger is ended the program does not stay behind" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert orphaned(mut d) == ""
     }
 }
