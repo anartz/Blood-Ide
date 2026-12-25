@@ -148,7 +148,7 @@ The IDE's code is in `ide/`:
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
-| `native.blood`, `native/` | What each system does its own way |
+| `native.blood`, `native_windows.blood`, `native_mac.blood` | What each system does its own way |
 
 Blood generates the code for the other systems from Linux, and there clang is enough to finish it:
 

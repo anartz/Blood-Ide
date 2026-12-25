@@ -150,7 +150,7 @@ El código del IDE está en `ide/`:
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
-| `native.blood`, `native/` | Lo que cada sistema hace a su manera |
+| `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
 
 Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
 
