@@ -153,7 +153,8 @@ if [ "${3:-}" = with-compiler ]; then
     # The program under the debugger: stopped where it is about to write, then a step, then to its end.
     shortcut f; write "write_out("; escape; stop_here; photo 5-breakpoint
     debug
-    traced() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
+    # The program itself: the compiler that builds it has its path among the arguments, at the end.
+    traced() { pgrep -f '^[^ ]*/[Ff]leam/debug/[^ ]*/demo-main$' || true; }
     for _ in $(seq 180); do sleep 1; there; [ -z "$(traced)" ] || break; done
     [ -n "$(traced)" ] || fail "F6 did not start the program under the debugger; the output says: $(click -35 -234; clipboard)"
     # The system says when the debugger has it stopped; on a busy machine that may take a while.
@@ -176,7 +177,10 @@ if [ "${3:-}" = with-compiler ]; then
     debug
     for _ in $(seq 180); do sleep 1; there; [ -z "$(traced)" ] || break; done
     [ -n "$(traced)" ] || fail "F6 did not start the program that reads; the output says: $(click -35 -234; clipboard)"
-    sleep 3; click 300 -43; write "Ana"; enter
+    # Once it asks there is somebody to type for: before that, there is nowhere to type.
+    for _ in $(seq 60); do sleep 1; click -35 -234; said=$(clipboard); [[ "$said" != *"Your name?"* ]] || break; done
+    [[ "$said" == *"Your name?"* ]] || fail "the program that reads did not ask; the output says: $said"
+    click 300 -43; write "Ana"; enter
     for _ in $(seq 30); do sleep 1; click -35 -234; said=$(clipboard); [[ "$said" != *"Ana"* ]] || break; done
     # It may have stopped at the breakpoint that was there.
     sleep 1; [ -z "$(traced)" ] || run

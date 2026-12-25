@@ -108,7 +108,10 @@ try {
         Keys '{F6}'
         foreach ($i in 1..180) { Start-Sleep 1; Alive; if (Traced) { break } }
         if (-not (Traced)) { Photo 'not-debugged'; throw "F6 did not start the program that reads: $(Said)" }
-        Start-Sleep 3; Click 300 -50; Keys 'Ana{ENTER}'
+        # Once it asks there is somebody to type for: before that, there is nowhere to type.
+        foreach ($i in 1..60) { Start-Sleep 1; $said = Said; if ($said.Contains('Your name?')) { break } }
+        if (-not $said.Contains('Your name?')) { Photo 'not-asked'; throw "the program that reads did not ask: $said" }
+        Click 300 -50; Keys 'Ana{ENTER}'
         foreach ($i in 1..30) { Start-Sleep 1; $said = Said; if ($said.Contains('Ana')) { break } }
         # It may have stopped at the breakpoint that was there.
         Start-Sleep 1; if (Traced) { Keys '{F5}' }
