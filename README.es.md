@@ -187,7 +187,7 @@ en `licenses/`.
 
 El IDE está escrito en Blood. La ventana la dibuja con la biblioteca del propio Blood, `ui`, que no está
 en este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos.
-La parte de esa biblioteca que habla con cada sistema está en C, C++ u Objective-C.
+La parte de esa biblioteca que habla con cada sistema está en C y Objective-C.
 
 - `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.

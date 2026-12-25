@@ -185,7 +185,7 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 
 The IDE is written in Blood. It draws its window with Blood's own library, `ui`, which is not in this
 repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and applies these fixes. The
-part of that library that talks to each system is in C, C++ or Objective-C.
+part of that library that talks to each system is in C and Objective-C.
 
 - `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
