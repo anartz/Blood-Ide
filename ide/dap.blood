@@ -167,6 +167,11 @@ struct TheirCall {
 @derive(Eq)
 struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u64 }
 
+/// Where the program's own code is at a stop: the innermost of its calls, the line it is on
+/// and how many calls there are from it down.
+@derive(Eq)
+struct Footing { name: str, path: str, line: u64, depth: u64 }
+
 @derive(std.Json)
 struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
 
@@ -384,6 +389,20 @@ pub struct Talk {
     priv stop: u64 = 0
     priv thread: u64 = 0
     priv reason: TheirStop = TheirStop {}
+    /// At the stop the window was last told of: where the program's own code was, if any of its
+    /// calls was in it, and whether the innermost was.
+    priv footing: Option<Footing> = .None
+    priv inner: bool = false
+    /// A step the window asked for that is not over, and where the program's own code was when
+    /// it began. One step may take several of the debugger's: out of the library first, if it
+    /// began there, and out again each time one goes into it. `taken` says the step itself has
+    /// been sent, `outward` that the last one sent was out of the library, `spent` how many the
+    /// window was not told of.
+    priv stride: Option<Step> = .None
+    priv began: Option<Footing> = .None
+    priv taken: bool = false
+    priv outward: bool = false
+    priv spent: u64 = 0
     /// The threads still to look at for one that is in the program's own code, the stack to show
     /// if none is, with its thread, and whether the stop is the pause that was asked for.
     priv kin: Vec<u64> = []
@@ -438,8 +457,9 @@ fn lldb_setup(launch: Launch) -> Vec<str> {
         "settings set target.detach-on-error false",
         // With them, a variable called `long` or `new` breaks whatever is asked while it is in sight.
         "settings set target.experimental.inject-local-vars false",
-        // A step into a line does not go into Blood's own library, whose code the editor does not have.
-        "settings set target.process.thread.step-avoid-regexp ^std\\.",
+        // A step into a line does not go into Blood's own library, under its name or under the
+        // one Blood writes for the linker. Where this does not hold, `Talk.strides` does it.
+        "settings set target.process.thread.step-avoid-regexp ^(blood[$$])?std[.]",
         "type format add --format unsigned 'unsigned char'",
         "type format add --format decimal 'signed char'",
         "type format add --format decimal char",
@@ -648,10 +668,21 @@ pub fn Talk.go(mut t: Talk) {
     t.resumed()
 }
 
+/// How the debugger is asked for a step of a kind.
+fn step_word(how: Step) -> str { match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" } }
+
 /// One line more: over the calls in it, into the first of them, or out to whoever called this.
+/// It is a step of the program's own code: if the program is inside the library, in something
+/// its code called, it is taken out to its code first. See `Talk.strides`.
 pub fn Talk.step(mut t: Talk, how: Step) {
     if !(t.status is .Stopped) { return }
-    t.send_on(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" })
+    t.stride = .Some(how)
+    t.began = t.footing.clone()
+    t.spent = 0
+    // Outside its code and with some of it below: out to it. Anywhere else, the step itself.
+    t.taken = t.inner || t.footing is .None
+    t.outward = !t.taken
+    t.send_on(if t.taken { step_word(how) } else { "stepOut" })
     t.resumed()
 }
 
@@ -1244,9 +1275,93 @@ fn Talk.broke_in(t: Talk, calls: Vec<TheirCall>) -> bool {
     calls.any { c => c.name.contains("DbgUiRemoteBreakin") }
 }
 
-/// Whether some call of a stack is in code the editor can show.
-fn in_sight(calls: Vec<TheirCall>) -> bool {
-    calls.any { c => if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+/// `path` is the folder `dir` or is inside it. Windows tells neither capitals nor its two bars apart.
+fn under(path: str, dir: str, windows: bool = std.os.windows()) -> bool {
+    if dir.is_empty() { return false }
+    if !windows { return path == dir || within(path, dir, false) }
+    let (p, d) = (std.text.lower(path).replace("/", "\\"), std.text.lower(dir).replace("/", "\\"))
+    p == d || within(p, d, true)
+}
+
+/// Whether a call has a place the editor could show.
+fn has_place(c: TheirCall) -> bool { if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+
+/// Which calls of a stack are in the program's own code: those in a file of the project's
+/// folder. Blood's library has files too where its code is on the disk, and they are not the
+/// program's. If no call is in the folder as the debugger writes it, they are those with a
+/// place that are not in the library by their name.
+fn Talk.mine(t: Talk, calls: Vec<TheirCall>) -> Vec<bool> {
+    let out: Vec<bool> = []
+    out.reserve(calls.len())
+    let some = false
+    for c in calls {
+        let file = if c.source is .Some(s) { normalize(s.path) } else { "" }
+        let inside = has_place(c) && (under(file, t.launch.theirs) || under(file, t.launch.ours))
+        if inside { some = true }
+        out.push(inside)
+    }
+    if some { return out }
+    for i in 0..calls.len() { out[i] = has_place(calls[i]) && !short_name(calls[i].name).starts_with("std.") }
+    out
+}
+
+/// Whether some call of a stack is in the program's own code.
+fn Talk.in_sight(t: Talk, calls: Vec<TheirCall>) -> bool { t.mine(calls).any { m => m } }
+
+/// Where the program's own code is in a stack, if any of it is: its innermost call there.
+fn Talk.footing_of(t: Talk, calls: Vec<TheirCall>) -> Option<Footing> {
+    let mine = t.mine(calls)
+    for i in 0..calls.len() {
+        if !mine[i] { continue }
+        let file = if calls[i].source is .Some(s) { s.path.clone() } else { "" }
+        return .Some(Footing { name: calls[i].name.clone(), path: move file, line: calls[i].line, depth: calls.len() - i })
+    }
+    .None
+}
+
+/// The most of the debugger's steps that one step of the window's may take: a line may call the
+/// library a good many times. It can be paused or ended at any of them.
+const MOST_STRIDES: u64 = 400
+
+/// A step has ended and this is where: whether the window's step is over with it. If it is not,
+/// the next of the debugger's steps is sent and the window is not told of this one.
+///
+/// A debugger steps into the library when the program calls it, and out of the program's code
+/// into whatever called it. Each can be told not to, by the names of the library's functions,
+/// and they are; but that does not hold everywhere, and a pause leaves the program deep in the
+/// library as often as not. So it is done here, by where each step ends: one that ends in the
+/// library, with the program's code below, is followed by one out of it; back on the line a
+/// step into began on, it goes on into the next call of that line; and a step that began in
+/// the library is the step asked for only once the program is back in its own code, on the
+/// line it was on, since on another line the step is over.
+fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
+    let .Some(how) = t.stride else { return false }
+    if t.reason.reason != "step" || t.pausing || calls.is_empty() || t.spent >= MOST_STRIDES { return false }
+    let now = t.footing_of(calls)
+    // Whether the innermost call is the program's own.
+    let home = if now is .Some(f) { f.depth == calls.len() } else { false }
+    let next = if !home {
+        // In the library. With none of the program's code below there is nowhere to go back to.
+        if now is .None { return false }
+        t.outward = true
+        "stepOut"
+    } else if !t.taken {
+        // Back in its code. Out of the function it was in is still to do; of a line, only if
+        // it is still on it.
+        if !(how is .Out) && now != t.began { return false }
+        t.taken = true
+        t.outward = false
+        step_word(how)
+    } else if how is .Into && t.outward && now == t.began {
+        t.outward = false
+        "stepIn"
+    } else {
+        return false
+    }
+    t.spent += 1
+    t.held = false
+    t.send_on(next)
+    true
 }
 
 /// The program has stopped and this is the stack of the thread the debugger says it stopped in.
@@ -1287,12 +1402,13 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     // A pause may catch the program in a thread with none of its own code in it: another is
     // looked for, so that what is shown is where the program is.
     let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
-    if paused && !in_sight(calls) {
+    if paused && !t.in_sight(calls) {
         t.spare = calls.clone()
         t.spare_of = t.thread
         t.ask("threads", .Kin { stop: t.stop })
         return
     }
+    if t.strides(calls) { return }
     t.seen = move here
     t.tell(calls)
 }
@@ -1301,17 +1417,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
 fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
     t.held = false
     t.status = .Stopped
+    t.stride = .None
+    t.footing = t.footing_of(calls)
+    t.inner = if t.footing is .Some(f) { f.depth == calls.len() } else { false }
+    let mine = t.mine(calls)
     let out: Vec<Call> = []
+    // Where to look: the innermost call in the program's own code, or failing that the
+    // innermost with a place at all.
     let at: Option<u64> = .None
+    let shown: Option<u64> = .None
     let first = if calls.len() > 0 { calls[0].name.clone() } else { "" }
-    for c in calls {
+    for i in 0..calls.len() {
         if out.len() >= MOST_CALLS { break }
+        let c = calls[i]
         let file = if c.source is .Some(s) { s.path.clone() } else { "" }
         let path: Option<str> = if !file.is_empty() && is_abs(file) && c.line > 0 { .Some(t.ours(normalize(file))) } else { .None }
-        if at is .None && path is .Some(_) { at = .Some(out.len()) }
+        if shown is .None && path is .Some(_) { shown = .Some(out.len()) }
+        if at is .None && mine[i] { at = .Some(out.len()) }
         let ref = t.node(.Scope { frame: c.id })
         out.push(Call { name: short_name(c.name), path: move path, line: c.line.saturating_sub(1), ref })
     }
+    if at is .None { at = shown }
     let why = t.why(first)
     t.pausing = false
     t.own = false
@@ -1453,7 +1579,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
             let calls = (stack ?? TheirStack {}).calls
             let thread = t.kin.remove(0) ?? 0
-            if in_sight(calls) {
+            if t.in_sight(calls) {
                 // This is where the program is: it is shown, and what is done next is done to it.
                 t.thread = thread
                 t.kin.clear()
@@ -1476,6 +1602,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
                 t.held = true
                 t.due = false
                 t.seen = .None
+                t.stride = .None
                 t.stop += 1
                 t.ask_stack()
             } else if last && t.due && t.status is .Running && !t.held {
