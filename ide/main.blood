@@ -19,12 +19,12 @@ fn pointer(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<(f32, f32)> {
     .Some(at)
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process } {
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut bug: Debugger) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     app.host = r.window_handle(ui.app.MAIN)
-    // Neither the language server nor a command that is running are waited for: the loop comes back
-    // by itself to see whether there is something from them. Without a message, so that nothing is
-    // drawn again if there is not.
-    let idle = rest(app.insight.wake, ui.WindowHost.now_ns())
+    // Neither the language server, the debugger nor a command that is running are waited for: the
+    // loop comes back by itself to see whether there is something from them. Without a message, so
+    // that nothing is drawn again if there is not.
+    let idle = std.num.min<u64>(rest(app.insight.wake, ui.WindowHost.now_ns()), rest(app.watch.wake, ui.WindowHost.now_ns()))
     r.set_idle_wait_ms(if app.running { std.num.min<u64>(idle, 40) } else { idle })
     let open = r.next(
         mut app,
@@ -47,7 +47,8 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
     let gone = if app.over is .Some(_) && pointer(mut r) is .Some((x, y)) { track(mut app, x, y, now) } else { false }
     // Tried again, the compiler may be somewhere it was not before.
     if app.insight.retry { server.programs = compilers() }
-    if serve(mut app, mut server, now) || gone { r.invalidate(ui.app.MAIN) }
+    let said = debug(mut app, mut bug, now)
+    if serve(mut app, mut server, now) || gone || said { r.invalidate(ui.app.MAIN) }
     true
 }
 
@@ -137,7 +138,8 @@ pub fn serve(mut app: App, mut server: Server, now: u64) -> bool needs { std.sys
     news
 }
 
-fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+/// What a command of Blood's is run with, besides what the editor has around it.
+pub fn command_env() -> Vec<(str, str)> needs { Native, std.sys.Env } {
     let env: Vec<(str, str)> = [("NO_COLOR", "1")]
     // Blood compiles for processors from 2013 onwards unless told otherwise.
     if Native.old_cpu() && std.sys.Env.var("BLOOD_CPU") is .None { env.push(("BLOOD_CPU", "generic")) }
@@ -145,7 +147,11 @@ fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.
     if std.os.macos() && std.os.host_cpu() is .X86_64 && std.sys.Env.var("MACOSX_DEPLOYMENT_TARGET") is .None {
         env.push(("MACOSX_DEPLOYMENT_TARGET", "10.15"))
     }
-    let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay(move env), size: pty.WinSize.new(ROWS, COLS) }
+    env
+}
+
+fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay(command_env()), size: pty.WinSize.new(ROWS, COLS) }
     for program in compilers() {
         return pty.Pty.spawn(program, job.args, options) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
     }
@@ -153,7 +159,7 @@ fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.
 }
 
 /// Starts a command and stays with it until it ends. Returns false if the program has to quit.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc } {
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut bug: Debugger, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
     let begun = ui.WindowHost.now_ns()
     let p = launch(job) catch {
         std.sys.IoError { kind, .. } => {
@@ -167,7 +173,7 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Serv
     }
     let bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
-        if !turn(mut r, mut app, mut server) {
+        if !turn(mut r, mut app, mut server, mut bug) {
             let _ = pty.Pty.kill_and_close(move p)
             return false
         }
@@ -235,17 +241,17 @@ fn start_app(arg: Option<str>) -> App needs { Native, std.sys.Fs, std.sys.FsSys,
 }
 
 /// The window, from when it opens until it closes. Returns what the program ends with.
-fn window(mut app: App, mut server: Server) -> u8 needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc } {
+fn window(mut app: App, mut server: Server, mut bug: Debugger) -> u8 needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
-    while turn(mut r, mut app, mut server) && r.open_error_count() == 0 {
+    while turn(mut r, mut app, mut server, mut bug) && r.open_error_count() == 0 {
         if app.picking {
             app.picking = false
             if pick_folder() is .Some(path) { open_folder(mut app, path) }
             r.invalidate(ui.app.MAIN)
         }
         if std.mem.take(mut app.job) is .Some(job) {
-            if !attend(mut r, mut app, mut server, move job) { break }
+            if !attend(mut r, mut app, mut server, mut bug, move job) { break }
         }
     }
     if r.open_error_count() > 0 {
@@ -256,7 +262,7 @@ fn window(mut app: App, mut server: Server) -> u8 needs { Native, ui.WindowHost,
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, MacSys, std.Unsafe } {
+    provide { std.sys.Host, std.sys.FsSys, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, UnixSys, MacSys, std.Unsafe } {
         provide { WindowsSys } {
             provide { Desktop } {
                 let args = std.os.args()
@@ -269,15 +275,18 @@ pub fn main() -> u8 {
                 // `FLEAM_SERVER=0` leaves the language server off.
                 app.insight.wanted = std.sys.Env.var("FLEAM_SERVER") != .Some("0")
                 let server = Server.new(compilers())
+                let bug = Debugger.new(app.lang)
                 if !std.os.windows() {
-                    let code = window(mut app, mut server)
-                    // Ended last, once the window has closed.
+                    let code = window(mut app, mut server, mut bug)
+                    // Ended last, once the window has closed: the program that was being debugged first.
+                    Debugger.stop(move bug)
                     Server.stop(move server)
                     return code
                 }
                 // On Windows, writing to a pipe waits for the other side to read: a thread of its own
-                // looks after the server's, so that a server that has stopped reading cannot hold the window.
-                provide { std.tasks.PoolTasks } { minded(move server) { mut server => window(mut app, mut server) } }
+                // looks after the server's, and another after the debugger's, so that one that has
+                // stopped reading cannot hold the window.
+                provide { std.tasks.PoolTasks } { minded(move server) { mut server => watched(move bug) { mut bug => window(mut app, mut server, mut bug) } } }
             }
         }
     }

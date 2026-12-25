@@ -769,3 +769,192 @@ pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8
     Line.drop(move line)
     code
 }
+
+/// Something the window asks of the debugger.
+pub enum Order {
+    /// Builds the program of the file in view and starts debugging it.
+    Start
+    Go
+    Pause
+    Step(Step)
+    /// Ends the session.
+    Halt
+    /// Asks for what is under a number that came with a call or a variable.
+    Open(u64)
+    /// Something for the program to read, as if it were typed.
+    Type(str)
+}
+
+/// Where the breakpoints of a file really are.
+pub struct Marking { path: str, lines: Vec<Placed> }
+
+/// What was found under a number that was opened.
+pub struct Level { of: u64, vars: Vec<Var>, more: bool }
+
+/// What the window knows of the debugger, and what it has for it. The window leaves here the
+/// breakpoints there are to be and what it wants done, and reads here how things stand: nothing of
+/// it waits for anything.
+pub struct Watch {
+    /// The breakpoints there are to be, by file, lines from zero: all of them, kept up to date.
+    stops: Vec<Stops> = []
+    /// What to do next: the loop takes it from here.
+    orders: Vec<Order> = []
+    phase: Phase = .Idle
+    /// Where the debugger has put the breakpoints of each file it has spoken of.
+    marked: Vec<Marking> = []
+    /// Why the program has stopped, if it has: the calls that are going on, the innermost first,
+    /// and which of them is in view.
+    why: Option<Halt> = .None
+    calls: Vec<Call> = []
+    at: Option<u64> = .None
+    /// What has been opened so far, while it is stopped there.
+    levels: Vec<Level> = []
+    /// How the last session ended: the program's code if it ended by itself, or why it could not go on.
+    code: Option<i64> = .None
+    trouble: Option<Trouble> = .None
+    /// The number the system gives the program while it runs. Zero when there is none.
+    pid: u64 = 0
+    /// When the loop has to come back to hear the debugger.
+    wake: Option<u64> = .None
+    /// The breakpoints as the debugger was last given them.
+    priv given: str = ""
+}
+
+/// Leaves something for the debugger to do.
+pub fn Watch.ask(mut w: Watch, move order: Order) { w.orders.push(move order) }
+
+/// What is under a number, if it has been opened and answered.
+pub fn Watch.level(w: Watch, of: u64) -> Option<u64> {
+    for i in 0..w.levels.len() { if w.levels[i].of == of { return .Some(i) } }
+    .None
+}
+
+/// The breakpoints in a line of text, to tell whether they are still the same.
+fn stops_text(stops: Vec<Stops>) -> str {
+    let out = ""
+    for s in stops {
+        out.push("${s.path}\n")
+        for l in s.lines { out.push(" ${l}") }
+        out.push("\n")
+    }
+    out
+}
+
+/// Starts a session for the file in view, or says why it cannot.
+fn begin(mut app: App, mut bug: Debugger, now: u64) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.running || !(bug.phase is .Idle) || !save_all(mut app, false) { return }
+    // What is seen when it starts is what gets built.
+    resync(mut app)
+    let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
+    let plan = plan_for(target) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    plan.compilers = compilers()
+    for (key, value) in command_env() { plan.env.push("${key}=${value}") }
+    plan.adapters = adapters()
+    app.notice = ""
+    app.console = Console {}
+    app.show_hits = false
+    app.out_follow = true
+    app.cwd = plan.cwd.clone()
+    app.running = true
+    app.stop = false
+    app.watch.code = .None
+    app.watch.trouble = .None
+    app.watch.marked.clear()
+    bug.lang = app.lang
+    bug.start(move plan, now)
+}
+
+/// Shows where the program has stopped: the file of the call in view, at its line.
+fn show_call(mut app: App) needs { std.sys.Fs } {
+    let .Some(i) = app.watch.at else { return }
+    if i >= app.watch.calls.len() { return }
+    let .Some(path) = app.watch.calls[i].path.clone() else { return }
+    let line = app.watch.calls[i].line
+    if stamp(path) is .None || !open_file(mut app, path) { return }
+    let k = app.active
+    app.picked = app.docs[k].path.clone()
+    if line < app.docs[k].buf.lines.len() { app.docs[k].jump(line, 0) }
+}
+
+/// Does what the window has asked of the debugger and takes in what the debugger has to say:
+/// what the program writes goes to the output, and where it stops comes into view. Returns
+/// whether the window has to be drawn for it.
+pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let given = stops_text(app.watch.stops)
+    if given != app.watch.given {
+        bug.mark(app.watch.stops)
+        app.watch.given = move given
+    }
+    // The button that stops a command stops this too.
+    if app.stop && !(bug.phase is .Idle) {
+        app.stop = false
+        app.watch.orders.push(.Halt)
+    }
+    let orders = std.mem.take(mut app.watch.orders)
+    for order in move orders {
+        match move order {
+            .Start => begin(mut app, mut bug, now)
+            .Go => bug.go()
+            .Pause => bug.pause()
+            .Step(how) => bug.step(how)
+            .Halt => bug.halt(now)
+            .Open(ref) => bug.open(ref)
+            .Type(text) => { let _ = bug.type(text) }
+        }
+    }
+    let news = false
+    let reports = bug.poll(now)
+    for r in move reports {
+        news = true
+        match move r {
+            .Output { bytes, .. } => app.console.feed(bytes)
+            .Marked { path, lines } => {
+                app.watch.marked.retain { m => m.path != path }
+                app.watch.marked.push(Marking { path: move path, lines: move lines })
+            }
+            .Running => {
+                app.watch.why = .None
+                app.watch.calls.clear()
+                app.watch.at = .None
+                app.watch.levels.clear()
+            }
+            .Stopped { why, calls, at } => {
+                app.watch.why = .Some(move why)
+                app.watch.calls = move calls
+                app.watch.at = at
+                app.watch.levels.clear()
+                show_call(mut app)
+                // What the call in view has is wanted at once.
+                if at is .Some(i) { bug.open(app.watch.calls[i].ref) }
+            }
+            .Vars { of, vars, more } => {
+                app.watch.levels.retain { l => l.of != of }
+                app.watch.levels.push(Level { of, vars: move vars, more })
+            }
+            .Ended { code } => {
+                app.watch.code = code
+                app.console.note(if code is .Some(n) { app.lang.say("The program ended with code ${n}.", "El programa ha terminado con el código ${n}.") } else { app.lang.say("Stopped.", "Detenido.") })
+                over(mut app)
+            }
+            .Failed { why } => {
+                app.console.note(app.lang.say(why.en, why.es))
+                app.watch.trouble = .Some(move why)
+                over(mut app)
+            }
+        }
+    }
+    if bug.phase != app.watch.phase { news = true }
+    app.watch.phase = bug.phase
+    app.watch.pid = bug.pid()
+    app.watch.wake = bug.wake()
+    news
+}
+
+/// The session is over: nothing of where it was is left to show, and what the compiler said is marked on the code.
+fn over(mut app: App) needs { std.sys.Fs } {
+    app.watch.why = .None
+    app.watch.calls.clear()
+    app.watch.at = .None
+    app.watch.levels.clear()
+    command_over(mut app)
+}
