@@ -872,12 +872,13 @@ test "dap: what a list holds is taken from the program's own words, not from lld
             assert dap_lines(mut l) == asks
         }
     }
-    // Where the program's words could not be read, nothing is said of what any list holds.
+    // Where the program's words could not be read, nothing is said of what a list of records
+    // holds: only a name that no two types can have says it. See the test of that.
     let (l, lat) = halted(.Lldb)
-    let lp = open_with(mut l, lat, a_var("v", "Vec_u8 @ 0x10", "Vec_u8", 10, ""))
+    let lp = open_with(mut l, lat, a_var("v", "Vec_Point @ 0x10", "Vec_Point", 10, ""))
     let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
     let li = dap_out(mut l)
-    assert in_words(dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")) == "vars v=3 items (this debugger cannot tell what they are):Vec_u8\n"
+    assert in_words(dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")) == "vars v=3 items (this debugger cannot tell what they are):Vec_Point\n"
 }
 
 test "dap: what lldb says of a type two share, or of where a pointer leads, is not passed on" {
@@ -1569,8 +1570,13 @@ test "dap: a list given to a function is a list, also where what it points at is
     let inner = dap_out(mut l)
     assert inner.len() == 1 && inner[0].arguments == "{\"variablesReference\":6}"
     let under = "${a_var("ptr", "2097515889024 \\\"\\\\U00000001\\\"", "unsigned char *", 7, "")},${a_var("len", "3", "unsigned long long", 0, "")},${a_var("cap", "7", "unsigned long long", 0, "")}"
-    // The program's own words about its types are not there to check what the list holds.
-    assert in_words(dap_ok(mut l, inner[0].seq, "{\"variables\":[${under}]}")) == "vars v=3 items (this debugger cannot tell what they are):Vec_u64 i=8:u64\n"
+    // The program's own words about its types are not there to say what the list holds, but its
+    // name is one only a list of Blood's own numbers can have: they are asked for by it.
+    let seen = dap_ok(mut l, inner[0].seq, "{\"variables\":[${under}]}")
+    assert in_words(seen) == "vars v=3 items:Vec_u64+ i=8:u64\n"
+    l.open(var_named(vars_in(seen), "v").ref)
+    let by_name = dap_out(mut l)
+    assert by_name.len() == 1 && by_name[0].command == "evaluate" && by_name[0].arguments.contains("*(unsigned long long (*)[3])0x1e85db08180")
     // With them, it opens, and what it holds is asked for by its own name, at that place.
     let m = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
     let again = stop_at(mut m, "breakpoint", a_call(1000, "probe.pick", "/p/main.blood", 4, "0x10"))
@@ -1662,4 +1668,34 @@ test "dap: with gdb a breakpoint put while a step is under way is told when the 
     assert [w.command.clone() for w in dap_out(mut l)] == ["setBreakpoints", "continue"]
     // And the step, when it ends, is the stop the window hears of.
     assert in_words(stop_at(mut l, "step", a_call(1000, "probe.main", "/p/main.blood", 49, "0x1010"))) == "stopped step at main.blood:48 in probe.main\n"
+}
+
+test "dap: without the program's own words about its types, a list is opened only if its name says what it holds" {
+    // As on Windows. What each list keeps its things in, as `lldb` tells it there.
+    let under = "${a_var("ptr", "0x000001e85db08180", "Point *", 7, "")},${a_var("len", "2", "unsigned long long", 0, "")},${a_var("cap", "4", "unsigned long long", 0, "")}"
+    let lists = [("Vec_Str", "2 items:Vec_Str+"), ("Vec_Vec_u8", "2 items:Vec_Vec_u8+"), ("Vec_f64", "2 items:Vec_f64+"), ("Vec_u8", "2 items:Vec_u8+"), ("Vec_Point", "2 items (this debugger cannot tell what they are):Vec_Point"), ("Vec_Vec_Point", "2 items (this debugger cannot tell what they are):Vec_Vec_Point"), ("Vec_Option_Str", "2 items (this debugger cannot tell what they are):Vec_Option_Str")]
+    for (kind, want) in lists {
+        let l = started(.Lldb, launch_of("/b/prog"), [])
+        let stop = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 4, "0x10"))
+        let asked = open_with(mut l, calls_in(stop)[0], a_var("v", "${kind} @ 0x41dd1ff5e8", kind, 4, ""))
+        let _ = dap_ok(mut l, asked[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x41dd1ff5e8", "buf", 6, "")}]}")
+        let inner = dap_out(mut l)
+        let got = dap_ok(mut l, inner[0].seq, "{\"variables\":[${under}]}")
+        assert in_words(got) == "vars v=${want}\n"
+        let v = var_named(vars_in(got), "v")
+        if v.ref == 0 { continue }
+        // Texts and lists by their own names, numbers by C's; bytes are read as they are.
+        l.open(v.ref)
+        let next = dap_out(mut l)
+        assert next.len() == 1
+        let how = match kind { "Vec_Str" => "*(str (*)[2])0x1e85db08180", "Vec_Vec_u8" => "*(Vec_u8 (*)[2])0x1e85db08180", "Vec_f64" => "*(double (*)[2])0x1e85db08180", _ => "\"memoryReference\":\"0x1e85db08180\"" }
+        assert next[0].arguments.contains(how) && next[0].command == (if kind == "Vec_u8" { "readMemory" } else { "evaluate" })
+    }
+    // With those words there, they decide, also against the name.
+    let m = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
+    let again = stop_at(mut m, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 4, "0x10"))
+    let first = open_with(mut m, calls_in(again)[0], a_var("v", "Vec_u64 @ 0x41dd1ff5e8", "Vec_u64", 4, ""))
+    let _ = dap_ok(mut m, first[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x41dd1ff5e8", "buf", 6, "")}]}")
+    let second = dap_out(mut m)
+    assert in_words(dap_ok(mut m, second[0].seq, "{\"variables\":[${under}]}")) == "vars v=2 items (this debugger cannot tell what they are):Vec_u64\n"
 }
