@@ -262,6 +262,8 @@ test "dap: un sitio que `lldb` pierde mientras el sistema carga el programa no s
 
 test "dap: solo se dice otra vez lo que cambia en los puntos de parada, y a un archivo que se queda sin ninguno se le dice" {
     let t = started(.Lldb, launch_of("/b/prog"), [Stops { path: "/p/a.blood", lines: [1] }, Stops { path: "/p/b.blood", lines: [2] }])
+    // Parado, para que se le diga enseguida.
+    let _ = stop_at(mut t, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
     let _ = dap_out(mut t)
     t.stops([Stops { path: "/p/a.blood", lines: [1] }, Stops { path: "/p/b.blood", lines: [2] }])
     assert dap_out(mut t).len() == 0
@@ -283,8 +285,7 @@ test "dap: solo se dice otra vez lo que cambia en los puntos de parada, y a un a
     assert in_words(dap_ok(mut t, last[0].seq, "{}")) == "marked a.blood: 8>no\n" && dap_no(mut t, 9999, "what").len() == 0
 }
 
-test "dap: a un depurador que no acepta puntos de parada mientras corre el programa se le para un momento, sin que se vea" {
-    // `gdb` es uno de ellos, y ya se sabe.
+test "dap: a ningún depurador se le dice un punto de parada con el programa en marcha: se para un momento, sin que se vea" {
     let t = started(.Gdb, launch_of("/b/prog"), [])
     let _ = dap_out(mut t)
     t.stops([Stops { path: "/p/a.blood", lines: [4] }])
@@ -319,14 +320,12 @@ test "dap: a un depurador que no acepta puntos de parada mientras corre el progr
     v.stops([Stops { path: "/p/a.blood", lines: [4] }])
     let _ = dap_out(mut v)
     assert in_words(stop_at(mut v, "signal", a_call(1, "probe.main", "/p/a.blood", 3, "0x10"))) == "stopped signal signal at a.blood:2 in probe.main\n"
-    // Uno del que no se sabe lo dice la primera vez, y desde entonces se le trata igual.
+    // `lldb` aceptaría uno con el programa en marcha, y de vez en cuando le perdería la pista: se
+    // para para eso igualmente.
     let l = started(.Lldb, launch_of("/b/prog"), [])
     let _ = dap_out(mut l)
     l.stops([Stops { path: "/p/a.blood", lines: [4] }])
-    let tried = dap_out(mut l)
-    assert tried.len() == 1 && tried[0].command == "setBreakpoints"
-    assert dap_no(mut l, tried[0].seq, "notStopped").len() == 0
-    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"] && l.status == .Running
     // Llama señal a la parada: la que usa para parar programas es la pausa, y cualquier otra no.
     assert dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":1}").len() == 0
     let on = dap_out(mut l)
@@ -336,6 +335,29 @@ test "dap: a un depurador que no acepta puntos de parada mientras corre el progr
     assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
     let _ = dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSEGV: address not mapped to object\",\"threadId\":1}")
     assert [w.command.clone() for w in dap_out(mut l)] == ["setBreakpoints", "stackTrace"]
+    // Antes de soltar el programa, al principio, a los dos se les dice sin más.
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        let s = Talk.new(speaks, launch_of("/b/prog"), .En)
+        s.stops([Stops { path: "/p/a.blood", lines: [4] }])
+        let hello = dap_out(mut s)
+        let _ = dap_ok(mut s, seq_of(hello, "initialize"), ABLE)
+        // `lldb` dice que el programa está ahí antes de que se le pueda decir dónde parar.
+        if speaks is .Lldb { let _ = dap_event(mut s, "process", "{\"systemProcessId\":77}") }
+        let _ = dap_event(mut s, "initialized", "{}")
+        let first = [w.command.clone() for w in dap_out(mut s)]
+        assert first.contains("setBreakpoints") && !first.contains("pause")
+    }
+    // A uno que dice que el programa corre cuando se le tenía por parado se le dice en la siguiente parada,
+    // no una y otra vez.
+    let (n, _) = halted(.Lldb)
+    n.stops([Stops { path: "/p/a.blood", lines: [6] }])
+    let tried = dap_out(mut n)
+    assert [w.command.clone() for w in tried] == ["setBreakpoints"]
+    assert dap_no(mut n, tried[0].seq, "notStopped").len() == 0 && dap_out(mut n).len() == 0
+    n.go()
+    assert [w.command.clone() for w in dap_out(mut n)] == ["continue"]
+    let _ = dap_event(mut n, "stopped", "{\"reason\":\"breakpoint\",\"threadId\":7}")
+    assert [w.command.clone() for w in dap_out(mut n)] == ["setBreakpoints", "stackTrace"]
 }
 
 test "dap: una pausa nunca se dice en el mismo aliento que lo que hizo seguir al programa" {
@@ -1279,12 +1301,9 @@ test "dap: la excepción con la que llega una pausa en Windows es del programa c
 }
 
 test "dap: parado en Windows solo para decirle un punto de parada, el programa sigue sin que se vea" {
-    // Un `lldb` que no admite puntos de parada mientras el programa funciona, como acaba de decir.
     let l = started(.Lldb, launch_of("/b/prog"), [])
     let _ = dap_out(mut l)
     l.stops([Stops { path: "/p/a.blood", lines: [4] }])
-    let tried = dap_out(mut l)
-    let _ = dap_no(mut l, tried[0].seq, "notStopped")
     assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
     assert dap_event(mut l, "stopped", BROKEN_IN).len() == 0
     let told = dap_out(mut l)
@@ -1563,4 +1582,84 @@ test "dap: una lista que se le da a una función es una lista, también si adond
     m.open(var_named(vars_in(got), "v").ref)
     let wanted = dap_out(mut m)
     assert wanted.len() == 1 && wanted[0].command == "evaluate" && wanted[0].arguments.contains("*(unsigned int (*)[3])0x1e85db08180")
+}
+
+test "dap: una pausa que no ha llegado se puede pedir otra vez, y solo mientras se siga queriendo" {
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        let (t, _) = halted(speaks)
+        let _ = dap_out(mut t)
+        assert !t.wants_pause()
+        t.go()
+        let sent = dap_out(mut t)
+        t.pause()
+        // Todavía no se ha dicho: espera la respuesta a lo que hizo seguir al programa, y no hay nada que repetir.
+        assert dap_out(mut t).len() == 0 && !t.wants_pause()
+        t.insist()
+        assert dap_out(mut t).len() == 0
+        let _ = dap_ok(mut t, sent[0].seq, "{}")
+        assert dap_lines(mut t) == "pause {\"threadId\":7}\n" && t.wants_pause()
+        // El depurador la contesta y no hace nada, como hace `lldb` mientras el programa todavía no
+        // corre para él: pedida otra vez, es la misma petición.
+        t.insist()
+        assert dap_lines(mut t) == "pause {\"threadId\":7}\n" && t.wants_pause()
+        // En cuanto el programa se para no hay nada en lo que insistir.
+        let _ = dap_event(mut t, "stopped", "{\"reason\":\"pause\",\"description\":\"signal SIGSTOP\",\"threadId\":7}")
+        assert !t.wants_pause()
+        t.insist()
+        assert [w.command.clone() for w in dap_out(mut t)] == ["stackTrace"]
+    }
+    // `lldb` dice cuándo corre el programa para él: una pausa que se le pidió antes de eso se pide
+    // otra vez enseguida. `gdb` las toma en el orden en que llegan, y se le pide una vez.
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        let (c, _) = halted(speaks)
+        let _ = dap_out(mut c)
+        c.go()
+        let sent = dap_out(mut c)
+        let _ = dap_ok(mut c, sent[0].seq, "{}")
+        c.pause()
+        assert dap_lines(mut c) == "pause {\"threadId\":7}\n"
+        assert dap_event(mut c, "continued", "{\"threadId\":7,\"allThreadsContinued\":true}").len() == 0
+        assert dap_lines(mut c) == (if speaks is .Lldb { "pause {\"threadId\":7}\n" } else { "" })
+        // Sin querer ninguna pausa, que corra no es nada a lo que responder.
+        let (q, _) = halted(speaks)
+        let _ = dap_out(mut q)
+        q.go()
+        let _ = dap_out(mut q)
+        assert in_words(dap_event(mut q, "continued", "{\"threadId\":7}")) == "running\n" && dap_out(mut q).len() == 0
+    }
+    // La parada que es solo para decirle un punto de parada al depurador se pide otra vez igual.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut l)
+    assert !l.wants_pause()
+    l.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    assert dap_lines(mut l) == "pause {\"threadId\":0}\n" && l.wants_pause()
+    l.insist()
+    assert dap_lines(mut l) == "pause {\"threadId\":0}\n"
+    let _ = dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":1}")
+    assert [w.command.clone() for w in dap_out(mut l)] == ["setBreakpoints", "continue"] && !l.wants_pause()
+}
+
+test "dap: con gdb, un punto de parada que se pone con un paso en marcha se dice cuando termina el paso" {
+    // `gdb` perdería el paso con la parada que hace falta para decírselo.
+    let (g, _) = halted(.Gdb)
+    let _ = dap_out(mut g)
+    g.step(.Over)
+    let stepped = dap_out(mut g)
+    let _ = dap_ok(mut g, stepped[0].seq, "{}")
+    g.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    assert dap_out(mut g).len() == 0 && !g.wants_pause()
+    let _ = dap_event(mut g, "stopped", "{\"reason\":\"step\",\"threadId\":7}")
+    assert [w.command.clone() for w in dap_out(mut g)] == ["setBreakpoints", "stackTrace"]
+    // `lldb` conserva el paso a través de esa parada: se para y se le dice enseguida.
+    let (l, _) = halted(.Lldb)
+    let _ = dap_out(mut l)
+    l.step(.Over)
+    let again = dap_out(mut l)
+    let _ = dap_ok(mut l, again[0].seq, "{}")
+    l.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+    assert dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":7}").len() == 0
+    assert [w.command.clone() for w in dap_out(mut l)] == ["setBreakpoints", "continue"]
+    // Y el paso, cuando termina, es la parada de la que se entera la ventana.
+    assert in_words(stop_at(mut l, "step", a_call(1000, "probe.main", "/p/main.blood", 49, "0x1010"))) == "stopped step at main.blood:48 in probe.main\n"
 }
