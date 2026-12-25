@@ -12,6 +12,13 @@ pub extern service Try {
     fn mouse(class: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: u64, n: i64, clicks: i64, pressure: f32) -> Option<Obj>
     @objc("eventWithCGEvent:") fn from_quartz(class: Obj, event: u64) -> Option<Obj>
     @objc("windowNumber") fn number(window: Obj) -> i64
+    @objc("insertText:replacementRange:") fn insert(view: Obj, text: Obj, move range: Range)
+    @objc("setMarkedText:selectedRange:replacementRange:") fn mark(view: Obj, text: Obj, move chosen: Range, move range: Range)
+    @objc("hasMarkedText") fn has_marked(view: Obj) -> bool
+    @objc("markedRange") fn marked(view: Obj) -> Range
+    @objc("selectedRange") fn chosen(view: Obj) -> Range
+    @objc("attributedSubstringForProposedRange:actualRange:") fn part(view: Obj, move range: Range, @ptr mut actual: [Range]) -> Option<Obj>
+    @objc("firstRectForCharacterRange:actualRange:") fn place(view: Obj, move range: Range, @ptr mut actual: [Range]) -> Rect
     @objc("performClose:") fn press_close(window: Obj, sender: u64)
     @objc("terminate:") fn terminate(app: Obj, sender: u64)
     @objc("contents") fn contents(layer: Obj) -> u64
@@ -178,6 +185,93 @@ test "keys: named ones, chords, text, and those of the menu bar" {
         calm_into(cell)
         let b = told(cell)
         assert b.len() == 1 && is_event(b[0], host.EV_QUIT, ui.QUIT_APP, 0, 0)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+fn is_range(r: Range, at: u64, len: u64) -> bool { r.at == at && r.len == len }
+
+fn a_caret(x: f32, y: f32) -> ui.ImeCursor { ui.ImeCursor { x, y, w: 2.0, h: 20.0, sel_start: 5u32, sel_end: 7u32, active: 1u32, pad: 0u32 } }
+
+@target(os: "macos")
+test "an input method: what is being composed, what is settled, and what macOS asks" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let view = obj(f.view)
+        let out: [u8; 1024] = [0u8; 1024]
+        // Nobody takes text: there is nothing to say of it.
+        assert !Try.has_marked(view) && is_range(Try.marked(view), NOWHERE, 0) && is_range(Try.chosen(view), NOWHERE, 0)
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        assert is_range(Try.chosen(view), 5, 2) && is_range(Try.marked(view), NOWHERE, 0)
+        // A Chinese letter and one of two units, with the second one chosen.
+        let .Some(two) = string(b"\xE4\xBD\xA0\xF0\x9F\xA9\xB8") else { assert false; return }
+        Try.mark(view, two, Range { at: 1, len: 2 }, NO_RANGE)
+        assert Try.has_marked(view) && is_range(Try.marked(view), 5, 3) && is_range(Try.chosen(view), 6, 2)
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_PREEDIT, 7u32, 3, 7) && composing_text(cell, mut out) == 7
+        let real: [Range; 1] = [NO_RANGE]
+        let .Some(piece) = Try.part(view, Range { at: 0, len: 6 }, mut real) else { assert false; return }
+        assert is_range(real[0], 5, 1) && Kit.length(Kit.plain(piece)) == 1 && Kit.unit(Kit.plain(piece), 0) == 0x4F60u16
+        assert Try.part(view, Range { at: 0, len: 5 }, mut real) is .None && is_range(real[0], NOWHERE, 0)
+        // The caret's place on the screen, that counts from its bottom.
+        let at = Try.place(view, Range { at: 5, len: 1 }, mut real)
+        let whole = Kit.frame(obj(f.win))
+        assert at.at.x == whole.at.x + 30.0 && at.size.w == 2.0 && at.size.h == 20.0
+        assert at.at.y == whole.at.y + f.h.to_f64() - 60.0
+        Try.insert(view, two, NO_RANGE)
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_COMMIT, 1u32, 7, 0x4F60) && settled_text(cell, mut out) == 7
+        assert !Try.has_marked(view)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "keys that go by the input method: letters, an accent in two keys, and those that are not its own" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        key(f.win, 10, 0, b"b", b"b", 11u16)
+        key(f.win, 10, 0, b"\xEF\x9C\x82", b"\xEF\x9C\x82", 123u16)
+        key(f.win, 10, COMMAND, b"c", b"c", 8u16)
+        key(f.win, 10, 0, b"\r", b"\r", 36u16)
+        calm_into(cell)
+        let a = told(cell)
+        for e in a { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert a.len() == 4
+        assert is_event(a[0], host.EV_COMMIT, 0u32, 1, 98) && is_event(a[1], host.EV_KEY, 0u32, 0xF702, 123)
+        assert is_event(a[2], host.EV_KEY, host.MOD_CMD, 99, 8) && is_event(a[3], host.EV_KEY, 0u32, 13, 36)
+        let out: [u8; 1024] = [0u8; 1024]
+        assert settled_text(cell, mut out) == 1 && out[0] == 98u8
+        // Option and E, and then E.
+        key(f.win, 10, OPTION, b"", b"e", 14u16)
+        calm_into(cell)
+        let b = told(cell)
+        for e in b { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert b.len() == 1 && b[0].kind == host.EV_PREEDIT && b[0].mods == 2u32
+        key(f.win, 10, 0, b"e", b"e", 14u16)
+        calm_into(cell)
+        let c = told(cell)
+        for e in c { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert c.len() == 1 && is_event(c[0], host.EV_COMMIT, 1u32, 2, 0xE9)
+        // `ui` leaves the text in the middle of another: it is forgotten, here and by macOS.
+        key(f.win, 10, OPTION, b"", b"e", 14u16)
+        calm_into(cell)
+        assert composing_text(cell, mut out) == 2 && set_caret(cell, ui.ImeCursor.inactive()) == 1 && composing_text(cell, mut out) == 0
+        let _ = told(cell)
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        let _ = settled_text(cell, mut out)
+        key(f.win, 10, 0, b"e", b"e", 14u16)
+        calm_into(cell)
+        let d = told(cell)
+        for e in d { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert d.len() == 1 && is_event(d[0], host.EV_COMMIT, 0u32, 1, 101)
         shut(window, cell)
         Rt.end_pool(pool)
     }
