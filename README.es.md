@@ -45,13 +45,13 @@ git clone https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
 ./scripts/setup.sh                       # instala lo que falte; pide sudo
 export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=clang-19 blood build ide.main -o fleam   # la orden exacta la dice setup.sh al terminar
+blood build ide.main -o fleam            # la orden exacta la dice setup.sh al terminar
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
-y Blood 0.0.22 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
-uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.22 en `~/.blood`. Ese compilador oficial
+necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
+lleva el suyo.
 
 ## Usarlo
 
@@ -188,14 +188,12 @@ GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al public
 versión en GitHub, `publish.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
 en `licenses/`.
 
-El IDE está escrito en Blood. La ventana la dibuja con la biblioteca del propio Blood, `ui`, que no está
-en este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos.
-La parte de esa biblioteca que habla con cada sistema está en C y Objective-C.
+El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio Blood, `ui`, que no está en
+este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
+y habla con el sistema es `host/`, también en Blood, en Linux; en Windows y Mac sigue siendo la de la
+biblioteca, en C y Objective-C, con estos arreglos:
 
-- `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
-- `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
 - `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
-- `patches/click-keys.patch`: en Linux, los clics no decían si estaban pulsadas Ctrl o Mayús.
 - `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel, y `patches/windows-debug.patch`

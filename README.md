@@ -45,13 +45,12 @@ git clone https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
 ./scripts/setup.sh                       # installs whatever is missing; asks for sudo
 export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=clang-19 blood build ide.main -o fleam   # setup.sh prints the exact command at the end
+blood build ide.main -o fleam            # setup.sh prints the exact command at the end
 ./fleam path/to/your/project
 ```
 
-`setup.sh` installs system packages with `apt`, the wgpu-native graphics library in `/usr/local` and
-Blood 0.0.22 in `~/.blood`. That official compiler needs a processor from 2013 or later; for an older
-one, use the ready-made package, which has its own.
+`setup.sh` installs system packages with `apt`, and Blood 0.0.22 in `~/.blood`. That official compiler
+needs a processor from 2013 or later; for an older one, use the ready-made package, which has its own.
 
 ## Using it
 
@@ -186,14 +185,12 @@ GitHub does all this with every change (`.github/workflows/build.yml`). When a r
 GitHub, `publish.yml` adds those packages to it. The licences of what they have inside are in
 `licenses/`.
 
-The IDE is written in Blood. It draws its window with Blood's own library, `ui`, which is not in this
-repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and applies these fixes. The
-part of that library that talks to each system is in C and Objective-C.
+The IDE is written in Blood. Its window is made with Blood's own library, `ui`, which is not in this
+repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/`. The part that draws the window
+and talks to the system is `host/`, in Blood too, on Linux; on Windows and Macs it is still the
+library's own, in C and Objective-C, with these fixes:
 
-- `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
-- `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.
 - `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
-- `patches/click-keys.patch`: on Linux, clicks did not tell whether Ctrl or Shift were held.
 - `patches/win-clipboard.patch`: on Windows, copying failed if another program was using the clipboard.
 
 `patches/mac-intel.patch` is applied to the compiler for Intel Macs, and `patches/windows-debug.patch`

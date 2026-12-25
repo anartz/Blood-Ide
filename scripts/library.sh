@@ -12,7 +12,7 @@ version=v0.0.19
 commit=2d107f1
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-fixes=(click-keys dead-keys intel-gpu old-cpu win-clipboard)
+fixes=(intel-gpu win-clipboard)
 ours=(linux)
 mark="$version ${ours[*]} $({ for f in "${fixes[@]}"; do cat "patches/$f.patch"; done; cat patches/ui-package.blood; } | cksum)"
 [ "$(cat pkg/.version 2>/dev/null || true)" != "$mark" ] || exit 0
