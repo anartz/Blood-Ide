@@ -12,7 +12,7 @@ pub extern service Try {
     @c_symbol("fleam_win_test_close") fn live_close() -> std.ffi.CFn<Code>
 }
 
-bundle All = { Win, C, Try }
+bundle All = { Win, Imm, C, Try }
 
 /// A window that is not on the screen, with nothing left to tell.
 fn a_window(w: u64, h: u64) -> (u64, u64) needs { Win, C, std.Unsafe } {
@@ -127,7 +127,10 @@ test "keys: named ones, chords, repeats, and Alt+F4 left to Windows" {
         // A letter by itself comes as text, with a message of its own: the key says nothing.
         let _ = Win.send(f.win, WM_KEYDOWN, 75, 0)
         assert told(cell).len() == 0
-        // Alt+F4 asks the window to close, and does not close it.
+        // Alt+F4 asks the window to close, and does not close it. Windows only hears it in a window that is shown.
+        assert set_visible(cell, true) == 1
+        pump()
+        let _ = told(cell)
         hold([0x12])
         let _ = Win.send(f.win, WM_SYSKEYDOWN, 0x73, 0x20000000)
         pump()
@@ -485,6 +488,63 @@ test "a wait ends when it should" {
         while ticks < 12 && now_ns() - t1 < 2000000000 { for i in 0..poll(window, cell, 500, mut out) { if out[i].kind == host.EV_TICK { ticks += 1 } } }
         let took = now_ns() - t1
         assert ticks == 12 && took >= 90000000 && took < 1500000000
+        shut(window, cell)
+    }
+}
+
+/// Text in C's memory, as it comes from the input method.
+fn as_composed(text: [u8], caret: u64) -> Composed needs { C } {
+    let at = C.calloc(text.len + 1, 1)
+    let _ = C.give(at, text, text.len)
+    Composed { at, len: text.len, caret }
+}
+
+@target(os: "windows")
+test "an input method: the text being composed, and the settled ones in their order" {
+    provide { std.Unsafe, All } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let out: [u8; 1024] = [0u8; 1024]
+        assert set_caret(cell, ui.ImeCursor { x: 10.0, y: 20.0, w: 1.5, h: 18.0, sel_start: 0u32, sel_end: 0u32, active: 1u32, pad: 0u32 }) == 1
+        assert Win.send(f.win, WM_IME_START, 0, 0) == 0
+        assert composing_text(cell, mut out) == 0 && settled_text(cell, mut out) == 0
+        // ä½ å¥½, two letters of three bytes, with the caret between them.
+        let two = as_composed(b"\xE4\xBD\xA0\xE5\xA5\xBD", 3)
+        composing(cell, two, 0)
+        assert composing_text(cell, mut out) == 6 && out[0] == 0xE4u8 && out[5] == 0xBDu8 && out[6] == 0u8
+        assert composing_text(cell, mut out[0..5]) == 3 && composing_text(cell, mut out[0..2]) == 0
+        settle(cell, two, 0)
+        // Settled, it is no longer being composed; the next one was typed at once.
+        assert composing_text(cell, mut out) == 0
+        let one = as_composed(b"\xF0\x9F\xA9\xB8", 4)
+        settle(cell, one, 0)
+        let a = told(cell)
+        assert a.len() == 3
+        assert is_event(a[0], host.EV_PREEDIT, 6u32, 3, 3)
+        assert is_event(a[1], host.EV_COMMIT, 1u32, 6, 0x4F60)
+        assert is_event(a[2], host.EV_COMMIT, 0u32, 4, 0x1FA78)
+        // With no room for all of it, it stays.
+        assert settled_text(cell, mut out[0..5]) == 0
+        assert settled_text(cell, mut out) == 6 && out[3] == 0xE5u8
+        assert settled_text(cell, mut out) == 4 && out[0] == 0xF0u8
+        assert settled_text(cell, mut out) == 0
+        // It ends without settling: `ui` is told that there is nothing.
+        composing(cell, one, 0)
+        assert Win.send(f.win, WM_IME_END, 0, 0) == 0
+        let b = told(cell)
+        assert b.len() == 2 && is_event(b[1], host.EV_PREEDIT, 0u32, 0, 0)
+        // Sixteen wait, and no more; a text too long is cut between letters.
+        let long: Vec<u8> = []
+        for _ in 0u64..400 { for c in b"\xE4\xBD\xA0" { long.push(c) } }
+        let many = as_composed(long.view_of(), 0)
+        for _ in 0u64..20 { settle(cell, many, 0) }
+        assert told(cell).len() == 16
+        for _ in 0u64..16 { assert settled_text(cell, mut out) == 1023 }
+        assert settled_text(cell, mut out) == 0
+        C.free(many.at)
+        C.free(one.at)
+        C.free(two.at)
+        assert set_caret(cell, ui.ImeCursor.inactive()) == 1
         shut(window, cell)
     }
 }
