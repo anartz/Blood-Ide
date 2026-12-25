@@ -24,6 +24,9 @@ const MOST_OUTPUT: u64 = 262144
 const RELABEL_UNITS: u64 = 256
 /// What is typed for the program and it has not read yet: more than this is not kept.
 const MOST_TYPED: u64 = 65536
+/// How much a program may write to the files it is given in place of a terminal before it is
+/// ended: nothing else stops it from filling the disk.
+const MOST_WRITTEN: u64 = 1073741824
 
 /// A debugger that can be run, and what it is started with. `env` is laid over the editor's own
 /// surroundings, as `KEY=VALUE`.
@@ -200,6 +203,10 @@ pub struct Plan {
     env: Vec<str> = []
     /// The debuggers to try, in order.
     adapters: Vec<Adapter> = []
+    /// The program is given files to write to, not a terminal: Windows has none to give. And how
+    /// much it may write to them before it is ended.
+    files: bool = false
+    most_written: u64 = MOST_WRITTEN
 }
 
 /// What is needed to debug the package that `path` is in.
@@ -229,7 +236,7 @@ pub fn plan_for(path: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Tro
     let mark = hex(std.hash.fnv1a(cwd))
     let dir = join(base, "${plain_name(short(cwd))}-${mark[2..mark.len()]}")
     let name = "${plain_name(entry.replace(".", "-"))}${if std.os.windows() { ".exe" } else { "" }}"
-    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir }
+    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir, files: std.os.windows() }
 }
 
 /// The editor's surroundings for a tool that works in the project's folder: it is not to look
@@ -306,6 +313,7 @@ pub struct Debugger {
     /// The program's debug information is as this debugger needs it.
     priv labelled: bool = false
     priv tty: Option<Terminal> = .None
+    priv outputs: Option<Outputs> = .None
     /// The tray shared with whoever looks after the debugger's pipes: `porter` here, unless a
     /// thread of its own does (`minded`).
     priv line: Line
@@ -427,6 +435,10 @@ fn Debugger.hold_relabel(mut d: Debugger, move r: Relabel) needs { std.os.Libc }
 
 fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
     if std.mem.replace(mut d.tty, .Some(move t)) is .Some(old) { Terminal.close(move old) }
+}
+
+fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { std.sys.Fs } {
+    if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
 }
 
 /// Takes what a process has written, to show it: a part of it each time. Returns whether there was any.
@@ -551,8 +563,26 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     let (speaks, program) = (a.speaks, a.program.clone())
     let args = a.args.clone()
     let over = a.env.clone()
-    if d.tty is .None { if Terminal.open(ROWS, COLS) is .Some(t) { d.hold_tty(move t) } }
-    let tty: Option<str> = if d.tty is .Some(t) { .Some(t.path.clone()) } else { .None }
+    // Where the program reads and writes: a terminal of the editor's, or files where there is none.
+    let apart = d.plan.files && speaks is .Lldb
+    if apart {
+        if d.outputs is .None { if Outputs.open(d.plan.dir) is .Some(f) { d.hold_outputs(move f) } }
+        if d.outputs is .None {
+            // Without them the debugger would give the program a console over the editor, and
+            // the editor's own conversation with the debugger to read.
+            d.last = .Some(.Failed { why: Trouble {
+                en: "The files the program writes to while it is debugged could not be made in ${d.plan.dir}."
+                es: "No se han podido crear en ${d.plan.dir} los archivos en los que el programa escribe mientras se depura."
+            } })
+            d.phase = .Ending
+            d.until = now
+            return
+        }
+    } else if d.tty is .None {
+        if Terminal.open(ROWS, COLS) is .Some(t) { d.hold_tty(move t) }
+    }
+    let tty: Option<str> = if !apart && d.tty is .Some(t) { .Some(t.path.clone()) } else { .None }
+    let ends: Option<Ends> = if apart && d.outputs is .Some(f) { .Some(Ends { input: f.input.clone(), output: f.output.clone(), errors: f.errors.clone() }) } else { .None }
     if speaks is .Gdb {
         if tty is .Some(path) { args.push("-tty=${path}") }
         if !std.os.windows() && !utf8_locale() { over.push("LC_ALL=C.UTF-8") }
@@ -569,7 +599,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
         }
     }
     let launch = Launch {
-        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty,
+        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty, bare: ends is .Some(_), ends: move ends,
         ours: d.plan.cwd.clone(), theirs: real_path(d.plan.cwd), wide: !std.os.windows(),
     }
     d.talk = Talk.new(speaks, move launch, d.lang)
@@ -591,15 +621,28 @@ fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sy
 }
 
 /// What the program has written on its terminal, and what was typed for it.
-fn Debugger.terminal(mut d: Debugger) -> bool needs { std.os.Libc } {
-    let .Some(t) = std.mem.take(mut d.tty) else { return false }
-    if !d.typed.is_empty() {
-        let n = t.write(d.typed.view_of())
-        d.typed.consume(std.num.min<u64>(n, d.typed.len()))
-    }
+fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc } {
     d.piece.clear()
-    let n = t.read(mut d.piece, MOST_OUTPUT)
-    d.hold_tty(move t)
+    if std.mem.take(mut d.tty) is .Some(t) {
+        if !d.typed.is_empty() {
+            let n = t.write(d.typed.view_of())
+            d.typed.consume(std.num.min<u64>(n, d.typed.len()))
+        }
+        let _ = t.read(mut d.piece, MOST_OUTPUT)
+        d.hold_tty(move t)
+    } else if std.mem.take(mut d.outputs) is .Some(f) {
+        // Not before the debugger has opened them for the program.
+        if !(d.talk.status is .Starting) || !d.live { let _ = f.read(mut d.piece, MOST_OUTPUT) }
+        let flood = d.live && d.last is .None && f.weight() > d.plan.most_written
+        d.hold_outputs(move f)
+        if flood {
+            d.fail(Trouble {
+                en: "The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files."
+                es: "Se ha terminado el programa: había escrito más de un gigabyte, y aquí lo que escribe mientras se depura se guarda en archivos."
+            })
+        }
+    }
+    let n = d.piece.len()
     if n > 0 { d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: true }) }
     n > 0
 }
@@ -615,6 +658,8 @@ fn Debugger.wind_up(mut d: Debugger, now: u64) {
 /// The session with a debugger: what goes to it and what comes from it, without waiting for either.
 fn Debugger.debugging(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     let wrote = d.terminal()
+    // The program has written more than can be kept.
+    if d.last is .Some(_) && !(d.phase is .Ending) { d.wind_up(now) }
     let n = d.line.give(d.talk.pending(HELD), true)
     d.talk.wrote(n)
     if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
@@ -732,6 +777,7 @@ fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
         return
     }
     if std.mem.take(mut d.tty) is .Some(t) { Terminal.close(move t) }
+    if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     d.clear()
     d.talk = Talk.idle()
     d.typed.clear()
@@ -779,11 +825,15 @@ pub fn Debugger.poll(mut d: Debugger, now: u64) -> Vec<Report> needs { std.sys.F
 /// Ends whatever there is, now, and gives everything back: for when the editor leaves.
 pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
     if d.live && !d.line.gone() && d.talk.pid != 0 { end_group(d.talk.pid) }
+    // What is open in the folder is closed before the folder goes.
+    if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
+    if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
     d.clear()
-    let Debugger { line, porter, minded, build, tool, relabel, tty, .. } = move d
+    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, .. } = move d
     if move build is .Some(c) { std.sys.IoChild.abort(move c) }
     if move tool is .Some(c) { std.sys.IoChild.abort(move c) }
     if move relabel is .Some(r) { Relabel.close(move r) }
+    if move outputs is .Some(f) { Outputs.close(move f) }
     if move tty is .Some(t) { Terminal.close(move t) }
     if line.swap(.None) is .Some(old) { std.sys.IoChild.abort(move old) }
     if minded { line.quit() }

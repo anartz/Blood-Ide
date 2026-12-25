@@ -76,6 +76,32 @@ pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
 }
 "#
 
+/// One that asks for something, says how much it was given, and complains.
+const ASKS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("name? ")?
+    let typed = std.bytes.Bytes.new()
+    let got = std.sys.Stdio.read_in(mut typed)?
+    std.sys.Stdio.write_out("got ${got}\n")?
+    std.sys.Stdio.eprintln("careful")
+    let more = got + 1
+    std.sys.Stdio.write_out("end ${more}\n")?
+}
+"#
+
+/// One that writes as good as without end.
+const POURS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 0
+    while n < 1000000000 {
+        std.sys.Stdio.write_out("line ${n} of many, with something after it to make it longer: 0123456789 0123456789\n")?
+        n += 1
+    }
+}
+"#
+
 /// Makes a package called `probe` in `dir` with this code, and returns the path of its only file.
 fn project(dir: str, code: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
@@ -227,14 +253,17 @@ fn written(reports: Vec<Report>) -> std.bytes.Bytes {
 
 /// A session with one of the debuggers of a kind that are here, for the program in `dir`. Nothing
 /// if there is none of that kind, which is said in the test's output.
-fn session(speaks: Speaks, dir: str, stops: Vec<Stops>, over: Vec<str>) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
+///
+/// With `apart` the program is given files to write to and nothing to read, as where there is
+/// no terminal to give it; without, whatever this system has.
+fn session(speaks: Speaks, dir: str, stops: Vec<Stops>, apart: bool) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let with = on_hand(speaks)
     if with.is_empty() {
         std.sys.Stdio.eprintln("skipped: there is no ${if speaks is .Gdb { "gdb" } else { "lldb-dap" }} here")
         return .None
     }
-    for a in mut with { for o in over { a.env.push(o.clone()) } }
     let plan = plan_in(dir, move with)?
+    if apart { plan.files = true }
     let d = Debugger.new(.En)
     d.mark(stops)
     d.start(move plan, std.sys.Clock.now())
@@ -299,7 +328,9 @@ fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.s
     got.clear()
     d.go()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
-    w.same("the end", in_words(got), "running\nout añil -7 1.5 true 110 24.0 18 5 2 5|first|\nended 0\n")
+    // In as many pieces as it comes.
+    w.same("what it wrote", wrote_text(got), "añil -7 1.5 true 110 24.0 18 5 2 5\nfirst\n")
+    w.unless("the end: ${in_words(got)}", in_words(got).starts_with("running\n") && in_words(got).ends_with("ended 0\n"))
     // Nothing is left: no program, no folder, no session.
     w.unless("nothing is left", d.phase == .Idle && d.pid() == 0 && is_over("${pid}") && stamp(dir) is .None && d.wake() is .None)
     w.all
@@ -311,7 +342,7 @@ test "debugger: with gdb, from a breakpoint to every kind of value and on to the
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("pro yecto ñ")?, PROBE)?
-        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], false)? else { return }
         defer Debugger.stop(move d)
         assert whole_session(mut d, path) == ""
     }
@@ -319,11 +350,10 @@ test "debugger: with gdb, from a breakpoint to every kind of value and on to the
 
 test "debugger: with lldb, from a breakpoint to every kind of value and on to the end" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
-        if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("pro yecto ñ")?, PROBE)?
-        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], false)? else { return }
         defer Debugger.stop(move d)
         assert whole_session(mut d, path) == ""
     }
@@ -338,7 +368,7 @@ fn pausing(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs,
     let got: Vec<Report> = []
     // With no breakpoint it runs, and says so once it is past its start.
     let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
-    w.unless("it runs: ${in_words(got)}", d.phase == .Running && in_words(got).ends_with("running\nout go|\n"))
+    w.unless("it runs: ${in_words(got)}", d.phase == .Running && in_words(got).contains("running\n") && wrote_text(got) == "go\n")
     let pid = d.pid()
     // It has never stopped, so nothing is known of its threads yet.
     got.clear()
@@ -390,7 +420,7 @@ test "debugger: with gdb, a program that never stops by itself is paused, sent o
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
-        let .Some(d) = session(.Gdb, parent(path) ?? "", [], [])? else { return }
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
         defer Debugger.stop(move d)
         assert pausing(mut d, path) == ""
     }
@@ -398,12 +428,104 @@ test "debugger: with gdb, a program that never stops by itself is paused, sent o
 
 test "debugger: with lldb, a program that never stops by itself is paused, sent on and told where to stop" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
-        if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
-        let .Some(d) = session(.Lldb, parent(path) ?? "", [], [])? else { return }
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
         defer Debugger.stop(move d)
         assert pausing(mut d, path) == ""
+    }
+}
+
+/// What the program has written in these reports, as text with its lines ended one way.
+fn wrote_text(reports: Vec<Report>) -> str { std.text.from_utf8_lossy(written(reports).view_of()).replace("\r", "") }
+
+/// A program that reads a line while it is debugged: it is given what is typed for it where that
+/// can be done, and nothing where it cannot, and either way it goes on and so does the session.
+fn reading(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    // It asks, and waits for an answer if it has somewhere to read one from.
+    let _ = pump(mut d, 180000, mut got) { g => wrote_text(g).contains("name? ") || has_stopped(g) || is_done(g) }
+    let typing = d.type("Ana\n")
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    // A terminal shows what is typed on it, and the program finds a line of four bytes; with
+    // nothing to read, it finds the end at once.
+    let (shown, count) = if typing { ("name? Ana\ngot 4\ncareful\n", "4") } else { ("name? got 0\ncareful\n", "0") }
+    w.same("what it wrote before the breakpoint", wrote_text(got), shown)
+    w.has("it stopped after reading", in_words(got), "stopped breakpoint at main.blood:8 in probe.main")
+    w.same("what it read", var_named(inside(mut d, call_named(got, "probe.main")), "got").text, count)
+    // The conversation with the debugger is whole: it still does as it is told.
+    got.clear()
+    d.step(.Over)
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("a step after it", in_words(got), "stopped step at main.blood:9 in probe.main")
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.same("what it wrote last", wrote_text(got), if typing { "end 5\n" } else { "end 1\n" })
+    w.has("how it ended", in_words(got), "ended 0\n")
+    w.unless("nothing is left", d.phase == .Idle && d.pid() == 0)
+    w.all
+}
+
+test "debugger: with gdb, a program reads what is typed for it" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert reading(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, a program reads what is typed for it, or nothing where that cannot be" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert reading(mut d) == ""
+    }
+}
+
+test "debugger: with lldb, a program given files in place of a terminal writes to them and reads nothing" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("asks")?, ASKS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], true)? else { return }
+        defer Debugger.stop(move d)
+        assert reading(mut d) == ""
+    }
+}
+
+test "debugger: a program that fills the files it is given is ended before it fills the disk" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pours")?, POURS)?
+        let with = on_hand(.Lldb)
+        if with.is_empty() { std.sys.Stdio.eprintln("skipped: there is no lldb-dap here"); return }
+        let plan = plan_in(parent(path) ?? "", move with)?
+        plan.files = true
+        plan.most_written = 300000
+        let dir = plan.dir.clone()
+        let d = Debugger.new(.En)
+        defer Debugger.stop(move d)
+        d.start(move plan, std.sys.Clock.now())
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        // What it wrote came as it wrote it, and then it was ended and told why.
+        let w = Wrong {}
+        let text = wrote_text(got)
+        w.unless("what it wrote came: ${text.len()} bytes, ${brief_to(text, 60)}", text.starts_with("line 0 of many") && text.len() > 100000)
+        let words = in_words(got)
+        w.has("why it was ended", words[words.len() - std.num.min<u64>(words.len(), 300)..words.len()], "failed The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files.\n")
+        w.unless("nothing is left: ${d.phase == .Idle} ${d.pid()} ${stamp(dir) is .None}", d.phase == .Idle && d.pid() == 0 && stamp(dir) is .None)
+        assert w.all == ""
     }
 }

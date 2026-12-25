@@ -6,7 +6,9 @@
 /// A debugger has its own way to pass on what a program writes, as text: `gdb` stops passing it at
 /// the first byte that is not UTF-8, and the program hangs when the pipe behind it fills. On a
 /// terminal the bytes come as they are, a line shows before it ends, and the program can read.
-/// Linux and Mac have them; elsewhere there is none, and the debugger's way is all there is.
+/// Linux and Mac have them. Windows has none to give this way, and there the debugger would open
+/// a console over the editor and hand the program the editor's own conversation with it to read:
+/// the program is given two files to write to instead (`Outputs`), and an empty one to read.
 namespace ide
 
 /// What the system has for it, and for ending a program with those it started.
@@ -102,6 +104,78 @@ pub fn Terminal.close(move t: Terminal) needs { std.os.Libc } {
     let Terminal { ours, theirs, .. } = move t
     std.os.close_quiet(move theirs)
     std.os.close_quiet(move ours)
+}
+
+/// Where there is no terminal to give: a file for what the program writes and another for what
+/// it complains of, read here as they grow. A debugger opens each as a new file of its own, so
+/// they cannot be one; and a file, unlike a pipe, can always be opened that way.
+pub struct Outputs {
+    priv out: Option<std.os.Fd> = .None
+    priv err: Option<std.os.Fd> = .None
+    priv out_at: u64 = 0
+    priv err_at: u64 = 0
+    /// What the debugger is told for each. What the program reads is a file too, with nothing
+    /// in it: a name the system keeps for that would be one more thing to go wrong.
+    input: str
+    output: str
+    errors: str
+}
+
+/// Three empty files in `dir`, or nothing if they cannot be made or cannot be named to a debugger.
+pub fn Outputs.open(dir: str) -> Option<Outputs> needs { std.sys.Fs } {
+    let (input, output, errors) = (std.path.join(dir, "fleam-in"), std.path.join(dir, "fleam-out"), std.path.join(dir, "fleam-err"))
+    if !plain_for_lldb(input) || !plain_for_lldb(output) || !plain_for_lldb(errors) { return .None }
+    // Emptied, and left closed until the program is there: the debugger opens them unhindered.
+    for path in [input.clone(), output.clone(), errors.clone()] {
+        let made = try std.sys.Fs.open(path, .Truncate)
+        match move made {
+            .Ok(fd) => std.sys.Fs.close(move fd) ?? ()
+            .Err(_) => return .None
+        }
+    }
+    .Some(Outputs { input: move input, output: move output, errors: move errors })
+}
+
+/// Adds to `into` what there is in a file from `at` on, `most` bytes at most, and moves `at`.
+fn grown(path: str, mut fd: Option<std.os.Fd>, mut at: u64, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Fs } {
+    if most == 0 { return 0 }
+    let held = std.mem.take(mut fd)
+    let file = match move held {
+        .Some(f) => f
+        .None => {
+            let opened = try std.sys.Fs.open(path, .Read)
+            match move opened {
+                .Ok(f) => f
+                .Err(_) => return 0
+            }
+        }
+    }
+    let n = std.sys.Fs.read_at(file, at, most, mut into) ?? 0
+    at = at.saturating_add(n)
+    if std.mem.replace(mut fd, .Some(move file)) is .Some(old) { std.sys.Fs.close(move old) ?? () }
+    n
+}
+
+/// Adds to `into` what the program has written since the last time, `most` bytes at most, without
+/// waiting for more. Returns how much that was.
+pub fn Outputs.read(mut f: Outputs, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Fs } {
+    let n = grown(f.output, mut f.out, mut f.out_at, mut into, most)
+    n + grown(f.errors, mut f.err, mut f.err_at, mut into, most - std.num.min<u64>(n, most))
+}
+
+/// How much the program has written to them so far, read or not. Nothing holds a program back
+/// from filling a file, as a terminal would, so whoever reads has to watch how big they get.
+pub fn Outputs.weight(f: Outputs) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    if f.out is .Some(fd) { all = all.saturating_add(std.sys.Fs.size(fd) ?? 0) }
+    if f.err is .Some(fd) { all = all.saturating_add(std.sys.Fs.size(fd) ?? 0) }
+    all
+}
+
+pub fn Outputs.close(move f: Outputs) needs { std.sys.Fs } {
+    let Outputs { out, err, .. } = move f
+    if move out is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
+    if move err is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
 }
 
 /// Ends a program at once, with whatever it started that is still in its group: a debugger gives

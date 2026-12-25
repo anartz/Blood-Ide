@@ -141,3 +141,65 @@ fn is_over(pid: str) -> bool needs { std.sys.Process, std.sys.Fs } {
     let stat = std.sys.Fs.read_text("/proc/${pid}/stat") catch { std.sys.IoError { .. } => return false, std.Malformed { .. } => return false }
     stat.contains(") Z ")
 }
+
+/// Reads what two files have gained until `done` says so, for `ms` at most.
+fn gather(mut f: Outputs, mut got: std.bytes.Bytes, ms: u64, most: u64, done: std.bytes.Bytes -> bool from { done }) needs { std.sys.Clock, std.sys.Fs } {
+    let begun = std.sys.Clock.now()
+    loop {
+        let _ = f.read(mut got, most)
+        if done(got) || std.sys.Clock.now() - begun > ms * 1000000 { break }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+test "outputs: what a program writes to its files is read as they grow, each in its order and no more than asked" {
+    provide { std.sys.Host } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        // What was there from another time is gone, and nothing is read before anything is written.
+        std.sys.Fs.write(t.join("fleam-out")?, std.bytes.of_str("old"))?
+        let .Some(f) = Outputs.open(t.path()) else { assert false; return }
+        defer Outputs.close(move f)
+        assert f.input == t.join("fleam-in")? && f.output == t.join("fleam-out")? && f.errors == t.join("fleam-err")?
+        assert (std.sys.Fs.read_text(f.input) ?? "?") == "" && (std.sys.Fs.read_text(f.output) ?? "?") == ""
+        let got = std.bytes.Bytes.new()
+        assert f.read(mut got, 4096) == 0 && got.is_empty()
+        // A program that opens them anew, as a debugger does for it, and writes now and then.
+        let child = sh("exec > '${f.output}' 2> '${f.errors}'; printf 'one\\377\\n'; sleep 0.2; printf 'oops\\n' >&2; sleep 0.2; printf 'two\\n'")?
+        defer std.sys.IoChild.abort(move child)
+        gather(mut f, mut got, 5000, 4096) { g => g.len() >= 5 }
+        // The bytes as they are, text or not.
+        let first: Vec<u8> = ['o', 'n', 'e', 255u8, '\n']
+        assert got.view_of() == first.view_of()
+        gather(mut f, mut got, 5000, 4096) { g => has(g, "two\n") }
+        assert got.len() == 14 && has(got, "\noops\ntwo\n")
+        // No more than is asked for at a time, and the rest the next time.
+        let big = sh("head -c 100000 /dev/zero | tr '\\0' 'x' >> '${f.output}'; printf 'e' >> '${f.errors}'")?
+        defer std.sys.IoChild.abort(move big)
+        let _ = big.wait_within(5000000000) ?? .None
+        got.clear()
+        assert f.read(mut got, 1000) == 1000 && got.len() == 1000
+        gather(mut f, mut got, 5000, 30000) { g => g.len() >= 100001 }
+        assert got.len() == 100001 && got.view_of()[100000] == 'e'
+    }
+}
+
+/// Whether the files can be made in a folder.
+fn can_open(dir: str) -> bool needs { std.sys.Fs } {
+    let .Some(f) = Outputs.open(dir) else { return false }
+    Outputs.close(move f)
+    true
+}
+
+test "outputs: where the files cannot be made there are none" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert !can_open(t.join("no such folder")?)
+        // Nor in a folder a debugger could not be told of in one line.
+        let odd = t.join("a\nb")?
+        std.sys.Fs.make_dir_all(odd) ?? ()
+        assert !can_open(odd) && can_open(t.path())
+    }
+}
