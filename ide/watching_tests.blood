@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The debugger as it is seen and used in the window, without any debugger behind.
+namespace ide
+
+const CODE: str = "one\ntwo\nthree\nfour\nfive\n"
+
+/// As if the program had stopped: these calls, the first of them in view.
+fn stop_at(mut app: App, move calls: Vec<Call>) needs { std.sys.Fs } {
+    let before = app.debugging()
+    app.running = true
+    app.watch.phase = .Stopped
+    app.watch.turns += 1
+    app.watch.why = .Some(.Breakpoint)
+    app.watch.calls = move calls
+    app.watch.at = if app.watch.calls.is_empty() { .None } else { .Some(0) }
+    app.watch.levels.clear()
+    show_call(mut app)
+    keep_up(mut app, before)
+}
+
+/// As if the program had gone on.
+fn go_on(mut app: App) {
+    let before = app.debugging()
+    app.running = true
+    app.watch.phase = .Running
+    app.watch.turns += 1
+    app.watch.why = .None
+    app.watch.calls.clear()
+    app.watch.at = .None
+    app.watch.levels.clear()
+    keep_up(mut app, before)
+}
+
+/// As if it had ended.
+fn all_over(mut app: App) needs { std.sys.Fs } {
+    app.watch.phase = .Idle
+    over(mut app)
+    keep_up(mut app, true)
+}
+
+/// The debugger says what is under a number.
+fn found_under(mut app: App, of: u64, move vars: Vec<Var>) {
+    app.watch.levels.push(Level { of, vars: move vars, more: false })
+    keep_up(mut app, true)
+}
+
+/// What has been asked to be opened, forgetting it.
+fn asked_for(mut app: App) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for o in std.mem.take(mut app.watch.orders) { if o is .Open(ref) { out.push(ref) } }
+    out
+}
+
+/// How each of the five lines of the first document shows its breakpoint.
+fn in_margin(app: App) -> Vec<Option<Sign>> {
+    let s = app.signs(0)
+    let out: Vec<Option<Sign>> = []
+    for i in 0..5 { out.push(s.at(i)) }
+    out
+}
+
+/// Draws the whole window, and says how many pieces it has taken.
+fn drawn(app: App) -> u64 {
+    let v = ui.View.new<Msg>(1024, 1180.0, 760.0)
+    draw(app, mut v)
+    v.decl.len()
+}
+
+fn unfolded_rows(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in app.rows() { out.push("${r.depth}${if r.open { "-" } else if r.ref != 0 { "+" } else { " " }}${r.name}=${r.text}") }
+    out
+}
+
+fn value(name: str, text: str) -> Var { Var { name: name.clone(), text: text.clone(), kind: "i64" } }
+
+fn folded(name: str, ref: u64) -> Var { Var { name: name.clone(), text: "", kind: "Item", ref } }
+
+test "debugger: the column turns to it when the program stops, and back to the files when it ends" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        // With nothing to debug there is no column to turn to.
+        let _ = send(mut app, .Bug(.Side { shown: true }))
+        assert !app.sight.shown && app.standing().is_empty()
+        go_on(mut app)
+        assert !app.sight.shown && app.can_type() == !std.os.windows()
+        assert drawn(app) > 0
+        stop_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 2, ref: 7 }])
+        // The file where it is comes into view, at its line.
+        assert app.sight.shown && app.docs.len() == 1 && app.docs[0].path == a && app.docs[0].buf.caret.line == 2
+        assert app.signs(0).here == .Some(2) && app.signs(0).outer is .None
+        assert drawn(app) > 0
+        // Whoever turns to the files stays with them until the session ends.
+        let _ = send(mut app, .Bug(.Side { shown: false }))
+        go_on(mut app)
+        stop_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 3, ref: 9 }])
+        assert !app.sight.shown
+        all_over(mut app)
+        assert !app.sight.shown && !app.running && app.signs(0).here is .None && drawn(app) > 0
+        stop_at(mut app, [Call { name: "demo.one", path: .Some(a.clone()), line: 1, ref: 4 }])
+        assert app.sight.shown
+        // Neither in Spanish nor stopped for another reason is there anything that cannot be drawn.
+        app.lang = .Es
+        for why in [Halt.Step, Halt.Pause, Halt.Trap("bounds_check"), Halt.Signal("SIGSEGV")] {
+            app.watch.why = .Some(why.clone())
+            assert !app.standing().is_empty() && drawn(app) > 0
+        }
+    }
+}
+
+test "debugger: what is unfolded stays so while the program goes from line to line, and is asked for once" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        stop_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 1 }])
+        // What the function has was asked for as it stopped.
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0 =…"]
+        found_under(mut app, 1, [value("n", "3"), folded("items", 2), folded("empty", 3)])
+        assert unfolded_rows(app) == ["0 n=3", "0+items=", "0+empty="]
+        // Something that has nothing under it does nothing.
+        let _ = send(mut app, .Bug(.VarPick(0)))
+        let _ = send(mut app, .Bug(.VarPick(99)))
+        assert asked_for(mut app).is_empty()
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        assert asked_for(mut app) == [2] && unfolded_rows(app) == ["0 n=3", "0-items=", "1 =…", "0+empty="]
+        // Folded and unfolded again before the answer, it is not asked for twice.
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        let _ = send(mut app, .Bug(.VarPick(1)))
+        assert asked_for(mut app).is_empty()
+        found_under(mut app, 2, [folded("[0]", 5), folded("[1]", 6)])
+        let _ = send(mut app, .Bug(.VarPick(3)))
+        assert asked_for(mut app) == [6]
+        found_under(mut app, 6, [value("price", "40"), value("price", "41")])
+        assert unfolded_rows(app) == ["0 n=3", "0-items=", "1+[0]=", "1-[1]=", "2 price=40", "2 price=41", "0+empty="]
+        assert drawn(app) > 0
+
+        // One line further on, the debugger gives everything other numbers.
+        go_on(mut app)
+        assert app.rows().is_empty() && asked_for(mut app).is_empty()
+        stop_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 11 }])
+        found_under(mut app, 11, [value("n", "4"), folded("items", 12), folded("empty", 13)])
+        assert asked_for(mut app) == [12]
+        found_under(mut app, 12, [folded("[0]", 15), folded("[1]", 16)])
+        assert asked_for(mut app) == [16]
+        found_under(mut app, 16, [value("price", "50")])
+        assert unfolded_rows(app) == ["0 n=4", "0-items=", "1+[0]=", "1-[1]=", "2 price=50", "0+empty="]
+        // Another function has its own.
+        go_on(mut app)
+        stop_at(mut app, [Call { name: "demo.two", path: .None, line: 0, ref: 21 }, Call { name: "demo.one", path: .None, line: 0, ref: 22 }])
+        found_under(mut app, 21, [folded("items", 23)])
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0+items="]
+        let _ = send(mut app, .Bug(.CallPick(1)))
+        assert app.watch.at == .Some(1) && asked_for(mut app) == [22]
+        let _ = send(mut app, .Bug(.CallPick(2)))
+        assert app.watch.at == .Some(1)
+        // In a new session nothing is unfolded.
+        all_over(mut app)
+        stop_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 1 }])
+        found_under(mut app, 1, [folded("items", 2)])
+        assert asked_for(mut app).is_empty() && unfolded_rows(app) == ["0+items="]
+    }
+}
+
+test "debugger: a value that says it is inside itself ends somewhere" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        stop_at(mut app, [Call { name: "f", path: .None, line: 0, ref: 1 }])
+        let many: Vec<Var> = []
+        for _ in 0..100 { many.push(folded("self", 1)) }
+        found_under(mut app, 1, move many)
+        // Unfolds the last row there is, again and again.
+        for _ in 0..60 {
+            let n = app.rows().len()
+            let _ = send(mut app, .Bug(.VarPick(n - 1)))
+            let _ = send(mut app, .Bug(.VarScroll(n)))
+            assert app.rows().len() <= MOST_ROWS && drawn(app) > 0
+        }
+        assert app.rows().len() > 1000
+    }
+}
+
+test "debugger: a breakpoint is seen where the program stops, and where it was asked for" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        std.sys.write_text(a, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(a.clone()))
+        for line in [0u64, 1, 3] { app.docs[0].buf.toggle_stop(line) }
+        let whole: Vec<Option<Sign>> = [.Some(.Full), .Some(.Full), .None, .Some(.Full), .None]
+        assert in_margin(app) == whole
+        // Until the debugger has spoken, as they were put.
+        go_on(mut app)
+        assert in_margin(app) == whole
+        app.watch.marked = [Marking { path: a.clone(), lines: [Placed { asked: 0, line: .None }, Placed { asked: 1, line: .Some(2) }, Placed { asked: 3, line: .Some(3) }] }]
+        assert in_margin(app) == [.Some(.Empty), .Some(.Ring), .Some(.Full), .Some(.Full), .None]
+        assert drawn(app) > 0
+        // Two that end up on the same line: that line is one of them.
+        app.watch.marked[0].lines[0].line = .Some(1)
+        app.watch.marked[0].lines[1].line = .Some(1)
+        assert in_margin(app) == [.Some(.Ring), .Some(.Full), .None, .Some(.Full), .None]
+        // What the debugger said does not outlive the program.
+        all_over(mut app)
+        assert in_margin(app) == whole
+    }
+}
+
+test "debugger: the lines of a text that has changed since it was built are not given to the program" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, CODE)?
+        std.sys.write_text(b, CODE)?
+        let app = App { tree: Tree { root: t.path().clone() }, stops: [Stops { path: b.clone(), lines: [4] }] }
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].buf.toggle_stop(3)
+        app.watch.stops = app.breakpoints()
+        go_on(mut app)
+        // A new line above: in the text it is the fifth one now, in the program it is still the fourth.
+        let _ = send(mut app, .Do { cmd: .Go { to: .DocStart, extend: false }, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Enter, area: AREA })
+        assert app.docs[0].buf.stops == [4]
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops.len() == 2 && app.watch.stops[0].lines == [3] && app.watch.stops[1].lines == [4]
+        // One more in the text that is as it was does get to it.
+        let _ = send(mut app, .Open(b.clone()))
+        app.docs[1].buf.toggle_stop(0)
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops.len() == 2 && app.watch.stops[0].lines == [3] && app.watch.stops[1].lines == [0, 4]
+        all_over(mut app)
+        app.watch.stops = app.breakpoints()
+        assert app.watch.stops[0].lines == [4]
+    }
+}
+
+test "debugger: the keys ask for what can be done, and for nothing else" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere" } }
+        for step in [Step.Over, Step.Into, Step.Out] { let _ = send(mut app, .Bug(.Drive(.Some(step)))) }
+        let _ = send(mut app, .Bug(.Drive(.None)))
+        let _ = send(mut app, .Bug(.TypedSend))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.len() == 1 && app.watch.orders[0] is .Start
+        app.watch.orders.clear()
+        go_on(mut app)
+        // While it runs it can be paused, and typed to.
+        let _ = send(mut app, .Bug(.Drive(.Some(.Over))))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.len() == 1 && app.watch.orders[0] is .Pause
+        app.watch.orders.clear()
+        let _ = send(mut app, .Bug(.TypedEdit(ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: 0 }, text: "ñandú" })))
+        let _ = send(mut app, .Bug(.TypedSend))
+        let _ = send(mut app, .Bug(.TypedEnd))
+        if std.os.windows() { assert app.watch.orders.is_empty() } else {
+            assert app.watch.orders.len() == 2 && app.watch.orders[0] is .Type(first) && first == "ñandú\n"
+            assert app.watch.orders[1] is .Type(last) && last == "\u{4}" && app.sight.typed.value.is_empty()
+        }
+        app.watch.orders.clear()
+        stop_at(mut app, [Call { name: "f", path: .None, line: 0, ref: 0 }])
+        let _ = send(mut app, .Bug(.Debug))
+        assert app.watch.orders.is_empty()
+        let _ = send(mut app, .Bug(.Drive(.Some(.Out))))
+        let _ = send(mut app, .Bug(.Drive(.None)))
+        assert app.watch.orders.len() == 2 && app.watch.orders[0] is .Step(.Out) && app.watch.orders[1] is .Go
+        // Nothing else starts in the meantime.
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .None
+    }
+}
+
+test "debugger: stopping on a line in view leaves the code where it is" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let text = ""
+        for i in 0..200 { text.push("line ${i}\n") }
+        std.sys.write_text(a, text)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.watch.room = LINE * 10.0
+        let _ = send(mut app, .Open(a.clone()))
+        app.docs[0].top = LINE * 20.0
+        for line in [20u64, 25, 29] {
+            stop_at(mut app, [Call { name: "f", path: .Some(a.clone()), line, ref: 0 }])
+            assert app.docs[0].top == LINE * 20.0 && app.docs[0].buf.caret.line == line
+        }
+        for line in [30u64, 19, 199, 0] {
+            app.docs[0].top = LINE * 20.0
+            stop_at(mut app, [Call { name: "f", path: .Some(a.clone()), line, ref: 0 }])
+            let y = line.to_f32() * LINE - app.docs[0].top
+            assert app.docs[0].buf.caret.line == line && y >= 0.0 && y + LINE <= app.watch.room
+        }
+        // A line that the text does not have, and a file that is not there.
+        stop_at(mut app, [Call { name: "f", path: .Some(a.clone()), line: 5000, ref: 0 }])
+        stop_at(mut app, [Call { name: "f", path: .Some(t.join("gone.blood")?), line: 1, ref: 0 }])
+        assert app.docs.len() == 1 && app.docs[0].buf.caret.line == 0 && drawn(app) > 0
+    }
+}
+
+test "debugger: the card of a variable says its type and all of its value, within reason" {
+    let short = tip_lines(VarRow { depth: 0, name: "n", text: "3", kind: "i64" }, 40)
+    assert short.len() == 2 && short[0].text == "n: i64" && short[1].text == "3"
+    assert tip_lines(VarRow { depth: 0, name: "", text: "…" }, 40).is_empty()
+    let long = ""
+    for _ in 0..500 { long.push("ñandú ") }
+    let cut = tip_lines(VarRow { depth: 0, name: "n", text: long.clone(), kind: "str" }, 40)
+    assert cut.len() == 12 && cut[11].text == "…"
+    for l in cut { assert std.text.char_count(l.text) <= 40 }
+    assert cut_to("ñandú", 5) == "ñandú" && cut_to("ñandú", 4) == "ñan…" && cut_to("", 4).is_empty()
+}
