@@ -1336,6 +1336,11 @@ test "server: when a file comes, goes or changes name, a text it has is given to
         app.running = true
         command_over(mut app)
         assert std.mem.take(mut app.insight.reread) && !app.running
+        // And while the server cannot read the project, each time the window is looked at again.
+        app.insight.blind = true
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert app.insight.reread
     }
 }
 
@@ -1391,5 +1396,114 @@ test "server: a file deleted, renamed or created under the code in view is seen 
         command_over(mut app)
         assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].buf.flags.len() == 1 }
         assert app.docs[0].buf.flags[0].text.contains("twice")
+    }
+}
+
+/// What the server would leave on the tray: something on its output, and a line of complaints.
+fn leave(mut s: Server, body: str, note: str) {
+    s.line.with { mut t =>
+        if !body.is_empty() { t.back.push_str(framed(body)) }
+        if !note.is_empty() { t.note = note.clone() }
+    }
+}
+
+test "server: one that says it cannot do what it is given has not found the code right" {
+    provide { std.sys.Host } {
+        // A server whose process is somebody else's business: only the tray is looked at.
+        let s = Server.new(["no-such-blood"])
+        s.aim(.Some("/p"))
+        s.minded = true
+        s.running = true
+        s.client = greeted("/p")
+        let path = "/p/a.blood"
+        let refusal = "\"error\":{\"code\":-32601,\"message\":\"method not found\"}}"
+        // The first text has a mistake, and it says which.
+        assert !s.wants(path, 1, 0) && s.wants(path, 1, PAUSE_NS)
+        s.tell(path, "one", 1)
+        assert s.poll(PAUSE_NS).len() == 0 && s.state() == .Busy
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 3, "bad")), "")
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert heard(s.poll(PAUSE_NS + 1)) == "marks /p/a.blood@1: 0:0-0:3 type_mismatch bad;|" && s.state() == .Ready && !s.blind
+        // The next one it cannot check, and says so: nothing is known of that text.
+        s.tell(path, "one ", 2)
+        assert s.poll(PAUSE_NS + 2).len() == 0 && s.state() == .Busy
+        leave(mut s, "", "blood lsp: discover failed: package.blood: no")
+        assert s.poll(PAUSE_NS + 3).len() == 0 && !s.blind
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Ready && s.blind && s.note == "blood lsp: discover failed: package.blood: no"
+        assert unread(.En).contains("F7") && unread(.Es).contains("F7") && unread(.En) != unread(.Es)
+        // A question it answers, or a tab that is closed, is not the project read: it still cannot.
+        s.ask(Query { hover: true, path: path.clone(), at: Pos {}, rev: 2 })
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Busy
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "")
+        assert s.poll(PAUSE_NS + 4).len() == 0 && s.state() == .Ready && s.blind && !s.note.is_empty()
+        // What it says about something else while it does check is not that.
+        s.tell(path, "one  ", 3)
+        assert s.poll(PAUSE_NS + 5).len() == 0
+        leave(mut s, "{\"jsonrpc\":\"2.0\",\"id\":${s.client.ping},${refusal}", "warning: something else")
+        assert heard(s.poll(PAUSE_NS + 6)) == "marks /p/a.blood@3:|" && !s.blind && s.note.is_empty()
+        Server.stop(move s)
+    }
+}
+
+/// With the real server, if there is one. When it cannot read the project it says so on its error
+/// output and finds nothing wrong, which is not the same as the code being right.
+test "server: a project that cannot be read is not taken for one without mistakes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let manifest = join(root, "package.blood")
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let a = join(root, "a.blood")
+        std.sys.write_text(a, "namespace p\n\npub fn four() -> u64 { \"x\" }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged is .Some(_) || app.insight.state is .Off(_) }
+        // No compiler here: nothing to try.
+        if app.insight.state is .Off(_) { return }
+        assert app.docs[0].buf.flags.len() == 1 && app.insight.note.is_empty() && live_state(.En, app.insight) == "on"
+        // The manifest asks for a package that is not there, and something is typed in the code.
+        std.sys.write_text(manifest, "Package { name: \"p\", deps: [Dep { name: \"nothere\" }] }\n")?
+        app.docs[0].buf.place(Pos { line: 1, col: 0 }, false)
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let rev = app.docs[0].buf.rev
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Busy }
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready }
+        // It is said, and the mistake that was marked is not taken for put right.
+        assert app.insight.note.contains("nothere") && app.notice == unread(app.lang) && live_state(.En, app.insight) == "not available"
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[0].judged != .Some(rev)
+        // Put right again: the next text is checked, and nothing is left of what it said.
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let next = app.docs[0].buf.rev
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.docs[0].judged == .Some(next) }
+        assert app.docs[0].buf.flags.len() == 1 && app.insight.note.is_empty() && live_state(.En, app.insight) == "on" && app.notice.is_empty()
+        // The same from the editor: the manifest is opened, broken and saved, and the code is not touched.
+        let _ = send(mut app, .Open(manifest.clone()))
+        app.docs[1].buf.place(Pos { line: 0, col: 19 }, false)
+        let _ = send(mut app, .Type { text: ", deps: [Dep { name: \"nothere\" }]", area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind }
+        assert live_state(.En, app.insight) == "not available" && app.notice == unread(app.lang)
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
+        assert live_state(.En, app.insight) == "on" && app.docs[0].buf.flags.len() == 1
+        // Broken once more and its tab closed, and this time it is another program that puts it
+        // right: when the window is looked at again the server tries, without anything being typed.
+        let _ = send(mut app, .Do { cmd: .Redo, area: AREA })
+        let _ = send(mut app, .Save)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind }
+        let _ = send(mut app, .Close(1))
+        assert app.docs.len() == 1 && get_on(mut app, mut server, PAUSE_NS) { app => app.insight.state == .Ready } && app.insight.blind
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
+        assert live_state(.En, app.insight) == "on" && app.docs[0].buf.flags.len() == 1 && app.notice.is_empty()
     }
 }
