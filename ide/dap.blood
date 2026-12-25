@@ -102,6 +102,10 @@ pub struct Launch {
     /// What the program's own debug information says of its types, where it could be read: what
     /// `lldb` says of a type is checked against it. See `types.blood`.
     types: Types = Types {}
+    /// The debugger also lists what a call does not have where it is, declared further down or
+    /// in a block that is over, as something it cannot read: so does the one of Windows. That is
+    /// left out, as the others leave it out.
+    beyond: bool = false
 }
 
 /// A message from the debugger, as far as it is read.
@@ -167,7 +171,7 @@ struct Halted { name: str, path: str, line: u64, depth: u64, pc: u64, caller: u6
 struct TheirStack { @std.Json(rename: "stackFrames", omit_empty: true) calls: Vec<TheirCall> = [] }
 
 @derive(std.Json, Copy)
-struct TheirThread { id: u64 }
+struct TheirThread { id: u64 = 0 }
 
 @derive(std.Json)
 struct TheirThreads { @std.Json(omit_empty: true) threads: Vec<TheirThread> = [] }
@@ -248,6 +252,9 @@ enum Errand {
     Threads { stop: u64 }
     /// Which signal stopped the program, asked of `gdb`, which does not say.
     Sign { stop: u64 }
+    /// The program's threads, and the stack of one of them, looked at for the one to show.
+    Kin { stop: u64 }
+    Other { stop: u64 }
     Scopes { list: u64 }
     Level { list: u64, part: u64 }
     Elems { list: u64 }
@@ -377,6 +384,12 @@ pub struct Talk {
     priv stop: u64 = 0
     priv thread: u64 = 0
     priv reason: TheirStop = TheirStop {}
+    /// The threads still to look at for one that is in the program's own code, the stack to show
+    /// if none is, with its thread, and whether the stop is the pause that was asked for.
+    priv kin: Vec<u64> = []
+    priv spare: Vec<TheirCall> = []
+    priv spare_of: u64 = 0
+    priv own: bool = false
     priv nodes: Vec<Node> = []
     priv lists: Vec<Listing> = []
     priv next_list: u64 = 1
@@ -836,6 +849,8 @@ fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
         let v = vars[i]
         if out.len() >= MOST_VARS { break }
         if list.scope && v.name.starts_with("__") { continue }
+        // What the call does not have where it is, is not there to show.
+        if list.scope && t.launch.beyond && v.value.starts_with("<error: variable not available") { continue }
         // One names what is in a row `0`, `1`; the other `[0]`, `[1]`.
         let plain = v.name.len() > 0 && v.name.len() < 20 && count_in(v.name).is_some()
         let name = if plain { "[${v.name}]" } else { v.name.clone() }
@@ -1186,7 +1201,7 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
     if r.reason == "step" { return .Step }
     if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
-    if r.reason == "pause" || (t.pausing && t.paused()) { return .Pause }
+    if r.reason == "pause" || (t.pausing && t.paused()) || t.own { return .Pause }
     .Signal(if said.is_empty() { r.reason.clone() } else { move said })
 }
 
@@ -1199,14 +1214,43 @@ fn Talk.paused(t: Talk) -> bool {
     t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
 }
 
-/// The program has stopped and this is its stack: the window is told, unless it is only further
-/// along the line it was told of last.
+/// Whether a stack is that of the thread Windows starts in a program to stop it for a debugger:
+/// that is how a pause comes there, as an exception in a thread that is none of the program's.
+/// The same exception anywhere else is the program's own.
+fn Talk.broke_in(t: Talk, calls: Vec<TheirCall>) -> bool {
+    let r = t.reason
+    if !(t.speaks is .Lldb) || r.reason != "exception" || !(r.description.contains("0x80000003") || r.text.contains("0x80000003")) { return false }
+    calls.any { c => c.name.contains("DbgUiRemoteBreakin") }
+}
+
+/// Whether some call of a stack is in code the editor can show.
+fn in_sight(calls: Vec<TheirCall>) -> bool {
+    calls.any { c => if c.source is .Some(s) { c.line > 0 && is_abs(s.path) } else { false } }
+}
+
+/// The program has stopped and this is the stack of the thread the debugger says it stopped in.
+/// The window is told, unless it is only further along the line it was told of last, or the
+/// thread is not the one to show.
 ///
 /// `lldb` puts a breakpoint at each stretch of a line's instructions, and a line of Blood is
 /// often in several, with what it calls in between: going on from such a line would stop on it
 /// again and again. `gdb` stops at the first stretch only, and so does this.
 fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
-    t.held = false
+    if t.broke_in(calls) {
+        // That thread is the system's and stops for nobody but a debugger. If no pause is wanted
+        // any more, the program goes on; if one is, its own threads are looked at, and this stack
+        // is kept in case there is no other to show.
+        if !t.pausing {
+            t.held = false
+            t.send_on("continue")
+            return
+        }
+        t.own = true
+        t.spare = calls.clone()
+        t.spare_of = 0
+        t.ask("threads", .Kin { stop: t.stop })
+        return
+    }
     let here: Option<Halted> = if calls.len() > 0 {
         let file = if calls[0].source is .Some(s) { s.path.clone() } else { "" }
         .Some(Halted { name: calls[0].name.clone(), path: move file, line: calls[0].line, depth: calls.len(), pc: address(calls[0].pc) ?? 0, caller: if calls.len() > 1 { address(calls[1].pc) ?? 0 } else { 0 } })
@@ -1214,11 +1258,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     if t.reason.reason == "breakpoint" && !t.pausing && here is .Some(h) && t.seen is .Some(s) {
         let further = h.pc != s.pc && h.pc != 0 && s.pc != 0 && h.line > 0 && Halted { pc: s.pc, ..h.clone() } == s
         if further {
+            t.held = false
             t.send_on("continue")
             return
         }
     }
+    // A pause may catch the program in a thread with none of its own code in it: another is
+    // looked for, so that what is shown is where the program is.
+    let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
+    if paused && !in_sight(calls) {
+        t.spare = calls.clone()
+        t.spare_of = t.thread
+        t.ask("threads", .Kin { stop: t.stop })
+        return
+    }
     t.seen = move here
+    t.tell(calls)
+}
+
+/// Tells the window that the program has stopped, with these calls.
+fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
+    t.held = false
     t.status = .Stopped
     let out: Vec<Call> = []
     let at: Option<u64> = .None
@@ -1233,7 +1293,27 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     }
     let why = t.why(first)
     t.pausing = false
+    t.own = false
+    t.kin.clear()
+    t.spare.clear()
+    t.spare_of = 0
     t.reports.push(.Stopped { why: move why, calls: move out, at })
+}
+
+/// The most threads that are looked at for the one to show after a pause.
+const MOST_KIN: u64 = 8
+
+/// Looks at the next thread, or with none left shows the one kept for that.
+fn Talk.next_kin(mut t: Talk) {
+    if t.kin.len() > 0 {
+        t.body.push_str("{\"threadId\":${t.kin[0]},\"startFrame\":0,\"levels\":${MOST_CALLS}}")
+        t.ask("stackTrace", .Other { stop: t.stop })
+        return
+    }
+    if t.spare_of != 0 { t.thread = t.spare_of }
+    let calls = std.mem.take(mut t.spare)
+    t.seen = .None
+    t.tell(calls)
 }
 
 /// The names Linux gives its signals, by number.
@@ -1339,6 +1419,34 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             if all.len() > 0 { t.thread = all[0].id }
             t.ask_stack()
         }
+        .Kin { stop } => {
+            if stop != t.stop || !t.held { return }
+            let threads: Option<TheirThreads> = if m.success { (try std.json.decode<TheirThreads>(m.body)).ok() } else { .None }
+            t.kin.clear()
+            // Not the one it stopped in, which has been seen.
+            for th in (threads ?? TheirThreads {}).threads { if th.id != 0 && th.id != t.reason.thread && th.id != t.thread && t.kin.len() < MOST_KIN { t.kin.push(th.id) } }
+            t.next_kin()
+        }
+        .Other { stop } => {
+            if stop != t.stop || !t.held || t.kin.is_empty() { return }
+            let stack: Option<TheirStack> = if m.success { (try std.json.decode<TheirStack>(m.body)).ok() } else { .None }
+            let calls = (stack ?? TheirStack {}).calls
+            let thread = t.kin.remove(0) ?? 0
+            if in_sight(calls) {
+                // This is where the program is: it is shown, and what is done next is done to it.
+                t.thread = thread
+                t.kin.clear()
+                t.seen = .None
+                t.tell(calls)
+                return
+            }
+            // The first of the program's own is kept, to show if none is in its code.
+            if t.spare_of == 0 && calls.len() > 0 {
+                t.spare = move calls
+                t.spare_of = thread
+            }
+            t.next_kin()
+        }
         .Go => {
             let last = m.request_seq == t.going
             if last { t.going = 0 }
@@ -1414,6 +1522,10 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         // Only the stop that was asked for is kept from the window: any other is the program's own.
         let quiet = t.hush && t.paused()
         t.hush = false
+        t.own = false
+        t.kin.clear()
+        t.spare.clear()
+        t.spare_of = 0
         // What was waiting for it to stop is told now.
         t.sync()
         if quiet && !t.pausing {
