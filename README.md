@@ -3,7 +3,8 @@
 **English** · [Castellano](README.es.md)
 
 A development environment for the [Blood](https://github.com/anomalyco/blood) language, written in
-Blood. Open a folder, edit its files, and check, test and run the project without leaving the window.
+Blood. Open a folder, edit its files, and check, test, run and debug the project without leaving the
+window.
 For Linux, Windows and Mac, in English and Spanish.
 
 Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used for bloodletting.
@@ -69,7 +70,10 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | F3, Shift+F3 | Next match, previous match |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
-| F5 | Run (`blood run`) |
+| F5 | Run (`blood run`), or go on when the debugger has it stopped |
+| F6 | Run it under the debugger, or pause it |
+| F9, or a click on the margin | Put or take away a breakpoint |
+| F10, F11, Shift+F11 | While it is stopped: next line, into the function, out of it (⌘', ⌘; and ⇧⌘; on a Mac) |
 | Shift+F5 | Stop whatever is running |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
@@ -106,6 +110,11 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and 
 - As you type, a list suggests keywords, words from your files, what your project defines and what
   Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
   Tab accepts (Enter too, once you have chosen) and Esc closes the list.
+- F6 builds the program with its symbols, in a folder of Fleam's own and not in your project, and runs
+  it under the debugger. It stops at your breakpoints, when you pause it, and where it was about to
+  fail. The column on the left then shows the functions it is in and their variables: click a function
+  to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
+  read all of it. Under the output you can type for the program.
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
@@ -116,7 +125,9 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and 
 - Go to definitions inside Blood's library, or list where a name is used: Blood's language server
   does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
-- Send text to a running program.
+- Send text to a program started with F5. With F6 you can.
+- Debug the tests, give the program arguments, change a variable, or stop only when something is true.
+- Show the variable of a `for` in the debugger: Blood does not write where it is.
 - Change the font size.
 
 ## Development
@@ -146,6 +157,12 @@ The IDE's code is in `ide/`:
 | `server.blood` | The conversation with Blood's language server |
 | `pipes.blood` | The language server's process, and who writes to it and reads from it |
 | `cards.blood` | The card about what is under the pointer |
+| `debugger.blood` | A session with the debugger: building, starting, stopping, ending |
+| `dap.blood` | The conversation with `gdb` or `lldb` |
+| `values.blood` | What a debugger says of a value, the way Blood writes it |
+| `dwarf.blood` | A correction to the program's symbols, for `lldb` to show its variables |
+| `terminal.blood` | The terminal of the program that is debugged |
+| `watching.blood` | The debugger in the window |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
@@ -167,7 +184,8 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 `licenses/`.
 
 The IDE is written in Blood. It draws its window with Blood's own library, `ui`, which is not in this
-repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and applies these fixes:
+repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/` and applies these fixes. The
+part of that library that talks to each system is in C, C++ or Objective-C.
 
 - `patches/dead-keys.patch`: typing accents on Linux. Included in Blood since 0.0.21.
 - `patches/old-cpu.patch`: drawing the window on Linux with 2011 processors.

@@ -3,8 +3,8 @@
 [English](README.md) · **Castellano**
 
 Un entorno de desarrollo para el lenguaje [Blood](https://github.com/anomalyco/blood), escrito en
-Blood. Abre una carpeta, edita sus archivos y comprueba, prueba y ejecuta el proyecto sin salir de la
-ventana. Para Linux, Windows y Mac, en español y en inglés.
+Blood. Abre una carpeta, edita sus archivos y comprueba, prueba, ejecuta y depura el proyecto sin salir
+de la ventana. Para Linux, Windows y Mac, en español y en inglés.
 
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
@@ -70,7 +70,10 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
-| F5 | Ejecutar (`blood run`) |
+| F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
+| F6 | Ejecutar con el depurador, o ponerlo en pausa |
+| F9, o clic en el margen | Poner o quitar un punto de parada |
+| F10, F11, Mayús+F11 | Con el programa parado: siguiente línea, entrar en la función, salir de ella (⌘', ⌘; y ⇧⌘; en un Mac) |
 | Mayús+F5 | Detener lo que esté en marcha |
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
@@ -108,6 +111,11 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
   ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
+- F6 compila el programa con sus símbolos, en una carpeta de Fleam y no en tu proyecto, y lo ejecuta con
+  el depurador. Se para en tus puntos de parada, cuando lo pones en pausa y donde iba a fallar. La
+  columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
+  función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
+  ratón sobre una para leerla entera. Debajo de la salida puedes escribirle al programa.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
@@ -118,7 +126,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
 - Ir a las definiciones de la biblioteca de Blood, o listar dónde se usa un nombre: el servidor de
   lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
-- Enviar texto a un programa en marcha.
+- Enviar texto a un programa lanzado con F5. Con F6 sí se puede.
+- Depurar las pruebas, pasarle argumentos al programa, cambiar una variable o parar solo cuando se
+  cumpla algo.
+- Enseñar en el depurador la variable de un `for`: Blood no escribe dónde está.
 - Cambiar el tamaño de la letra.
 
 ## Desarrollo
@@ -148,6 +159,12 @@ El código del IDE está en `ide/`:
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
 | `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |
 | `cards.blood` | El recuadro sobre lo que hay bajo el puntero |
+| `debugger.blood` | Una sesión con el depurador: compilar, arrancar, parar, terminar |
+| `dap.blood` | La conversación con `gdb` o `lldb` |
+| `values.blood` | Lo que un depurador dice de un valor, como lo escribe Blood |
+| `dwarf.blood` | Una corrección a los símbolos del programa, para que `lldb` enseñe sus variables |
+| `terminal.blood` | La terminal del programa que se depura |
+| `watching.blood` | El depurador en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
@@ -169,7 +186,8 @@ versión en GitHub, `publish.yml` le añade esos paquetes. Las licencias de lo q
 en `licenses/`.
 
 El IDE está escrito en Blood. La ventana la dibuja con la biblioteca del propio Blood, `ui`, que no está
-en este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos:
+en este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos.
+La parte de esa biblioteca que habla con cada sistema está en C, C++ u Objective-C.
 
 - `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.

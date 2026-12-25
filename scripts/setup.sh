@@ -27,7 +27,7 @@ get() { $SUDO env NEEDRESTART_SUSPEND=1 apt-get install -y -qq "$@"; }
 
 say "System packages"
 $SUDO apt-get update -qq
-get git curl ca-certificates unzip clang lld \
+get git curl ca-certificates unzip clang lld gdb \
   libvulkan-dev mesa-vulkan-drivers libwayland-dev wayland-protocols \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev 'libxcb-*-dev' libx11-xcb-dev \
   libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu fonts-jetbrains-mono
