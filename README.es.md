@@ -16,12 +16,12 @@ hacían las sangrías.
 | Sistema | Desde | Notas |
 |---|---|---|
 | Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
-| Windows 10 y 11 de 64 bits | PC de 2011 | Sin tarjeta gráfica moderna también funciona, dibujando con el procesador |
+| Windows 10 y 11 de 64 bits | PC de 2011 | Con cualquier tarjeta gráfica o sin ella: la ventana la dibuja el procesador |
 | Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
 | Mac con Intel | 2012, con macOS 10.15 | Experimental: Blood no lo admite oficialmente. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
 
-En un Mac de 2011 no puede funcionar con macOS: su tarjeta gráfica no tiene Metal, que es con lo que
-se dibuja la ventana. Con Linux instalado, sí.
+En un Mac de 2011 no funciona con macOS: el último que admite es el 10.13, y hace falta el 10.15. Con
+Linux instalado, sí.
 
 Windows 7 y 8 tampoco sirven.
 
@@ -190,11 +190,8 @@ en `licenses/`.
 
 El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio Blood, `ui`, que no está en
 este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
-y habla con el sistema es `host/`, también en Blood, en Linux; en Windows y Mac sigue siendo la de la
-biblioteca, en C y Objective-C, con estos arreglos:
-
-- `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
-- `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
+y habla con el sistema es `host/`, también en Blood, para Linux, Windows y Mac. La de la biblioteca, en
+C y Objective-C, se deja fuera, y `patches/ui-package.blood` es su lista de piezas sin ella.
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel, y `patches/windows-debug.patch`
 al de Windows, para que sus programas se puedan depurar.

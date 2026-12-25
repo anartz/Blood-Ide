@@ -16,12 +16,12 @@ Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used
 | System | From | Notes |
 |---|---|---|
 | 64-bit Linux | 2011 PCs | Ubuntu 24.04, Linux Mint 22, Debian 13 or later |
-| 64-bit Windows 10 and 11 | 2011 PCs | It also works without a modern graphics card, drawing with the processor |
+| 64-bit Windows 10 and 11 | 2011 PCs | With any graphics card or none: the processor draws the window |
 | Mac with Apple Silicon | 2020 | To run programs, Blood requires macOS 15 |
 | Intel Mac | 2012, with macOS 10.15 | Experimental: Blood does not officially support it. Running programs needs clang 16, which arrives with macOS 13.5 |
 
-It cannot work on a 2011 Mac with macOS: its graphics card lacks Metal, which is what draws the
-window. With Linux installed, it can.
+It does not work on a 2011 Mac with macOS: the last one for it is 10.13, and this needs 10.15. With
+Linux installed, it does.
 
 Windows 7 and 8 do not work either.
 
@@ -187,11 +187,8 @@ GitHub, `publish.yml` adds those packages to it. The licences of what they have 
 
 The IDE is written in Blood. Its window is made with Blood's own library, `ui`, which is not in this
 repository: `scripts/library.sh` brings it from Blood 0.0.19 to `pkg/`. The part that draws the window
-and talks to the system is `host/`, in Blood too, on Linux; on Windows and Macs it is still the
-library's own, in C and Objective-C, with these fixes:
-
-- `patches/intel-gpu.patch`: letters with stray pixels on Intel Macs.
-- `patches/win-clipboard.patch`: on Windows, copying failed if another program was using the clipboard.
+and talks to the system is `host/`, in Blood too, for Linux, Windows and Mac. The library's own, in C
+and Objective-C, is left out, and `patches/ui-package.blood` is its list of parts without it.
 
 `patches/mac-intel.patch` is applied to the compiler for Intel Macs, and `patches/windows-debug.patch`
 to the one for Windows, so that its programs can be debugged.
