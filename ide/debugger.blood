@@ -9,8 +9,13 @@
 /// sesión: el depurador, el programa y lo que el programa hubiera arrancado.
 namespace ide
 
-/// Cuánto se le da al depurador para terminar solo cuando se le dice que lo haga.
-const LEAVE_NS: u64 = 300000000
+/// Cuánto se le da al depurador para contestar que ha terminado el programa, una vez que se le dice.
+/// Solo uno que no contesta lo gasta entero: `lldb` en un Mac ha llegado a tardar 402 ms en terminar
+/// un programa que estaba en marcha, y 135 como poco.
+const LEAVE_NS: u64 = 1000000000
+/// Cuánto se le da a un programa para irse con su depurador en un Mac, antes de terminarlo desde
+/// aquí: véase `Debugger.strays`.
+const GONE_NS: u64 = 500000000
 /// Cuánto puede tardar en responder al saludo antes de darlo por atascado.
 const GREET_NS: u64 = 30000000000
 /// Cuánto se le da a `gdb` para decir que el programa está antes de repetirle que eso es todo:
@@ -336,6 +341,10 @@ pub struct Debugger {
     /// Desde cuándo se espera una pausa, y cuántas veces se ha pedido otra vez.
     priv pressed: u64 = 0
     priv presses: u64 = 0
+    /// Un programa cuyo depurador se fue, o fue terminado, sin decir que lo había terminado, y
+    /// hasta cuándo se le deja irse por sí solo: véase `Debugger.strays`.
+    priv stray: u64 = 0
+    priv stray_by: u64 = 0
     /// Cuál de los depuradores se está probando, y por qué no se pudo usar el primero.
     priv which: u64 = 0
     priv first: Option<Trouble> = .None
@@ -668,6 +677,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     d.asked = 0
     d.pressed = 0
     d.presses = 0
+    d.stray = 0
     d.note = ""
     d.phase = .Starting
     // El saludo sale en la próxima vuelta: sin pedirla, nadie lo diría hasta que se tocara una tecla.
@@ -826,8 +836,7 @@ fn Debugger.gone(mut d: Debugger, left: Left, now: u64) needs { std.sys.Fs, std.
     }
     // Con `gdb` el programa termina con el depurador que lo vigilaba; `lldb` lo suelta y sigue
     // funcionando por su cuenta. Si sigue ahí y sigue siendo ese programa, se termina.
-    let pid = d.talk.pid
-    if pid != 0 && is_program(pid, real_path(d.plan.program)) { end_group(pid) }
+    d.part(now)
     if d.last is .None {
         d.fail(Trouble {
             en: "The debugger ended unexpectedly${exit_text(left.exit, .En)}${said}. The program has ended with it."
@@ -838,22 +847,64 @@ fn Debugger.gone(mut d: Debugger, left: Left, now: u64) needs { std.sys.Fs, std.
     d.until = now
 }
 
+/// Qué pasa con el programa cuando su depurador se va, o está a punto de ser terminado. Se llama
+/// una vez, mientras el proceso del depurador todavía es de la sesión.
+///
+/// Si el depurador ha contestado que terminó el programa, el programa ya no está, y se termina lo
+/// que arrancó y dejó en su grupo. Si no, el programa se termina desde aquí. Cómo se hace
+/// depende del sistema. En Windows solo se sabe que un número es del programa mientras vive su
+/// depurador, así que si este vive se termina en el acto. En los demás queda para
+/// `strays`, después del depurador.
+fn Debugger.part(mut d: Debugger, now: u64) needs { std.sys.Process, UnixSys } {
+    let pid = d.talk.pid
+    if pid == 0 || d.stray != 0 { return }
+    if d.talk.parted() {
+        end_rest(pid)
+    } else if std.os.windows() {
+        if !d.line.gone() { end_group(pid) }
+    } else {
+        d.stray = pid
+        d.stray_by = now + (if std.os.macos() { GONE_NS } else { 0 })
+    }
+}
+
+/// Se ocupa de un programa cuyo depurador se fue sin terminarlo, una vez que el depurador no está.
+/// Devuelve si eso queda resuelto.
+///
+/// En Linux, un programa que sigue ahí se termina en el acto: `gdb` se lleva su programa,
+/// `lldb` lo deja seguir. En un Mac, quien sujeta el programa es un ayudante del depurador, que
+/// lo termina cuando pierde al depurador, y solo eso se lleva el programa limpiamente: uno
+/// terminado desde aquí mientras lo tiene el ayudante se queda parado dos segundos y deja su
+/// entrada muerta para siempre. Por eso ahí se le da `GONE_NS` para irse con su depurador, y
+/// solo se termina desde aquí si después de eso sigue estando.
+fn Debugger.strays(mut d: Debugger, now: u64) -> bool needs { std.sys.Fs, std.sys.Process, UnixSys } {
+    if d.stray == 0 { return true }
+    let there = is_program(d.stray, real_path(d.plan.program))
+    if there && now < d.stray_by { return false }
+    if there { end_group(d.stray) } else { end_rest(d.stray) }
+    d.stray = 0
+    true
+}
+
 /// Termina de golpe lo que quede de la sesión y lo recoge. Antes se lee lo último que escribió el
 /// programa, mientras quede algo y no se haya acabado el tiempo.
 fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     if d.live {
-        // Puede que el depurador esté terminando solo: tiene hasta `until`.
+        // El depurador puede estar terminando el programa, y a sí mismo: se le da hasta `until`. Una vez
+        // que ha contestado que el programa está terminado, a su propio proceso no se le espera.
         d.debugging(now)
-        let gone = d.line.gone()
-        if !gone && now < d.until {
+        if !d.line.gone() && !d.talk.parted() && now < d.until {
             d.next = .Some(std.num.min<u64>(d.until, now + 5000000))
             return
         }
-        // Mientras vive su depurador, el número sigue siendo el del programa.
-        if !gone && d.talk.pid != 0 { end_group(d.talk.pid) }
+        d.part(now)
         d.put(.None)
         d.live = false
         d.until = now + DRAIN_NS
+    }
+    if !d.strays(now) {
+        d.next = .Some(now + 5000000)
+        return
     }
     if std.mem.take(mut d.build) is .Some(c) { std.sys.IoChild.abort(move c) }
     if std.mem.take(mut d.tool) is .Some(c) { std.sys.IoChild.abort(move c) }
@@ -908,9 +959,32 @@ pub fn Debugger.poll(mut d: Debugger, now: u64) -> Vec<Report> needs { std.sys.F
     std.mem.take(mut d.reports)
 }
 
-/// Termina lo que haya, ahora, y lo devuelve todo: para cuando se cierra el editor.
-pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
-    if d.live && !d.line.gone() && d.talk.pid != 0 { end_group(d.talk.pid) }
+/// Termina lo que haya y lo devuelve todo: para cuando se cierra el editor.
+///
+/// Un programa que se está depurando se termina como al final de cualquier sesión: se le dice a su
+/// depurador que lo termine y se le da un momento para contestar que sí, `LEAVE_NS` como mucho. Solo
+/// su depurador puede llevarse un programa limpiamente. Si no contesta, se le termina y al programa
+/// después, como dicen `part` y `strays`: eso espera `GONE_NS` como mucho, y solo en un Mac.
+pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+    if d.live && !d.line.gone() && d.talk.pid != 0 {
+        d.talk.leave()
+        let begun = std.sys.Clock.now()
+        loop {
+            let n = d.line.give(d.talk.pending(HELD), true)
+            d.talk.wrote(n)
+            if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
+            let left = d.line.take(mut d.talk.back, mut d.note)
+            let _ = d.talk.read()
+            if d.talk.parted() || !left.alive || d.line.gone() || std.sys.Clock.now().saturating_sub(begun) > LEAVE_NS { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    if d.live {
+        d.part(std.sys.Clock.now())
+        d.put(.None)
+        d.live = false
+    }
+    while !d.strays(std.sys.Clock.now()) { std.sys.Clock.sleep(std.time.millis(2)) }
     // Lo que está abierto en la carpeta se cierra antes de que la carpeta desaparezca.
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
@@ -932,7 +1006,7 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.
 /// el hilo: en Windows, escribir en una tubería espera a que lea el otro lado. Si no se puede tener un
 /// hilo, las atiende la propia ventana.
 @inline
-pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
+pub fn watched(move d: Debugger, body: (mut Debugger) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
     let line = d.line.share()
     let from = std.perf.thread_id()
     let code = scope {

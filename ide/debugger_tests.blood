@@ -175,6 +175,18 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 }
 "#
 
+/// Uno que arranca otro programa y lo espera: el otro está en su grupo, y se queda
+/// atrás si solo se termina este.
+const KIDS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.Stdio.write_out("go\n")?
+    let cmd = std.sys.Command { program: "sleep", args: ["600"], cwd: "", stdout: .Inherit, stderr: .Inherit, timeout_ns: 0 }
+    let _ = std.sys.Process.run(cmd)?
+    std.sys.Stdio.write_out("done\n")?
+}
+"#
+
 /// Uno que da vueltas hasta que se le para.
 const SLOW: str = r#"namespace probe
 
@@ -1587,25 +1599,126 @@ test "debugger: si se termina mientras compila, no se arranca nada y no queda na
     }
 }
 
-test "debugger: una sesión que se tira con el programa en marcha se lleva el programa y el depurador" {
+/// Cómo está una sesión cuando se tira: con su programa en marcha, con él parado, o con
+/// un depurador que ya no contesta.
+@derive(Copy, Eq)
+enum Caught { Running, Stopped, Deaf }
+
+/// Una sesión que se tira con un programa dentro, como al cerrar el editor. Devuelve lo que estuvo mal.
+fn thrown_away(speaks: Speaks, root: str, how: Caught) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError } {
+    // Lo que congela a un depurador no se construye para Windows: véase `signalled`.
+    if std.os.target() is .Windows { return "" }
+    let w = Wrong {}
+    let path = project(join(root, "slow"), SLOW)?
+    let plan = plan_for(path)?
+    let .Some(d) = session(speaks, parent(path) ?? "", [], false)? else { return "" }
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    let pid = d.pid()
+    let debugger = own_debugger(pid)
+    let there = d.phase == .Running && pid > 1 && debugger > 1 && lives("${pid}") && lives("${debugger}")
+    if how is .Stopped && there {
+        d.pause()
+        let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    }
+    // El depurador que arrancó esta sesión, por su número, se para donde está: no oye nada.
+    if how is .Deaf && there { let _ = UnixSys.signal(debugger.to_i32(), if std.os.macos() { 17 } else { 19 }) }
+    // No hay ni un turno más: esto es todo lo que hay cuando se cierra el editor.
+    let from = std.sys.Clock.now()
+    Debugger.stop(move d)
+    let took = (std.sys.Clock.now() - from) / 1000000
+    w.unless("there was a program under a debugger: ${pid} ${debugger}", there)
+    // Conteste o no su depurador, cerrar nunca se retiene mucho tiempo: como mucho, el segundo que se
+    // le da a un depurador para contestar y el medio que se le da a un programa para irse con él.
+    w.unless("it takes a moment and no more: ${took} ms", took < 4000)
+    wait_until(2000) { is_over("${pid}") && is_over("${debugger}") }
+    w.unless("the program is gone", is_over("${pid}"))
+    w.unless("the debugger is gone", is_over("${debugger}"))
+    w.unless("the folder is gone", stamp(plan.dir) is .None)
+    w.all
+}
+
+test "debugger: una sesión que se tira con el programa en marcha o parado se lleva el programa y el depurador" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        for speaks in [Speaks.Gdb, Speaks.Lldb] {
+            for how in [Caught.Running, Caught.Stopped] {
+                let t = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close(move t)?
+                assert thrown_away(speaks, t.path(), how)? == ""
+            }
+        }
+    }
+}
+
+test "debugger: una sesión que se tira cuando su depurador ya no contesta se va igual, y pronto" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
         if std.os.windows() { return }
         for speaks in [Speaks.Gdb, Speaks.Lldb] {
             let t = std.r#test.TempDir.new()?
             defer std.r#test.TempDir.close(move t)?
-            let path = project(t.join("slow")?, SLOW)?
-            let plan = plan_for(path)?
-            let .Some(d) = session(speaks, parent(path) ?? "", [], false)? else { continue }
-            let got: Vec<Report> = []
-            let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
-            let pid = d.pid()
-            let debugger = own_debugger(pid)
-            let running = d.phase == .Running && pid > 1 && debugger > 1 && lives("${pid}") && lives("${debugger}")
-            // Como cuando se cierra la ventana con una sesión abierta: no hay ni un turno más.
-            Debugger.stop(move d)
-            assert running
-            wait_until(5000) { is_over("${pid}") && is_over("${debugger}") }
-            assert is_over("${pid}") && is_over("${debugger}") && stamp(plan.dir) is .None
+            assert thrown_away(speaks, t.path(), .Deaf)? == ""
+        }
+    }
+}
+
+/// El primer proceso que arrancó otro y que sigue ahí, por sus números. Cero si no hay ninguno.
+fn child_of(pid: u64) -> u64 needs { std.sys.Process } {
+    let cmd = std.sys.Command { program: "ps", args: ["-ax", "-o", "pid=,ppid="], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000 }
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return 0, std.sys.Nonzero { .. } => return 0 }
+    for line in std.text.from_utf8_lossy(out.stdout).split("\n") {
+        let words: Vec<str> = [w.clone() for w in line.trim().split(" ") if !w.is_empty()]
+        if words.len() == 2 && words[1] == "${pid}" { return std.num.parse_u64(words[0]) ?? 0 }
+    }
+    0
+}
+
+/// Cómo llega una sesión a su fin: lo pide la ventana, o se tira tal como está.
+@derive(Copy, Eq)
+enum Parting { Asked, Thrown }
+
+/// Un programa que ha arrancado otro, que está en su grupo: cuando termina la sesión, de la
+/// manera normal o tirada, el otro tampoco se queda atrás. Devuelve lo que estuvo mal.
+fn with_child(speaks: Speaks, root: str, how: Parting) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError } {
+    let w = Wrong {}
+    let path = project(join(root, "kids"), KIDS)?
+    let .Some(d) = session(speaks, parent(path) ?? "", [], false)? else { return "" }
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    let pid = d.pid()
+    // El que arrancó, una vez que lo ha hecho.
+    let child: u64 = 0
+    wait_until(5000) {
+        child = child_of(pid)
+        child != 0
+    }
+    w.unless("the program has started another: ${pid} ${child}", pid > 1 && child > 1 && lives("${child}"))
+    if how is .Thrown {
+        Debugger.stop(move d)
+    } else {
+        d.halt(std.sys.Clock.now())
+        got.clear()
+        let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+        w.same("ended by the window", in_words(got), "ended -\n")
+        Debugger.stop(move d)
+    }
+    if child > 1 {
+        wait_until(2000) { is_over("${pid}") && is_over("${child}") }
+        w.unless("the program is gone", is_over("${pid}"))
+        w.unless("what it started is gone", is_over("${child}"))
+    }
+    w.all
+}
+
+test "debugger: lo que el programa arrancó y dejó en su grupo termina con la sesión, termine como termine" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        for speaks in [Speaks.Gdb, Speaks.Lldb] {
+            for how in [Parting.Thrown, Parting.Asked] {
+                let t = std.r#test.TempDir.new()?
+                defer std.r#test.TempDir.close(move t)?
+                assert with_child(speaks, t.path(), how)? == ""
+            }
         }
     }
 }
