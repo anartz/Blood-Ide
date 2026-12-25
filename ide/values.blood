@@ -1,0 +1,297 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a debugger says of a program, put the way Blood writes it: the names of functions and
+/// types, the numbers, and the text of a `str` from the bytes it is kept in.
+///
+/// Nothing here guesses. Blood 0.0.22 only describes to a debugger numbers, structures, arrays and
+/// what a `Vec` holds; of a `str` it gives the size, and how it is laid out comes from Blood's own
+/// `std/rt/str.blood` and `compiler/codegen/layout.blood`. Bytes that are not laid out that way are
+/// answered as such, never read as if they were.
+namespace ide
+
+/// At most this much of a text is read from the program's memory.
+pub const MOST_TEXT: u64 = 1024
+
+fn is_lower_hex(s: str, from: u64, to: u64) -> bool {
+    if from >= to || to > s.len() { return false }
+    for i in from..to {
+        let c = s.byte(i)
+        if !(std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+/// The name of a function as the code has it: `probe.main`. Some debuggers give the one Blood writes
+/// for the linker instead, `blood$probe_probe.main$` and thirty-two letters.
+pub fn short_name(name: str) -> str {
+    let n = name.len()
+    if !name.starts_with("blood$") || n < 40 || name.byte(n - 33) != '$' || !is_lower_hex(name, n - 32, n) { return name.clone() }
+    let end = n - 33
+    // What was made for one type has a number of its own after the name.
+    let k = end
+    while k > 6 && name.byte(k - 1) != '_' { k -= 1 }
+    if k > 7 && end - k >= 32 && is_lower_hex(name, k, end) { end = k - 1 }
+    // The package comes first, then the name with its namespace, which usually starts the same.
+    for i in 6..end {
+        if name.byte(i) != '_' { continue }
+        let pkg = name[6..i]
+        let rest = name[i + 1..end]
+        if rest == pkg || (rest.starts_with(pkg) && rest.byte(pkg.len()) == '.') { return rest.clone() }
+    }
+    name[6..end].clone()
+}
+
+/// What went wrong, if a function is one of those Blood's runtime calls when a program traps:
+/// `__blood_trap_bounds_check` is `bounds_check`.
+pub fn trap_kind(name: str) -> Option<str> {
+    let mark = "__blood_trap_"
+    if !name.starts_with(mark) || name.len() == mark.len() { return .None }
+    .Some(name[mark.len()..name.len()].clone())
+}
+
+/// The functions of Blood 0.0.22's runtime that a trap goes through, one for each kind.
+pub const TRAPS: [str; 22] = [
+    "arena_out_of_memory", "assertion_failed", "bounds", "bounds_check", "buffer_copy_budget_exceeded", "callback_off_thread",
+    "change_under_view", "deadlock", "division_by_zero", "double_free", "empty_read", "ensures_violation", "heap_budget_exceeded",
+    "host_depth_limit", "host_memory_limit", "host_step_limit", "integer_overflow", "requires_violation", "shift_out_of_bounds",
+    "step_budget_exceeded", "use_after_free", "utf8_boundary",
+]
+
+/// Blood's name for one of C's types. `wide` is that C's `long` has 64 bits, as on Linux and Mac.
+fn from_c(name: str, wide: bool) -> Option<str> {
+    let to = match name {
+        "unsigned char" => "u8"
+        "signed char" => "i8"
+        "unsigned short" => "u16"
+        "short" => "i16"
+        "unsigned int" => "u32"
+        "int" => "i32"
+        "unsigned long" => if wide { "u64" } else { "u32" }
+        "long" => if wide { "i64" } else { "i32" }
+        "unsigned long long" | "unsigned __int64" => "u64"
+        "long long" | "__int64" => "i64"
+        "float" => "f32"
+        "double" => "f64"
+        "bool" | "_Bool" => "bool"
+        _ => return .None
+    }
+    .Some(to.clone())
+}
+
+/// The type of a value as Blood writes it, from what a debugger calls it: `struct Point` is `Point`,
+/// `unsigned char[4]` is `[u8; 4]`. `c_names` says that the debugger takes its names for numbers
+/// from C. What has no name comes back empty, and what is not understood, as it came.
+pub fn blood_type(theirs: str, c_names: bool, wide: bool) -> str {
+    let t = theirs.trim()
+    for word in ["struct ", "union ", "enum ", "class "] { if t.starts_with(word) { t = t[word.len()..t.len()].trim() } }
+    let cut = t.len()
+    for i in 0..t.len() { if (t.byte(i) == '*' || t.byte(i) == '[') && i < cut { cut = i } }
+    let base = t[0..cut].trim()
+    if base == "{...}" || base.starts_with("(unnamed") || base.starts_with("(anonymous") || base.starts_with("<unnamed") { base = "" }
+    if c_names && from_c(base, wide) is .Some(name) { base = move name }
+    // After the name, stars and then sizes: anything else is left as it is.
+    let out = base.clone()
+    let i = cut
+    while i < t.len() && (t.byte(i) == '*' || t.byte(i) == ' ') {
+        if t.byte(i) == '*' { out.push(" *") }
+        i += 1
+    }
+    let sizes: Vec<str> = []
+    while i < t.len() {
+        if t.byte(i) == ' ' { i += 1; continue }
+        if t.byte(i) != '[' { return t.clone() }
+        let from = i + 1
+        let to = from
+        while to < t.len() && std.text.is_ascii_digit(t.byte(to)) { to += 1 }
+        if to == from || to >= t.len() || t.byte(to) != ']' { return t.clone() }
+        sizes.push(t[from..to].clone())
+        i = to + 1
+    }
+    // `T[2][3]` is two rows of three.
+    let k = sizes.len()
+    while k > 0 {
+        k -= 1
+        out = "[${out}; ${sizes[k]}]"
+    }
+    out
+}
+
+/// What a debugger writes for a byte, as a number: one shows `200 '\310'` and another `'n'`.
+/// Nothing if it is written some other way.
+pub fn byte_number(text: str, signed: bool) -> Option<str> {
+    let t = text.trim()
+    let n = t.len()
+    if n == 0 { return .None }
+    let digits: u64 = if t.byte(0) == '-' { 1 } else { 0 }
+    let end = digits
+    while end < n && std.text.is_ascii_digit(t.byte(end)) { end += 1 }
+    if end > digits { return if end == n || t.byte(end) == ' ' { .Some(t[0..end].clone()) } else { .None } }
+    if n < 3 || t.byte(0) != '\'' || t.byte(n - 1) != '\'' { return .None }
+    let code: u64 = 0
+    if n == 3 {
+        code = t.byte(1).to_u64()
+        if code < 32 || code > 126 { return .None }
+    } else if t.byte(1) == '\\' && n == 4 {
+        code = match t.byte(2) {
+            '0' => 0
+            'a' => 7
+            'b' => 8
+            't' => 9
+            'n' => 10
+            'v' => 11
+            'f' => 12
+            'r' => 13
+            'e' => 27
+            '"' => 34
+            '\'' => 39
+            '\\' => 92
+            _ => return .None
+        }
+    } else if t.byte(1) == '\\' && t.byte(2) == 'x' && n <= 6 {
+        for i in 3..n - 1 { code = code * 16 + (std.enc.hex_nibble(t.byte(i)) ?? return .None).to_u64() }
+    } else if t.byte(1) == '\\' && n <= 6 {
+        for i in 2..n - 1 {
+            let c = t.byte(i)
+            if c < '0' || c > '7' { return .None }
+            code = code * 8 + (c - '0').to_u64()
+        }
+    } else { return .None }
+    if code > 255 { return .None }
+    if signed && code >= 128 { return .Some("-${256 - code}") }
+    .Some("${code}")
+}
+
+/// The number in `0x7ffe5c0`, which is how debuggers write a place in memory.
+pub fn address(text: str) -> Option<u64> {
+    let n = text.len()
+    if n < 3 || n > 18 || text.byte(0) != '0' || !(text.byte(1) == 'x' || text.byte(1) == 'X') { return .None }
+    let at: u64 = 0
+    for i in 2..n { at = at * 16 + (std.enc.hex_nibble(text.byte(i)) ?? return .None).to_u64() }
+    .Some(at)
+}
+
+pub fn hex(at: u64) -> str {
+    let out = "0x"
+    let started = false
+    for i in 0..16 {
+        let digit = (at >> (60 - 4 * i)) & 15
+        if digit != 0 || started || i == 15 {
+            started = true
+            out.push(std.text.from_scalar(std.enc.hex_digit_lower(digit).to_u32()))
+        }
+    }
+    out
+}
+
+/// Where a value is, from how `lldb` writes one with parts: `Point @ 0x7ffe5c0`.
+pub fn located(value: str, kind: str) -> Option<u64> {
+    let head = "${kind} @ "
+    if !value.starts_with(head) { return .None }
+    address(value[head.len()..value.len()])
+}
+
+/// The bytes in what `lldb` answers to `memory read`, if they are the `count` asked for at `at`:
+/// lines such as `0x7ffe5c0: 0x01 0xb1`.
+pub fn read_bytes(answer: str, at: u64, count: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    for line in answer.split("\n") {
+        let t = line.trim()
+        if t.starts_with("error") { return .None }
+        if !t.starts_with("0x") { continue }
+        let words = t.split(" ")
+        if words.len() < 2 || !words[0].ends_with(":") { return .None }
+        let place = words[0]
+        if address(place[0..place.len() - 1]) != .Some(at + out.len()) { return .None }
+        for i in 1..words.len() {
+            if words[i].is_empty() { continue }
+            let b = address(words[i]) ?? return .None
+            if b > 255 || out.len() >= count { return .None }
+            out.push(b.to_u8())
+        }
+    }
+    if out.len() == count && count > 0 { .Some(out) } else { .None }
+}
+
+/// A name that can go into what a debugger is asked to work out, and mean only itself.
+pub fn is_name(text: str) -> bool {
+    if text.is_empty() || text.len() > 200 || std.text.is_ascii_digit(text.byte(0)) { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !(std.text.is_ascii_alnum(c) || c == '_') { return false }
+    }
+    true
+}
+
+/// The same for the name of a type, which may be several words: `struct Point`, `unsigned char`.
+pub fn is_type_name(text: str) -> bool {
+    let words = text.split(" ")
+    if words.is_empty() || words.len() > 4 { return false }
+    for w in words { if !is_name(w) { return false } }
+    true
+}
+
+/// What the 24 bytes of a `str` say of its text.
+@derive(Copy, Eq, Show)
+pub enum Cell {
+    /// It is among those very bytes, the first `len` of them.
+    Here { len: u64 }
+    /// It is elsewhere in memory.
+    There { at: u64, len: u64 }
+    /// These are not the bytes of a `str`: it has not been given a value yet, or it is not one.
+    Odd
+}
+
+/// The last of the three words says which way a `str` is kept. One that begins with `0x80` plus a
+/// length up to 23 has the text in the cell itself; zero is a text of the program's own, never
+/// freed; `0xB0…` one lent by another; and a count below 2^48 is the room of one in the heap.
+pub fn cell_of(bytes: [u8]) -> Cell {
+    if bytes.len() != 24 { return .Odd }
+    let at = std.bytes.load_u64_le(bytes, 0)
+    let len = std.bytes.load_u64_le(bytes, 8)
+    let room = std.bytes.load_u64_le(bytes, 16)
+    let top = room >> 56
+    if top >= 128 && top <= 151 { return .Here { len: top - 128 } }
+    let lent = room == 0 || room == 0xB000_0000_0000_0000
+    if !lent && (room >= (1 << 48) || len > room) { return .Odd }
+    if len >= (1 << 48) || (len > 0 && at == 0) { return .Odd }
+    .There { at, len }
+}
+
+/// How many of these bytes are whole letters: a text cut anywhere may end in the middle of one.
+fn whole_letters(bytes: [u8]) -> u64 {
+    let n = bytes.len()
+    let k: u64 = 0
+    while k < 3 && k < n && bytes[n - 1 - k] >= 128u8 && bytes[n - 1 - k] < 192u8 { k += 1 }
+    if k >= n { return n }
+    let lead = bytes[n - 1 - k]
+    let needs: u64 = if lead >= 240u8 { 3 } else if lead >= 224u8 { 2 } else if lead >= 192u8 { 1 } else { 0 }
+    if lead >= 192u8 && k < needs { n - 1 - k } else { n }
+}
+
+/// A text ready to show: between quotes, with what cannot be seen written as the code would write
+/// it. `whole` is how many bytes it has in all, when these are only the first of them. Nothing if
+/// the bytes are not text.
+pub fn quoted(bytes: [u8], whole: u64) -> Option<str> {
+    let cut = whole > bytes.len()
+    let n = if cut { whole_letters(bytes) } else { bytes.len() }
+    std.bytes.validate_utf8(bytes[0..n]) catch { std.Malformed { .. } => return .None }
+    let out = std.bytes.Bytes.with_capacity(n + 2)
+    out.push_byte('"')
+    for i in 0..n {
+        let c = bytes[i]
+        if c == '"' || c == '\\' {
+            out.push_byte('\\')
+            out.push_byte(c)
+        } else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c < 32u8 || c == 127u8 {
+            out.push_str("\\x")
+            out.push_byte(std.enc.hex_digit_lower((c >> 4u8).to_u64()))
+            out.push_byte(std.enc.hex_digit_lower((c & 15u8).to_u64()))
+        } else { out.push_byte(c) }
+    }
+    out.push_byte('"')
+    if cut { out.push_str("… (${whole} bytes)") }
+    (try out.to_str()).ok()
+}
