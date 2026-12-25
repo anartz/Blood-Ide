@@ -148,17 +148,17 @@ test "dap: it is greeted first, and told nothing until it answers" {
 
 test "dap: gdb is told the breakpoints before the program, lldb the program first" {
     let stops: Vec<Stops> = [Stops { path: "/p/a b.blood", lines: [0, 41] }, Stops { path: "/p/ñ.blood", lines: [7] }, Stops { path: "/p/none.blood", lines: [] }]
-    // `gdb` starts the program the moment it hears of it.
+    // `gdb` may start the program the moment it hears of it: it is told of it last of all.
     let g = Talk.new(.Gdb, launch_of("/b/prog"), .En)
     g.stops(stops)
     let _ = dap_ok(mut g, 1, ABLE)
     let _ = dap_out(mut g)
     let _ = dap_event(mut g, "initialized", "{}")
     let said = dap_out(mut g)
-    assert [w.command.clone() for w in said] == ["setFunctionBreakpoints", "setBreakpoints", "setBreakpoints", "launch", "configurationDone"]
+    assert [w.command.clone() for w in said] == ["setFunctionBreakpoints", "setBreakpoints", "setBreakpoints", "configurationDone", "launch"]
     assert said[1].arguments == "{\"source\":{\"path\":\"/p/a b.blood\"},\"breakpoints\":[{\"line\":1},{\"line\":42}]}"
     assert said[2].arguments == "{\"source\":{\"path\":\"/p/ñ.blood\"},\"breakpoints\":[{\"line\":8}]}"
-    assert said[3].arguments == "{\"program\":\"/b/prog\",\"cwd\":\"/p\",\"args\":[],\"env\":{\"HOME\":\"/h\",\"A\":\"1\"}}"
+    assert said[4].arguments == "{\"program\":\"/b/prog\",\"cwd\":\"/p\",\"args\":[],\"env\":{\"HOME\":\"/h\",\"A\":\"1\"}}"
     // The traps of Blood's runtime are where it stops by itself.
     assert said[0].arguments.starts_with("{\"breakpoints\":[{\"name\":\"__blood_trap_arena_out_of_memory\"},") && said[0].arguments.contains("{\"name\":\"__blood_trap_bounds_check\"}")
     // `lldb` cannot be told where to stop before it knows the program.
@@ -247,24 +247,21 @@ test "dap: only what changes in the breakpoints is told again, and a file with n
 }
 
 test "dap: a debugger that takes no breakpoints while the program runs is stopped for a moment, unseen" {
+    // `gdb` is one, and is known to be.
     let t = started(.Gdb, launch_of("/b/prog"), [])
     let _ = dap_out(mut t)
     t.stops([Stops { path: "/p/a.blood", lines: [4] }])
-    let tried = dap_out(mut t)
-    assert tried.len() == 1 && tried[0].command == "setBreakpoints"
-    // It says no: the program is paused, told, and sent on its way, and the window hears only of the breakpoint.
-    assert dap_no(mut t, tried[0].seq, "notStopped").len() == 0
     let paused = dap_out(mut t)
     assert paused.len() == 1 && paused[0].command == "pause" && t.status == .Running
+    // The program is paused, told, and sent on its way, and the window hears only of the breakpoint.
     assert dap_event(mut t, "stopped", "{\"reason\":\"pause\",\"threadId\":1}").len() == 0 && t.status == .Running
     let told = dap_out(mut t)
     assert [w.command.clone() for w in told] == ["setBreakpoints", "continue"]
     assert in_words(dap_ok(mut t, told[0].seq, "{\"breakpoints\":[{\"id\":1,\"verified\":true,\"line\":5}]}")) == "marked a.blood: 4>4\n"
     assert dap_ok(mut t, told[1].seq, "{}").len() == 0 && t.status == .Running
-    // The next change does not even try: it is known by now.
+    // If the window asks for a pause meanwhile, that stop is for it to see.
     t.stops([])
     assert [w.command.clone() for w in dap_out(mut t)] == ["pause"]
-    // If the window asks for a pause meanwhile, that stop is for it to see.
     t.pause()
     assert dap_out(mut t).len() == 0
     let seen = stop_at(mut t, "pause", a_call(1, "probe.main", "/p/a.blood", 3, "0x10"))
@@ -276,11 +273,90 @@ test "dap: a debugger that takes no breakpoints while the program runs is stoppe
     let u = started(.Gdb, launch_of("/b/prog"), [])
     let _ = dap_out(mut u)
     u.stops([Stops { path: "/p/a.blood", lines: [4] }])
-    let first = dap_out(mut u)
-    let _ = dap_no(mut u, first[0].seq, "notStopped")
     let _ = dap_out(mut u)
     let _ = dap_event(mut u, "stopped", "{\"reason\":\"breakpoint\",\"threadId\":1}")
     assert [w.command.clone() for w in dap_out(mut u)] == ["setBreakpoints", "stackTrace"]
+    // A signal of the program's own at that very moment is not the pause: the window is told of it.
+    let v = started(.Gdb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut v)
+    v.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let _ = dap_out(mut v)
+    assert in_words(stop_at(mut v, "signal", a_call(1, "probe.main", "/p/a.blood", 3, "0x10"))) == "stopped signal signal at a.blood:2 in probe.main\n"
+    // One that is not known to be so says it the first time, and is treated the same from then on.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut l)
+    l.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let tried = dap_out(mut l)
+    assert tried.len() == 1 && tried[0].command == "setBreakpoints"
+    assert dap_no(mut l, tried[0].seq, "notStopped").len() == 0
+    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+    // It calls the stop a signal: the one it stops programs with is the pause, any other is not.
+    assert dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":1}").len() == 0
+    let on = dap_out(mut l)
+    assert [w.command.clone() for w in on] == ["setBreakpoints", "continue"]
+    let _ = dap_ok(mut l, on[1].seq, "{}")
+    l.stops([])
+    assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+    let _ = dap_event(mut l, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSEGV: address not mapped to object\",\"threadId\":1}")
+    assert [w.command.clone() for w in dap_out(mut l)] == ["setBreakpoints", "stackTrace"]
+}
+
+test "dap: a pause is never said in the same breath as what sent the program on" {
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        // The window asks for it at once: it is said when the debugger has answered what came before.
+        let (t, _) = halted(speaks)
+        let _ = dap_out(mut t)
+        t.go()
+        t.pause()
+        let went = dap_out(mut t)
+        assert went.len() == 1 && went[0].command == "continue"
+        assert in_words(dap_ok(mut t, went[0].seq, "{\"allThreadsContinued\":true}")) == "running\n"
+        assert dap_lines(mut t) == "pause {\"threadId\":7}\n"
+        // If the program stops by itself before that, there is nothing left to pause.
+        let (u, _) = halted(speaks)
+        let _ = dap_out(mut u)
+        u.step(.Over)
+        u.pause()
+        let stepped = dap_out(mut u)
+        let _ = stop_at(mut u, "step", a_call(1000, "probe.main", "/p/main.blood", 49, "0x1004"))
+        assert dap_ok(mut u, stepped[0].seq, "null").len() == 0 && dap_out(mut u).len() == 0 && u.status == .Stopped
+        // The pause that was not needed is not owed: the next one is a new one.
+        u.go()
+        let again = dap_out(mut u)
+        let _ = dap_ok(mut u, again[0].seq, "{}")
+        assert dap_out(mut u).len() == 0
+        u.pause()
+        assert [w.command.clone() for w in dap_out(mut u)] == ["pause"]
+        // If it could not go on at all, neither.
+        let (v, _) = halted(speaks)
+        let _ = dap_out(mut v)
+        v.go()
+        v.pause()
+        let tried = dap_out(mut v)
+        let _ = dap_no(mut v, tried[0].seq, "it is gone")
+        assert [w.command.clone() for w in dap_out(mut v)] == ["stackTrace"]
+    }
+    // The same for the pause that only tells `gdb` of a breakpoint.
+    let (g, _) = halted(.Gdb)
+    let _ = dap_out(mut g)
+    g.go()
+    g.stops([Stops { path: "/p/a.blood", lines: [4] }])
+    let went = dap_out(mut g)
+    assert [w.command.clone() for w in went] == ["continue"]
+    let _ = dap_ok(mut g, went[0].seq, "{}")
+    assert [w.command.clone() for w in dap_out(mut g)] == ["pause"]
+    // An answer to something older does not let it through.
+    let (h, _) = halted(.Gdb)
+    let _ = dap_out(mut h)
+    h.step(.Over)
+    let first = dap_out(mut h)
+    let _ = stop_at(mut h, "step", a_call(1000, "probe.main", "/p/main.blood", 49, "0x1004"))
+    h.go()
+    h.pause()
+    let second = dap_out(mut h)
+    assert in_words(dap_ok(mut h, first[0].seq, "null")) == "running\n" && dap_out(mut h).len() == 0
+    let _ = dap_ok(mut h, second[0].seq, "{}")
+    assert [w.command.clone() for w in dap_out(mut h)] == ["pause"]
 }
 
 test "dap: a stop is told with its stack, named and placed as the editor does" {
@@ -336,11 +412,28 @@ test "dap: why it stopped" {
     let asked = dap_out(mut t)
     assert in_words(dap_ok(mut t, asked[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 3, "0x1")}]}")) == "stopped signal signal SIGSEGV: address not mapped at main.blood:2 in probe.main\n"
     t.go()
+    let went = dap_out(mut t)
+    let _ = dap_ok(mut t, went[0].seq, "{}")
     t.pause()
-    assert dap_lines(mut t) == "continue {\"threadId\":1}\npause {\"threadId\":1}\n"
+    assert dap_lines(mut t) == "pause {\"threadId\":1}\n"
     let _ = dap_event(mut t, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGSTOP\",\"threadId\":1}")
     let again = dap_out(mut t)
     assert in_words(dap_ok(mut t, again[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 3, "0x1")}]}")) == "stopped pause at main.blood:2 in probe.main\n"
+    // Any other signal that comes while a pause is on its way is said as what it is.
+    t.go()
+    let once = dap_out(mut t)
+    let _ = dap_ok(mut t, once[0].seq, "{}")
+    t.pause()
+    let _ = dap_out(mut t)
+    let _ = dap_event(mut t, "stopped", "{\"reason\":\"exception\",\"description\":\"signal SIGBUS\",\"threadId\":1}")
+    let last = dap_out(mut t)
+    assert in_words(dap_ok(mut t, last[0].seq, "{\"stackFrames\":[${a_call(1, "probe.main", "/p/main.blood", 3, "0x1")}]}")) == "stopped signal signal SIGBUS at main.blood:2 in probe.main\n"
+    // And the window can ask again, the first being spent.
+    t.go()
+    let more = dap_out(mut t)
+    let _ = dap_ok(mut t, more[0].seq, "{}")
+    t.pause()
+    assert dap_lines(mut t) == "pause {\"threadId\":1}\n"
 }
 
 test "dap: further along the same line is not another stop" {
@@ -387,7 +480,9 @@ test "dap: going on, a line at a time, and pausing" {
     assert dap_lines(mut t) == "stepIn {\"threadId\":7}\n"
     let _ = stop_at(mut t, "step", a_call(1, "probe.sum", "/p/main.blood", 18, "0x2000"))
     t.step(.Out)
-    assert dap_lines(mut t) == "stepOut {\"threadId\":7}\n"
+    let out = dap_out(mut t)
+    assert out.len() == 1 && out[0].command == "stepOut" && out[0].arguments == "{\"threadId\":7}"
+    let _ = dap_ok(mut t, out[0].seq, "null")
     t.pause()
     t.pause()
     assert dap_lines(mut t) == "pause {\"threadId\":7}\n"
@@ -721,9 +816,62 @@ test "dap: how it ends" {
     let _ = dap_ok(mut y, 1, ABLE)
     let _ = dap_event(mut y, "initialized", "{}")
     let said = dap_out(mut y)
-    assert dap_ok(mut y, seq_of(said, "launch"), "null").len() == 0 && y.status == .Starting
-    // And says that the program runs where it should stand still: no matter.
-    assert dap_no(mut y, seq_of(said, "configurationDone"), "notStopped").len() == 0 && y.status == .Starting
+    assert dap_ok(mut y, seq_of(said, "configurationDone"), "null").len() == 0 && dap_ok(mut y, seq_of(said, "launch"), "null").len() == 0 && y.status == .Starting
+    assert in_words(dap_no(mut y, seq_of(said, "launch"), "again")) == "" && in_words(dap_event(mut y, "process", "{\"systemProcessId\":5}")) == "running\n"
+}
+
+test "dap: each gdb is told that this is all when it needs to hear it, and never in the same breath as the program" {
+    // 15 starts the program when it hears of it, and stops listening if it is told anything right then.
+    let now = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut now, 1, ABLE)
+    let _ = dap_event(mut now, "initialized", "{}")
+    let said = dap_out(mut now)
+    assert [w.command.clone() for w in said] == ["initialize", "setFunctionBreakpoints", "configurationDone", "launch"]
+    let _ = dap_ok(mut now, seq_of(said, "setFunctionBreakpoints"), "{\"breakpoints\":[]}")
+    let _ = dap_ok(mut now, seq_of(said, "configurationDone"), "null")
+    let _ = dap_ok(mut now, seq_of(said, "launch"), "null")
+    // Until it says the program is there, it is told nothing: not even of a breakpoint.
+    now.stops([Stops { path: "/p/a.blood", lines: [1] }])
+    assert dap_out(mut now).len() == 0 && now.waits() && now.status == .Starting
+    assert in_words(dap_event(mut now, "process", "{\"systemProcessId\":9}")) == "running\n" && !now.waits()
+    // Then it is: stopped for a moment, as it takes no breakpoints while the program runs.
+    assert dap_lines(mut now) == "pause {\"threadId\":0}\n"
+    now.urge()
+    assert dap_out(mut now).len() == 0
+    // 16 and later take it badly before the program, and wait for it after: it is said again at once.
+    let later = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut later, 1, ABLE)
+    let _ = dap_event(mut later, "initialized", "{}")
+    let first = dap_out(mut later)
+    assert later.waits() && dap_no(mut later, seq_of(first, "configurationDone"), "launch or attach not specified").len() == 0
+    assert dap_lines(mut later) == "configurationDone \n" && !later.waits()
+    later.urge()
+    assert dap_out(mut later).len() == 0
+    // 14 lets it pass before the program and does nothing until it hears it after: when the
+    // program does not come, it is said once more, and only once.
+    let old = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    assert !old.waits()
+    let _ = dap_ok(mut old, 1, ABLE)
+    let _ = dap_event(mut old, "initialized", "{}")
+    let sent = dap_out(mut old)
+    let _ = dap_ok(mut old, seq_of(sent, "configurationDone"), "null")
+    assert dap_out(mut old).len() == 0 && old.waits()
+    old.urge()
+    assert dap_lines(mut old) == "configurationDone \n" && !old.waits()
+    old.urge()
+    assert dap_out(mut old).len() == 0
+    // `lldb` is never in this case; nor a conversation that is over.
+    let l = started(.Lldb, launch_of("/b/prog"), [])
+    let _ = dap_out(mut l)
+    l.urge()
+    assert !l.waits() && dap_out(mut l).len() == 0
+    let over = Talk.new(.Gdb, launch_of("/b/prog"), .En)
+    let _ = dap_ok(mut over, 1, ABLE)
+    let _ = dap_event(mut over, "initialized", "{}")
+    let _ = dap_out(mut over)
+    let _ = dap_event(mut over, "terminated", "{}")
+    over.urge()
+    assert !over.waits() && dap_out(mut over).len() == 0
 }
 
 test "dap: what it asks of the editor is refused, so that it does not wait" {

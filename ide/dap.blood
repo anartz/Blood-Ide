@@ -224,6 +224,8 @@ enum Node {
 enum Errand {
     Hello
     Launch
+    /// That this is all, said to `gdb` before it is told of the program.
+    Early
     Ready
     Traps
     Stops { file: u64, turn: u64 }
@@ -238,7 +240,6 @@ enum Errand {
     Cell { list: u64, row: u64 }
     Text { list: u64, row: u64, at: u64, len: u64, whole: u64 }
     Go
-    Hush
     Bye
     Nothing
 }
@@ -318,7 +319,10 @@ pub struct Talk {
     priv primed: bool = false
     priv set: bool = false
     /// The program has been asked for, and the debugger says it is there.
+    priv asked: bool = false
     priv started: bool = false
+    /// It has been told that this is all once more, after the program.
+    priv urged: bool = false
     priv seq: u64 = 1
     priv owed: Vec<Owed> = []
     priv body: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -333,6 +337,10 @@ pub struct Talk {
     priv hush: bool = false
     /// A pause the window asked for is on its way.
     priv pausing: bool = false
+    /// The request that last sent the program on, until the debugger answers it; and whether a
+    /// pause waits for that answer.
+    priv going: u64 = 0
+    priv due: bool = false
     /// The debugger says the program has stopped, and its stack has been asked for: whether the
     /// window is told depends on where.
     priv held: bool = false
@@ -397,7 +405,8 @@ fn lldb_setup(tty: Option<str>) -> Vec<str> {
 pub fn Talk.idle() -> Talk { Talk { speaks: .Gdb, launch: Launch { program: "", cwd: "" }, status: .Over } }
 
 pub fn Talk.new(speaks: Speaks, move launch: Launch, lang: Lang) -> Talk {
-    let t = Talk { speaks, lang, launch: move launch }
+    // `gdb` takes no breakpoints while the program runs.
+    let t = Talk { speaks, lang, launch: move launch, shy: speaks is .Gdb }
     // Lines from one, files by their path, and no start-up file of anybody's.
     t.body.push_str("{\"clientID\":\"fleam\",\"clientName\":\"Fleam Code Editor\",\"adapterID\":\"fleam\",\"linesStartAt1\":true,\"columnsStartAt1\":true,\"pathFormat\":\"path\",\"supportsVariableType\":true,\"supportsMemoryReferences\":true,\"supportsVariablePaging\":true,\"sourceInitFile\":false}")
     t.ask("initialize", .Hello)
@@ -458,6 +467,7 @@ fn Talk.send_launch(mut t: Talk) {
     }
     t.body.push_str("}")
     t.ask("launch", .Launch)
+    t.asked = true
 }
 
 /// Tells the debugger the breakpoints of one file.
@@ -476,8 +486,18 @@ fn Talk.send_stops(mut t: Talk, file: u64) {
 }
 
 /// Once it has answered the greeting and said it can be told where to stop: the breakpoints, the
-/// program and that this is all. `gdb` starts the program the moment it is told of it, so it is
-/// told last; `lldb` cannot be told where to stop before it knows the program, so it is told first.
+/// program and that this is all. `lldb` cannot be told where to stop before it knows the program,
+/// so it is told of the program first. `gdb` is told of it last, and each version starts it at a
+/// different moment:
+///
+/// - 14 when it hears that this is all, after the program;
+/// - 15 the moment it is told of the program. It runs it from inside that request, and what
+///   reaches it before the request has begun waits until the program next stops: told then that
+///   this is all, it answers nothing more, not even a pause, while the program runs;
+/// - 16 and later as 14, and it takes it as an error to hear it before the program.
+///
+/// So it is told that this is all before the program, which 14 and 15 let pass, and again after
+/// it only if it took that badly (`Early`) or the program does not come (`urge`).
 fn Talk.settle(mut t: Talk) {
     if !t.greeted || !t.primed || t.set { return }
     t.set = true
@@ -491,8 +511,25 @@ fn Talk.settle(mut t: Talk) {
         t.ask("setFunctionBreakpoints", .Traps)
     }
     t.sync()
-    if t.speaks is .Gdb { t.send_launch() }
-    if t.skills.ready { t.ask("configurationDone", .Ready) }
+    if t.speaks is .Lldb {
+        if t.skills.ready { t.ask("configurationDone", .Ready) }
+        return
+    }
+    if t.skills.ready { t.ask("configurationDone", .Early) }
+    t.send_launch()
+}
+
+/// The program has been asked of `gdb` and it has not said it is there, nor been told twice that
+/// this is all.
+pub fn Talk.waits(t: Talk) -> bool { t.speaks is .Gdb && t.asked && !t.started && !t.urged && t.skills.ready && t.status is .Starting }
+
+/// Tells `gdb` that this is all once more, for the one that starts the program only then. To be
+/// called when the program has not come a while after it was asked for: by then one that had
+/// started it takes no harm.
+pub fn Talk.urge(mut t: Talk) {
+    if !t.waits() { return }
+    t.urged = true
+    t.ask("configurationDone", .Ready)
 }
 
 /// The breakpoints there are to be, by file: all of them, each time. A file that is not in the
@@ -506,6 +543,8 @@ pub fn Talk.stops(mut t: Talk, all: Vec<Stops>) {
 /// Tells the debugger what has changed in the breakpoints, if it can be told now.
 fn Talk.sync(mut t: Talk) {
     if !t.set || t.status is .Over || t.leaving { return }
+    // `gdb` is told nothing between the program being asked for and being there: see `settle`.
+    if t.speaks is .Gdb && t.asked && !t.started { return }
     for w in t.want {
         let at = t.sent.len()
         for i in 0..t.sent.len() { if t.sent[i].path == w.path { at = i } }
@@ -529,8 +568,7 @@ fn Talk.sync(mut t: Talk) {
         // It has to be stopped for a moment to be told, and goes on at once.
         if !t.hush && !t.pausing {
             t.hush = true
-            t.body.push_str("{\"threadId\":${t.thread}}")
-            t.ask("pause", .Hush)
+            t.send_pause()
         }
         return
     }
@@ -540,17 +578,32 @@ fn Talk.sync(mut t: Talk) {
 /// The program goes on.
 pub fn Talk.go(mut t: Talk) {
     if !(t.status is .Stopped) { return }
-    t.body.push_str("{\"threadId\":${t.thread}}")
-    t.ask("continue", .Go)
+    t.send_on("continue")
     t.resumed()
 }
 
 /// One line more: over the calls in it, into the first of them, or out to whoever called this.
 pub fn Talk.step(mut t: Talk, how: Step) {
     if !(t.status is .Stopped) { return }
-    t.body.push_str("{\"threadId\":${t.thread}}")
-    t.ask(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" }, .Go)
+    t.send_on(match how { .Over => "next", .Into => "stepIn", .Out => "stepOut" })
     t.resumed()
+}
+
+/// Sends the program on, and remembers that the debugger has yet to answer.
+fn Talk.send_on(mut t: Talk, command: str) {
+    t.going = t.seq
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask(command, .Go)
+}
+
+/// Asks the debugger to stop the program: now, or as soon as it has answered what sent it on.
+/// `gdb` leaves a pause that reaches it in the same breath as that for when the program next
+/// stops by itself, which is no pause at all.
+fn Talk.send_pause(mut t: Talk) {
+    t.due = t.going != 0
+    if t.due { return }
+    t.body.push_str("{\"threadId\":${t.thread}}")
+    t.ask("pause", .Nothing)
 }
 
 pub fn Talk.pause(mut t: Talk) {
@@ -558,8 +611,7 @@ pub fn Talk.pause(mut t: Talk) {
     t.pausing = true
     // One that was on its way to tell the debugger something will do.
     if t.hush { t.hush = false; return }
-    t.body.push_str("{\"threadId\":${t.thread}}")
-    t.ask("pause", .Nothing)
+    t.send_pause()
 }
 
 /// Tells the debugger to end the program and itself. What it does with that is not waited for here.
@@ -950,9 +1002,17 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
     if r.reason == "step" { return .Step }
     if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
-    // One of them says of a pause that a signal stopped the program.
-    if r.reason == "pause" || t.pausing { return .Pause }
+    if r.reason == "pause" || (t.pausing && t.paused()) { return .Pause }
     .Signal(if said.is_empty() { r.reason.clone() } else { move said })
+}
+
+/// Whether the debugger says the program stopped as it does when it is asked to pause it. `gdb`
+/// calls it a pause; `lldb` says a signal stopped it, the one it stops programs with. Any other
+/// signal is the program's own trouble, even if it comes while a pause is on its way.
+fn Talk.paused(t: Talk) -> bool {
+    let r = t.reason
+    if r.reason == "pause" { return true }
+    t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
 }
 
 /// The program has stopped and this is its stack: the window is told, unless it is only further
@@ -970,8 +1030,7 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     if t.reason.reason == "breakpoint" && !t.pausing && here is .Some(h) && t.seen is .Some(s) {
         let further = h.pc != s.pc && h.pc != 0 && s.pc != 0 && h.line > 0 && Halted { pc: s.pc, ..h.clone() } == s
         if further {
-            t.body.push_str("{\"threadId\":${t.thread}}")
-            t.ask("continue", .Go)
+            t.send_on("continue")
             return
         }
     }
@@ -1014,6 +1073,8 @@ fn Talk.begun(mut t: Talk) {
     if t.status is .Starting { t.status = .Running }
     t.reports.push(.Running)
     for i in 0..t.sent.len() { t.mark(i) }
+    // What was kept from `gdb` while it started the program is told now.
+    t.sync()
 }
 
 fn Talk.answer(mut t: Talk, m: Packet) {
@@ -1039,6 +1100,12 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             }
             // `gdb` answers before it has even read the program: it says when the program is there.
             if t.speaks is .Lldb { t.begun() }
+        }
+        .Early => {
+            if !m.success && !t.urged {
+                t.urged = true
+                t.ask("configurationDone", .Ready)
+            }
         }
         .Stops { file, turn } => {
             if file >= t.sent.len() || t.sent[file].turn != turn { return }
@@ -1074,16 +1141,21 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             t.ask_stack()
         }
         .Go => {
+            let last = m.request_seq == t.going
+            if last { t.going = 0 }
             // It could not go on: it is still where it was, and the window is told so again.
             if !m.success && t.status is .Running && !t.held && m.message != "notStopped" {
                 t.held = true
+                t.due = false
                 t.seen = .None
                 t.stop += 1
                 t.ask_stack()
+            } else if last && t.due && t.status is .Running && !t.held {
+                t.send_pause()
             }
         }
         .Scopes { .. } | .Level { .. } | .Elems { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
-        .Ready | .Traps | .Hush | .Bye | .Nothing => ()
+        .Ready | .Traps | .Bye | .Nothing => ()
     }
 }
 
@@ -1129,20 +1201,22 @@ fn Talk.happened(mut t: Talk, m: Packet) {
     } else if m.event == "stopped" {
         if t.status is .Over { return }
         t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
-        t.begun()
         // The window is only told once it is known where: until then it is as if it ran.
         if t.status is .Stopped { t.resumed() }
         t.held = true
+        t.going = 0
+        t.due = false
+        t.begun()
         t.stop += 1
         if t.reason.thread != 0 { t.thread = t.reason.thread }
-        let quiet = t.hush && (t.reason.reason == "pause" || t.reason.reason == "signal" || t.reason.reason == "exception")
+        // Only the stop that was asked for is kept from the window: any other is the program's own.
+        let quiet = t.hush && t.paused()
         t.hush = false
         // What was waiting for it to stop is told now.
         t.sync()
         if quiet && !t.pausing {
             t.held = false
-            t.body.push_str("{\"threadId\":${t.thread}}")
-            t.ask("continue", .Go)
+            t.send_on("continue")
             return
         }
         if t.thread == 0 { t.ask("threads", .Threads { stop: t.stop }) } else { t.ask_stack() }

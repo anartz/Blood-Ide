@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
 /// Debugging with the real debuggers, where there are any: from building a program to the value
-/// of each of its variables, and nothing left running afterwards.
+/// of each of its variables, and nothing left running afterwards. And with debuggers that are not
+/// there, do not answer or talk nonsense: none of them holds the window or stays behind.
 namespace ide
 
 /// A program with something of every kind in it.
@@ -54,6 +55,24 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let deep = down(5)
     std.sys.Stdio.write_out("${word} ${minus} ${ratio} ${yes} ${letter} ${total} ${n} ${deep} ${names.len()} ${pair.1}\n")?
     std.sys.Stdio.write_out("${bag.name}\n")?
+}
+"#
+
+/// One that goes round until it is stopped.
+const SLOW: str = r#"namespace probe
+
+fn tick(n: u64) -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(10))
+    n + 1
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("go\n")?
+    let n: u64 = 0
+    while n < 100000 {
+        n = tick(n)
+    }
+    std.sys.Stdio.write_out("done\n")?
 }
 "#
 
@@ -169,100 +188,216 @@ fn listed_as(vars: Vec<Var>) -> str {
     out
 }
 
-/// Whether a text is the one expected. When it is not, both go to the test's output.
-fn same(got: str, want: str) -> bool needs { std.sys.Stdio } {
-    if got != want { std.sys.Stdio.eprintln("got    <<${got}>>\nwanted <<${want}>>") }
-    got == want
+/// What was found wrong in a session: nothing, when all is as it should be. It is put together
+/// instead of stopping at the first thing, because a test that stops halfway leaves a program running.
+struct Wrong { all: str = "" }
+
+fn Wrong.same(mut w: Wrong, what: str, got: str, want: str) { if got != want { w.all.push("${what}: got <<${got}>> wanted <<${want}>>\n") } }
+
+fn Wrong.has(mut w: Wrong, what: str, got: str, part: str) { if !got.contains(part) { w.all.push("${what}: <<${got}>> has no <<${part}>>\n") } }
+
+fn Wrong.unless(mut w: Wrong, what: str, fine: bool) { if !fine { w.all.push("${what}\n") } }
+
+/// The numbers of the calls in the last stop there is in these reports.
+fn calls_in(reports: Vec<Report>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for r in reports { if r is .Stopped { calls, .. } { out = [c.ref for c in calls] } }
+    out
 }
 
-/// Whether a text starts as expected.
-fn begins(got: str, want: str) -> bool needs { std.sys.Stdio } {
-    if !got.starts_with(want) { std.sys.Stdio.eprintln("got    <<${got}>>\nwanted <<${want}…>>") }
-    got.starts_with(want)
+/// The number of the call of a function in the last stop there is in these reports. Zero if it is not in it.
+fn call_named(reports: Vec<Report>, name: str) -> u64 {
+    let out: u64 = 0
+    for r in reports { if r is .Stopped { calls, .. } { for c in calls { if c.name == name { out = c.ref } } } }
+    out
 }
 
-/// From a breakpoint to every kind of value, a step and the end, with one debugger.
-fn whole_session(speaks: Speaks) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { std.sys.IoError, Trouble } {
+/// Everything the program wrote, in these reports.
+fn written(reports: Vec<Report>) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for r in reports { if r is .Output { bytes, program } { if program { out.push_bytes(bytes) } } }
+    out
+}
+
+/// A session with one of the debuggers of a kind that are here, for the program in `dir`. Nothing
+/// if there is none of that kind, which is said in the test's output.
+fn session(speaks: Speaks, dir: str, stops: Vec<Stops>, over: Vec<str>) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } fails { Trouble } {
     let with = on_hand(speaks)
     if with.is_empty() {
         std.sys.Stdio.eprintln("skipped: there is no ${if speaks is .Gdb { "gdb" } else { "lldb-dap" }} here")
-        return
+        return .None
     }
-    let t = std.r#test.TempDir.new()?
-    defer std.r#test.TempDir.close(move t)?
-    let path = project(t.join("pro yecto ñ")?, PROBE)?
-    let plan = plan_in(parent(path) ?? "", move with)?
-    let (dir, program) = (plan.dir.clone(), plan.program.clone())
+    for a in mut with { for o in over { a.env.push(o.clone()) } }
+    let plan = plan_in(dir, move with)?
     let d = Debugger.new(.En)
-    defer Debugger.stop(move d)
-    d.mark([Stops { path: path.clone(), lines: [47, 20] }])
+    d.mark(stops)
     d.start(move plan, std.sys.Clock.now())
-    assert d.phase == .Building
+    .Some(move d)
+}
+
+/// From a breakpoint to every kind of value, a step and the end, with one debugger.
+fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let plan = plan_for(path) catch { Trouble { en, .. } => return en }
+    let (dir, program) = (plan.dir.clone(), plan.program.clone())
+    w.unless("it builds first", d.phase == .Building)
     let got: Vec<Report> = []
     let longest = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
     let said = in_words(got)
     // It was built, both breakpoints are where they were asked for, and it has stopped at the first it came to.
-    assert said.contains("say $$ blood --no-color build probe.main --dev --symbols -o ${program}|") && said.contains("marked main.blood: 47>47 20>20\n")
-    assert said.contains("stopped breakpoint at main.blood:20 in probe.sum probe.main main")
-    assert d.phase == .Stopped && longest < 100 && is_dir(dir) && stamp(program) is .Some(_)
+    w.has("the build", said, "say $$ blood --no-color build probe.main --dev --symbols -o ${program}|")
+    w.has("the breakpoints", said, "marked main.blood: 47>47 20>20\n")
+    w.has("the first stop", said, "stopped breakpoint at main.blood:20 in probe.sum probe.main main")
+    w.unless("stopped, without holding anybody (${longest} ms)", d.phase == .Stopped && longest < 100 && is_dir(dir) && stamp(program) is .Some(_))
     let pid = d.pid()
-    assert pid != 0 && lives("${pid}")
-    let calls: Vec<u64> = []
-    for r in got { if r is .Stopped { calls: c, .. } { calls = [x.ref for x in c] } }
+    w.unless("the program is there", pid != 0 && lives("${pid}"))
+    let calls = calls_in(got)
+    if calls.len() < 2 { return "${w.all}no stack: ${said}" }
     // What the function was given and what it has, each with Blood's name for its type.
     let inner = inside(mut d, calls[0])
-    assert same(listed_as(inner), "p=:Point+ times=4:u64 total=0:i64 i=0:u64 step=3:i64 ")
-    assert same(listed_as(inside(mut d, var_named(inner, "p").ref)), "x=-2:i64 y=5:i64 ")
-    // Whoever called it has its own, as they are in the middle of that line.
+    w.same("the inner call", listed_as(inner), "p=:Point+ times=4:u64 total=0:i64 i=0:u64 step=3:i64 ")
+    w.same("a structure given to it", listed_as(inside(mut d, var_named(inner, "p").ref)), "x=-2:i64 y=5:i64 ")
+    // Whoever called it has its own, as they are in the middle of that line: `n` is not there yet,
+    // and what the compiler keeps for itself is not shown.
     let outer = inside(mut d, calls[1])
-    assert begins(listed_as(outer), "word=\"añil\":str small=200:u8 minus=-7:i32 ratio=1.5:f64 yes=true:bool letter=110:u8 bag=:Bag+ names=:[str; 2]+ pair=")
-    assert var_named(outer, "total").text == "24" && var_named(outer, "n").text == "<none>" && var_named(outer, "__fmt0").text == "<none>"
-    // A tuple is not described by Blood: it is said, not made up.
     let pair = var_named(outer, "pair")
-    assert !pair.known && pair.ref == 0 && pair.text.contains("does not describe")
-    // A structure, a `Vec` inside it, a text in the heap of its own.
+    w.same("the outer call", listed_as(outer), "word=\"añil\":str small=200:u8 minus=-7:i32 ratio=1.5:f64 yes=true:bool letter=110:u8 bag=:Bag+ names=:[str; 2]+ pair=${pair.text}?: total=24:f64 ")
+    // A tuple is not described by Blood: it is said, not made up.
+    w.unless("a tuple is said not to be known", !pair.known && pair.ref == 0 && pair.text.contains("does not describe"))
+    // A structure, a `Vec` inside it, a text of its own, and two things Blood does not describe.
     let bag = inside(mut d, var_named(outer, "bag").ref)
-    assert begins(listed_as(bag), "name=\"first\":str points=2 items:Vec_Point+ best=") && var_named(bag, "on").text == "true"
-    assert !var_named(bag, "best").known && !var_named(bag, "note").known && var_named(bag, "note").kind == "Option_Str"
+    let none = "(Blood does not describe this type to debuggers yet)?"
+    w.same("a structure", listed_as(bag), "name=\"first\":str points=2 items:Vec_Point+ best=${none}:Option_Point note=${none}:Option_Str on=true:bool ")
     let points = inside(mut d, var_named(bag, "points").ref)
-    assert same(listed_as(points), "[0]=:Point+ [1]=:Point+ ")
-    assert same(listed_as(inside(mut d, var_named(points, "[1]").ref)), "x=-2:i64 y=5:i64 ")
-    assert same(listed_as(inside(mut d, var_named(outer, "names").ref)), "[0]=\"one\":str [1]=\"two\":str ")
+    w.same("what a Vec holds", listed_as(points), "[0]=:Point+ [1]=:Point+ ")
+    w.same("one of them", listed_as(inside(mut d, var_named(points, "[1]").ref)), "x=-2:i64 y=5:i64 ")
+    w.same("an array of texts", listed_as(inside(mut d, var_named(outer, "names").ref)), "[0]=\"one\":str [1]=\"two\":str ")
     // A number that is nobody's opens nothing.
-    assert inside(mut d, 99999).is_empty() && inside(mut d, 0).is_empty()
-    // One line on, and then to the other breakpoint.
+    w.unless("nothing under a number that is nobody's", inside(mut d, 99999).is_empty() && inside(mut d, 0).is_empty())
+    // One line on: the loop goes round, and where exactly the next line starts is for each debugger to say.
     got.clear()
     d.step(.Over)
     let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) }
-    // The loop goes round: where exactly the next line starts is for each debugger to say.
     let stepped = in_words(got)
-    assert begins(stepped, "running\nstopped step at main.blood:1") && (stepped.contains(":18 in probe.sum probe.main") || stepped.contains(":19 in probe.sum probe.main"))
+    w.unless("a step: ${stepped}", stepped.starts_with("running\nstopped step at main.blood:1") && (stepped.contains(":18 in probe.sum probe.main") || stepped.contains(":19 in probe.sum probe.main")))
+    // Then to the other breakpoint, with the first one taken away while it is stopped.
     got.clear()
     d.mark([Stops { path: path.clone(), lines: [47] }])
     d.go()
     let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) }
     let next = in_words(got)
-    assert next.contains("marked main.blood: 47>47\n") && next.contains("stopped breakpoint at main.blood:47 in probe.main")
+    w.has("the breakpoints, changed", next, "marked main.blood: 47>47\n")
+    w.has("the second stop", next, "stopped breakpoint at main.blood:47 in probe.main")
+    w.same("now it has them all", var_named(inside(mut d, calls_in(got)[0]), "deep").text, "5")
     // To the end: what it writes comes as it writes it, and then how it ended.
     got.clear()
     d.go()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
-    let end = in_words(got)
-    assert same(end, "running\nout añil -7 1.5 true 110 24.0 18 5 2 5|first|\nended 0\n")
+    w.same("the end", in_words(got), "running\nout añil -7 1.5 true 110 24.0 18 5 2 5|first|\nended 0\n")
     // Nothing is left: no program, no folder, no session.
-    assert d.phase == .Idle && d.pid() == 0 && is_over("${pid}") && stamp(dir) is .None && d.wake() is .None
+    w.unless("nothing is left", d.phase == .Idle && d.pid() == 0 && is_over("${pid}") && stamp(dir) is .None && d.wake() is .None)
+    w.all
 }
 
 test "debugger: with gdb, from a breakpoint to every kind of value and on to the end" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
         if std.os.windows() { return }
-        whole_session(.Gdb)?
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pro yecto ñ")?, PROBE)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        defer Debugger.stop(move d)
+        assert whole_session(mut d, path) == ""
     }
 }
 
 test "debugger: with lldb, from a breakpoint to every kind of value and on to the end" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
         if std.os.windows() { return }
-        whole_session(.Lldb)?
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("pro yecto ñ")?, PROBE)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [47, 20] }], [])? else { return }
+        defer Debugger.stop(move d)
+        assert whole_session(mut d, path) == ""
+    }
+}
+
+fn is_running(reports: Vec<Report>) -> bool { reports.any { r => r is .Running } }
+
+/// A program that does not stop by itself: paused before it has ever stopped, sent on, paused
+/// again, and told where to stop while it runs.
+fn pausing(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    // With no breakpoint it runs, and says so once it is past its start.
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    w.unless("it runs: ${in_words(got)}", d.phase == .Running && in_words(got).ends_with("running\nout go|\n"))
+    let pid = d.pid()
+    // It has never stopped, so nothing is known of its threads yet.
+    got.clear()
+    d.pause()
+    let _ = pump(mut d, 5000, mut got) { g => has_stopped(g) || is_done(g) }
+    let first = in_words(got)
+    w.unless("paused before it had ever stopped: ${first}", first.starts_with("stopped pause at main.blood:") && first.contains(" probe.main") && d.phase == .Stopped)
+    if !(d.phase is .Stopped) { return w.all }
+    // What it has can be looked at, as at any stop.
+    w.same("what it has can be looked at", var_named(inside(mut d, call_named(got, "probe.main")), "n").kind, "u64")
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_running(g) }
+    w.same("it goes on", in_words(got), "running\n")
+    got.clear()
+    d.pause()
+    // Asked twice, it is one pause.
+    d.pause()
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    let second = in_words(got)
+    w.unless("paused again: ${second}", second.starts_with("stopped pause at main.blood:") && d.phase == .Stopped)
+    // Told where to stop while it runs: it stops there, and nowhere on the way to being told.
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_running(g) }
+    got.clear()
+    d.mark([Stops { path: path.clone(), lines: [4] }])
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    // What is below `main` is for each debugger to say.
+    w.unless("a breakpoint put while it runs: ${in_words(got)}", in_words(got).starts_with("marked main.blood: 4>4\nstopped breakpoint at main.blood:4 in probe.tick probe.main main"))
+    // Taken away while it is stopped, and it runs on until it is ended.
+    got.clear()
+    d.mark([])
+    d.go()
+    let _ = pump(mut d, 2000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.same("no breakpoint, no stop", in_words(got), "running\nmarked main.blood:\n")
+    w.unless("the program is still there", pid != 0 && lives("${pid}"))
+    got.clear()
+    d.halt(std.sys.Clock.now())
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.same("ended by the window", in_words(got), "ended -\n")
+    w.unless("nothing is left", d.phase == .Idle && is_over("${pid}"))
+    w.all
+}
+
+test "debugger: with gdb, a program that never stops by itself is paused, sent on and told where to stop" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], [])? else { return }
+        defer Debugger.stop(move d)
+        assert pausing(mut d, path) == ""
+    }
+}
+
+test "debugger: with lldb, a program that never stops by itself is paused, sent on and told where to stop" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], [])? else { return }
+        defer Debugger.stop(move d)
+        assert pausing(mut d, path) == ""
     }
 }
