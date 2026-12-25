@@ -616,20 +616,34 @@ test "dap: bytes that are not a text are never shown as one" {
     assert open_plain(mut l, at, a_var("s", "", "str", 4, "")) == no_text
 }
 
+/// How `gdb` is asked where something of this call is, by its own scripts.
+fn where_is(what: str) -> str { "{\"expression\":\"python print(int((gdb.selected_frame().read_var(${what}).address))\",\"frameId\":1000,\"context\":\"repl\"}" }
+
 test "dap: gdb is asked where a text is by its name, and only by a plain one" {
     let (g, at) = halted(.Gdb)
     let asked = open_with(mut g, at, "${a_var("word", "", "struct str", 5, ",\"namedVariables\":0")},${a_var("x #2", "", "struct str", 6, ",\"namedVariables\":0")}")
     // The second is hidden behind another of the same name: it cannot be asked for, and is not.
-    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == "{\"expression\":\"&word\",\"frameId\":1000,\"context\":\"watch\"}"
-    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"0x7ffc10\",\"type\":\"struct str *\",\"memoryReference\":\"0x7ffc10\",\"variablesReference\":8}")
+    assert asked.len() == 1 && asked[0].command == "evaluate" && asked[0].arguments == where_is("'word')")
+    // It answers with a plain number, and the 24 bytes are read from there.
+    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"8387600\\n\",\"variablesReference\":0}")
     let read = dap_out(mut g)
     assert read[0].arguments == "{\"memoryReference\":\"0x7ffc10\",\"offset\":0,\"count\":24}"
     assert in_words(dap_ok(mut g, read[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("first"), .Standard)}\"}")) == "vars x #2=(its text cannot be read)?:str word=\"first\":str\n"
-    // If it does not know the name after all, nothing is read.
+    // If it cannot say where, or says something that is not a place, nothing is read.
     let again = open_with(mut g, at, a_var("word", "", "struct str", 5, ""))
-    assert in_words(dap_no(mut g, again[0].seq, "No symbol \\\"word\\\" in current context.")) == "vars word=(its text cannot be read)?:str\n"
-    // A name that is more than a name never reaches what the debugger is asked to work out.
-    for name in ["a)+$$_shell(\\\"x\\\")", "a b", "a.b", "1a", "", "ñ"] {
+    assert in_words(dap_no(mut g, again[0].seq, "Error occurred in Python: Variable 'word' not found.")) == "vars word=(its text cannot be read)?:str\n"
+    for said in ["{\"result\":\"None\\n\"}", "{\"result\":\"\"}", "{\"result\":\"-5\\n\"}", "{}", "7"] {
+        let once = open_with(mut g, at, a_var("word", "", "struct str", 5, ""))
+        assert in_words(dap_ok(mut g, once[0].seq, said)) == "vars word=(its text cannot be read)?:str\n" && dap_out(mut g).len() == 0
+    }
+    // A name that means something else to C is a name like any other here.
+    for name in ["short", "long", "int", "union", "new", "class", "x"] {
+        let one = open_with(mut g, at, a_var(name, "", "struct str", 5, ""))
+        assert one.len() == 1 && one[0].arguments == where_is("'${name}')")
+        let _ = dap_no(mut g, one[0].seq, "no")
+    }
+    // A name that is more than a name never reaches what the debugger is asked to run.
+    for name in ["a')+__import__('os').system('x')+('", "a b", "a.b", "1a", "", "ñ", "a'", "a\\\\"] {
         assert open_plain(mut g, at, a_var(name, "", "struct str", 5, "")).contains("=(its text cannot be read)?:str")
     }
 }
@@ -680,23 +694,50 @@ test "dap: structures, what Blood does not describe, arrays and pointers" {
     let none = "(Blood does not describe this type to debuggers yet)?"
     assert in_words(got) == "vars p=0x5000:Point *+ names=:[str; 2]+ best=${none}:Option_Point pair=${none}: bag=:Bag+\n"
     let rows = vars_in(got)
-    // A structure opens into its fields, each asked for by its full name.
+    // A structure opens into its fields, each asked for through the one it is in.
     let fields = { g.open(var_named(rows, "bag").ref); dap_out(mut g) }
     assert fields[0].arguments == "{\"variablesReference\":10}"
-    let _ = dap_ok(mut g, fields[0].seq, "{\"variables\":[${a_var("name", "", "struct str", 20, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&bag.name\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    let _ = dap_ok(mut g, fields[0].seq, "{\"variables\":[${a_var("name", "", "struct str", 20, "")},${a_var("a b", "", "struct str", 21, "")}]}")
+    assert dap_lines(mut g) == "evaluate ${where_is("'bag')['name']")}\n"
     // An array into what it holds, with its places numbered as the code numbers them.
     let items = { g.open(var_named(rows, "names").ref); dap_out(mut g) }
     let _ = dap_ok(mut g, items[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 30, "")},${a_var("1", "7", "u64", 0, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&names[0]\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert dap_lines(mut g) == "evaluate ${where_is("'names')[0]")}\n"
     // A pointer into what it points at.
     let target = { g.open(var_named(rows, "p").ref); dap_out(mut g) }
     let _ = dap_ok(mut g, target[0].seq, "{\"variables\":[${a_var("value", "", "struct str", 40, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&(*p)\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert dap_lines(mut g) == "evaluate ${where_is("'p').dereference()")}\n"
     // A debugger that refuses to say what something has inside: it is said so.
     let (l, lat) = halted(.Lldb)
     let asked = open_with(mut l, lat, a_var("bag", "Bag @ 0x10", "Bag", 10, ""))
     assert in_words(dap_no(mut l, asked[0].seq, "invalid reference")) == "vars bag=(the debugger cannot read it)?:Bag\n"
+}
+
+test "dap: bytes in a row are read from the program's memory, as numbers" {
+    let (g, at) = halted(.Gdb)
+    // `gdb` writes them as a text of its own, and gives no way into them: where they are is asked.
+    let asked = open_with(mut g, at, "${a_var("bytes", "\\\"\\\\000\\\\177\\\\200\\\\377\\\"", "u8 [4]", 0, "")},${a_var("signed", "\\\"\\\\200\\\\377\\\\177\\\"", "i8 [3]", 0, "")},${a_var("x #2", "\\\"a\\\"", "u8 [1]", 0, "")}")
+    assert [w.arguments.clone() for w in asked] == [where_is("'signed')"), where_is("'bytes')")]
+    let _ = dap_ok(mut g, asked[0].seq, "{\"result\":\"24576\\n\"}")
+    let got = dap_ok(mut g, asked[1].seq, "{\"result\":\"20480\\n\"}")
+    assert in_words(got) == "vars x #2=(the debugger cannot read them)?:[u8; 1] signed=:[i8; 3]+ bytes=:[u8; 4]+\n"
+    let rows = vars_in(got)
+    g.open(var_named(rows, "bytes").ref)
+    g.open(var_named(rows, "signed").ref)
+    let reads = dap_out(mut g)
+    assert [w.arguments.clone() for w in reads] == ["{\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":4}", "{\"memoryReference\":\"0x6000\",\"offset\":0,\"count\":3}"]
+    assert in_words(dap_ok(mut g, reads[0].seq, "{\"data\":\"${std.enc.base64_str([0u8, 127u8, 128u8, 255u8], .Standard)}\"}")) == "vars [0]=0:u8 [1]=127:u8 [2]=128:u8 [3]=255:u8\n"
+    assert in_words(dap_ok(mut g, reads[1].seq, "{\"data\":\"${std.enc.base64_str([128u8, 255u8, 127u8], .Standard)}\"}")) == "vars [0]=-128:i8 [1]=-1:i8 [2]=127:i8\n"
+    // Fewer than were asked for, or none: not shown as if they were all.
+    g.open(var_named(rows, "bytes").ref)
+    let short = dap_out(mut g)
+    assert in_words(dap_ok(mut g, short[0].seq, "{\"data\":\"AAA=\"}")) == "vars =(the debugger cannot read them)?:\n"
+    g.open(var_named(rows, "bytes").ref)
+    let refused = dap_out(mut g)
+    assert in_words(dap_no(mut g, refused[0].seq, "Cannot access memory at address 0x5000")) == "vars =(the debugger cannot read them)?:\n"
+    // Where it cannot say where they are, they stay unread.
+    let lost = open_with(mut g, at, a_var("bytes", "\\\"a\\\"", "u8 [1]", 0, ""))
+    assert in_words(dap_ok(mut g, lost[0].seq, "{\"result\":\"None\\n\"}")) == "vars bytes=(the debugger cannot read them)?:[u8; 1]\n"
 }
 
 test "dap: a Vec is shown as so many things, which are listed a hundred at a time" {
@@ -705,31 +746,101 @@ test "dap: a Vec is shown as so many things, which are listed a hundred at a tim
     let buf = "${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "250", "u64", 0, "")},${a_var("cap", "256", "u64", 0, "")}"
     let _ = dap_ok(mut g, seq_with(probes, ":10}"), "{\"variables\":[${a_var("items", "", "struct buf", 20, ",\"namedVariables\":3")}]}")
     let _ = dap_ok(mut g, seq_with(probes, ":11}"), "{\"variables\":[${a_var("items", "", "struct buf", 22, ",\"namedVariables\":3")}]}")
-    let _ = dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[${a_var("ptr", "0x6000 \\\"abc\\\"", "u8 *", 23, ",\"memoryReference\":\"0x6000\"")},${a_var("len", "1", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
+    let _ = dap_ok(mut g, seq_with(probes, ":12}"), "{\"variables\":[${a_var("ptr", "0x6000 \\\"abc\\\"", "u8 *", 23, ",\"memoryReference\":\"0x6000\"")},${a_var("len", "300", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
     let inner = dap_out(mut g)
     assert inner.len() == 2
     let _ = dap_ok(mut g, seq_with(inner, ":20}"), "{\"variables\":[${buf}]}")
     let got = dap_ok(mut g, seq_with(inner, ":22}"), "{\"variables\":[${a_var("ptr", "0x0", "struct Point *", 21, ",\"memoryReference\":\"0x0\"")},${a_var("len", "0", "u64", 0, "")},${a_var("cap", "0", "u64", 0, "")}]}")
     // What a call has comes from `gdb` last declared first, and is shown the other way round.
-    assert in_words(got) == "vars raw=1 item:buf+ empty=0 items:Vec_Point points=250 items:Vec_Point+\n"
-    // Opened, the first hundred are asked for, as an array of that type in memory; and it says there are more.
+    assert in_words(got) == "vars raw=300 items:buf+ empty=0 items:Vec_Point points=250 items:Vec_Point+\n"
+    // Opened, `gdb` is told what the first hundred are, by the type of what points at them, and
+    // then asked for them by the name it was told to keep them under.
     let rows = vars_in(got)
     let first = { g.open(var_named(rows, "points").ref); dap_out(mut g) }
-    assert first[0].command == "evaluate" && first[0].arguments == "{\"expression\":\"*(struct Point *)0x5000@100\",\"frameId\":1000,\"context\":\"watch\"}"
-    let _ = dap_ok(mut g, first[0].seq, "{\"result\":\"\",\"variablesReference\":60,\"indexedVariables\":100}")
+    assert first.len() == 1 && first[0].command == "evaluate" && first[0].arguments.starts_with("{\"expression\":\"python gdb.set_convenience_variable('fleam")
+    assert first[0].arguments.ends_with(".array(100 - 1).pointer()).dereference())(gdb.selected_frame().read_var('points')['items']['ptr']))\",\"frameId\":1000,\"context\":\"repl\"}")
+    assert dap_ok(mut g, first[0].seq, "{\"result\":\"\"}").len() == 0
+    let named = dap_out(mut g)
+    assert named.len() == 1 && named[0].arguments.starts_with("{\"expression\":\"$$fleam") && named[0].arguments.ends_with("\",\"frameId\":1000,\"context\":\"watch\"}")
+    let _ = dap_ok(mut g, named[0].seq, "{\"result\":\"\",\"variablesReference\":60,\"indexedVariables\":100}")
     let list = dap_out(mut g)
     assert list[0].arguments == "{\"variablesReference\":60}"
+    // And it says there are more. What each one has is asked for through what points at them.
     let shown = dap_ok(mut g, list[0].seq, "{\"variables\":[${a_var("0", "", "struct str", 61, "")},${a_var("1", "5", "u64", 0, "")}]}")
-    assert dap_lines(mut g) == "evaluate {\"expression\":\"&((struct Point *)0x5000)[0]\",\"frameId\":1000,\"context\":\"watch\"}\n" && shown.len() == 0
-    // `lldb` writes the same another way.
+    assert dap_lines(mut g) == "evaluate ${where_is("'points')['items']['ptr'][0]")}\n" && shown.len() == 0
+    // Bytes are read from memory, a hundred at most, whoever holds them.
+    g.open(var_named(rows, "raw").ref)
+    let read = dap_out(mut g)
+    assert read.len() == 1 && read[0].arguments == "{\"memoryReference\":\"0x6000\",\"offset\":0,\"count\":100}"
+    let words = in_words(dap_ok(mut g, read[0].seq, "{\"data\":\"${std.enc.base64_str(Vec.filled(100, 7u8), .Standard)}\"}"))
+    assert words.starts_with("vars [0]=7:u8 [1]=7:u8 ") && words.ends_with(" [99]=7:u8 …\n")
+    // `gdb` will not be told: what it says is shown instead.
+    g.open(var_named(rows, "points").ref)
+    let again = dap_out(mut g)
+    assert in_words(dap_no(mut g, again[0].seq, "Error occurred in Python: There is no member named items.")) == "vars =(the debugger cannot list them: Error occurred in Python: There is no member named items.)?:\n"
+    // One that has no name to be asked for by is counted, not listed.
+    let hidden = open_with(mut g, at, a_var("v #2", "", "struct Vec_Point", 10, ""))
+    let _ = dap_ok(mut g, hidden[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
+    let deeper = dap_out(mut g)
+    assert in_words(dap_ok(mut g, deeper[0].seq, "{\"variables\":[${buf}]}")) == "vars v #2=250 items (they cannot be listed from here):Vec_Point\n"
+}
+
+test "dap: what a list holds is taken from the program's own words, not from lldb" {
+    // `lldb` says every list holds what the first one it looked at holds: here, bytes.
+    let said = "${a_var("ptr", "0x0000000000005000", "unsigned char *", 21, ",\"memoryReference\":\"0x10\"")},${a_var("len", "3", "unsigned long", 0, "")},${a_var("cap", "8", "unsigned long", 0, "")}"
+    let cases: Vec<(str, str, str)> = [
+        ("Vec_Point", "v=3 items:Vec_Point+", "evaluate {\"expression\":\"*(Point (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        ("Vec_Str", "v=3 items:Vec_Str+", "evaluate {\"expression\":\"*(str (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        ("Vec_u32", "v=3 items:Vec_u32+", "evaluate {\"expression\":\"*(unsigned int (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"),
+        // Bytes are read from memory as they are.
+        ("Vec_u8", "v=3 items:Vec_u8+", "readMemory {\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":3}\n"),
+        ("Vec_i8", "v=3 items:Vec_i8+", "readMemory {\"memoryReference\":\"0x5000\",\"offset\":0,\"count\":3}\n"),
+        // Things of a name two types share, things with no name, and a list the program says nothing of.
+        ("Vec_Twin", "v=3 items (of a type called Twin, of which this program has more than one: this debugger cannot list them):Vec_Twin", ""),
+        ("Vec_Odd", "v=3 items (of a type with no name: they cannot be listed):Vec_Odd", ""),
+        ("Vec_Nope", "v=3 items (this debugger cannot tell what they are):Vec_Nope", ""),
+    ]
+    for (kind, want, asks) in cases {
+        let l = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
+        let got = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+        let lp = open_with(mut l, calls_in(got)[0], a_var("v", "${kind} @ 0x10", kind, 10, ""))
+        let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
+        let li = dap_out(mut l)
+        let lgot = dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")
+        assert in_words(lgot) == "vars ${want}\n"
+        if !asks.is_empty() {
+            l.open(vars_in(lgot)[0].ref)
+            assert dap_lines(mut l) == asks
+        }
+    }
+    // Where the program's words could not be read, nothing is said of what any list holds.
     let (l, lat) = halted(.Lldb)
     let lp = open_with(mut l, lat, a_var("v", "Vec_u8 @ 0x10", "Vec_u8", 10, ""))
     let _ = dap_ok(mut l, lp[0].seq, "{\"variables\":[${a_var("items", "buf @ 0x10", "buf", 20, "")}]}")
     let li = dap_out(mut l)
-    let lgot = dap_ok(mut l, li[0].seq, "{\"variables\":[${a_var("ptr", "0x0000000000005000 \\\"abc\\\"", "unsigned char *", 21, ",\"memoryReference\":\"0x10\"")},${a_var("len", "3", "unsigned long", 0, "")},${a_var("cap", "8", "unsigned long", 0, "")}]}")
-    assert in_words(lgot) == "vars v=3 items:Vec_u8+\n"
-    l.open(vars_in(lgot)[0].ref)
-    assert dap_lines(mut l) == "evaluate {\"expression\":\"*(unsigned char (*)[3])0x5000\",\"frameId\":1000,\"context\":\"watch\"}\n"
+    assert in_words(dap_ok(mut l, li[0].seq, "{\"variables\":[${said}]}")) == "vars v=3 items (this debugger cannot tell what they are):Vec_u8\n"
+}
+
+test "dap: what lldb says of a type two share, or of where a pointer leads, is not passed on" {
+    let l = started(.Lldb, Launch { types: sample_types(), ..launch_of("/b/prog") }, [])
+    let stop = stop_at(mut l, "breakpoint", a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000"))
+    let at = calls_in(stop)[0]
+    // Two types are called `Twin`: neither is looked into. One called `Point` is one type, said twice.
+    let probes = open_with(mut l, at, "${a_var("t", "Twin @ 0x10", "Twin", 10, "")},${a_var("p", "Point @ 0x20", "Point", 11, "")},${a_var("k", "Link @ 0x30", "Link", 12, "")}")
+    assert [w.arguments.clone() for w in probes] == ["{\"variablesReference\":11}", "{\"variablesReference\":12}"]
+    let _ = dap_ok(mut l, probes[0].seq, "{\"variables\":[${a_var("x", "1", "long", 0, "")}]}")
+    let got = dap_ok(mut l, probes[1].seq, "{\"variables\":[${a_var("next", "0x0000000000005000", "Bag *", 30, "")}]}")
+    assert in_words(got) == "vars t=(this program has more than one type called Twin, and this debugger takes them for one)?:Twin p=:Point+ k=:Link+\n"
+    // What a `Link` points at differs from one to another: the place is shown, not what `lldb` makes of it.
+    let rows = vars_in(got)
+    let inside = { l.open(var_named(rows, "k").ref); dap_out(mut l) }
+    assert in_words(dap_ok(mut l, inside[0].seq, "{\"variables\":[${a_var("next", "0x0000000000005000", "Bag *", 30, "")}]}")) == "vars next=0x0000000000005000:\n"
+    // A pointer that is nobody's member leads where the program says.
+    let free = open_plain(mut l, at, a_var("q", "0x0000000000005000", "Bag *", 31, ""))
+    assert free == "vars q=0x0000000000005000:Bag *+\n"
+    // A text is one only if the program's words say so of the name.
+    let read = open_with(mut l, at, a_var("s", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    assert read.len() == 1 && read[0].command == "readMemory"
 }
 
 test "dap: a Vec that says of itself what cannot be is not opened" {
@@ -748,19 +859,15 @@ test "dap: a Vec that says of itself what cannot be is not opened" {
         let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", ptr, "struct Point *", 21, ",\"memoryReference\":\"${ptr}\"")},${a_var("len", len, "u64", 0, "")},${a_var("cap", cap, "u64", 0, "")}]}"))
         assert got.starts_with("vars v=${want}:Vec_Point")
     }
-    // What it holds has a type with no name, or one that is more than a name: counted, not listed.
+    // What it holds has no name of its own, or one that is more than a name: `gdb` is asked for
+    // them by what points at them, which needs no name.
     for kind in ["struct {...} *", "struct Point **", "struct a)b *"] {
         let probes = open_with(mut g, at, a_var("v", "", "struct Vec_x", 10, ""))
         let _ = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("items", "", "struct buf", 20, "")}]}")
         let inner = dap_out(mut g)
         let got = in_words(dap_ok(mut g, inner[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", kind, 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")},${a_var("cap", "2", "u64", 0, "")}]}"))
-        assert got == "vars v=2 items (of a type with no name: they cannot be listed):Vec_x\n"
+        assert got == "vars v=2 items:Vec_x+\n"
     }
-    // The debugger will not list them: what it says is shown instead.
-    let probes = open_with(mut g, at, a_var("v", "", "struct buf", 10, ""))
-    let got = dap_ok(mut g, probes[0].seq, "{\"variables\":[${a_var("ptr", "0x5000", "struct Point *", 21, ",\"memoryReference\":\"0x5000\"")},${a_var("len", "2", "u64", 0, "")}]}")
-    let listing = { g.open(vars_in(got)[0].ref); dap_out(mut g) }
-    assert in_words(dap_no(mut g, listing[0].seq, "No symbol \\\"Point\\\" in current context.")) == "vars =(the debugger cannot list them: No symbol \"Point\" in current context.)?:\n"
 }
 
 test "dap: a level with too many things shows the first hundred and says there are more" {

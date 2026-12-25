@@ -19,6 +19,10 @@ const MOST_HEAD: u64 = 65536
 /// A table of forms larger than this, or a form further into it, is not looked for.
 const MOST_FORMS: u64 = 16 * 1048576
 const MOST_SCAN: u64 = 65536
+/// The names in the descriptions, and one unit of them, are read whole to learn the program's
+/// types: larger than this, they are not.
+const MOST_TEXTS: u64 = 256 * 1048576
+const MOST_UNIT: u64 = 64 * 1048576
 
 fn byte_at(b: [u8], i: u64) -> Option<u64> { if i < b.len() { .Some(b[i].to_u64()) } else { .None } }
 
@@ -48,9 +52,10 @@ fn leb_at(b: [u8], mut at: u64) -> Option<u64> {
 @derive(Copy, Eq, Show)
 pub struct Span { at: u64, len: u64 }
 
-/// Where the descriptions and the table of their forms are in a file.
+/// Where the descriptions and the table of their forms are in a file, and the names they use,
+/// if it has them apart.
 @derive(Copy, Eq, Show)
-pub struct Parts { info: Span, forms: Span }
+pub struct Parts { info: Span, forms: Span, texts: Span = Span { at: 0, len: 0 } }
 
 fn name_at(b: [u8], at: u64, name: str) -> bool {
     if at > b.len() || b.len() - at <= name.len() { return false }
@@ -92,6 +97,7 @@ pub fn elf_names(table: [u8], t: Table) -> Option<Span> {
 pub fn elf_parts(table: [u8], names: [u8], t: Table) -> Option<Parts> {
     let info: Option<Span> = .None
     let forms: Option<Span> = .None
+    let texts: Option<Span> = .None
     for i in 0..t.count {
         let row = i * 64
         let name = number_at(table, row, 4)?
@@ -99,8 +105,9 @@ pub fn elf_parts(table: [u8], names: [u8], t: Table) -> Option<Parts> {
         let plain = (number_at(table, row + 8, 8)? & 0x802) == 0
         if name_at(names, name, ".debug_info") { info = if plain && info is .None { .Some(found) } else { return .None } }
         if name_at(names, name, ".debug_abbrev") { forms = if plain && forms is .None { .Some(found) } else { return .None } }
+        if name_at(names, name, ".debug_str") && plain && texts is .None { texts = .Some(found) }
     }
-    .Some(Parts { info: info?, forms: forms? })
+    .Some(Parts { info: info?, forms: forms?, texts: texts ?? Span { at: 0, len: 0 } })
 }
 
 /// How long the commands of a 64-bit Mac file are, with the lowest byte first. They follow its
@@ -114,6 +121,7 @@ pub fn mac_commands(head: [u8]) -> Option<u64> {
 pub fn mac_parts(commands: [u8]) -> Option<Parts> {
     let info: Option<Span> = .None
     let forms: Option<Span> = .None
+    let texts: Option<Span> = .None
     let at: u64 = 0
     while at < commands.len() {
         let kind = number_at(commands, at, 4)?
@@ -128,11 +136,12 @@ pub fn mac_parts(commands: [u8]) -> Option<Parts> {
                 let found = Span { at: number_at(commands, row + 48, 4)?, len: number_at(commands, row + 40, 8)? }
                 if tag_at(commands, row, "__debug_info") { info = if info is .None { .Some(found) } else { return .None } }
                 if tag_at(commands, row, "__debug_abbrev") { forms = if forms is .None { .Some(found) } else { return .None } }
+                if tag_at(commands, row, "__debug_str") && texts is .None { texts = .Some(found) }
             }
         }
         at += size
     }
-    .Some(Parts { info: info?, forms: forms? })
+    .Some(Parts { info: info?, forms: forms?, texts: texts ?? Span { at: 0, len: 0 } })
 }
 
 /// Goes past a value written in `form`. Nothing if the form is not known, or the value goes on
@@ -264,11 +273,17 @@ pub enum Unread {
     Shape
 }
 
-/// A file whose language is being changed, a little at a time. It has to be handed back to `close`.
+/// A file whose language is being changed, a little at a time, while its types are learnt on
+/// the way. It has to be handed back to `close`.
 pub struct Relabel {
     priv fd: std.os.Fd
     priv parts: Parts
     priv forms: std.bytes.Bytes
+    priv texts: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// What its descriptions say of its types, which is all of it only once this is `done` and
+    /// not `lost`; and whether something in them was not followed, so that it never will be.
+    priv types: Types = Types {}
+    priv blind: bool = false
     /// How far into the descriptions it has got, and the piece of them in memory with its place.
     priv at: u64 = 0
     priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -309,6 +324,8 @@ fn parts_of(fd: std.os.Fd, size: u64) -> Parts needs { std.os.Libc } fails { Unr
     }
     for s in [parts.info, parts.forms] { if s.at > size || size - s.at < s.len { fail .Shape } }
     if parts.forms.len > MOST_FORMS { fail .Shape }
+    // The names are only needed to learn the types: without them the language is changed all the same.
+    if parts.texts.at > size || size - parts.texts.at < parts.texts.len || parts.texts.len > MOST_TEXTS { return Parts { info: parts.info, forms: parts.forms } }
     parts
 }
 
@@ -326,7 +343,20 @@ pub fn Relabel.open(path: str) -> Relabel needs { std.os.Libc, std.sys.Fs } fail
         .Ok(bytes) => bytes
         .Err(why) => { std.os.close_quiet(move fd); fail why }
     }
-    Relabel { fd: move fd, parts, forms: move forms }
+    let names = try read_at(fd, parts.texts.at, parts.texts.len)
+    let (texts, blind) = match move names {
+        .Ok(bytes) => (bytes, false)
+        .Err(_) => (std.bytes.Bytes.new(), true)
+    }
+    Relabel { fd: move fd, parts, forms: move forms, texts: move texts, blind }
+}
+
+/// What was learnt of the program's types: something only once it has all been gone through
+/// and followed. It is given once.
+pub fn Relabel.learnt(mut r: Relabel) -> Types {
+    let types = std.mem.replace(mut r.types, Types {})
+    if !r.done || r.lost || r.blind || !types.settle(r.texts.view_of()) { return Types {} }
+    types
 }
 
 /// Goes on for at most `most` units. Returns whether it has finished.
@@ -341,6 +371,15 @@ pub fn Relabel.step(mut r: Relabel, most: u64) -> bool needs { std.os.Libc } {
         if r.done { break }
         let from = r.at - r.piece_at
         let unit = unit_at(r.piece.view_range(from, r.piece.len()), r.forms.view_of(), r.piece.len() - from >= left)
+        // Its types are learnt first, from the whole of it, if it is all within the descriptions.
+        let whole = match unit { .Pass { len } => len, .Change { len, .. } => len, _ => 0 }
+        if whole > 0 && whole <= left && !r.blind {
+            if whole > MOST_UNIT { r.blind = true } else if r.piece.len() - from < whole {
+                r.load(whole)
+                if r.done { break }
+                continue
+            } else if !r.types.take(r.piece.view_range(from, from + whole), r.at, r.forms.view_of(), r.texts.view_of()) { r.blind = true }
+        }
         match unit {
             .Pass { len } => r.next(len, left)
             .Change { len, at, size, to } => {

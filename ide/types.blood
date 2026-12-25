@@ -1,0 +1,424 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a program's debug information says of its types, read by the editor itself, to check
+/// what `lldb` makes of it before a value is shown.
+///
+/// Blood calls a type by the last part of its name and says nothing of where it was declared.
+/// `lldb` takes two descriptions with the same name and size for one type, and uses whichever it
+/// reads first for both: with `geo.Point { lat, lon }` read first, a `ui.Point { x, y }` shows as
+/// two numbers that are not there, and every `Vec` holds what the first one looked at holds,
+/// because what all of them keep their things in is called `buf`. `gdb` keeps each description
+/// apart and needs none of this.
+///
+/// So the descriptions are gone through here, and for each name it is kept whether all of them
+/// agree, and for each kind of list, what it holds.
+namespace ide
+
+/// The most of each thing that is looked at: more than this is not a program as Blood writes them.
+const MOST_SHAPES: u64 = 4096
+const MOST_VALUES: u64 = 64
+const MOST_KEPT: u64 = 600000
+const MOST_NAMES: u64 = 200000
+const MOST_NAME: u64 = 512
+
+// The kinds of description that matter here.
+const TAG_ARRAY: u64 = 0x01
+const TAG_CLASS: u64 = 0x02
+const TAG_ENUM: u64 = 0x04
+const TAG_MEMBER: u64 = 0x0d
+const TAG_POINTER: u64 = 0x0f
+const TAG_REFERENCE: u64 = 0x10
+const TAG_STRUCT: u64 = 0x13
+const TAG_ROUTINE: u64 = 0x15
+const TAG_TYPEDEF: u64 = 0x16
+const TAG_UNION: u64 = 0x17
+const TAG_RANGE: u64 = 0x21
+const TAG_BASE: u64 = 0x24
+const TAG_CONST: u64 = 0x26
+const TAG_VOLATILE: u64 = 0x35
+const TAG_RESTRICT: u64 = 0x37
+// And what is read of each.
+const AT_NAME: u64 = 0x03
+const AT_SIZE: u64 = 0x0b
+const AT_UPPER: u64 = 0x2f
+const AT_COUNT: u64 = 0x37
+const AT_PLACE: u64 = 0x38
+const AT_ENCODING: u64 = 0x3e
+const AT_TYPE: u64 = 0x49
+
+/// No description, or a number that is not known.
+const UNSAID: u64 = std.u64.MAX
+
+/// Mixes a number into another, so that what was mixed in, and in which order, shows.
+fn mixed(h: u64, v: u64) -> u64 {
+    let x = (h ^ v).wrapping_mul(0x100000001b3)
+    x ^ (x >> 32)
+}
+
+fn mixed_text(h: u64, text: [u8]) -> u64 {
+    let out = mixed(h, text.len())
+    for b in text { out = mixed(out, b.to_u64()) }
+    out
+}
+
+/// How descriptions of one kind are written in a unit: what they are, whether others hang from
+/// them, and their values in order, each with what it is and how it is written.
+struct Mould { tag: u64 = 0, nested: bool = false, values: Vec<(u64, u64)> = [] }
+
+/// The table of shapes of a unit, by their number. Nothing if it is not written as expected.
+fn shapes_at(forms: [u8], from: u64) -> Option<Vec<Mould>> {
+    let at = from
+    let out: Vec<Mould> = [Mould {}]
+    loop {
+        let code = leb_at(forms, mut at)?
+        if code == 0 { return .Some(move out) }
+        // They are numbered from one, mostly in order: a table that skips far ahead is not followed.
+        if code >= MOST_SHAPES || (code < out.len() && out[code].tag != 0) { return .None }
+        if out.len() <= code {
+            out.reserve(code + 1 - out.len())
+            while out.len() <= code { out.push(Mould {}) }
+        }
+        let tag = leb_at(forms, mut at)?
+        let nested = byte_at(forms, at)? != 0
+        at += 1
+        let values: Vec<(u64, u64)> = []
+        loop {
+            let name = leb_at(forms, mut at)?
+            let form = leb_at(forms, mut at)?
+            // One whose value is in the table itself takes no room where the descriptions are.
+            if form == 0x21 { let _ = leb_at(forms, mut at)?; continue }
+            if name == 0 && form == 0 { break }
+            if values.len() >= MOST_VALUES || form == 0 { return .None }
+            values.push((name, form))
+        }
+        if tag == 0 { return .None }
+        out[code] = Mould { tag, nested, values: move values }
+    }
+}
+
+/// A description that is kept. Blood writes a type once and points at it from every unit that
+/// uses it, so they are all kept until the last unit has been read.
+@derive(Copy)
+struct Said {
+    /// Where it is in the whole of the descriptions.
+    at: u64
+    tag: u64
+    /// Whose it is, by its place among those kept: `UNSAID` for the ones at the top, or under
+    /// something that is not kept.
+    parent: u64 = UNSAID
+    /// Its name: where it is and how long, in the texts (`far`) or among those that were copied
+    /// from the units themselves.
+    far: bool = false
+    name_at: u64 = 0
+    name_len: u32 = 0
+    size: u64 = UNSAID
+    /// The description of its type, by where it is in the whole; and how it is encoded, if it is a number.
+    of: u64 = UNSAID
+    encoding: u8 = 0
+    /// Where a member is in what it is a member of, or how many things an array has in one direction.
+    place: u64 = 0
+}
+
+/// A whole number written in one of the ways a size or a place is. `at` goes past it.
+fn count_at(b: [u8], mut at: u64, form: u64) -> Option<u64> {
+    let fixed: u64 = match form { 0x0b => 1, 0x05 => 2, 0x06 => 4, 0x07 => 8, _ => 0 }
+    if fixed > 0 {
+        let n = number_at(b, at, fixed)?
+        at += fixed
+        return .Some(n)
+    }
+    if form == 0x0f { return leb_at(b, mut at) }
+    .None
+}
+
+fn matters(tag: u64) -> bool {
+    match tag {
+        TAG_ARRAY | TAG_CLASS | TAG_ENUM | TAG_MEMBER | TAG_POINTER | TAG_REFERENCE | TAG_STRUCT | TAG_ROUTINE | TAG_TYPEDEF | TAG_UNION | TAG_RANGE | TAG_BASE | TAG_CONST | TAG_VOLATILE | TAG_RESTRICT => true
+        _ => false
+    }
+}
+
+/// Reads the descriptions of one whole unit that matter here, which begins `base` bytes into
+/// them all, and adds them to `kept`. False if it is not written as expected: a way of writing
+/// a name or a type that is not followed counts as that.
+fn told_in(unit: [u8], base: u64, forms: [u8], texts: [u8], mut kept: Vec<Said>, mut spare: std.bytes.Bytes) -> Option<()> {
+    let version = number_at(unit, 4, 2)?
+    if version < 2 || version > 4 { return .None }
+    let table = number_at(unit, 6, 4)?
+    let wide = byte_at(unit, 10)?
+    if table >= forms.len() { return .None }
+    let shapes = shapes_at(forms, table)?
+    // Those that others hang from, as they are gone into: their place among the kept, if they are.
+    let open: Vec<u64> = []
+    let at: u64 = 11
+    while at < unit.len() {
+        let here = at
+        let code = leb_at(unit, mut at)?
+        if code == 0 {
+            // The end of what hangs from the last one gone into; at the top, the end of them all.
+            if open.is_empty() { break }
+            let _ = open.pop() ?? UNSAID
+            continue
+        }
+        if code >= shapes.len() || shapes[code].tag == 0 { return .None }
+        let tag = shapes[code].tag
+        let t = Said { at: base.saturating_add(here), tag, parent: if open.len() > 0 { open[open.len() - 1] } else { UNSAID } }
+        for k in 0..shapes[code].values.len() {
+            let (name, form) = shapes[code].values[k]
+            if name == AT_NAME && form == 0x0e {
+                let from = number_at(unit, at, 4)?
+                at += 4
+                if from >= texts.len() { return .None }
+                t.far = true
+                t.name_at = from
+                t.name_len = (std.bytes.find_byte(texts, from, std.num.min<u64>(texts.len(), from + MOST_NAME), 0u8) - from).to_u32()
+            } else if name == AT_NAME && form == 0x08 {
+                let end = std.bytes.find_byte(unit, at, std.num.min<u64>(unit.len(), at + MOST_NAME), 0u8)
+                if end >= unit.len() { return .None }
+                // Only those of what is kept are worth a copy.
+                if matters(tag) {
+                    t.name_at = spare.len()
+                    t.name_len = (end - at).to_u32()
+                    spare.push_bytes(unit[at..end])
+                }
+                at = end + 1
+            } else if name == AT_NAME {
+                return .None
+            } else if name == AT_TYPE {
+                // A place within the unit, or within them all.
+                let fixed: u64 = match form { 0x11 => 1, 0x12 => 2, 0x13 => 4, 0x14 => 8, 0x10 => if version <= 2 { wide } else { 4 }, _ => 0 }
+                if fixed == 0 || fixed > 8 { return .None }
+                let to = number_at(unit, at, fixed)?
+                t.of = if form == 0x10 { to } else { base.saturating_add(to) }
+                at += fixed
+            } else if name == AT_SIZE || name == AT_ENCODING || name == AT_UPPER || name == AT_COUNT || name == AT_PLACE {
+                let from = at
+                let v = count_at(unit, mut at, form) ?? UNSAID
+                if v == UNSAID {
+                    // Written some other way: it is gone past, and what it says is not known.
+                    at = from
+                    skip_value(unit, mut at, form, wide, version)?
+                }
+                if name == AT_SIZE { t.size = v } else if name == AT_ENCODING { t.encoding = std.num.min<u64>(v, 255).to_u8() } else if name == AT_UPPER { t.place = v.saturating_add(1) } else { t.place = v }
+            } else {
+                skip_value(unit, mut at, form, wide, version)?
+            }
+        }
+        let place = if matters(tag) {
+            if kept.len() >= MOST_KEPT { return .None }
+            kept.push(t)
+            kept.len() - 1
+        } else { UNSAID }
+        if shapes[code].nested { open.push(place) }
+    }
+    .Some(())
+}
+
+/// The place among the kept of the description at `at`. They are in the order they came.
+fn told_at(kept: Vec<Said>, at: u64) -> u64 {
+    if at == UNSAID { return UNSAID }
+    let (low, high) = (0u64, kept.len())
+    while low < high {
+        let mid = low + (high - low) / 2
+        if kept[mid].at < at { low = mid + 1 } else { high = mid }
+    }
+    if low < kept.len() && kept[low].at == at { low } else { UNSAID }
+}
+
+fn name_of(t: Said, spare: [u8], texts: [u8]) -> [u8] {
+    let from = if t.far { texts } else { spare }
+    let len = t.name_len.to_u64()
+    if t.name_at > from.len() || from.len() - t.name_at < len { return from[0..0] }
+    from[t.name_at..t.name_at + len]
+}
+
+fn says(name: [u8], text: str) -> bool {
+    if name.len() != text.len() { return false }
+    for i in 0..name.len() { if name[i] != text.byte(i) { return false } }
+    true
+}
+
+fn is_record(tag: u64) -> bool { tag == TAG_STRUCT || tag == TAG_UNION || tag == TAG_CLASS }
+
+/// What a type is, as far as telling it from another goes without going into it: a number by its
+/// name, size and encoding; a record by its name and size; a pointer as a pointer, and with
+/// `deep` also by what it points at.
+fn sort_of(kept: Vec<Said>, i: u64, spare: [u8], texts: [u8], deep: u64, sizes: Vec<u64>) -> u64 {
+    if i >= kept.len() { return 1 }
+    let t = kept[i]
+    match t.tag {
+        TAG_BASE => mixed(mixed(mixed_text(2, name_of(t, spare, texts)), t.size), t.encoding.to_u64())
+        TAG_POINTER | TAG_REFERENCE => if deep == 0 { 3 } else { mixed(3, sort_of(kept, told_at(kept, t.of), spare, texts, deep - 1, sizes)) }
+        TAG_STRUCT | TAG_UNION | TAG_CLASS | TAG_ENUM => mixed(mixed(mixed_text(4, name_of(t, spare, texts)), t.size), t.tag)
+        TAG_ARRAY => mixed(mixed(5, sizes[i]), if deep == 0 { 0 } else { sort_of(kept, told_at(kept, t.of), spare, texts, deep - 1, sizes) })
+        TAG_TYPEDEF | TAG_CONST | TAG_VOLATILE | TAG_RESTRICT => if deep == 0 { 6 } else { mixed(t.tag, sort_of(kept, told_at(kept, t.of), spare, texts, deep - 1, sizes)) }
+        TAG_ROUTINE => 7
+        _ => 8
+    }
+}
+
+/// What a list holds.
+@derive(Eq, Show)
+pub enum Held {
+    /// Numbers: Blood's name for them, and C's, which is how `lldb` is asked for them.
+    Plain(str, str)
+    /// Records with a name.
+    Named(str)
+    /// Something with no name to ask for it by: pointers, tuples, arrays.
+    Odd
+}
+
+/// C's name for one of Blood's numbers, from how it is encoded and its size.
+fn c_name(encoding: u64, size: u64) -> Option<str> {
+    let name = match (encoding, size) {
+        (0x02, 1) => "bool"
+        (0x04, 4) => "float"
+        (0x04, 8) => "double"
+        (0x05, 1) | (0x06, 1) => "signed char"
+        (0x05, 2) => "short"
+        (0x05, 4) => "int"
+        (0x05, 8) => "long long"
+        (0x07, 1) | (0x08, 1) => "unsigned char"
+        (0x07, 2) => "unsigned short"
+        (0x07, 4) => "unsigned int"
+        (0x07, 8) => "unsigned long long"
+        _ => return .None
+    }
+    .Some(name.clone())
+}
+
+/// What is kept of the descriptions with one name.
+struct Kind {
+    size: u64
+    /// How many members it has, and what they are: names, places and sorts, without and with
+    /// what its pointers point at.
+    members: u64
+    frame: u64
+    full: u64
+    /// Some description with this name is not like the first: in its members, or only in what a
+    /// pointer of it points at.
+    frames: bool = false
+    fulls: bool = false
+    /// What it holds, if it is a list, and how that was told from another's; `lists` if two differ.
+    item: Option<Held> = .None
+    item_sort: u64 = 0
+    lists: bool = false
+}
+
+/// The types of a program: nothing until all of its debug information has been gone through
+/// (`take`, a unit at a time) and put together (`settle`).
+pub struct Types {
+    /// All of it was gone through and followed. Until then nothing is known.
+    ready: bool = false
+    priv names: std.Map<str, u64> = std.Map.new()
+    priv kinds: Vec<Kind> = []
+    /// What has been read so far, and the names that were written in the units themselves.
+    priv kept: Vec<Said> = []
+    priv spare: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+fn Types.kind(t: Types, name: str) -> Option<u64> { if t.ready { t.names.lookup(name) } else { .None } }
+
+/// Whether the name is one of the program's records.
+pub fn Types.known(t: Types, name: str) -> bool { t.kind(name) is .Some(_) }
+
+/// Whether every record with this name has the same members in the same places: then `lldb`,
+/// which takes them all for one, has its members right.
+pub fn Types.agreed(t: Types, name: str) -> bool { if t.kind(name) is .Some(i) { !t.kinds[i].frames } else { false } }
+
+/// Whether, besides, their pointers point at the same things: then what `lldb` finds through one
+/// of them is of the type it says.
+pub fn Types.exact(t: Types, name: str) -> bool { if t.kind(name) is .Some(i) { !t.kinds[i].frames && !t.kinds[i].fulls } else { false } }
+
+/// Whether it is a record of which Blood says nothing but its size: an enum, an `Option`, a text.
+pub fn Types.blank(t: Types, name: str) -> bool { if t.kind(name) is .Some(i) { !t.kinds[i].frames && t.kinds[i].members == 0 } else { false } }
+
+/// What the lists with this name hold, if they all hold the same.
+pub fn Types.items(t: Types, name: str) -> Option<Held> {
+    let i = t.kind(name)?
+    if t.kinds[i].frames || t.kinds[i].lists { return .None }
+    match t.kinds[i].item {
+        .Some(.Plain(blood, c)) => .Some(.Plain(blood.clone(), c.clone()))
+        .Some(.Named(n)) => .Some(.Named(n.clone()))
+        .Some(.Odd) => .Some(.Odd)
+        .None => .None
+    }
+}
+
+/// Takes in the descriptions of one whole unit, which begins `base` bytes into them all. False
+/// if it is not written as expected: then nothing can be said of the program's types.
+pub fn Types.take(mut t: Types, unit: [u8], base: u64, forms: [u8], texts: [u8]) -> bool {
+    told_in(unit, base, forms, texts, mut t.kept, mut t.spare) is .Some(_)
+}
+
+/// Puts together what was taken in, once it is all there. False if it cannot be.
+pub fn Types.settle(mut t: Types, texts: [u8]) -> bool {
+    let kept = std.mem.take(mut t.kept)
+    let spare = std.mem.take(mut t.spare)
+    let n = kept.len()
+    // How many things each array has, all its directions together.
+    let sizes: Vec<u64> = Vec.filled(n, 5u64)
+    for i in 0..n {
+        let p = kept[i].parent
+        if kept[i].tag == TAG_RANGE && p < n && kept[p].tag == TAG_ARRAY { sizes[p] = mixed(sizes[p], kept[i].place) }
+    }
+    // What each record is made of, its members in the order they come.
+    let frames: Vec<u64> = Vec.filled(n, 0u64)
+    let fulls: Vec<u64> = Vec.filled(n, 0u64)
+    let members: Vec<u64> = Vec.filled(n, 0u64)
+    // For lists: whether there is a `ptr` and what it points at, whether there is a `len`, and
+    // the type of `items`.
+    let pointed: Vec<bool> = Vec.filled(n, false)
+    let points: Vec<u64> = Vec.filled(n, UNSAID)
+    let counted: Vec<bool> = Vec.filled(n, false)
+    let inner: Vec<u64> = Vec.filled(n, UNSAID)
+    for i in 0..n {
+        let m = kept[i]
+        let p = m.parent
+        if m.tag != TAG_MEMBER || p >= n || !is_record(kept[p].tag) { continue }
+        let name = name_of(m, spare.view_of(), texts)
+        let of = told_at(kept, m.of)
+        frames[p] = mixed(mixed(mixed_text(frames[p], name), m.place), sort_of(kept, of, spare.view_of(), texts, 0, sizes))
+        fulls[p] = mixed(mixed(mixed_text(fulls[p], name), m.place), sort_of(kept, of, spare.view_of(), texts, 3, sizes))
+        members[p] += 1
+        // Through the other names a type may go by.
+        let real = of
+        for _ in 0..8 { if real < n && (kept[real].tag == TAG_TYPEDEF || kept[real].tag == TAG_CONST || kept[real].tag == TAG_VOLATILE) { real = told_at(kept, kept[real].of) } }
+        if says(name, "ptr") && real < n && kept[real].tag == TAG_POINTER {
+            pointed[p] = true
+            points[p] = told_at(kept, kept[real].of)
+        }
+        if says(name, "len") { counted[p] = true }
+        if says(name, "items") && real < n && is_record(kept[real].tag) { inner[p] = real }
+    }
+    for i in 0..n {
+        let r = kept[i]
+        if !is_record(r.tag) || r.name_len == 0 { continue }
+        let .Some(text) = (try std.text.from_utf8_slice(name_of(r, spare.view_of(), texts))).ok() else { return false }
+        // A list keeps its things itself, or in something it has that does.
+        let holder = if inner[i] < n { inner[i] } else { i }
+        let listed = pointed[holder] && counted[holder]
+        let at = points[holder]
+        let k = Kind { size: r.size, members: members[i], frame: mixed(frames[i], r.tag), full: fulls[i], item_sort: if listed { sort_of(kept, at, spare.view_of(), texts, 2, sizes) } else { 0 } }
+        if t.names.lookup(text) is .Some(j) {
+            if t.kinds[j].size != k.size || t.kinds[j].members != k.members || t.kinds[j].frame != k.frame { t.kinds[j].frames = true }
+            if t.kinds[j].full != k.full { t.kinds[j].fulls = true }
+            if (t.kinds[j].item is .Some(_)) != listed || t.kinds[j].item_sort != k.item_sort { t.kinds[j].lists = true }
+            continue
+        }
+        if t.kinds.len() >= MOST_NAMES { return false }
+        if listed {
+            k.item = .Some(if at < n && kept[at].tag == TAG_BASE {
+                let blood = (try std.text.from_utf8_slice(name_of(kept[at], spare.view_of(), texts))).ok() ?? ""
+                if c_name(kept[at].encoding.to_u64(), kept[at].size) is .Some(c) && is_type_name(blood) { Held.Plain(blood.clone(), move c) } else { Held.Odd }
+            } else if at < n && is_record(kept[at].tag) {
+                let named = (try std.text.from_utf8_slice(name_of(kept[at], spare.view_of(), texts))).ok() ?? ""
+                if is_type_name(named) { Held.Named(named.clone()) } else { Held.Odd }
+            } else { Held.Odd })
+        }
+        t.names.insert(text.clone(), t.kinds.len())
+        t.kinds.push(move k)
+    }
+    t.ready = true
+    true
+}
