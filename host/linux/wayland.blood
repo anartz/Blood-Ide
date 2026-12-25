@@ -25,6 +25,9 @@ pub struct Way {
     priv block: Block
     priv known: Protocols
     priv tell: Tables
+    /// The title, ended by a zero, in memory of the system's: it is said again when a hidden window
+    /// is shown, from where `ui` lets nothing be allocated.
+    priv title: u64
     priv registry: u64
     priv compositor: u64
     priv shm: u64
@@ -45,13 +48,21 @@ pub struct Way {
     priv ask_w: i32
     priv ask_h: i32
     priv ask_full: bool
+    priv ask_fixed: bool
     priv full: bool
+    /// Whether the compositor says the size (maximized, full screen, tiled), and the size the window
+    /// had before it did: where it goes back to.
+    priv fixed: bool
+    priv own_w: u32
+    priv own_h: u32
     priv serial: u32
     priv due: bool
     priv configured: bool
     /// What tells that the last frame has been shown, while it has not.
     priv frame: u64
     priv buffers: [Buffer; 3]
+    /// The one given to the compositor last.
+    priv shown: u64
     /// What has changed of the canvas since each of them was written.
     priv stale: [host.Damage; 3]
     priv surface_scale: i32
@@ -86,11 +97,11 @@ const FIRST_NOTES: u64 = 512
 pub fn Way.none() -> Way {
     let no = Protocols { base: 0, surface: 0, top: 0, deco_manager: 0, deco: 0 }
     Way {
-        display: 0, pad: 0, block: Block { at: 0, used: 0, size: 0 }, known: no
+        display: 0, pad: 0, block: Block { at: 0, used: 0, size: 0 }, known: no, title: 0
         tell: Tables { registry: 0, base: 0, surface: 0, xsurface: 0, top: 0, frame: 0, buffer: 0, output: 0, seat: 0, pointer: 0, keyboard: 0, device: 0, source: 0 }
         registry: 0, compositor: 0, shm: 0, base: 0, deco_manager: 0, deco: 0, data_manager: 0, surface: 0, xsurface: 0, top: 0
-        seat: 0, seat_name: 0u32, keyboard: 0, pointer: 0, outputs: [NO_OUTPUT; 8], ask_w: 0, ask_h: 0, ask_full: false, full: false, serial: 0u32, due: false, configured: false
-        frame: 0, buffers: [NO_BUFFER; 3], stale: [NONE; 3], surface_scale: 1, x: 0.0, y: 0.0, fine: false, held: .None, held_next: 0, held_ns: 40000000, held_wait_ns: 400000000
+        seat: 0, seat_name: 0u32, keyboard: 0, pointer: 0, outputs: [NO_OUTPUT; 8], ask_w: 0, ask_h: 0, ask_full: false, ask_fixed: false, full: false, fixed: false, own_w: 0u32, own_h: 0u32, serial: 0u32, due: false, configured: false
+        frame: 0, buffers: [NO_BUFFER; 3], shown: 0, stale: [NONE; 3], surface_scale: 1, x: 0.0, y: 0.0, fine: false, held: .None, held_next: 0, held_ns: 40000000, held_wait_ns: 400000000
         touch: .None, device: 0, source: 0, offer: NO_OFFER, drag: 0, news: [NO_OFFER; 8], pourings: [NO_POURING; 4]
     }
 }
@@ -153,7 +164,8 @@ fn Way.open(mut w: Way, title: str) -> bool needs { Wl, Mem, C, std.Unsafe } {
     w.top = Wl.make(w.xsurface, 1u32, w.known.top, Wl.version(w.xsurface), 0u32, 0)
     if w.top == 0 { return false }
     let _ = Wl.add_listener(w.top, w.tell.top, w.pad)
-    w.present_itself(title)
+    w.keep_title(title)
+    w.present_itself()
     if w.deco_manager != 0 {
         // A frame and a title drawn by the compositor, where it does.
         w.deco = Wl.make_for(w.deco_manager, 1u32, w.known.deco, Wl.version(w.deco_manager), 0u32, 0, w.top)
@@ -173,14 +185,24 @@ const SURFACE_COMMIT: u32 = 6
 const SURFACE_SCALE: u32 = 8
 const SURFACE_DAMAGE_PIXELS: u32 = 9
 
-fn Way.put_title(w: Way, title: str) needs { Wl, Mem, C } {
-    send_text(w.top, 2u32, std.bytes.of_str(title).view_of())
+fn Way.keep_title(mut w: Way, title: str) needs { Mem, C } {
+    let text = std.bytes.of_str(title)
+    let at = C.calloc(1, text.len() + 1)
+    if at == 0 { return }
+    let _ = Mem.keep(at, text.view_of(), text.len())
+    if w.title != 0 { C.free(w.title) }
+    w.title = at
+}
+
+fn Way.put_title(mut w: Way, title: str) needs { Wl, Mem, C } {
+    w.keep_title(title)
+    if w.title != 0 { let _ = Wl.send(w.top, 2u32, 0, Wl.version(w.top), 0u32, w.title) }
     let _ = Wl.flush(w.display)
 }
 
 /// The title, and the name by which the desktop finds the program's icon.
-fn Way.present_itself(w: Way, title: str) needs { Wl, Mem, C } {
-    w.put_title(title)
+fn Way.present_itself(w: Way) needs { Wl, Mem, C } {
+    if w.title != 0 { let _ = Wl.send(w.top, 2u32, 0, Wl.version(w.top), 0u32, w.title) }
     let name: [u8; 256] = [0u8; 256]
     let n = own_name(mut name)
     send_text(w.top, 3u32, name[0..n])
@@ -355,6 +377,22 @@ fn Buffer.drop(mut b: Buffer) needs { Wl, C } {
     b = NO_BUFFER
 }
 
+/// What a buffer has still to be given of a canvas of `w` by `h`, once `d` has changed in it. One of
+/// another size is from before the window changed, and the compositor may still have it: `d` is not
+/// measured in its pixels, so all of it is owed, should the window come back to its size.
+fn Buffer.owes(b: Buffer, had: host.Damage, d: host.Damage, w: u64, h: u64) -> host.Damage {
+    if b.w == w && b.h == h { joined(had, d) } else { host.Damage { x0: 0, y0: 0, x1: b.w, y1: b.h, tiles: 0 } }
+}
+
+/// A buffer the compositor was given before the one it shows and has not given back, although it
+/// has said that the last frame is on the screen: it has no use for it. Nothing while that frame
+/// is still to be shown, or when there is no such buffer.
+fn Way.forgotten(w: Way) -> Option<u64> {
+    if w.frame != 0 { return .None }
+    for i in 0..3u64 { if i != w.shown && w.buffers[i].obj != 0 && w.buffers[i].busy { return .Some(i) } }
+    .None
+}
+
 /// A buffer of this size that the compositor does not have. Nothing when all are the compositor's:
 /// it will give one back.
 fn Way.free_buffer(mut w: Way, bw: u64, bh: u64) -> Option<u64> needs { Wl, C } {
@@ -367,7 +405,11 @@ fn Way.free_buffer(mut w: Way, bw: u64, bh: u64) -> Option<u64> needs { Wl, C } 
             spare = .Some(i)
         }
     }
-    let .Some(i) = spare else { return .None }
+    // Were a compositor never to give one back, the window would never change again: the place of
+    // one it has forgotten is taken. Letting go of a buffer it still has is allowed, as long as
+    // nothing is written where it may read, and nothing is: the memory is given back.
+    let place = if spare is .Some(_) { spare } else { w.forgotten() }
+    let .Some(i) = place else { return .None }
     w.buffers[i].drop()
     let size = bw * bh * 4
     if size == 0 || size > 0x7FFFFFFF { return .None }
@@ -407,7 +449,7 @@ fn way_show(mut s: Shell) needs { Wl, Mem, C } {
     if s.way.frame != 0 && !s.way.due { return }
     let .Some(i) = s.way.free_buffer(w, h) else { return }
     s.owed = NONE
-    for k in 0..3u64 { s.way.stale[k] = joined(s.way.stale[k], d) }
+    for k in 0..3u64 { s.way.stale[k] = s.way.buffers[k].owes(s.way.stale[k], d, w, h) }
     let c = s.way.stale[i]
     for y in c.y0..c.y1 {
         let row = s.canvas.px.view_of()[y * w + c.x0..y * w + c.x1]
@@ -415,6 +457,7 @@ fn way_show(mut s: Shell) needs { Wl, Mem, C } {
     }
     s.way.stale[i] = NONE
     s.way.buffers[i].busy = true
+    s.way.shown = i
     let surface = s.way.surface
     let v = Wl.version(surface)
     s.way.answer()
@@ -504,12 +547,14 @@ fn on_window(mut s: Shell, n: Note) -> bool needs { Wl, C } {
         s.way.ask_w = n.a
         s.way.ask_h = n.b
         s.way.ask_full = n.c != 0
+        s.way.ask_fixed = n.d != 0
     } else if n.kind == N_CONFIGURE {
         s.way.serial = n.u
         s.way.due = true
         s.way.full = s.way.ask_full
         s.way.configured = true
-        if s.way.ask_w > 0 && s.way.ask_h > 0 { set_size(mut s, s.way.ask_w.to_u32(), s.way.ask_h.to_u32()) }
+        let (w, h) = s.way.size_asked(s.w_pt, s.h_pt)
+        set_size(mut s, w, h)
     } else if n.kind == N_CLOSE {
         let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
     } else if n.kind == N_FRAME {
@@ -520,6 +565,20 @@ fn on_window(mut s: Shell, n: Note) -> bool needs { Wl, C } {
         if s.way.output_at(n.obj) is .Some(i) { s.way.outputs[i].on = n.kind == N_ENTER }
     } else { return false }
     true
+}
+
+/// The size of the window now that the compositor has asked for one, having `w` by `h`. With 0 the
+/// choice is the window's: it stays as it is, but let go from where the compositor said its size
+/// (maximized, full screen, tiled) it goes back to the one it had before, as any window does.
+fn Way.size_asked(mut way: Way, w: u32, h: u32) -> (u32, u32) {
+    let out = if way.ask_w > 0 && way.ask_h > 0 { (way.ask_w.to_u32(), way.ask_h.to_u32()) }
+        else if way.fixed && !way.ask_fixed && way.own_w > 0u32 { (way.own_w, way.own_h) } else { (w, h) }
+    if way.ask_fixed && !way.fixed {
+        way.own_w = w
+        way.own_h = h
+    }
+    way.fixed = way.ask_fixed
+    out
 }
 
 /// A length of the protocol's, in 256ths.
@@ -621,14 +680,18 @@ fn on_clipboard(mut s: Shell, n: Note) needs { Wl, Mem, C } {
         if s.way.offer.obj == n.obj { s.way.offer.rank = std.num.max<i32>(s.way.offer.rank, n.a) }
     } else if n.kind == N_SELECTION {
         // What the clipboard has now, or nothing.
-        if s.way.offer.obj != n.obj { let_go_of(mut s.way.offer.obj, 2u32) }
-        s.way.offer = s.way.expected(n.obj)
+        if s.way.offer.obj != n.obj {
+            let_go_of(mut s.way.offer.obj, 2u32)
+            s.way.offer = s.way.expected(n.obj)
+        }
         s.clip.forget_taken()
         if !s.clip.owned { s.clip.forget() }
     } else if n.kind == N_DRAG_ENTER {
         // Nothing can be dropped here, and the one who drags is told so.
-        if s.way.drag != n.obj { let_go_of(mut s.way.drag, 2u32) }
-        s.way.drag = s.way.expected(n.obj).obj
+        if s.way.drag != n.obj {
+            let_go_of(mut s.way.drag, 2u32)
+            s.way.drag = s.way.expected(n.obj).obj
+        }
         if s.way.drag != 0 { let _ = Wl.send_us(s.way.drag, 0u32, 0, Wl.version(s.way.drag), 0u32, n.u, 0) }
     } else if n.kind == N_DRAG_LEAVE {
         let_go_of(mut s.way.drag, 2u32)
@@ -655,6 +718,9 @@ fn Way.expect(mut w: Way, obj: u64) needs { Wl } {
     for i in 0..8u64 { if w.news[i].obj == 0 { w.news[i] = Offer { obj, rank: 0 }; return } }
 }
 
+/// What was announced as `obj` and nobody had claimed. Nothing when it is not among those: it was
+/// let go of for being one too many, or is already somebody's, and what a note names is by then
+/// an object that is no more, or that would be let go of twice.
 fn Way.expected(mut w: Way, obj: u64) -> Offer {
     if obj == 0 { return NO_OFFER }
     for i in 0..8u64 {
@@ -665,7 +731,7 @@ fn Way.expected(mut w: Way, obj: u64) -> Offer {
             return o
         }
     }
-    if w.offer.obj == obj { w.offer } else { Offer { obj, rank: 0 } }
+    NO_OFFER
 }
 
 /// Starts to give a text to another program, as fast as it takes it. It is a copy: what is copied
@@ -832,7 +898,7 @@ fn way_set_visible(mut s: Shell) -> u64 needs { Wl, Xkb, Mem, C, std.Unsafe } {
         s.way.due = false
     } else if !s.way.configured {
         // It starts again: the compositor has forgotten all that it was told.
-        s.way.present_itself(s.title)
+        s.way.present_itself()
         way_set_min_size(s)
         tell(s.way.surface, SURFACE_COMMIT)
         if !way_settle(mut s) {
@@ -907,5 +973,7 @@ fn Way.close(mut w: Way) needs { Wl, C, std.Unsafe } {
     w.display = 0
     if w.pad != 0 { C.free(u64_at(w.pad, 0)) }
     if w.block.at != 0 { C.free(w.block.at) }
+    if w.title != 0 { C.free(w.title) }
     w.pad = 0
+    w.title = 0
 }

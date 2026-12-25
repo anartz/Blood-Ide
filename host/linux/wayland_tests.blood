@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// The parts of the Wayland window that need no compositor. With one, `scripts/test-wayland.sh`.
+/// The parts of the Wayland window that need no compositor, and then the window on the compositor of
+/// the session, where there is one: `scripts/linux/with-sway.sh blood test host/linux -k wayland`.
 namespace host.linux
 
 /// A place for notes with little room, as the one a connection has.
@@ -152,7 +153,9 @@ test "wayland offers: each is known by its best form, and what nobody has claime
     assert w.news[1].obj == 33
     assert w.news[2].obj == 0
     assert w.expected(0).obj == 0
-    assert w.expected(44).rank == 0
+    // One that was never announced, or was let go of for being one too many, is no object at all.
+    assert w.expected(44).obj == 0
+    assert w.expected(22).obj == 0
     provide { std.Unsafe, Sys } {
         let b = Block.new(256)
         assert form_rank(b.text(b"text/plain;charset=utf-8")) == 3
@@ -174,4 +177,218 @@ test "wayland scale: the largest of the screens the window is on, or of all whil
     assert w.largest_scale() == 1
     w.outputs[2].on = true
     assert w.largest_scale() == 2
+}
+
+@target(os: "linux")
+test "wayland buffers: one of another size than the window owes all of itself, and no more" {
+    let all = host.Damage { x0: 0, y0: 0, x1: 900, y1: 700, tiles: 0 }
+    let part = host.Damage { x0: 10, y0: 20, x1: 30, y1: 40, tiles: 0 }
+    let b = Buffer { obj: 1, at: 0, w: 900, h: 700, busy: false }
+    // Of the window's size: what it owed and what has changed now.
+    let both = b.owes(part, host.Damage { x0: 100, y0: 5, x1: 200, y1: 30, tiles: 0 }, 900, 700)
+    assert both.x0 == 10 && both.y0 == 5 && both.x1 == 200 && both.y1 == 40
+    assert b.owes(NONE, part, 900, 700).x1 == 30
+    // The window grew and came back while the compositor had this one: what changed meanwhile was
+    // measured on a larger canvas, and no row of this buffer is that long.
+    let small = Buffer { obj: 2, at: 0, w: 800, h: 600, busy: true }
+    let kept = small.owes(NONE, all, 900, 700)
+    assert kept.x0 == 0 && kept.y0 == 0 && kept.x1 == 800 && kept.y1 == 600
+    let back = small.owes(kept, host.Damage { x0: 0, y0: 0, x1: 800, y1: 600, tiles: 0 }, 800, 600)
+    assert back.x1 == 800 && back.y1 == 600
+    // It shrank and came back: all of the larger buffer is owed, not only what the smaller canvas had.
+    let large = Buffer { obj: 3, at: 0, w: 1000, h: 800, busy: true }
+    let whole = large.owes(NONE, part, 900, 700)
+    assert whole.x0 == 0 && whole.y0 == 0 && whole.x1 == 1000 && whole.y1 == 800
+}
+
+@target(os: "linux")
+test "wayland buffers: one the compositor never gives back is given up once a later frame is on the screen" {
+    let w = Way.none()
+    for i in 0..3u64 { w.buffers[i] = Buffer { obj: 1 + i, at: 0, w: 800, h: 600, busy: true } }
+    w.shown = 2
+    // The last frame is still to be shown: the compositor may be about to give one back.
+    w.frame = 7
+    assert w.forgotten() is .None
+    w.frame = 0
+    assert (w.forgotten() ?? 9) == 0
+    // Never the one it shows.
+    w.shown = 0
+    assert (w.forgotten() ?? 9) == 1
+    w.buffers[1].busy = false
+    assert (w.forgotten() ?? 9) == 2
+    w.buffers[2] = NO_BUFFER
+    assert w.forgotten() is .None
+}
+
+/// A window on the compositor of this session, of 640 by 400 points. None where there is no
+/// compositor: the tests that ask for one then do nothing.
+fn on_compositor(hidden: bool) -> Vec<Shell> needs { Sys, std.Unsafe } {
+    let out: Vec<Shell> = []
+    if C.getenv(c"WAYLAND_DISPLAY") is .None { return out }
+    if open_on_wayland(640u32, 400u32, b"test", hidden) is .Some(s) { out.push(move s) }
+    out
+}
+
+/// Shows a frame of `w` by `h` points that is all new, and takes what the compositor says of it.
+/// False if it was not shown in two seconds. A compositor that tiles its windows asks for another
+/// size, and gets this one.
+fn draw(mut s: Shell, w: u32, h: u32) -> bool needs { Sys, std.Unsafe } {
+    for _ in 0..100u64 {
+        set_logical_size(mut s, w, h)
+        s.canvas.forget()
+        let _ = present(mut s, [], [], [], [], 0, 0.0)
+        // While the compositor has not shown the last frame, this one waits in the canvas.
+        if !s.owed.is_empty() {
+            let _ = way_wait(mut s, 20)
+            way_pump(mut s)
+        }
+        if s.owed.is_empty() && s.w_pt == w && s.h_pt == h {
+            let _ = Wl.roundtrip(s.way.display)
+            take_notes(mut s)
+            return !s.dead
+        }
+    }
+    false
+}
+
+/// Whether what each buffer is owed is inside it.
+fn owed_inside(s: Shell) -> bool {
+    for k in 0..3u64 {
+        let (b, o) = (s.way.buffers[k], s.way.stale[k])
+        if b.obj != 0 && !o.is_empty() && (o.x1 > b.w || o.y1 > b.h) { return false }
+    }
+    true
+}
+
+@target(os: "linux")
+test "wayland window: it grows for one frame and comes back to the size it had" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        // Two frames, so that the one on the screen is not the last buffer made; then a larger
+        // one, while the compositor still has that buffer; then the first size again.
+        for _ in 0..2u64 { assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0]) }
+        assert draw(mut w[0], 700u32, 460u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        // And the other way: smaller for one frame.
+        assert draw(mut w[0], 640u32, 400u32)
+        assert draw(mut w[0], 500u32, 300u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+/// `ui` hides and shows a window from a function that may not allocate.
+@budget(max_heap_allocs: 0)
+fn hide_and_show(mut s: Shell) -> u64 needs { Sys, std.Unsafe } { set_visible(mut s, false) + set_visible(mut s, true) }
+
+@target(os: "linux")
+test "wayland window: hidden and shown again, it draws as before and nothing is allocated" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        assert draw(mut w[0], 640u32, 400u32)
+        assert hide_and_show(mut w[0]) == 2
+        assert w[0].visible && w[0].way.configured
+        assert draw(mut w[0], 640u32, 400u32)
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+/// What the window takes when the compositor asks for `w` by `h`, with a state that fixes its size or not.
+fn asked(mut way: Way, w: i32, h: i32, fixed: bool, has_w: u32, has_h: u32) -> (u32, u32) {
+    way.ask_w = w
+    way.ask_h = h
+    way.ask_fixed = fixed
+    way.size_asked(has_w, has_h)
+}
+
+@target(os: "linux")
+test "wayland sizes: left to choose after full screen, the window goes back to the size it had" {
+    let w = Way.none()
+    // Left to choose from the start, it keeps the size it was opened with.
+    let a = asked(mut w, 0, 0, false, 1180u32, 760u32)
+    assert a.0 == 1180u32 && a.1 == 760u32
+    // Full screen, on one screen and then on a larger one.
+    let b = asked(mut w, 1280, 800, true, 1180u32, 760u32)
+    assert b.0 == 1280u32 && b.1 == 800u32
+    let c = asked(mut w, 1920, 1080, true, 1280u32, 800u32)
+    assert c.0 == 1920u32 && c.1 == 1080u32
+    // Out of it with the choice: not a window the size of the screen.
+    let d = asked(mut w, 0, 0, false, 1920u32, 1080u32)
+    assert d.0 == 1180u32 && d.1 == 760u32
+    // Left to choose again with nothing having fixed it: as it is, whatever it was before.
+    let e = asked(mut w, 0, 0, false, 900u32, 600u32)
+    assert e.0 == 900u32 && e.1 == 600u32
+    // A compositor that says the size on the way out is the one that knows.
+    let _ = asked(mut w, 1280, 800, true, 900u32, 600u32)
+    let f = asked(mut w, 1000, 700, false, 1280u32, 800u32)
+    assert f.0 == 1000u32 && f.1 == 700u32
+    // One that starts by fixing the size (it tiles) and later lets go: the size it was opened for.
+    let t = Way.none()
+    let _ = asked(mut t, 640, 800, true, 1180u32, 760u32)
+    let g = asked(mut t, 0, 0, false, 640u32, 800u32)
+    assert g.0 == 1180u32 && g.1 == 760u32
+}
+
+/// Takes what the compositor says until the window is full screen, or is not. False if two seconds
+/// go by without it.
+fn until_full(mut s: Shell, full: bool) -> bool needs { Sys, std.Unsafe } {
+    for _ in 0..100u64 {
+        if s.way.full == full && !s.way.due { return true }
+        let _ = way_wait(mut s, 20)
+        way_pump(mut s)
+        // What it asked for is answered by a frame of that size.
+        if s.way.full == full && s.way.due { return draw(mut s, s.w_pt, s.h_pt) }
+    }
+    false
+}
+
+@target(os: "linux")
+test "wayland window: out of full screen it has the size it had before" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        assert draw(mut w[0], 640u32, 400u32)
+        // A compositor that tiles has given it a size of its own by now.
+        assert until_full(mut w[0], false)
+        let (bw, bh) = (w[0].w_pt, w[0].h_pt)
+        assert toggle_fullscreen(mut w[0]) == 1
+        assert until_full(mut w[0], true)
+        assert w[0].w_pt >= bw && w[0].h_pt >= bh
+        assert toggle_fullscreen(mut w[0]) == 1
+        assert until_full(mut w[0], false)
+        assert w[0].w_pt == bw && w[0].h_pt == bh
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+/// What `ui` asks of a window from functions that may not allocate, all in a row.
+@budget(max_heap_allocs: 0)
+fn asked_quietly(mut s: Shell) -> u64 needs { Sys, std.Unsafe } {
+    let events: [ui.engine.HostEvent; 16] = [host.event(0u32, 0u32, 0, 0, 0); 16]
+    let got = poll(mut s, 20, mut events)
+    let text: [u8; 64] = [0u8; 64]
+    let done = set_min_size(mut s, 320.0, 200.0) + clip_write(mut s, b"copied") + clip_read(mut s, mut text) + toggle_fullscreen(mut s)
+    set_logical_size(mut s, 640u32, 400u32)
+    let seen: u64 = if display(s) is .Some(_) { 1 } else { 0 }
+    for _ in 0..10u64 { got += poll(mut s, 20, mut events) }
+    done + seen + toggle_fullscreen(mut s) + std.num.min<u64>(got, 0)
+}
+
+@target(os: "linux")
+test "wayland window: what is asked of it where nothing may be allocated allocates nothing" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        assert draw(mut w[0], 640u32, 400u32)
+        // The least size, the copy, the six bytes read back, full screen twice and the screen it is on.
+        assert asked_quietly(mut w[0]) == 1 + 1 + 6 + 1 + 1 + 1
+        assert until_full(mut w[0], false)
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
 }
