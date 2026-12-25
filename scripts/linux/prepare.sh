@@ -8,7 +8,7 @@ say() { if [ -n "$spanish" ]; then echo "$2"; else echo "$1"; fi; }
 SUDO=
 [ "$(id -u)" = 0 ] || SUDO=sudo
 $SUDO apt-get update
-$SUDO apt-get install -y clang lld gdb libwayland-client0 libxkbcommon0 \
+$SUDO apt-get install -y clang lld gdb libwayland-client0 libwayland-cursor0 libxkbcommon0 \
   libxcb1 libxcb-randr0 libxcb-shm0 libharfbuzz0b libfontconfig1 libfreetype6 \
   fonts-dejavu fonts-jetbrains-mono
 version=$(clang -dumpversion)

@@ -45,6 +45,8 @@ pub struct Shell {
     owed: host.Damage
     /// The connection to a Wayland compositor, when it is there that the window is.
     way: Way
+    /// Its frame, where the compositor draws none.
+    trim: Trim
     /// Frames drawn and what they took, for `FLEAM_FRAMES`.
     frames: u64
     shape_ns: u64
@@ -129,7 +131,7 @@ fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> n
     let s = Shell {
         conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), atoms
         w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
-        title: clean_title(title), keys: Keys.open(conn, root)
+        title: clean_title(title), keys: Keys.open(conn, root), trim: Trim.new()
         inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
         runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: NONE, way: Way.none()
         frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
@@ -194,6 +196,7 @@ pub fn close(move s: Shell) needs { Wl, Xcb, Shm, Xkb, Ft, Hb, C, std.Unsafe } {
     report(s)
     s.shared.drop(s.conn)
     s.clip.close()
+    if s.on_wayland() { s.trim.close() }
     s.way.close()
     let Shell { conn, win, keys, text, .. } = move s
     Text.close(move text)
@@ -322,7 +325,7 @@ fn ms_until(when: u64, now: u64) -> i32 {
 pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
     catch_up(mut s)
     let now = now_ns()
-    let repaint = s.repaint && !s.dead && s.visible
+    let repaint = (s.repaint || s.trim.stale) && !s.dead && s.visible
     if s.animating && s.next_tick == 0 { s.next_tick = now }
     if s.inbox.is_empty() && !repaint {
         let timeout = std.num.min<u64>(wait_ms, 2000).to_i32()
@@ -346,17 +349,20 @@ pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 n
         s.next_tick = now + TICK_NS
     }
     let n = s.inbox.drain(mut out)
-    // The window was uncovered: what it shows is asked for again, as a resize to its own size.
-    if s.repaint && s.inbox.is_empty() {
-        if s.dead || !s.visible { s.repaint = false } else {
-            let had = false
-            for i in 0..n { if out[i].kind == host.EV_RESIZE { had = true } }
-            if had { s.repaint = false } else if n < out.len {
-                out[n] = host.event(host.EV_RESIZE, 0u32, (s.w_pt * 16u32).to_i32(), (s.h_pt * 16u32).to_i32(), now)
-                s.repaint = false
-                s.canvas.forget()
-                return n + 1
-            }
+    // The window was uncovered, or its frame has changed: what it shows is asked for again, as a
+    // resize to its own size.
+    if (s.repaint || s.trim.stale) && s.inbox.is_empty() {
+        let had = s.dead || !s.visible
+        for i in 0..n { if out[i].kind == host.EV_RESIZE { had = true } }
+        if !had && n < out.len {
+            out[n] = host.event(host.EV_RESIZE, 0u32, (s.w_pt * 16u32).to_i32(), (s.h_pt * 16u32).to_i32(), now)
+            if s.repaint { s.canvas.forget() }
+            n += 1
+            had = true
+        }
+        if had {
+            s.repaint = false
+            s.trim.stale = false
         }
     }
     n
@@ -397,6 +403,7 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
     let t1 = now_ns()
     s.owed = joined(s.owed, d)
     if s.on_wayland() {
+        way_trim(mut s)
         way_show(mut s)
         let _ = Wl.flush(s.way.display)
     } else { let _ = show(mut s) }
@@ -411,7 +418,7 @@ pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextR
 
 pub fn set_title(mut s: Shell, title: [u8]) needs { Wl, Xcb, Mem, C, std.Unsafe } {
     s.title = clean_title(title)
-    if s.on_wayland() { if !s.dead { s.way.put_title(s.title) }; return }
+    if s.on_wayland() { if !s.dead { s.way.put_title(s.title); s.trim.retitle() }; return }
     put_title(s)
     let _ = Xcb.flush(s.conn)
 }
