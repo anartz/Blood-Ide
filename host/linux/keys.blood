@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El teclado: qué significa una tecla pulsada en la distribución en uso, contado como sucesos de `ui`.
+///
+/// En X11 el mapa de teclas es el que tiene el servidor, entregado entero por libxkbcommon-x11: la distribución
+/// con su variante y sus opciones, todos los grupos y niveles, lo que cambiaron `xmodmap` o `xkbcomp` y las
+/// teclas que asigna `xdotool` mientras escribe. El anfitrión de C compilaba un mapa a partir de los nombres de
+/// `_XKB_RULES_NAMES` y lo retocaba con la tabla básica del servidor; con un mapa que esos nombres no describen
+/// (uno cargado por `xkbcomp`), AltGr escribía `2` en lugar de `@`. La biblioteca se carga al abrir la ventana
+/// y no va enlazada, así que el programa arranca sin ella: el mapa es entonces el que describen los nombres,
+/// correcto para una distribución puesta de la manera habitual y ciego a los cambios en marcha. Un servidor sin
+/// la extensión XKEYBOARD (el de TightVNC) se lee con las reglas propias del protocolo básico.
+///
+/// El estado de los modificadores y del grupo se toma de cada suceso de tecla, que lleva lo que estaba
+/// pulsado al bajar la tecla, así que una tecla enviada con un estado propio se lee como se envió. Wayland
+/// da el mapa de teclas como texto y el estado en sucesos aparte: `take_text` y `set_state`.
+namespace host.linux
+
+// Los modificadores del protocolo X de los que salen los de un suceso: Mod1 es Alt y Mod4 es Super.
+const HELD_SHIFT: u32 = 1
+const HELD_LOCK: u32 = 2
+const HELD_CONTROL: u32 = 4
+const HELD_ALT: u32 = 8
+const HELD_SUPER: u32 = 64
+
+const SYM_F11: u32 = 0xffc8
+const SYM_NUM_LOCK: u32 = 0xff7f
+const SYM_MODE_SWITCH: u32 = 0xff7e
+const SYM_CAPS_LOCK: u32 = 0xffe5
+const SYM_SHIFT_LOCK: u32 = 0xffe6
+
+/// De dónde salió el mapa de teclas en uso.
+const FROM_NOTHING: u8 = 0
+const FROM_DEVICE: u8 = 1
+const FROM_NAMES: u8 = 2
+const FROM_CORE: u8 = 3
+const FROM_TEXT: u8 = 4
+
+// Memoria del sistema, guardada para lo que leen sus bibliotecas: el vector y la descripción de una
+// petición enviada a mano y la propia petición, dos juegos de nombres para un mapa de teclas, el texto de
+// los nombres del servidor dos veces (el del mapa en uso y el último que se leyó), y las reglas y el
+// modelo del mapa de teclas estadounidense.
+const AT_VECTOR: u64 = 0
+const AT_REQUEST_KIND: u64 = 64
+const AT_REQUEST: u64 = 96
+const AT_NAMES: u64 = 128
+const AT_US_NAMES: u64 = 168
+const AT_TEXT: u64 = 256
+const AT_READ: u64 = 1280
+const AT_US_TEXT: u64 = 2304
+const SCRATCH: u64 = 2560
+const TEXT_MAX: u64 = 1023
+
+/// Lo que se sabe del teclado.
+pub struct Keys {
+    /// El contexto de xkbcommon, el mapa de teclas en uso y el estado de sus modificadores y su grupo. Sin
+    /// mapa no hay estado: entonces se lee la tabla básica, si la hay.
+    ctx: u64
+    map: u64
+    state: u64
+    from: u8
+    /// Un mapa de teclas estadounidense y un estado suyo, hechos la primera vez que los necesita una
+    /// combinación: en una distribución sin letras latinas, en un mapa sin ninguna que las tenga.
+    us_map: u64
+    us: u64
+    us_tried: bool
+    /// La secuencia que se está componiendo (una tecla muerta, la tecla Compose), 0 si no hay tabla de ellas,
+    /// y si la última tecla entró en ella: sus repeticiones no escriben nada.
+    compose: u64
+    held: bool
+    /// Se pulsó la combinación de pantalla completa: la ventana se ocupa de ello y quita esto.
+    full: bool
+    /// La última tecla que se soltó en X11, para reconocer una repetición: soltarla y pulsarla en un mismo momento.
+    rel_key: u8
+    rel_time: u32
+    has_rel: bool
+    /// El servidor X: su conexión, su ventana raíz y lo que dice de la extensión XKB (su código de operación,
+    /// su primer suceso, el teclado que es el principal).
+    conn: u64
+    root: u32
+    xkb: bool
+    xkb_major: u8
+    xkb_event: u8
+    device: u8
+    /// `xkb_x11_keymap_new_from_device`, donde se pudo cargar libxkbcommon-x11.
+    lib_keymap: u64
+    /// `_XKB_RULES_NAMES`, y si se avisa de los cambios en las propiedades de la ventana raíz.
+    names_atom: u32
+    names_len: u64
+    watching: bool
+    scratch: u64
+    /// El servidor ha dicho que su mapa de teclas cambió: se lee otra vez antes que la próxima tecla.
+    stale: bool
+    /// La última tecla de la que solo cambiaron los símbolos, y los cuatro primeros que tenía entonces. Un programa
+    /// que escribe un carácter que no tiene ninguna tecla se lo asigna a una libre durante una pulsación: cuando se
+    /// puede leer el mapa la tecla vuelve a estar libre, y esto es todo lo que queda de lo que significaba.
+    spare_key: u8
+    spare: [u32; 4]
+    /// Un servidor sin XKB: su tabla de símbolos, cuántos tiene cada tecla, la primera y la última tecla, los
+    /// modificadores que son Num Lock y Mode_switch, y qué significa Lock (1 mayúsculas, 2 Shift).
+    core: u64
+    core_per: u8
+    key_min: u8
+    key_max: u8
+    num_mask: u32
+    switch_mask: u32
+    lock_kind: u8
+    /// La tecla que se está pulsando en X11, cuando la leen las reglas del protocolo básico y no el estado de
+    /// xkbcommon: un servidor sin XKB, o una tecla libre. Su símbolo, y los modificadores pulsados.
+    by_core: bool
+    core_sym: u32
+    core_mask: u32
+}
+
+fn poke8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+fn poke16(at: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(v) }
+fn poke64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+/// libxkbcommon-x11 donde se cargó: la única función suya que se usa, llamada por su dirección.
+pub extern service Loaded {
+    @indirect fn keymap(f: u64, ctx: u64, conn: u64, device: i32, flags: i32) -> u64
+}
+
+/// El mapa que tiene el servidor X para un teclado, como lo lee libxkbcommon-x11. Se llega a ella por su
+/// nombre de C, como llega `ui` a este anfitrión: una llamada por una dirección hay que autorizarla donde
+/// se hace, y así ninguna función entre `poll` y las teclas tiene que llevar nada para ella.
+@target(os: "linux")
+@export("host_linux_device_keymap")
+pub fn device_keymap(f: u64, ctx: u64, conn: u64, device: i32) -> u64 {
+    if f == 0 || ctx == 0 || conn == 0 { return 0 }
+    provide { std.Unsafe } { provide { Loaded } { Loaded.keymap(f, ctx, conn, device, 0) } }
+}
+
+/// La configuración regional cuya tabla de secuencias se usa: `LC_ALL`, `LC_CTYPE` o `LANG`, la primera
+/// que diga algo. El texto es Unicode sea cual sea, así que C y POSIX, cuya tabla es solo de Latin-1,
+/// cuentan como que no dicen nada.
+fn compose_locale() -> Option<std.ffi.CStr> needs { C, std.Unsafe } {
+    for name in [c"LC_ALL", c"LC_CTYPE", c"LANG"] {
+        let .Some(v) = C.getenv(name) else { continue }
+        let p = v.as_ptr()
+        if u8_at(p, 0) == 0u8 { continue }
+        let c = u8_at(p, 0) == 'C' && u8_at(p, 1) == 0u8
+        let posix = u8_at(p, 0) == 'P' && u8_at(p, 1) == 'O' && u8_at(p, 2) == 'S' && u8_at(p, 3) == 'I' && u8_at(p, 4) == 'X' && u8_at(p, 5) == 0u8
+        return if c || posix { .None } else { .Some(v) }
+    }
+    .None
+}
+
+/// Un teclado aún sin mapa: el contexto de xkbcommon, las secuencias de la configuración regional del usuario
+/// (las de en_US.UTF-8 si no tiene propias) y el mapa estadounidense al que recurren las combinaciones.
+pub fn Keys.new() -> Keys needs { Xkb, C, std.Unsafe } {
+    let ctx = Xkb.context_new(0)
+    let compose: u64 = 0
+    if ctx != 0 {
+        let table: u64 = 0
+        if compose_locale() is .Some(locale) { table = Xkb.compose_table(ctx, locale, 0) }
+        if table == 0 { table = Xkb.compose_table(ctx, c"en_US.UTF-8", 0) }
+        if table != 0 {
+            compose = Xkb.compose_new(table, 0)
+            Xkb.compose_table_unref(table)
+        }
+    }
+    let k = Keys {
+        ctx, map: 0, state: 0, from: FROM_NOTHING, us_map: 0, us: 0, us_tried: false, compose, held: false, full: false
+        rel_key: 0u8, rel_time: 0u32, has_rel: false
+        conn: 0, root: 0u32, xkb: false, xkb_major: 0u8, xkb_event: 0u8, device: 0u8, lib_keymap: 0, names_atom: 0u32, names_len: 0, watching: false
+        scratch: C.calloc(1, SCRATCH), stale: false, spare_key: 0u8, spare: [0u32; 4]
+        core: 0, core_per: 0u8, key_min: 0u8, key_max: 0u8, num_mask: 0u32, switch_mask: 0u32, lock_kind: 0u8, by_core: false, core_sym: 0u32, core_mask: 0u32
+    }
+    k.us_names(0, 0)
+    k
+}
+
+pub fn Keys.close(move k: Keys) needs { Xkb, C } {
+    if k.compose != 0 { Xkb.compose_unref(k.compose) }
+    if k.us != 0 { Xkb.state_unref(k.us) }
+    if k.us_map != 0 { Xkb.keymap_unref(k.us_map) }
+    if k.state != 0 { Xkb.state_unref(k.state) }
+    if k.map != 0 { Xkb.keymap_unref(k.map) }
+    if k.ctx != 0 { Xkb.context_unref(k.ctx) }
+    if k.core != 0 { C.free(k.core) }
+    if k.scratch != 0 { C.free(k.scratch) }
+}
+
+/// Los nombres del mapa de teclas estadounidense para unas reglas y un modelo (los del propio sistema con
+/// 0): así las teclas quedan numeradas como las numera el servidor.
+fn Keys.us_names(k: Keys, rules: u64, model: u64) needs { std.Unsafe } {
+    if k.scratch == 0 { return }
+    let names = k.scratch + AT_US_NAMES
+    poke64(names, rules)
+    poke64(names + 8, model)
+    poke64(names + 16, c"us".as_ptr())
+    poke64(names + 24, 0)
+    poke64(names + 32, c"".as_ptr())
+}
+
+/// Un estado del mapa de teclas estadounidense, 0 cuando no hay forma de hacerlo.
+fn Keys.us_state(mut k: Keys) -> u64 needs { Xkb } {
+    if k.us != 0 || k.us_tried || k.ctx == 0 || k.scratch == 0 { return k.us }
+    k.us_tried = true
+    let map = Xkb.keymap_from_names(k.ctx, k.scratch + AT_US_NAMES, 0)
+    if map == 0 { return 0 }
+    let state = Xkb.state_new(map)
+    if state == 0 {
+        Xkb.keymap_unref(map)
+        return 0
+    }
+    k.us_map = map
+    k.us = state
+    state
+}
+
+/// Pone un mapa de teclas en el lugar del que está en uso. Falso, y no cambia nada, cuando no es ninguno.
+fn Keys.install(mut k: Keys, map: u64, from: u8) -> bool needs { Xkb } {
+    if map == 0 { return false }
+    let state = Xkb.state_new(map)
+    if state == 0 {
+        Xkb.keymap_unref(map)
+        return false
+    }
+    if k.state != 0 { Xkb.state_unref(k.state) }
+    if k.map != 0 { Xkb.keymap_unref(k.map) }
+    k.map = map
+    k.state = state
+    k.from = from
+    true
+}
+
+/// Un mapa de teclas dado como texto, que es como lo da un compositor de Wayland. Falso cuando no se puede
+/// leer: se queda el que está en uso.
+pub fn Keys.take_text(mut k: Keys, text: u64, len: u64) -> bool needs { Xkb } {
+    if k.ctx == 0 || text == 0 || len == 0 { return false }
+    k.install(Xkb.keymap_from_buffer(k.ctx, text, len, 1, 0), FROM_TEXT)
+}
+
+/// Los modificadores y el grupo como los cuenta un compositor.
+pub fn Keys.set_state(mut k: Keys, depressed: u32, latched: u32, locked: u32, group: u32) needs { Xkb } {
+    if k.state != 0 { let _ = Xkb.update_mask(k.state, depressed, latched, locked, 0u32, 0u32, group) }
+}
+
+/// Si una tecla se repite mientras está pulsada, para quien lleve el tiempo de las repeticiones.
+pub fn Keys.repeats(k: Keys, key: u32) -> bool needs { Xkb } { k.map != 0 && Xkb.key_repeats(k.map, key) != 0 }
+
+/// Los bits de modificador de un suceso para una máscara de X: Shift, Control, Mod1 (Alt) y Mod4 (Super).
+fn event_mods(mask: u32) -> u32 {
+    (if (mask & HELD_CONTROL) != 0u32 { host.MOD_CMD } else { 0u32 }) | (if (mask & HELD_SHIFT) != 0u32 { host.MOD_SHIFT } else { 0u32 })
+        | (if (mask & HELD_ALT) != 0u32 { host.MOD_ALT } else { 0u32 }) | (if (mask & HELD_SUPER) != 0u32 { host.MOD_CTRL } else { 0u32 })
+}
+
+/// Los bits de modificador de un suceso para lo que contiene un estado de xkbcommon.
+pub fn key_mods(state: u64) -> u32 needs { Xkb } { event_mods(Xkb.mods(state, 8)) }
+
+/// Los modificadores pulsados, como los nombra un suceso: para uno del puntero que no tiene estado propio.
+pub fn Keys.mods(k: Keys) -> u32 needs { Xkb } { if k.state != 0 { key_mods(k.state) } else { event_mods(k.core_mask) } }
+
+/// Se abandona una secuencia que se estaba componiendo: el teclado se fue a otra parte.
+pub fn Keys.unfocus(mut k: Keys) needs { Xkb } { if k.compose != 0 { Xkb.compose_reset(k.compose) } }
+
+/// El código por el que `ui` conoce una tecla con nombre, el del Mac; 0 para una tecla que no lo tiene.
+fn named_key(sym: u32) -> i32 {
+    if sym == 0xff09u32 || sym == 0xfe20u32 { return 9 }
+    if sym == 0xff0du32 || sym == 0xff8du32 { return 13 }
+    if sym == 0xff1bu32 { return 27 }
+    if sym == 0xff08u32 { return 127 }
+    if sym == 0x20u32 { return 32 }
+    // Las flechas, y las del teclado numérico con Num Lock apagado.
+    if sym == 0xff52u32 || sym == 0xff97u32 { return 0xF700 }
+    if sym == 0xff54u32 || sym == 0xff99u32 { return 0xF701 }
+    if sym == 0xff51u32 || sym == 0xff96u32 { return 0xF702 }
+    if sym == 0xff53u32 || sym == 0xff98u32 { return 0xF703 }
+    if sym >= 0xffbeu32 && sym <= 0xffc9u32 { return 0xF704 + (sym - 0xffbeu32).to_i32() }
+    if sym == 0xffffu32 || sym == 0xff9fu32 { return 0xF728 }
+    if sym == 0xff50u32 || sym == 0xff95u32 { return 0xF729 }
+    if sym == 0xff57u32 || sym == 0xff9cu32 { return 0xF72B }
+    if sym == 0xff55u32 || sym == 0xff9au32 { return 0xF72C }
+    if sym == 0xff56u32 || sym == 0xff9bu32 { return 0xF72D }
+    0
+}
+
+/// Texto escrito: un carácter que no viaja como texto se descarta.
+fn push_text(mut inbox: host.Queue, ch: u32, mods: u32, ts: u64) {
+    if ch >= 32u32 && ch != 127u32 && (ch < 0xD800u32 || ch > 0xDFFFu32) && (ch < 0xF700u32 || ch > 0xF8FFu32) && ch <= 0x10FFFFu32 {
+        let _ = inbox.push(host.event(host.EV_TEXT, mods, 0, ch.to_i32(), ts))
+    }
+}
+
+/// El carácter que está en `at` de un texto UTF-8 de `n` bytes, y cuántos bytes ocupa: ninguno para
+/// bytes que no son un carácter.
+fn char_at(text: [u8; 256], at: u64, n: u64) -> (u32, u64) {
+    let b0 = text[at].to_u32()
+    if b0 < 0x80u32 { return (b0, 1) }
+    let size: u64 = if b0 >= 0xC2u32 && b0 <= 0xDFu32 { 2 } else if b0 >= 0xE0u32 && b0 <= 0xEFu32 { 3 } else if b0 >= 0xF0u32 && b0 <= 0xF4u32 { 4 } else { 0 }
+    if size == 0 || at + size > n { return (0u32, 0) }
+    let cp = if size == 2 { b0 & 0x1Fu32 } else if size == 3 { b0 & 0x0Fu32 } else { b0 & 0x07u32 }
+    for i in 1..size {
+        let b = text[at + i].to_u32()
+        if (b & 0xC0u32) != 0x80u32 { return (0u32, 0) }
+        cp = (cp << 6) | (b & 0x3Fu32)
+    }
+    // Ni formas más largas de lo necesario, ni mitades de un par, ni nada pasado el último carácter.
+    let least: u32 = if size == 2 { 0x80 } else if size == 3 { 0x800 } else { 0x10000 }
+    if cp < least || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 { return (0u32, 0) }
+    (cp, size)
+}
+
+/// Da una tecla pulsada a la secuencia que se está componiendo. Cierto cuando la secuencia se la quedó: ha
+/// escrito lo que compuso, o no escribe nada, como hace en Xlib una tecla que rompe una secuencia.
+fn Keys.composes(mut k: Keys, mut inbox: host.Queue, sym: u32, mods: u32, repeat: bool, ts: u64) -> bool needs { Xkb } {
+    if k.compose == 0 { return false }
+    if repeat { return k.held }
+    // Las teclas que llevan al quinto nivel dejan abierta la secuencia como cualquier otro modificador;
+    // xkbcommon las toma por teclas que la rompen.
+    if sym >= 0xfe11u32 && sym <= 0xfe13u32 { return false }
+    // Shift, AltGr y los demás modificadores no entran en ella, y dejan abierta la secuencia.
+    if Xkb.compose_feed(k.compose, sym) == 0 { return false }
+    if (mods & (host.MOD_CMD | host.MOD_ALT | host.MOD_CTRL)) != 0u32 {
+        // Una combinación rompe la secuencia y sigue siendo una combinación.
+        Xkb.compose_reset(k.compose)
+        k.held = false
+        return false
+    }
+    let status = Xkb.compose_status(k.compose)
+    if status == 2 {
+        let out: [u8; 256] = [0u8; 256]
+        let need = Xkb.compose_utf8(k.compose, mut out, 256)
+        let n: u64 = 0
+        if need > 0 { while n < 255 && out[n] != 0u8 { n += 1 } }
+        let at: u64 = 0
+        while at < n {
+            let (ch, size) = char_at(out, at, n)
+            if size == 0 { break }
+            push_text(mut inbox, ch, mods, ts)
+            at += size
+        }
+    }
+    if status == 2 || status == 3 { Xkb.compose_reset(k.compose) }
+    k.held = status != 0
+    k.held
+}
+
+fn lower_ascii(ch: u32) -> u32 { if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch } }
+
+/// Si un carácter es una letra de una escritura distinta de la latina: griego, cirílico, hebreo, árabe,
+/// las de la India y el sudeste asiático, coreano, japonés. Las letras latinas con tilde que hay entre
+/// ellas (ế) y los signos (€, →, –) no lo son.
+fn other_script(ch: u32) -> bool { (ch >= 0x370u32 && ch < 0x1E00u32) || (ch >= 0x1F00u32 && ch < 0x2000u32) || (ch >= 0x3040u32 && ch < 0xD800u32) }
+
+/// Si una distribución de un mapa de teclas es de letras latinas, con un estado de ese mapa para probarla.
+/// Lo es toda la que escribe una `a`; las griegas, cirílicas, hebreas o árabes tienen letras y ninguna
+/// `a`. Una sin letras de otra escritura tiene lo que iba a escribir un programa que escribe, y nada más.
+fn is_latin(map: u64, probe: u64, layout: u32) -> bool needs { Xkb } {
+    let _ = Xkb.update_mask(probe, 0u32, 0u32, 0u32, 0u32, 0u32, layout)
+    let others = false
+    for key in Xkb.key_min(map)..Xkb.key_max(map) + 1u32 {
+        let sym = Xkb.one_sym(probe, key)
+        if sym == 0x61u32 { return true }
+        if other_script(Xkb.sym_to_utf32(sym)) { others = true }
+    }
+    !others
+}
+
+/// El carácter con el que una combinación nombra su tecla: el que escribe, en minúscula, para que Ctrl+K
+/// sea `k` con Shift o sin él. En una distribución sin letras latinas, la tecla se lee en la primera
+/// distribución del mapa que las tenga, y si no hay ninguna, en un teclado estadounidense: así Ctrl+C es
+/// la misma tecla sea cual sea la distribución en uso. `mask` es lo que está pulsado.
+fn Keys.chord_char(mut k: Keys, key: u32, sym: u32, mask: u32) -> u32 needs { Xkb } {
+    let ch = lower_ascii(Xkb.sym_to_utf32(sym))
+    // Una tecla que escribe una letra latina es esa letra, tenga lo que tenga el resto de la distribución.
+    if (ch >= 97u32 && ch <= 122u32) || k.state == 0 || k.map == 0 { return ch }
+    let probe = Xkb.state_new(k.map)
+    if probe == 0 { return ch }
+    let own = Xkb.layout(k.state, 128)
+    let found = 0u32
+    if !is_latin(k.map, probe, own) {
+        let other = false
+        for layout in 0..Xkb.layouts(k.map) {
+            if layout == own || other || !is_latin(k.map, probe, layout) { continue }
+            other = true
+            let _ = Xkb.update_mask(probe, mask, 0u32, 0u32, 0u32, 0u32, layout)
+            found = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(probe, key)))
+        }
+        let us = if other { 0 } else { k.us_state() }
+        if us != 0 {
+            let _ = Xkb.update_mask(us, mask, 0u32, 0u32, 0u32, 0u32, 0u32)
+            found = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(us, key)))
+        }
+    }
+    Xkb.state_unref(probe)
+    if found != 0u32 { found } else { ch }
+}
+
+/// Una tecla pulsada como los sucesos que enviaría por ella el anfitrión del Mac: una tecla con nombre y
+/// una combinación con Ctrl o Super son sucesos de tecla, y todo lo demás es el texto que escribe.
+pub fn Keys.down(mut k: Keys, mut inbox: host.Queue, key: u32, repeat: bool, ts: u64) needs { Xkb } {
+    if k.state == 0 && k.core == 0 { return }
+    let own = k.state != 0 && !k.by_core
+    let sym = if own { Xkb.one_sym(k.state, key) } else { k.core_sym }
+    let mask = if k.state != 0 { Xkb.mods(k.state, 8) } else { k.core_mask }
+    let mods = event_mods(mask)
+    if k.composes(mut inbox, sym, mods, repeat, ts) { return }
+    let ev_mods = if repeat { mods | host.MOD_REPEAT } else { mods }
+    let named = named_key(sym)
+    let primary = (mods & host.MOD_CMD) != 0u32
+    let super = (mods & host.MOD_CTRL) != 0u32
+    let ch = if (primary || super) && named == 0 { k.chord_char(key, sym, mask) } else { 0u32 }
+    // Las combinaciones de la ventana, como son de la barra de menús del Mac Salir y Usar pantalla completa.
+    if primary && !super && ch == 113u32 {
+        let _ = inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, ts))
+    } else if (sym == SYM_F11 && mods == 0u32) || (primary && super && ch == 102u32) {
+        // Una sola vez para una tecla mantenida: si no, la ventana iría y vendría.
+        if !repeat { k.full = true }
+    } else if named != 0 {
+        let _ = inbox.push(host.event(host.EV_KEY, ev_mods, named, 0, ts))
+    } else if primary || super {
+        if ch >= 32u32 && ch < 0xF700u32 { let _ = inbox.push(host.event(host.EV_KEY, ev_mods, ch.to_i32(), 0, ts)) }
+    } else {
+        // El carácter con Shift, Alt y el nivel aplicados; una tecla que no escribe nada no es texto.
+        push_text(mut inbox, if own { Xkb.utf32(k.state, key) } else { Xkb.sym_to_utf32(sym) }, ev_mods, ts)
+    }
+}
+
+/// Una tecla pulsada de una ventana, a su cola.
+fn key_down(mut s: Shell, key: u32, repeat: bool) needs { Xkb, C } { s.keys.down(mut s.inbox, key, repeat, now_ns()) }
+
+// ---- X11 ----
+
+/// Envía una petición de la extensión XKB, para la que libxcb no tiene funciones: los dos códigos de
+/// operación y la longitud, y luego `body`. Devuelve su número en la conexión, 0 si no se envió.
+fn Keys.send(k: Keys, minor: u8, body: [u16; 6], words: u64, void: bool) -> u32 needs { Xcb, std.Unsafe } {
+    let at = k.scratch
+    if at == 0 { return 0u32 }
+    let request = at + AT_REQUEST
+    poke8(request + 1, minor)
+    for i in 0..words { poke16(request + 4 + i * 2, body[i]) }
+    // A la biblioteca no se le da extensión donde buscar el código: escribe el que se le dice, y la longitud.
+    poke64(at + AT_REQUEST_KIND, 1)
+    poke64(at + AT_REQUEST_KIND + 8, 0)
+    poke8(at + AT_REQUEST_KIND + 16, k.xkb_major)
+    poke8(at + AT_REQUEST_KIND + 17, if void { 1u8 } else { 0u8 })
+    for i in 0..8u64 { poke64(at + AT_VECTOR + i * 8, 0) }
+    poke64(at + AT_VECTOR + 32, request)
+    poke64(at + AT_VECTOR + 40, 4 + words * 2)
+    Xcb.send_request(k.conn, 1, at + AT_VECTOR + 32, at + AT_REQUEST_KIND)
+}
+
+/// Acuerda XKB con el servidor, para que los sucesos de tecla digan qué grupo está puesto, averigua cuál
+/// es el teclado principal y pide que le avisen cuando cambie su mapa de teclas. Sin la extensión, nada.
+fn Keys.agree(mut k: Keys) needs { Xcb, C, std.Unsafe } {
+    let ext = Xcb.query_extension_reply(k.conn, Xcb.query_extension(k.conn, 9u16, b"XKEYBOARD"), 0)
+    if ext == 0 { return }
+    let present = u8_at(ext, 8) != 0u8
+    let major = u8_at(ext, 9)
+    let first = u8_at(ext, 10)
+    C.free(ext)
+    if !present { return }
+    k.xkb_major = major
+    // UseExtension, versión 1.0.
+    let used = Xcb.wait_for_reply(k.conn, k.send(0u8, [1u16, 0u16, 0u16, 0u16, 0u16, 0u16], 2, false), 0)
+    if used == 0 { return }
+    let ok = u8_at(used, 1) != 0u8
+    C.free(used)
+    if !ok { return }
+    k.xkb = true
+    // GetState del teclado principal (0x100) contesta con su número.
+    let state = Xcb.wait_for_reply(k.conn, k.send(4u8, [0x100u16, 0u16, 0u16, 0u16, 0u16, 0u16], 2, false), 0)
+    if state != 0 {
+        k.device = u8_at(state, 1)
+        C.free(state)
+    }
+    // SelectEvents: un teclado nuevo (1) con todos sus detalles, y un mapa cambiado (2) en las partes de las
+    // que se hace: tipos, símbolos, modificadores, partes explícitas, acciones y modificadores virtuales.
+    let parts = 0xDFu16
+    let refused = Xcb.request_check(k.conn, k.send(1u8, [0x100u16, 3u16, 0u16, 1u16, parts, parts], 6, true))
+    if refused != 0 { C.free(refused) } else if first >= 64u8 { k.xkb_event = first }
+}
+
+/// Dónde empieza cada uno de los cinco nombres de `_XKB_RULES_NAMES` (reglas, modelo, distribución,
+/// variante, opciones), o `len` para uno que no está o está vacío. El último cuenta también vacío: dice
+/// que no hay opciones, mientras que si falta quedan las propias del sistema.
+fn name_starts(text: [u8; 1024], len: u64) -> [u64; 5] {
+    let out: [u64; 5] = [len; 5]
+    let at: u64 = 0
+    for i in 0..5u64 {
+        if at >= len { break }
+        let end = at
+        while end < len && text[end] != 0u8 { end += 1 }
+        if end > at || i == 4 { out[i] = at }
+        at = end + 1
+    }
+    out
+}
+
+/// Los nombres del mapa de teclas del servidor, como los tiene la ventana raíz, en `text`. Devuelve su
+/// longitud: 0 cuando el servidor no da ninguno.
+fn Keys.read_names(k: Keys, mut text: [u8; 1024]) -> u64 needs { Xcb, C, std.Unsafe } {
+    if k.names_atom == 0u32 { return 0 }
+    let reply = Xcb.get_property_reply(k.conn, Xcb.get_property(k.conn, 0u8, k.root, k.names_atom, 31u32, 0u32, 256u32), 0)
+    if reply == 0 { return 0 }
+    let len = u32_at(reply, 16).to_u64()
+    // Una cadena de bytes, entera, y tan larga como la respuesta dice que es.
+    let good = u32_at(reply, 8) == 31u32 && u8_at(reply, 1) == 8u8 && u32_at(reply, 12) == 0u32 && len > 0 && len <= TEXT_MAX && len <= u32_at(reply, 4).to_u64() * 4
+    if good { for i in 0..len { text[i] = u8_at(reply, 32 + i) } }
+    C.free(reply)
+    if !good { return 0 }
+    let starts = name_starts(text, len)
+    if starts[0] == len && starts[1] == len && starts[2] == len && starts[3] == len { return 0 }
+    len
+}
+
+/// Copia el texto de unos nombres a `to` en la memoria de trabajo, con un cero detrás, y devuelve dónde
+/// está allí cada uno de los cinco: 0 para el que falta.
+fn Keys.put_names(k: Keys, text: [u8; 1024], len: u64, to: u64) -> [u64; 5] needs { std.Unsafe } {
+    for i in 0..len { poke8(k.scratch + to + i, text[i]) }
+    poke8(k.scratch + to + len, 0u8)
+    let starts = name_starts(text, len)
+    let out: [u64; 5] = [0; 5]
+    for i in 0..5u64 { if starts[i] < len { out[i] = k.scratch + to + starts[i] } }
+    out
+}
+
+/// El mapa de teclas que describen los nombres del servidor, o el predeterminado del sistema cuando no da
+/// ninguno. 0 cuando es el que ya está en uso, o cuando no se puede hacer.
+fn Keys.named_keymap(mut k: Keys) -> u64 needs { Xcb, Xkb, C, std.Unsafe } {
+    let text: [u8; 1024] = [0u8; 1024]
+    let len = k.read_names(mut text)
+    if k.from == FROM_NAMES {
+        // Los mismos nombres otra vez: el mapa que hacen está en uso.
+        let same = len == k.names_len
+        if same { for i in 0..len { if u8_at(k.scratch + AT_TEXT, i) != text[i] { same = false } } }
+        if same { return 0 }
+    }
+    k.names_len = len
+    let map: u64 = 0
+    if len > 0 {
+        let at = k.put_names(text, len, AT_TEXT)
+        for i in 0..5u64 { poke64(k.scratch + AT_NAMES + i * 8, at[i]) }
+        map = Xkb.keymap_from_names(k.ctx, k.scratch + AT_NAMES, 0)
+    }
+    // Unos nombres para los que este sistema no tiene archivos no deben dejar muerto el teclado.
+    if map == 0 && k.map == 0 { map = Xkb.keymap_from_names(k.ctx, 0, 0) }
+    map
+}
+
+/// Lee la tabla básica de símbolos del servidor y qué son sus modificadores, para un servidor sin XKB.
+fn Keys.read_core(mut k: Keys) needs { Xcb, C, std.Unsafe } {
+    if k.key_min < 8u8 || k.key_max < k.key_min { return }
+    let count = k.key_max - k.key_min + 1u8
+    let table = Xcb.get_keyboard_mapping_reply(k.conn, Xcb.get_keyboard_mapping(k.conn, k.key_min, count), 0)
+    if table == 0 { return }
+    let per = u8_at(table, 1)
+    if per == 0u8 || count.to_u64() * per.to_u64() > u32_at(table, 4).to_u64() {
+        C.free(table)
+        return
+    }
+    if k.core != 0 { C.free(k.core) }
+    k.core = table
+    k.core_per = per
+    k.from = FROM_CORE
+    k.num_mask = 0u32
+    k.switch_mask = 0u32
+    k.lock_kind = 0u8
+    let held = Xcb.get_modifier_mapping_reply(k.conn, Xcb.get_modifier_mapping(k.conn), 0)
+    if held == 0 { return }
+    let each = u8_at(held, 1).to_u64()
+    if each * 2 <= u32_at(held, 4).to_u64() {
+        // Lock (el segundo modificador) y de Mod1 a Mod5 (del cuarto al octavo), por el primer símbolo de sus teclas.
+        for which in 1..8u64 {
+            if which == 2 { continue }
+            for i in 0..each {
+                let key = u8_at(held, 32 + which * each + i)
+                if key < k.key_min || key > k.key_max { continue }
+                let row = k.core + 32 + (key - k.key_min).to_u64() * per.to_u64() * 4
+                let first = u32_at(row, 0)
+                let second = if per > 1u8 { u32_at(row, 4) } else { 0u32 }
+                if which == 1 {
+                    if first == SYM_CAPS_LOCK || second == SYM_CAPS_LOCK { k.lock_kind = 1u8 } else if (first == SYM_SHIFT_LOCK || second == SYM_SHIFT_LOCK) && k.lock_kind == 0u8 { k.lock_kind = 2u8 }
+                } else {
+                    let sym = if first != 0u32 { first } else { second }
+                    if sym == SYM_NUM_LOCK { k.num_mask = k.num_mask | (1u32 << which.to_u32()) }
+                    if sym == SYM_MODE_SWITCH { k.switch_mask = k.switch_mask | (1u32 << which.to_u32()) }
+                }
+            }
+        }
+    }
+    C.free(held)
+}
+
+/// El símbolo de una tecla según las reglas del protocolo básico, de los cuatro primeros que tiene: dos
+/// grupos de dos, el segundo grupo cuando lo dice `second` y la tecla lo tiene; dentro de un grupo, el
+/// segundo símbolo con Shift, mayúsculas con Lock, y las cifras del teclado numérico con Num Lock. Como en
+/// el anfitrión de C, Shift con las mayúsculas fijadas da la minúscula.
+fn core_symbol(row: [u32; 4], held: u32, second: bool, num_mask: u32, lock_kind: u8) -> u32 needs { Xkb } {
+    let base: u64 = if second && (row[2] != 0u32 || row[3] != 0u32) { 2 } else { 0 }
+    let low = row[base]
+    let high = row[base + 1]
+    if low == 0u32 && high == 0u32 { return 0u32 }
+    if high == 0u32 {
+        // Un símbolo vale por su minúscula y su mayúscula cuando las tiene, y por sí mismo dos veces cuando no.
+        high = Xkb.sym_upper(low)
+        low = Xkb.sym_lower(low)
+    }
+    let caps = (held & HELD_LOCK) != 0u32 && lock_kind == 1u8
+    let shift = (held & HELD_SHIFT) != 0u32 || ((held & HELD_LOCK) != 0u32 && lock_kind == 2u8)
+    let keypad = (low >= 0xFF80u32 && low <= 0xFFBDu32) || (high >= 0xFF80u32 && high <= 0xFFBDu32)
+    if num_mask != 0u32 && (held & num_mask) != 0u32 && keypad { return if shift { low } else { high } }
+    if shift { return if caps { Xkb.sym_lower(high) } else { high } }
+    if caps { Xkb.sym_upper(low) } else { low }
+}
+
+/// El símbolo de la tecla de una pulsación en un servidor cuyo mapa de teclas es su tabla básica.
+fn Keys.core_look(k: Keys, key: u8, state: u16) -> u32 needs { Xkb, std.Unsafe } {
+    if k.core == 0 || key < k.key_min || key > k.key_max { return 0u32 }
+    let at = k.core + 32 + (key - k.key_min).to_u64() * k.core_per.to_u64() * 4
+    let row: [u32; 4] = [0u32; 4]
+    for i in 0..std.num.min<u64>(k.core_per.to_u64(), 4) { row[i] = u32_at(at, i * 4) }
+    let held = (state & 0xFFu16).to_u32()
+    // Con XKB el grupo lo dice el suceso; sin él, el modificador en el que está Mode_switch.
+    let second = if k.xkb { ((state >> 13) & 3u16) == 1u16 } else { (held & k.switch_mask) != 0u32 }
+    core_symbol(row, held, second, k.num_mask, k.lock_kind)
+}
+
+/// Pone al día el mapa de teclas con el del servidor: el del propio teclado por medio de libxkbcommon-x11,
+/// si no el que describen sus nombres, y si no la tabla básica. Si no se puede obtener, se queda el último.
+fn Keys.reload(mut k: Keys) needs { Xcb, Xkb, C, std.Unsafe } {
+    if k.xkb && k.ctx != 0 {
+        if k.lib_keymap != 0 && k.install(Xkb.keymap_from_device(k.lib_keymap, k.ctx, k.conn, k.device.to_i32()), FROM_DEVICE) { return }
+        if k.from != FROM_DEVICE && k.install(k.named_keymap(), FROM_NAMES) && !k.watching {
+            // Los nombres se escriben después de cambiar el mapa: cuándo, solo lo dice la propiedad.
+            k.watching = true
+            let _ = Xcb.change_window_attributes(k.conn, k.root, 2048u32, [0x400000u32])
+        }
+    }
+    if k.state == 0 { k.read_core() }
+}
+
+/// El teclado de un servidor X, al abrirse su ventana.
+pub fn Keys.open(conn: u64, root: u32) -> Keys needs { Xcb, Xkb, C, std.Unsafe } {
+    let k = Keys.new()
+    k.conn = conn
+    k.root = root
+    let setup = Xcb.get_setup(conn)
+    if setup != 0 {
+        k.key_min = u8_at(setup, 34)
+        k.key_max = u8_at(setup, 35)
+    }
+    if k.scratch == 0 { return k }
+    k.agree()
+    if k.xkb {
+        // Se carga y no se suelta nunca: se va cuando termina el programa.
+        let lib = C.dlopen(c"libxkbcommon-x11.so.0", 2)
+        if lib != 0 { k.lib_keymap = C.dlsym(lib, c"xkb_x11_keymap_new_from_device") }
+        let name = Xcb.intern_atom_reply(conn, Xcb.intern_atom(conn, 0u8, 16u16, b"_XKB_RULES_NAMES"), 0)
+        if name != 0 {
+            k.names_atom = u32_at(name, 8)
+            C.free(name)
+        }
+        // Las reglas y el modelo del servidor dicen cómo se numeran sus teclas: el mapa estadounidense los sigue.
+        let text: [u8; 1024] = [0u8; 1024]
+        let len = k.read_names(mut text)
+        let starts = name_starts(text, len)
+        let kept: [u64; 2] = [0; 2]
+        for i in 0..2u64 {
+            let to = k.scratch + AT_US_TEXT + i * 128
+            let n: u64 = 0
+            while starts[i] + n < len && n < 127 && text[starts[i] + n] != 0u8 {
+                poke8(to + n, text[starts[i] + n])
+                n += 1
+            }
+            poke8(to + n, 0u8)
+            if n > 0 { kept[i] = to }
+        }
+        k.us_names(kept[0], kept[1])
+    }
+    k.reload()
+    k
+}
+
+/// Si una tecla es una libre a la que se dieron símbolos por un momento: el mapa en uso no tiene nada para
+/// ella, y el servidor dijo qué había puesto ahí.
+fn Keys.is_spare(k: Keys, key: u8) -> bool needs { Xkb } {
+    k.spare_key == key && k.map != 0 && (k.spare[0] != 0u32 || k.spare[1] != 0u32) && Xkb.layouts_of(k.map, key.to_u32()) == 0u32
+}
+
+/// Bajó una tecla en X11: pone al día el mapa si el servidor dijo que cambió, toma los modificadores y
+/// el grupo que lleva el suceso, y dice si es una repetición, que X cuenta como soltar y pulsar una
+/// misma tecla en un mismo momento.
+pub fn Keys.pressed(mut k: Keys, ev: u64) -> bool needs { Xcb, Xkb, C, std.Unsafe } {
+    let sent = (u8_at(ev, 0) & 0x80u8) != 0u8
+    let key = u8_at(ev, 1)
+    let time = u32_at(ev, 4)
+    let state = u16_at(ev, 28)
+    // Un suceso que inventó otro programa no tiene hora por la que guiarse.
+    let repeat = !sent && time != 0u32 && k.has_rel && k.rel_key == key && k.rel_time == time
+    k.has_rel = false
+    // Una tecla libre no necesita que se lea ningún mapa: ya se sabe lo que significa, y a estas alturas el
+    // servidor puede haberla retirado.
+    if k.stale && !k.is_spare(key) {
+        k.stale = false
+        k.reload()
+    }
+    let held = (state & 0xFFu16).to_u32()
+    k.core_mask = held
+    k.by_core = k.state == 0
+    if k.state == 0 {
+        k.core_sym = k.core_look(key, state)
+    } else {
+        let group = ((state >> 13) & 3u16).to_u32()
+        let _ = Xkb.update_mask(k.state, held, 0u32, 0u32, 0u32, 0u32, group)
+        if k.is_spare(key) {
+            k.by_core = true
+            k.core_sym = core_symbol(k.spare, held, group == 1u32, 0u32, 1u8)
+        }
+    }
+    repeat
+}
+
+/// Subió una tecla en X11.
+pub fn Keys.released(mut k: Keys, ev: u64) needs { std.Unsafe } {
+    let time = u32_at(ev, 4)
+    k.has_rel = (u8_at(ev, 0) & 0x80u8) == 0u8 && time != 0u32
+    k.rel_key = u8_at(ev, 1)
+    k.rel_time = time
+}
+
+/// Mira en un suceso del servidor X si hay noticias del mapa de teclas: los sucesos propios de XKB, los
+/// del protocolo básico donde no hay XKB, y los nombres de la ventana raíz donde el mapa sale de ellos. El
+/// mapa en sí se lee cuando lo necesita la tecla siguiente: un programa que escribe asignando teclas
+/// libres lo cambia cuatro veces por carácter.
+pub fn Keys.heed(mut k: Keys, ev: u64, kind: u8) needs { Xcb, C, std.Unsafe } {
+    if k.xkb_event != 0u8 && kind == k.xkb_event {
+        let what = u8_at(ev, 1)
+        let device = u8_at(ev, 8)
+        if what == 0u8 {
+            // Un teclado nuevo: solo importa el principal, por su número viejo o por el nuevo.
+            if k.device != 0u8 && device != k.device && u8_at(ev, 9) != k.device { return }
+            let changed = u16_at(ev, 16)
+            if (changed & 4u16) != 0u16 && device != 0u8 { k.device = device }
+            if (changed & 5u16) != 0u16 {
+                k.stale = true
+                k.spare_key = 0u8
+            }
+        } else if what == 1u8 && (k.device == 0u8 || device == k.device) {
+            // El mismo teclado con algo cambiado: `xmodmap`, o una tecla asignada para escribir con ella.
+            k.stale = true
+            k.spare_key = 0u8
+            if (u16_at(ev, 10) & 2u16) != 0u16 && u8_at(ev, 17) == 1u8 { k.take_spare(u8_at(ev, 16)) }
+        }
+    } else if kind == 34u8 {
+        // Las noticias del propio protocolo básico sobre las teclas y los modificadores (no sobre los botones del
+        // puntero), para un servidor que no tiene sucesos de XKB con que darlas.
+        if k.xkb_event == 0u8 && u8_at(ev, 4) != 2u8 { k.stale = true }
+    } else if kind == 28u8 {
+        if k.watching && u32_at(ev, 4) == k.root && u32_at(ev, 8) == k.names_atom && u8_at(ev, 16) == 0u8 { k.stale = true }
+    }
+}
+
+/// Pregunta al servidor qué tiene ahora mismo una tecla, que se contesta en poco cuando un mapa ocupa
+/// mucho: se guarda si es la fila simple de una tecla libre, dos símbolos o uno.
+fn Keys.take_spare(mut k: Keys, key: u8) needs { Xcb, C, std.Unsafe } {
+    let row = Xcb.get_keyboard_mapping_reply(k.conn, Xcb.get_keyboard_mapping(k.conn, key, 1u8), 0)
+    if row == 0 { return }
+    let per = u8_at(row, 1).to_u64()
+    let plain = per > 0 && per <= u32_at(row, 4).to_u64()
+    k.spare = [0u32; 4]
+    if plain {
+        for i in 0..per {
+            let sym = u32_at(row, 32 + i * 4)
+            if i < 4 { k.spare[i] = sym } else if sym != 0u32 { plain = false }
+        }
+    }
+    C.free(row)
+    if plain { k.spare_key = key }
+}

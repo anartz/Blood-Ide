@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Una ventana del Mac: su trabajo, que es lo que dibuja y con qué, y cómo se abre, cómo se termina,
+/// su tamaño y su espera. Lo que le pasa llega por el correo.
+namespace host.mac
+
+pub struct Shell {
+    win: Obj
+    view: Obj
+    delegate: Obj
+    cell: u64
+    text: Text
+    canvas: host.Canvas
+    runs: Vec<host.Run>
+    glyphs: Vec<host.Glyph>
+    atlas_epoch: u64
+    pictures: Pictures
+    tally: host.Tally
+}
+
+/// Lo que contiene la caja: el trabajo detrás de un solo puntero, para que prestarlo mueva tres palabras, y
+/// `linear`, para que nada pueda copiar una ventana por accidente.
+pub linear struct Slot { shell: Vec<Shell> }
+
+pub const KEY: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
+
+/// Un vale para el trabajo de una ventana, o nada cuando no hay tal ventana o su trabajo está fuera.
+fn claim(window: u64) -> Option<std.hot.BoxTicket<Slot>> {
+    match std.hot.try_box_ticket<Slot>(window, KEY) {
+        .Claimed(t) => .Some(move t)
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+/// La celda de una ventana, para trabajar con su correo y con AppKit mientras el trabajo está en su caja.
+fn cell_of(window: u64) -> Option<u64> {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return .None } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let cell = slot.shell[0].cell
+    std.hot.box_restore<Slot>(move lease, move slot)
+    .Some(cell)
+}
+
+/// Barra de título, con sus tres botones sobre lo que dibuja el programa, y bordes que cambian el tamaño.
+const ORDINARY: u64 = 1 | 2 | 4 | 8 | 32768
+
+/// El tamaño y la densidad que tiene ahora la ventana.
+fn measure(cell: u64) needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    if f.view == 0 { return }
+    let b = Kit.bounds(obj(f.view))
+    if b.size.w >= 10.0 && b.size.h >= 10.0 { change(cell, .Extent { w: b.size.w.to_f32(), h: b.size.h.to_f32() }) }
+    change(cell, .Scale { scale: scale_of(obj(f.win)) })
+}
+
+/// Abre la ventana, aún escondida, y devuelve el identificador de la caja de su trabajo; 0 cuando no se puede.
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 needs { host.Heap, Rt, Ours, Kit, Ax, Surf, Cf, Ct, Cg, C, std.Unsafe } {
+    // Solo ventanas corrientes: ni paneles ni capas, ni ventanas que no estén en ninguna pantalla.
+    // Ni desde otro hilo: AppKit solo trabaja en el primero.
+    if (kind & (ui.WINDOW_HEADLESS_DAEMON | 0x7F)) != 0 || C.is_main() != 1 { return 0 }
+    let wide = if w == 0 { 800.0 } else { std.num.min<u64>(w, 16384).to_f64() }
+    let high = if h == 0 { 600.0 } else { std.num.min<u64>(h, 16384).to_f64() }
+    let name = Kit.process_name(Kit.process(Kit.processes()))
+    if string(host.clean_title(title)) is .Some(t) { if Kit.length(t) > 0 { name = t } }
+    let app = set_up(name)
+    if app == 0 { return 0 }
+    let cell = new_mail(wide.to_f32(), high.to_f32(), (kind & ui.WINDOW_TABBED) != 0, app)
+    if cell == 0 { return 0 }
+    change(cell, .Moving { on: true })
+    let room = Rect { at: Point { x: 0.0, y: 0.0 }, size: Size { w: wide, h: high } }
+    let (Option.Some(view_kind), Option.Some(delegate_kind)) = (Rt.class_named(VIEW_CLASS), Rt.class_named(WINDOW_CLASS)) else {
+        end_mail(cell)
+        C.free(cell)
+        return 0
+    }
+    let .Some(win) = Kit.init_window(Kit.alloc(Kit.windows()), room, ORDINARY, 2, false) else {
+        end_mail(cell)
+        C.free(cell)
+        return 0
+    }
+    // Su final lo decidimos nosotros: cerrarla no la libera.
+    Kit.set_released(win, false)
+    let delegate = Kit.init(Kit.alloc(delegate_kind))
+    let .Some(view) = Kit.init_view(Kit.alloc(view_kind), room) else {
+        Kit.release(delegate)
+        Kit.release(win)
+        end_mail(cell)
+        C.free(cell)
+        return 0
+    }
+    dress(win, name, (kind & ui.WINDOW_LIGHT) != 0)
+    // La vista muestra una imagen nuestra, desde su esquina superior izquierda, y AppKit no dibuja nunca en ella.
+    Kit.set_redraw(view, 0)
+    Kit.set_placement(view, 11)
+    Kit.wants_layer(view, true)
+    if Kit.layer(view) is .Some(l) { Kit.set_opaque(l, true) }
+    let _ = Rt.set_field(view, FIELD, cell)
+    let _ = Rt.set_field(delegate, FIELD, cell)
+    change(cell, .Win { win: win.raw, view: view.raw })
+    Kit.set_delegate(win, .Some(delegate))
+    Kit.set_content(win, view)
+    // Movimientos y salidas del puntero, esté delante la ventana que esté, sobre todo lo que se ve de la vista.
+    let area = Kit.init_area(Kit.alloc(Kit.areas()), NO_RECT, 1 | 2 | 128 | 512, view, 0)
+    Kit.track(view, area)
+    Kit.release(area)
+    Kit.center(win)
+    measure(cell)
+    change(cell, .Moving { on: false })
+    start_link(cell, win, delegate)
+    let scale = match facts(cell) { .Some(f) => f.scale, .None => 1.0 }
+    let .Some(text) = Text.open(scale) else {
+        abandon(win, view, delegate, cell)
+        return 0
+    }
+    let one: Vec<Shell> = Vec.with_capacity(1)
+    one.push(Shell {
+        win, view, delegate, cell, text: move text, canvas: host.Canvas.new(wide.to_u64(), high.to_u64(), scale), runs: [], glyphs: [], atlas_epoch: 0
+        pictures: Pictures.new(), tally: host.Tally.new()
+    })
+    match std.hot.try_box_new<Slot>(Slot { shell: move one }) {
+        .Ok(handle) => {
+            change(cell, .Window { handle })
+            if (kind & ui.WINDOW_START_HIDDEN) == 0 { let _ = set_visible(cell, true) }
+            handle
+        }
+        .Err(back) => {
+            drop_slot(move back)
+            0
+        }
+    }
+}
+
+/// Qué aspecto tiene la ventana y qué sabe hacer: su barra muestra solo sus botones, sobre lo que
+/// dibujamos nosotros, y puede llenar la pantalla en un espacio propio.
+fn dress(win: Obj, name: Obj, light: bool) needs { Kit, std.Unsafe } {
+    Kit.set_behavior(win, Kit.behavior(win) | 128)
+    Kit.set_clear_title(win, true)
+    Kit.set_title_shown(win, 1)
+    Kit.set_hears_moves(win, true)
+    Kit.set_title(win, name)
+    paint_window(win, light)
+}
+
+/// Los colores de lo que dibuja macOS de la ventana, y los de su interior hasta que hay un primer fotograma.
+fn paint_window(win: Obj, light: bool) needs { Kit, std.Unsafe } {
+    Kit.set_appearance(win, Kit.appearance(Kit.appearances(), if light { Kit.aqua().read() } else { Kit.dark_aqua().read() }))
+    let c = if light { Kit.color(Kit.colors(), 236.0 / 255.0, 236.0 / 255.0, 236.0 / 255.0, 1.0) } else { Kit.color(Kit.colors(), 22.0 / 255.0, 22.0 / 255.0, 24.0 / 255.0, 1.0) }
+    Kit.set_back(win, c)
+}
+
+/// El ritmo de la pantalla en la que está la ventana, parado hasta que algo se mueve. Desde macOS 14.
+fn start_link(cell: u64, win: Obj, delegate: Obj) needs { Rt, Kit, std.Unsafe } {
+    if !Kit.answers(win, Rt.selector(c"displayLinkWithTarget:selector:")) { return }
+    let .Some(link) = Kit.link(win, delegate, Rt.selector(c"fleamTick:")) else { return }
+    Kit.set_paused(link, true)
+    Kit.run_in(link, Kit.main_loop(Kit.run_loops()), Kit.common_modes().read())
+    change(cell, .Link { link: Kit.retain(link).raw })
+}
+
+/// Deshace lo que haya de una ventana. Ninguno de sus objetos puede volver a llamar aquí.
+fn abandon(win: Obj, view: Obj, delegate: Obj, cell: u64) needs { host.Heap, Rt, Kit, C, std.Unsafe } {
+    let live = match facts(cell) { .Some(f) => f.in_live, .None => false }
+    change(cell, .Closing)
+    let link = take_link(cell)
+    if link != 0 {
+        Kit.invalidate(obj(link))
+        Kit.release(obj(link))
+    }
+    name_close_for_key(Kit.shared(Kit.apps()), win.raw)
+    let _ = Rt.set_field(view, FIELD, 0)
+    let _ = Rt.set_field(delegate, FIELD, 0)
+    Kit.set_delegate(win, .None)
+    Kit.hide(win, 0)
+    Kit.close(win)
+    tree_end(cell)
+    end_mail(cell)
+    // Si se cierra desde dentro del dibujo que hace `ui` de un tamaño nuevo, AppKit y quien la llamó siguen
+    // trabajando con ellos: a cambio se dejan atrás unas pocas palabras.
+    if live { return }
+    Kit.release(view)
+    Kit.release(delegate)
+    Kit.release(win)
+    C.free(cell)
+}
+
+fn take_link(cell: u64) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let link = post.mail[0].link
+    post.mail[0].link = 0
+    post.mail[0].animating = false
+    std.hot.box_restore<Post>(move lease, move post)
+    link
+}
+
+fn drop_slot(move slot: Slot) needs { host.Heap, Rt, Kit, Surf, Cf, C, std.Unsafe } {
+    let Slot { shell } = move slot
+    for s in move shell { close(move s) }
+}
+
+/// Con `FLEAM_FRAMES` puesta, dice lo que cuestan los fotogramas.
+fn report(s: Shell) needs { C } {
+    if C.getenv(c"FLEAM_FRAMES") is .None { return }
+    let line: [u8; 200] = [0u8; 200]
+    let n = s.tally.line(s.canvas.cols * s.canvas.rows, mut line)
+    if n > 0 { let _ = C.write(2, line, n) }
+}
+
+pub fn close(move s: Shell) needs { host.Heap, Rt, Kit, Surf, Cf, C, std.Unsafe } {
+    report(s)
+    let Shell { win, view, delegate, cell, text, pictures, .. } = move s
+    Text.close(move text)
+    abandon(win, view, delegate, cell)
+    Pictures.close(move pictures)
+}
+
+pub fn set_title(cell: u64, title: [u8]) -> u64 needs { Rt, Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    let .Some(name) = string(host.clean_title(title)) else { return 0 }
+    Kit.set_title(obj(f.win), name)
+    1
+}
+
+pub fn set_visible(cell: u64, visible: bool) -> u64 needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    change(cell, .Visible { on: visible })
+    if visible {
+        Kit.to_front(obj(f.win), 0)
+        Kit.activate(Kit.shared(Kit.apps()), true)
+        let _ = Kit.focus(obj(f.win), obj(f.view))
+        measure(cell)
+    } else {
+        animate(cell, false, 0)
+        Kit.hide(obj(f.win), 0)
+    }
+    1
+}
+
+pub fn set_theme(cell: u64, light: bool) -> u64 needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    paint_window(obj(f.win), light)
+    1
+}
+
+pub fn set_level(cell: u64, level: u64) -> u64 needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    // Corriente, por encima de las demás, junto a la barra de menús, sobre los menús, sobre todo.
+    let levels: [i64; 5] = [0, 3, 25, 101, 1000]
+    Kit.set_level(obj(f.win), levels[level])
+    1
+}
+
+fn up(v: f32) -> f32 { std.f32.ceil(v) }
+
+/// Da un tamaño al interior de la ventana, con su esquina superior izquierda donde estaba. Lo pidió `ui` y
+/// no se le cuenta, salvo que al final la ventana tenga otro.
+fn resize(cell: u64, w: f32, h: f32) needs { Kit, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    let win = obj(f.win)
+    let old = Kit.frame(win)
+    let new = Kit.outside_of(win, Rect { at: old.at, size: Size { w: w.to_f64(), h: h.to_f64() } })
+    if std.f64.abs(new.size.w - old.size.w) >= 0.5 || std.f64.abs(new.size.h - old.size.h) >= 0.5 {
+        change(cell, .Moving { on: true })
+        // El Mac cuenta desde abajo.
+        Kit.set_frame(win, Rect { at: Point { x: old.at.x, y: old.at.y + old.size.h - new.size.h }, size: new.size }, false)
+        change(cell, .Moving { on: false })
+    }
+    measure(cell)
+    change(cell, .SizeKnown)
+    let .Some(now) = facts(cell) else { return }
+    if std.f32.abs(now.w - w) >= 0.5 || std.f32.abs(now.h - h) >= 0.5 { let _ = note(cell, size_event(now.w, now.h, now_ns())) }
+}
+
+pub fn set_logical_size(cell: u64, w: u32, h: u32) needs { Kit, C, std.Unsafe } {
+    if w < 10u32 || h < 10u32 { return }
+    let .Some(f) = facts(cell) else { return }
+    resize(cell, std.f32.min(std.f32.max(w.to_f32(), up(f.min_w)), 16384.0), std.f32.min(std.f32.max(h.to_f32(), up(f.min_h)), 16384.0))
+}
+
+/// El tamaño mínimo de la ventana, que crece hasta él si es más pequeña.
+pub fn set_min_size(cell: u64, w: f32, h: f32) -> u64 needs { Kit, C, std.Unsafe } {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) { return 0 }
+    let (mw, mh) = (up(std.f32.clamp(w, 0.0, 16384.0)), up(std.f32.clamp(h, 0.0, 16384.0)))
+    change(cell, .Least { w: mw, h: mh })
+    let .Some(f) = facts(cell) else { return 0 }
+    Kit.set_least(obj(f.win), Size { w: mw.to_f64(), h: mh.to_f64() })
+    if mw > f.w || mh > f.h { resize(cell, std.f32.max(mw, f.w), std.f32.max(mh, f.h)) }
+    1
+}
+
+pub fn set_cursor(cell: u64, kind: u32) -> u64 needs { Kit, std.Unsafe } {
+    if kind > 4u32 { return 0 }
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.cursor != kind {
+        change(cell, .Cursor { kind })
+        // macOS vuelve a preguntar qué puntero va en cada sitio.
+        Kit.renew_cursors(obj(f.win), obj(f.view))
+    }
+    1
+}
+
+/// Esconde la ventana a quien graba o fotografía la pantalla, o deja de hacerlo.
+pub fn set_private(cell: u64, hidden: bool) -> u64 needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    Kit.set_sharing(obj(f.win), if hidden { 0 } else { 1 })
+    1
+}
+
+/// Llena la pantalla con la ventana, o la vuelve a poner como estaba. macOS se toma su tiempo, y va
+/// contando los tamaños según llegan.
+pub fn toggle_full(cell: u64) -> u64 needs { Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.closing { return 0 }
+    Kit.toggle_full(obj(f.win), 0)
+    1
+}
+
+/// Otro bucle de `ui` se hace cargo de la ventana: empieza con su tamaño y su foco, sin nada
+/// pendiente salvo una petición de salir.
+pub fn adopt(cell: u64) -> bool needs { Rt, host.Heap, Kit, C, std.Unsafe } {
+    let _ = set_cursor(cell, 0u32)
+    if facts(cell) is .Some(f) { drop_composing(f.view) }
+    // Describe la ventana desde cero.
+    tree_end(cell)
+    let now = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return false } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let f = post.mail[0].facts
+    let ok = !f.in_live && !f.closing
+    if ok {
+        post.mail[0].compose.clear()
+        post.mail[0].typing = IDLE
+        post.mail[0].inbox.clear()
+        let _ = post.mail[0].inbox.push(size_event(f.w, f.h, now))
+        let _ = post.mail[0].inbox.push(host.event(if f.focused { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now))
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+    ok
+}
+
+fn quad(r: Rect) -> simd<f32, 4> { std.simd.f32x4.from_array([r.at.x.to_f32(), r.at.y.to_f32(), r.size.w.to_f32(), r.size.h.to_f32()]) }
+
+/// La pantalla de la ventana, en puntos, contados desde abajo como hace el Mac. Desde macOS 12, con su muesca.
+pub fn display(cell: u64) -> Option<ui.DisplayMetrics> needs { Rt, Kit, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return .None }
+    let all = Kit.all_screens(Kit.screens())
+    let n = Kit.count(all)
+    let on = Kit.screen(obj(f.win))
+    if on is .None { on = Kit.main_screen(Kit.screens()) }
+    if on is .None && n > 0 { on = .Some(Kit.item(all, 0)) }
+    let .Some(s) = on else { return .None }
+    let scale = Kit.scale(s).to_f32()
+    let flags = if n > 0 && Kit.item(all, 0) == s { ui.DISPLAY_IS_PRIMARY } else { 0u32 }
+    let edges = Insets { top: 0.0, left: 0.0, bottom: 0.0, right: 0.0 }
+    let (left, right) = (0.0f32, 0.0f32)
+    if Kit.answers(s, Rt.selector(c"safeAreaInsets")) {
+        edges = Kit.safe_insets(s)
+        left = Kit.left_of_notch(s).size.w.to_f32()
+        right = Kit.right_of_notch(s).size.w.to_f32()
+        if edges.top > 0.0 { flags = flags | ui.DISPLAY_HAS_NOTCH }
+    }
+    .Some(ui.DisplayMetrics {
+        frame: quad(Kit.frame(s)), visible: quad(Kit.free_frame(s))
+        safe_insets: std.simd.f32x4.from_array([edges.left.to_f32(), edges.top.to_f32(), edges.right.to_f32(), edges.bottom.to_f32()])
+        aux_top_left_w: left, aux_top_right_w: right, scale: if scale > 0.0 { scale } else { 1.0 }, flags
+    })
+}
+
+/// Si algo espera a que se cuente, y cuándo es el próximo latido, si algo se mueve y la
+/// pantalla no lo dice por sí misma.
+fn due(cell: u64, now: u64) -> Option<(bool, Option<u64>)> needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return .None } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let timed = post.mail[0].animating && post.mail[0].link == 0
+    if timed && post.mail[0].next_tick == 0 { post.mail[0].next_tick = now }
+    let when: Option<u64> = if timed { .Some(post.mail[0].next_tick) } else { .None }
+    let empty = post.mail[0].inbox.is_empty()
+    std.hot.box_restore<Post>(move lease, move post)
+    .Some((empty, when))
+}
+
+/// Da un latido si ya es la hora, y entrega lo que haya que contar.
+fn collect(cell: u64, now: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if post.mail[0].animating && post.mail[0].link == 0 && post.mail[0].next_tick != 0 && now >= post.mail[0].next_tick {
+        let _ = post.mail[0].inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
+        post.mail[0].next_tick = now + FRAME_NS
+    }
+    let n = post.mail[0].inbox.drain(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}
+
+/// La ventana a la que va un suceso, si es nuestra. Un cambio de los modificadores puede llegar sin
+/// ninguna: es para la que tiene el teclado.
+fn target_of(app: Obj, e: Obj, kind: u64) -> u64 needs { Rt, Kit } {
+    if Kit.window_of(e) is .Some(w) { return cell_of_window(w) }
+    if kind != 12 { return 0 }
+    let .Some(k) = Kit.key_window(app) else { return 0 }
+    cell_of_window(k)
+}
+
+/// Deja que AppKit atienda un suceso. Puede dar vueltas en un bucle propio, y llamar aquí desde él.
+fn send(app: Obj, words: u64, e: Obj) needs { Kit, std.Unsafe } {
+    let before = word(words, SENDING)
+    set_word(words, SENDING, 1)
+    Kit.send(app, e)
+    set_word(words, SENDING, before)
+}
+
+/// Un suceso de macOS: qué se le cuenta de él a `ui`, y si llega también a AppKit. Las teclas y la rueda
+/// son solo de `ui`; el puntero es de los dos, porque los bordes y los botones de la ventana son de AppKit.
+fn handle(app: Obj, words: u64, e: Obj) needs { Rt, Kit, C, std.Unsafe } {
+    let kind = Kit.kind(e)
+    // Nuestro, para despertar con él.
+    if kind == 15 { return }
+    let cell = target_of(app, e, kind)
+    let view = match facts(cell) { .Some(f) => f.view, .None => 0 }
+    if view == 0 { send(app, words, e); return }
+    match kind {
+        10 => key_down(app, cell, e)
+        11 => key_up(cell, e)
+        12 => { let _ = note(cell, host.event(host.EV_MODS, mods_of(Kit.flags(e)), 0, 0, now_ns())) }
+        22 => wheel(cell, obj(view), e)
+        // Movido, o arrastrado con el botón izquierdo.
+        5 => { moved(cell, obj(view), e); send(app, words, e) }
+        6 => { moved(cell, obj(view), e); send(app, words, e) }
+        2 => { released(cell, obj(view), e); send(app, words, e) }
+        _ => send(app, words, e)
+    }
+}
+
+fn moved(cell: u64, view: Obj, e: Obj) needs { Kit, C, std.Unsafe } {
+    let (x, y) = spot(view, e)
+    let _ = note(cell, host.event(host.EV_MOVE, 0u32, x, y, now_ns()))
+}
+
+/// Sube el botón izquierdo, con el sitio, para que `ui` distinga un clic de un arrastre que acabó lejos.
+fn released(cell: u64, view: Obj, e: Obj) needs { Kit, C, std.Unsafe } {
+    let (x, y) = spot(view, e)
+    let _ = note(cell, host.event(host.EV_UP, 0u32, x, y, now_ns()))
+    if !Kit.bounds(view).has(Kit.from_window(view, Kit.place(e), 0)) { let _ = note(cell, host.event(host.EV_MOVE, 0u32, -16, -16, now_ns())) }
+}
+
+/// La rueda, o dos dedos. Puede ser lo primero que se sabe aquí del puntero, así que antes va dónde está.
+fn wheel(cell: u64, view: Obj, e: Obj) needs { Kit, C, std.Unsafe } {
+    moved(cell, view, e)
+    let exact = Kit.is_precise(e)
+    // Un escalón de una rueda son 40 puntos.
+    let unit = if exact { 1.0 } else { 40.0 }
+    let _ = note(cell, host.event(host.EV_SCROLL, wheel_mods(Kit.flags(e), Kit.phase(e), Kit.momentum(e), exact), sixteenths(Kit.scroll_x(e) * unit), sixteenths(Kit.scroll_y(e) * unit), now_ns()))
+}
+
+/// Espera `ms` como mucho a un suceso, y lo atiende junto con todos los demás que haya.
+fn pump(words: u64, ms: u64) needs { Rt, Kit, C, std.Unsafe } {
+    let app = Kit.shared(Kit.apps())
+    let mode = Kit.usual_mode().read()
+    let past = Kit.long_ago(Kit.dates())
+    let until = if ms == 0 { past } else { Kit.date_in(Kit.dates(), ms.to_f64() / 1000.0) }
+    loop {
+        // Aquello por lo que llama aquí AppKit mientras espera pone fin a la espera.
+        set_word(words, RESTING, if until == past { 0 } else { 1 })
+        let next = Kit.next_event(app, std.u64.MAX, until, mode, true)
+        set_word(words, RESTING, 0)
+        let .Some(e) = next else { break }
+        handle(app, words, e)
+        until = past
+    }
+    Kit.update_windows(app)
+}
+
+/// Espera `wait_ms` como mucho a que haya algo que contar, y lo cuenta. El trabajo de la ventana está en su
+/// caja todo el tiempo: AppKit puede llamar a nuestras clases, y estas pueden hacer que dibuje `ui`.
+pub fn poll(cell: u64, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Rt, Kit, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.in_live { return 0 }
+    let now = now_ns()
+    let .Some((empty, tick)) = due(cell, now) else { return 0 }
+    let wait = if empty { std.num.min<u64>(wait_ms, 3600000) } else { 0 }
+    if tick is .Some(when) { wait = std.num.min<u64>(wait, host.ms_until(when, now).to_u64()) }
+    pump(word(cell, APP), wait)
+    collect(cell, now_ns(), mut out)
+}
+
+/// Como `poll`, y lo que pasa en medio de uno de los bucles propios de AppKit se dibuja desde ahí: `live`
+/// es la función de `ui` que lo dibuja.
+pub fn poll_live(cell: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent], live: u64, ctx: u64) -> u64 needs { Rt, Kit, C, std.Unsafe } {
+    change(cell, .Live { f: live, ctx })
+    let n = poll(cell, wait_ms, mut ev)
+    change(cell, .Live { f: 0, ctx: 0 })
+    n
+}
+
+/// Duerme, con la aplicación viva entretanto si hay una.
+pub fn rest(ms: u64) needs { Rt, Kit, C, std.Unsafe } {
+    let n = std.num.min<u64>(ms, 2000)
+    let there = Rt.class_named(APP_CLASS) is .Some(_) && C.is_main() == 1
+    let words = if there { match our_app(Kit.shared(Kit.apps())) { .Some(d) => carried(d.raw), .None => 0 } } else { 0 }
+    if words == 0 { let _ = C.sleep((n * 1000).to_u32()); return }
+    if word(words, SENDING) == 0 { pump(words, n) }
+}

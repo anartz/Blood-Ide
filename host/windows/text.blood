@@ -1,0 +1,354 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El texto en Windows: DirectWrite encuentra los tipos de letra, dice qué fuente tiene cada letra,
+/// convierte una línea en glifos y da la cobertura de cada glifo, en tonos de gris, que se guarda en el
+/// atlas en cuatro posiciones dentro del píxel. Los tamaños van en píxeles, un punto por la escala de la
+/// ventana. Una línea sola se centra en su rectángulo y acaba en puntos suspensivos cuando no cabe; un
+/// tramo de más de 2,2 líneas de alto se parte por sus espacios.
+namespace host.windows
+
+const MAX_LINES: u64 = 64
+/// Un glifo más grande que esto no se dibuja.
+const GLYPH_MAX_PX: u64 = 256
+
+pub struct Text {
+    scale: f32
+    atlas: host.Atlas
+    lines: host.Lines
+    /// Las letras de la última línea compuesta.
+    shaped: Vec<host.Shaped>
+    // De DirectWrite: lo que hace el resto, las fuentes del sistema, lo que compone y lo que busca la fuente de una letra.
+    factory: u64
+    system: u64
+    analyzer: u64
+    fallback: u64
+    // Los nuestros, a los que llama DirectWrite.
+    source: u64
+    sink: u64
+    slots: Vec<Font>
+    faces: Vec<Face>
+    /// La línea que se está componiendo como quiere Windows el texto, en memoria de C, y las unidades que le caben.
+    wide: u64
+    wide_room: u64
+    work: Work
+    /// Las listas de un tramo de un glifo, en memoria de C: su número, y ceros para lo que mueve la pluma y se aparta de ella.
+    one: u64
+    /// La cobertura de un glifo como la da DirectWrite, antes de que vaya al atlas.
+    cover: Vec<u8>
+}
+
+pub fn Text.open(scale: f32) -> Option<Text> needs { Dw, C, std.Unsafe } {
+    let t = Text {
+        scale: if std.f32.is_finite(scale) && scale >= 0.5 { scale } else { 1.0 }, atlas: host.Atlas.new(), lines: host.Lines.new(), shaped: Vec.with_capacity(host.LONGEST)
+        factory: 0, system: 0, analyzer: 0, fallback: 0, source: new_source(), sink: new_sink()
+        slots: Vec.filled<Font>(FACE_SLOTS, NO_FONT), faces: Vec.with_capacity(FACES), wide: 0, wide_room: 0, work: Work.new()
+        one: C.calloc(2, 8), cover: Vec.filled<u8>(GLYPH_MAX_PX * GLYPH_MAX_PX, 0u8)
+    }
+    if t.start() { return .Some(move t) }
+    Text.close(move t)
+    .None
+}
+
+/// Los objetos de DirectWrite y los tipos del sistema. Falso si falta un objeto, o el sistema no tiene ninguna fuente.
+fn Text.start(mut t: Text) -> bool needs { Dw, C, std.Unsafe } {
+    if t.source == 0 || t.sink == 0 || t.one == 0 { return false }
+    if Dw.factory(0u32, FACTORY, mut t.factory) < 0 || t.factory == 0 { return false }
+    if Dw.system_fonts(method(t.factory, SYSTEM_FONTS), t.factory, mut t.system, 0) < 0 || t.system == 0 { return false }
+    if Dw.make(method(t.factory, ANALYZER), t.factory, mut t.analyzer) < 0 || t.analyzer == 0 { return false }
+    if Dw.make(method(t.factory, FALLBACK), t.factory, mut t.fallback) < 0 || t.fallback == 0 { return false }
+    let (sans, mono) = (["Segoe UI", "Arial"], ["Cascadia Mono", "Consolas"])
+    for w in 0..4u64 { t.fill(w, sans, weight_of(w)) }
+    t.fill(4, mono, 400u32)
+    t.fill(5, sans, 300u32)
+    t.fill(6, mono, 400u32)
+    // Un Windows sin Segoe UI ni Arial: la familia que vaya primero.
+    if t.slots[0].face == 0 { if font_of_first(t.system, 400u32) is .Some(s) { t.slots[0] = s } }
+    t.slots[0].face != 0
+}
+
+/// Llena una casilla del sistema con la primera de unas familias que exista.
+fn Text.fill(mut t: Text, slot: u64, families: [str], weight: u32) needs { Dw, C, std.Unsafe } {
+    for name in families {
+        let family = wide(name)
+        if family == 0 { continue }
+        if font_of_family(t.system, family, weight) is .Some(s) {
+            t.slots[slot] = s
+            return
+        }
+        C.free(family)
+    }
+}
+
+pub fn Text.close(move t: Text) needs { Dw, C, std.Unsafe } {
+    for s in t.slots { s.end() }
+    for f in t.faces { let_go(f.com) }
+    let_go(t.fallback)
+    let_go(t.analyzer)
+    let_go(t.system)
+    let_go(t.factory)
+    C.free(t.source)
+    C.free(t.sink)
+    C.free(t.wide)
+    C.free(t.one)
+}
+
+/// Una escala nueva: los glifos se miden en píxeles, y lo que tiene el atlas se dibujó a la anterior.
+pub fn Text.set_scale(mut t: Text, scale: f32) {
+    if !std.f32.is_finite(scale) || scale < 0.5 || scale == t.scale { return }
+    t.scale = scale
+    t.atlas.full = true
+}
+
+/// Antes de que un fotograma componga nada: todo empieza de nuevo si el último llenó el atlas o la tabla de tipos,
+/// o cambió un tipo o la escala. Las líneas también se van: sus letras nombran los tipos por su sitio en ella.
+pub fn Text.begin_frame(mut t: Text) needs { Dw, std.Unsafe } {
+    if !t.atlas.full { return }
+    t.atlas.reset()
+    t.lines.clear()
+    for f in t.faces { let_go(f.com) }
+    t.faces.clear()
+}
+
+/// La casilla de la que se dibuja un tipo de `ui`: la de palo seco normal si nadie la ha llenado o está entre las del sistema y las del programa.
+fn Text.slot(t: Text, face: u64) -> u64 { if face >= FACE_SLOTS || (face > 6 && face < USER_SLOT) || t.slots[face].face == 0 { 0 } else { face } }
+
+/// El número de un tipo en uso, dibujado `scale` veces más grande de lo pedido: se le da uno la primera
+/// vez, mientras hay sitio en la tabla. Si no lo hay recibe 0, sus letras no se dibujan, y todo empieza de
+/// nuevo antes del fotograma siguiente.
+fn Text.face_id(mut t: Text, com: u64, scale: f32) -> u32 needs { Dw, std.Unsafe } {
+    for i in 0..t.faces.len() { if t.faces[i].com == com && t.faces[i].scale == scale { return (i + 1).to_u32() } }
+    if t.faces.len() >= FACES {
+        t.atlas.full = true
+        return 0u32
+    }
+    let _ = Dw.hold(method(com, 1), com)
+    t.faces.push(Face { com, scale })
+    t.faces.len().to_u32()
+}
+
+/// Registra en una casilla un tipo propio del programa: una familia del sistema, o un archivo de fuente.
+pub fn Text.register(mut t: Text, face: u64, spec: str, weight: u64) -> bool needs { Dw, C, std.Unsafe } {
+    if face < USER_SLOT || face >= FACE_SLOTS || spec.is_empty() || spec.len() >= 1024 { return false }
+    for i in 0..spec.len() { if spec.byte(i) == 0u8 { return false } }
+    let name = wide(spec)
+    if name == 0 { return false }
+    let found = if is_file(spec) { font_of_file(t.factory, name, weight_of(weight)) } else { font_of_family(t.system, name, weight_of(weight)) }
+    // La casilla de un archivo lleva el nombre de su familia; solo la de una familia conserva el que se pidió.
+    let kept = match found { .Some(s) => s.family == name, .None => false }
+    if !kept { C.free(name) }
+    t.slots[face].end()
+    t.slots[face] = found ?? NO_FONT
+    t.lines.clear()
+    t.atlas.full = true
+    found is .Some(_)
+}
+
+/// La cobertura de un glifo en una de las cuatro posiciones dentro del píxel, dibujada la primera vez.
+/// `glyph` es la letra tal como se compuso, y `line`, el tamaño de su línea en cuartos de píxel.
+fn Text.raster(mut t: Text, glyph: u32, line: u32, bin: u32) -> Option<host.Cell> needs { Dw, std.Unsafe } {
+    let id = (glyph >> 16).to_u64()
+    if id == 0 || id > t.faces.len() { return .None }
+    let face = t.faces[id - 1]
+    let size = face.quarters(line)
+    let key = (id << 34) | (size.to_u64() << 18) | ((glyph & 0xFFFFu32).to_u64() << 2) | (bin & 3u32).to_u64()
+    if t.atlas.find(key) is .Some(cell) { return .Some(cell) }
+    std.ffi.MutPtr.from_raw<u16>(t.one).write((glyph & 0xFFFFu32).to_u16())
+    let run = GlyphRun { face: face.com, em: size.to_f32() * 0.25, count: 1u32, glyphs: t.one, advances: t.one + 4, offsets: t.one + 8, sideways: 0, level: 0u32 }
+    // Como dibuja Windows el texto cuando no se le dice otra cosa: contornos ajustados a los píxeles,
+    // suavizados en los dos ejes, en tonos de gris; la pluma, un cuarto de píxel más allá para cada posición.
+    let drawing = 0u64
+    let r = NO_RECT
+    if Dw.analysis(method(t.factory, ANALYSIS), t.factory, run, 0, 5u32, 0u32, 2u32, 1u32, (bin & 3u32).to_f32() * 0.25, 0.0, mut drawing) >= 0 && drawing != 0 {
+        if Dw.bounds(method(drawing, BOUNDS), drawing, 0u32, mut r) < 0 { r = NO_RECT }
+        let (w, h) = (r.width(), r.height())
+        if w <= 0 || h <= 0 || w > GLYPH_MAX_PX.to_i32() || h > GLYPH_MAX_PX.to_i32() || Dw.coverage(method(drawing, COVERAGE), drawing, 0u32, r, mut t.cover.view_of_mut(), (w * h).to_u32()) < 0 { r = NO_RECT }
+        let_go(drawing)
+    }
+    let (gw, gh) = (r.width().to_u64(), r.height().to_u64())
+    // Nada que dibujar (un espacio, un glifo demasiado grande): se recuerda, para no volver a pedirlo.
+    if gw == 0 || gh == 0 {
+        t.atlas.keep_empty(key)
+        return t.atlas.find(key)
+    }
+    // El rectángulo es donde cae la cobertura desde la pluma, filas abajo; el atlas cuenta hacia arriba desde la línea de base.
+    let .Some(cell) = t.atlas.place(key, gw, gh, r.left.to_i16(), (0 - r.top).to_i16()) else { return .None }
+    for row in 0..gh {
+        let at = (cell.y.to_u64() + row) * host.ATLAS + cell.x.to_u64()
+        let _ = std.slice.copy_bytes(mut t.atlas.px.items.slice_mut(at, at + gw), t.cover.view_of()[row * gw..(row + 1) * gw])
+    }
+    .Some(cell)
+}
+
+/// El tipo en el que se compone una línea, por su casilla, y su tamaño en píxeles y en cuartos de píxel.
+@derive(Copy)
+struct Size { slot: u64, px: f32, line: u32 }
+
+fn Text.emit_glyph(mut t: Text, mut out: Vec<host.Glyph>, m: host.Motion, line: u32, glyph: u32, gx: f32, gy: f32) needs { Dw, std.Unsafe } {
+    let .Some(at) = host.Spot.at(gx, gy) else { return }
+    if t.raster(glyph, line, at.bin) is .Some(cell) { m.put(mut out, at, cell) }
+}
+
+fn Text.emit_range(mut t: Text, mut out: Vec<host.Glyph>, m: host.Motion, line: u32, i0: u64, i1: u64, x: f32, base: f32) needs { Dw, std.Unsafe } {
+    let pen = x
+    for i in i0..i1 {
+        let g = t.shaped[i]
+        t.emit_glyph(mut out, m, line, g.glyph, pen + g.dx, base - g.dy)
+        pen += g.adv
+    }
+}
+
+/// Ascendente, descendente y alto de una línea de un tipo a un tamaño, en la medida del propio tamaño. Los
+/// dice el diseño de la fuente, hagan lo que hagan los píxeles con sus contornos.
+fn heights(m: FontMetrics, size: f32) -> (f32, f32, f32) {
+    let k = size / units(m)
+    let (ascent, descent) = (m.ascent.to_f32() * k, m.descent.to_f32() * k)
+    (ascent, descent, ascent + descent + std.f32.max(m.gap.to_f32() * k, 0.0))
+}
+
+fn units(m: FontMetrics) -> f32 { if m.units > 0u16 { m.units.to_f32() } else { 2048.0 } }
+
+fn Text.emit_line(mut t: Text, mut out: Vec<host.Glyph>, l: host.Laid, size: Size, s: [u8], align: u8) needs { Dw, Win, C, std.Unsafe } {
+    let sc = t.scale
+    let (rect, px) = (l.rect, size.px)
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let home = t.slots[size.slot]
+    let tw = t.shape(size.slot, size.line, s)
+    let n = t.shaped.len()
+    let keep = n
+    let ell: [u16; 1] = [0u16]
+    if !l.scrolled && tw > (rect[2] + 1.0) * sc && rect[2] > 20.0 {
+        // Demasiado ancho: tantos glifos como quepan junto a unos puntos suspensivos, y luego estos.
+        let ell_adv: f32 = 0.0
+        let scalar: [u32; 1] = [0x2026u32]
+        if Dw.glyph_of(method(home.face, GLYPH_OF), home.face, scalar, 1u32, mut ell) < 0 { ell[0] = 0u16 }
+        if ell[0] != 0u16 {
+            let gm = GlyphMetrics { left: 0, advance: 0u32, right: 0, top: 0, advance_down: 0u32, bottom: 0, origin_y: 0 }
+            if Dw.glyph_metrics(method(home.face, GLYPH_METRICS), home.face, ell, 1u32, mut gm, 0) >= 0 { ell_adv = gm.advance.to_f32() * px / units(home.metrics) }
+        }
+        let w: f32 = 0.0
+        keep = 0
+        while keep < n && w + t.shaped[keep].adv <= box_w - ell_adv {
+            w += t.shaped[keep].adv
+            keep += 1
+        }
+        tw = w + ell_adv
+    }
+    let ox = box_x
+    let al = align & 3u8
+    if al == 1u8 && tw < box_w { ox += (box_w - tw) * 0.5 } else if al == 2u8 && tw < box_w { ox += box_w - tw }
+    let (ascent, descent, _) = heights(home.metrics, px)
+    let cap = home.metrics.cap.to_f32() * (px / units(home.metrics))
+    let base: f32 = if (align & 4u8) != 0u8 && cap > 0.0 {
+        rect[1] * sc + (rect[3] * sc + cap) * 0.5
+    } else {
+        rect[1] * sc + (rect[3] * sc + ascent - descent) * 0.5
+    }
+    t.emit_range(mut out, l.motion, size.line, 0, keep, ox, base)
+    if keep < n && ell[0] != 0u16 {
+        let pen = ox
+        for i in 0..keep { pen += t.shaped[i].adv }
+        let id = t.face_id(home.face, 1.0)
+        t.emit_glyph(mut out, l.motion, size.line, (id << 16) | ell[0].to_u32(), pen, base)
+    }
+}
+
+/// Un tramo de más de 2,2 líneas de alto: cada párrafo se parte por sus espacios, llenando cada línea.
+fn Text.emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, l: host.Laid, size: Size, s: [u8]) needs { Dw, Win, C, std.Unsafe } {
+    let sc = t.scale
+    let rect = l.rect
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let bottom = (rect[1] + rect[3]) * sc
+    let (_, descent, pitch) = heights(t.slots[size.slot].metrics, size.px)
+    let base = rect[1] * sc + pitch - descent
+    let lines: u64 = 0
+    let p0: u64 = 0
+    while p0 <= s.len {
+        let p1 = p0
+        while p1 < s.len && s[p1] != '\n' { p1 += 1 }
+        let n: u64 = 0
+        if p1 > p0 {
+            let _ = t.shape(size.slot, size.line, s[p0..p1])
+            n = t.shaped.len()
+        } else { t.shaped.clear() }
+        let start: u64 = 0
+        loop {
+            if base + descent > bottom + 0.5 || lines >= MAX_LINES { return }
+            let w: f32 = 0.0
+            let i = start
+            let brk: Option<u64> = .None
+            while i < n {
+                let a = t.shaped[i].adv
+                if w + a > box_w && i > start { break }
+                if (t.shaped[i].cluster & SPACE) != 0u32 { brk = .Some(i) }
+                w += a
+                i += 1
+            }
+            let end = i
+            let next = i
+            if i < n {
+                if brk is .Some(b) {
+                    if b > start { end = b; next = b + 1 }
+                }
+            }
+            t.emit_range(mut out, l.motion, size.line, start, end, box_x, base)
+            lines += 1
+            base += pitch
+            start = next
+            if start >= n { break }
+        }
+        if p1 >= s.len { break }
+        p0 = p1 + 1
+    }
+}
+
+/// Coloca el texto de un fotograma, cuyos tramos y letras sustituyen a los del último. Cuando en lo que
+/// queda del atlas no hay sitio para ellas, faltarían algunas hasta el fotograma siguiente: se colocan
+/// todas otra vez, una sola, en uno vacío.
+pub fn Text.frame(mut t: Text, runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Dw, Win, C, std.Unsafe } {
+    for _ in 0..2u64 {
+        t.begin_frame()
+        out_runs.clear()
+        out.clear()
+        t.shape_runs(runs, text, clips, mut out_runs, mut out)
+        if !t.atlas.full { return }
+    }
+}
+
+/// Convierte los tramos de un fotograma en glifos, cada tramo con su tinta y su recorte. `clips` son los
+/// recortes que envió `ui`, y un tramo puede nombrar uno.
+pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Dw, Win, C, std.Unsafe } {
+    for tr in runs {
+        let .Some(l) = host.laid(tr, text.len, clips, t.scale) else { continue }
+        // Los tamaños van en píxeles: un punto de `ui` es uno de ellos a escala 1. No se dibuja nada menor de 6 puntos.
+        let size_pt = std.f32.max(tr.size_milli.to_f32() / 16.0, 6.0)
+        let size = Size { slot: t.slot(tr.face.to_u64()), px: size_pt * t.scale, line: quarters(size_pt * t.scale) }
+        let first = out.len()
+        let s = text[tr.byte_off.to_u64()..tr.byte_off.to_u64() + tr.byte_len.to_u64()]
+        if (tr.align & 4u8) == 0u8 && l.rect[3] > size_pt * 2.2 { t.emit_wrapped(mut out, l, size, s) } else { t.emit_line(mut out, l, size, s, tr.align) }
+        l.end(first, out.len(), mut out_runs)
+    }
+}
+
+/// El ancho en puntos de una línea de texto, por los avances con los que se colocan sus glifos, sin dibujar
+/// nada. El tamaño se toma como lo escribe `ui` en un tramo, para que lo que se mide sea lo que se dibuja.
+pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 needs { Dw, Win, C, std.Unsafe } {
+    if text.len == 0 || text.len > 1048576 { return 0.0 }
+    let milli = host.size_milli(size_pt)
+    if milli == 0u16 { return 0.0 }
+    t.shape(t.slot(face), quarters(std.f32.max(milli.to_f32() / 16.0, 6.0) * t.scale), text) / t.scale
+}
+
+/// Ascendente, descendente (positivo), interlineado y alto de mayúsculas de una casilla a un tamaño, en puntos.
+pub fn Text.metrics(t: Text, size_pt: f32, face: u64) -> Option<[f32; 4]> {
+    let milli = host.size_milli(size_pt)
+    if milli == 0u16 { return .None }
+    let pt = std.f32.max(milli.to_f32() / 16.0, 6.0)
+    let m = t.slots[t.slot(face)].metrics
+    let (ascent, descent, line) = heights(m, pt)
+    let lead = std.f32.max(line - ascent - descent, 0.0)
+    let cap = m.cap.to_f32() * (pt / units(m))
+    if !std.f32.is_finite(ascent) || !(ascent > 0.0) || !std.f32.is_finite(descent) || !std.f32.is_finite(lead) || !std.f32.is_finite(cap) { return .None }
+    .Some([ascent, descent, lead, cap])
+}

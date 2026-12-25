@@ -1,0 +1,303 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que se cuenta de la ventana a un lector de pantalla. Lo que contiene la ventana se guarda como un árbol,
+/// `host.tree`; UI Automation lo lee por los objetos de `uia.blood`, y desde aquí se entera de lo que cambia.
+///
+/// Windows no promete nada sobre el hilo en el que llega la pregunta de un lector, y un lector puede
+/// conservar uno de esos objetos mucho después de que se haya ido la ventana. Por eso el árbol no está en
+/// ninguna caja, que pertenece a un solo hilo: tiene un cerrojo del propio Windows. Quien lo lee o lo
+/// cambia tiene el cerrojo, y entretanto no llama a nada que pueda volver aquí. Dura mientras lo tenga
+/// alguien: la ventana hasta que se termina, y cada objeto que tiene un lector. Cuando se termina la
+/// ventana el árbol se vacía, y lo que aún tenga alguien contesta desde entonces que ahí no hay nada.
+namespace host.windows
+
+/// Un sitio de la pantalla o de la ventana, en píxeles: `POINT`.
+@repr(C) @derive(Copy)
+pub struct Spot { x: i32, y: i32 }
+
+/// `VARIANT`, 24 bytes: un valor y, delante, el número que dice de qué clase es.
+@repr(C) @derive(Copy)
+pub struct Variant { kind: u16, spare: [u16; 3], value: u64, more: u64 }
+
+/// Lo que solo esto pide a Windows.
+pub extern service Access {
+    fn mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW"
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    fn release(mutex: u64) -> i32 = "ReleaseMutex"
+    fn close(handle: u64) -> i32 = "CloseHandle"
+    fn library(@ptr name: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW"
+    fn address(library: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress"
+    fn to_screen(window: u64, mut p: Spot) -> i32 = "ClientToScreen"
+    fn to_window(window: u64, mut p: Spot) -> i32 = "ScreenToClient"
+    /// El título de la ventana, leído donde lo guarda Windows: sin enviar mensajes, así que lo pide cualquier hilo.
+    fn title(window: u64, @ptr mut out: [u16], room: i32) -> i32 = "InternalGetWindowText"
+    fn frame_shown(window: u64, what: u32, mut r: Rect, size: u32) -> i32 = "DwmGetWindowAttribute"
+    /// Un texto como lo reciben los lectores, una copia de `n` unidades: quien lo recibe lo libera.
+    fn text(units: u64, n: u32) -> u64 = "SysAllocStringLen"
+    fn text_of_units(@ptr units: [u16], n: u32) -> u64 = "SysAllocStringLen"
+    fn free_text(text: u64) = "SysFreeString"
+    fn numbers(kind: u16, first: i32, n: u32) -> u64 = "SafeArrayCreateVector"
+
+    // Los métodos de los objetos de `uia.blood`, solo para nombrar sus direcciones.
+    @c_symbol("fleam_win_uia_also") fn uia_also() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_more") fn uia_more() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_less") fn uia_less() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_options") fn uia_options() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_pattern") fn uia_pattern() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_property") fn uia_property() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_host") fn uia_host() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_navigate") fn uia_navigate() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_runtime_id") fn uia_runtime_id() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_bounds") fn uia_bounds() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_embedded") fn uia_embedded() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_set_focus") fn uia_set_focus() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_whole") fn uia_whole() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_at_point") fn uia_at_point() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_focused") fn uia_focused() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_invoke") fn uia_invoke() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_set_value") fn uia_set_value() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_value") fn uia_value() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_read_only") fn uia_read_only() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_toggle") fn uia_toggle() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_uia_toggled") fn uia_toggled() -> std.ffi.CFn<Code>
+}
+
+/// Las funciones de `uiautomationcore.dll`, llamadas por sus direcciones: la biblioteca se busca cuando una
+/// ventana la necesita por primera vez, para que un Windows que no la tenga abra la ventana de todos modos.
+pub extern service Uia {
+    /// `UiaReturnRawElementProvider`: la respuesta a un lector que pregunta a una ventana qué contiene. Sin
+    /// objeto y todo a cero, suelta todo lo que tuviera para esa ventana.
+    @indirect fn give(f: u64, window: u64, w: u64, l: i64, object: u64) -> i64
+    /// `UiaHostProviderFromHwnd`: el objeto del propio Windows para una ventana, su marco y su barra de título.
+    @indirect fn host(f: u64, window: u64, mut out: u64) -> i32
+    @indirect fn raise(f: u64, object: u64, event: i32) -> i32
+    @indirect fn raise_property(f: u64, object: u64, property: i32, move was: Variant, move now: Variant) -> i32
+    @indirect fn raise_shape(f: u64, object: u64, how: i32, id: u64, len: i32) -> i32
+    @indirect fn listening(f: u64) -> i32
+}
+
+// Las palabras del árbol de una ventana que son de este anfitrión, detrás de las del propio árbol, `host.tree`.
+/// Su cerrojo, un mutex de Windows.
+const TREE_LOCK: u64 = host.TREE_WORDS
+/// Quién tiene el árbol: la ventana mientras vive, cada objeto de un lector, y cada puesta al día en marcha.
+const TREE_HOLDERS: u64 = host.TREE_WORDS + 1
+/// La ventana, y 0 cuando se ha terminado.
+const TREE_WIN: u64 = host.TREE_WORDS + 2
+// Las direcciones de las funciones de la biblioteca, en el orden de `Uia`; 0 para una que no tenga.
+const UIA_GIVE: u64 = host.TREE_WORDS + 3
+const UIA_HOST: u64 = host.TREE_WORDS + 4
+const UIA_RAISE: u64 = host.TREE_WORDS + 5
+const UIA_RAISE_PROPERTY: u64 = host.TREE_WORDS + 6
+const UIA_RAISE_SHAPE: u64 = host.TREE_WORDS + 7
+const UIA_LISTENING: u64 = host.TREE_WORDS + 8
+/// Las tablas de métodos de sus objetos, 36 de ellos: duran tanto como cualquiera de ellos.
+const TREE_TABLES: u64 = host.TREE_WORDS + 9
+/// El objeto de la propia ventana, cuando alguien lo ha necesitado: uno y el mismo mientras vive la
+/// ventana, porque Windows conserva cada uno con el que se le avisa de un cambio de forma.
+const TREE_TOP: u64 = host.TREE_WORDS + 45
+const OWN_WORDS: u64 = host.TREE_WORDS + 46
+
+/// El mensaje en el que viaja la pulsación o el foco de un lector, del hilo al que llegó al propio de la
+/// ventana: `w` es qué hacer y `l`, el id de la cosa.
+const WM_ACTED: u32 = 0x8A11u32
+const WM_DESTROY: u32 = 0x0002u32
+const WM_GETOBJECT: u32 = 0x003Du32
+
+/// Un árbol para una ventana, todavía sin nada; 0 si no hay memoria o cerrojo para él.
+fn new_tree(win: u64) -> u64 needs { Access, host.Heap, std.Unsafe } {
+    let t = host.Heap.calloc(OWN_WORDS, 8)
+    if t == 0 { return 0 }
+    let lock = Access.mutex(0, 0, 0)
+    if lock == 0 {
+        host.Heap.free(t)
+        return 0
+    }
+    set_word(t, TREE_LOCK, lock)
+    set_word(t, TREE_HOLDERS, 1)
+    set_word(t, TREE_WIN, win)
+    let name: [u16; 24] = [0u16; 24]
+    let letters = b"uiautomationcore.dll"
+    for i in 0..letters.len { name[i] = letters[i].to_u16() }
+    // 0x800: la del propio Windows, y ninguna otra que pueda haber junto al programa.
+    let library = Access.library(name, 0, 0x800u32)
+    if library != 0 {
+        set_word(t, UIA_GIVE, Access.address(library, c"UiaReturnRawElementProvider"))
+        set_word(t, UIA_HOST, Access.address(library, c"UiaHostProviderFromHwnd"))
+        set_word(t, UIA_RAISE, Access.address(library, c"UiaRaiseAutomationEvent"))
+        set_word(t, UIA_RAISE_PROPERTY, Access.address(library, c"UiaRaiseAutomationPropertyChangedEvent"))
+        set_word(t, UIA_RAISE_SHAPE, Access.address(library, c"UiaRaiseStructureChangedEvent"))
+        set_word(t, UIA_LISTENING, Access.address(library, c"UiaClientsAreListening"))
+    }
+    lay_tables(t)
+    t
+}
+
+/// En el lugar de un árbol, que la ventana se ha terminado y no ha de tener otro.
+const NO_TREE: u64 = 1
+
+/// El árbol de una ventana, que se hace la primera vez que alguien lo pide; 0 si no se puede conseguir.
+/// Cuelga de la tercera palabra de la celda de la ventana, que solo lee el hilo de la ventana.
+fn tree_of(cell: u64, win: u64) -> u64 needs { Access, host.Heap, std.Unsafe } {
+    let t = word(cell, 2)
+    if t == NO_TREE { return 0 }
+    if t != 0 { return t }
+    let made = new_tree(win)
+    set_word(cell, 2, made)
+    made
+}
+
+/// Coge el árbol para este hilo solo, esperando a quien lo tenga. Falso si no se puede coger, lo que no le
+/// pasa a un árbol que tiene alguien.
+fn tree_lock(t: u64) -> bool needs { Access, std.Unsafe } { Access.wait(word(t, TREE_LOCK), 0xFFFFFFFFu32) != 0xFFFFFFFFu32 }
+
+fn tree_unlock(t: u64) needs { Access, std.Unsafe } { let _ = Access.release(word(t, TREE_LOCK)) }
+
+/// Un poseedor menos. El último se lleva consigo el árbol: a esas alturas nadie más puede llegar a él, y
+/// el cerrojo es de una clase que Windows conserva entera para quien aún esté saliendo de él.
+fn tree_drop(t: u64) needs { Access, host.Heap, std.Unsafe } {
+    if !tree_lock(t) { return }
+    let left = word(t, TREE_HOLDERS) - 1
+    set_word(t, TREE_HOLDERS, left)
+    let lock = word(t, TREE_LOCK)
+    tree_unlock(t)
+    if left != 0 { return }
+    let _ = Access.close(lock)
+    host.Heap.free(t)
+}
+
+/// Un objeto para una cosa, o el de la propia ventana con `id` 0, si la ventana sigue ahí.
+fn object_now(t: u64, id: u64) -> u64 needs { Access, host.Heap, std.Unsafe } {
+    if !tree_lock(t) { return 0 }
+    let o = if word(t, TREE_WIN) != 0 { new_object(t, id) } else { 0 }
+    tree_unlock(t)
+    o
+}
+
+/// La ventana de un árbol, leída con el cerrojo cogido; 0 cuando se ha terminado.
+fn window_now(t: u64) -> u64 needs { Access, std.Unsafe } {
+    if !tree_lock(t) { return 0 }
+    let win = word(t, TREE_WIN)
+    tree_unlock(t)
+    win
+}
+
+/// Lo que hay que contar de una cosa, cada parte solo si ha cambiado: un objeto para ella, su nombre y su
+/// valor como reciben los textos los lectores, y cómo está su interruptor, o -1.
+@derive(Copy)
+struct Telling { object: u64, name: u64, value: u64, state: i32, next: u64 }
+
+/// La primera cosa desde el sitio `from` con algo que contar, que ya no se cuenta más. Con el cerrojo cogido.
+fn next_telling(t: u64, from: u64) -> Option<Telling> needs { Access, host.Heap, std.Unsafe } {
+    let len = word(t, host.TREE_LEN)
+    let i = from
+    while i < len && host.kin_at(t, i).news == 0 { i += 1 }
+    if i >= len { return .None }
+    let (n, x, k) = (host.node_at(t, i), host.texts_at(t, i), host.kin_at(t, i))
+    host.set_kin(t, i, host.Kin { news: 0, ..k })
+    .Some(Telling {
+        object: new_object(t, n.id)
+        name: if (k.news & host.NEW_NAME) != 0 { Access.text(x.label, x.label_len.to_u32()) } else { 0 }
+        value: if (k.news & host.NEW_VALUE) != 0 { Access.text(x.value, x.value_len.to_u32()) } else { 0 }
+        state: if (k.news & host.NEW_STATE) != 0 && host.is_role(n, .Switch) { host.switched(n, x) } else { -1 }
+        next: i + 1
+    })
+}
+
+/// Cuenta una propiedad de una cosa a quien escuche, y libera el texto si el valor lo es.
+fn tell_property(t: u64, object: u64, property: i32, kind: u16, value: u64) needs { Access, Uia, std.Unsafe } {
+    let nothing = Variant { kind: 0u16, spare: [0u16; 3], value: 0, more: 0 }
+    let _ = Uia.raise_property(word(t, UIA_RAISE_PROPERTY), object, property, nothing, Variant { kind, value, ..nothing })
+    if kind == A_TEXT { Access.free_text(value) }
+}
+
+/// Cuenta a quien escuche lo que cambió una puesta al día. No se tiene nada del árbol mientras se le
+/// cuenta, porque contarlo vuelve aquí a preguntar por la cosa, y puede tomarse su tiempo: así que la
+/// ventana puede terminarse en medio, y entonces lo demás no se cuenta.
+fn tell(t: u64, told: host.Told) needs { Access, Uia, host.Heap, std.Unsafe } {
+    if told.shape && word(t, UIA_RAISE_SHAPE) != 0 {
+        let window = object_now(t, 0)
+        if window != 0 {
+            // 2: lo que hay dentro de ella ya no es lo que era.
+            let _ = Uia.raise_shape(word(t, UIA_RAISE_SHAPE), window, 2, 0, 0)
+            let _ = object_drop(window)
+        }
+    }
+    let from: u64 = 0
+    while word(t, UIA_RAISE_PROPERTY) != 0 {
+        if !tree_lock(t) { return }
+        let found = next_telling(t, from)
+        tree_unlock(t)
+        let .Some(c) = found else { break }
+        from = c.next
+        let open = c.object != 0
+        if c.name != 0 {
+            if open { tell_property(t, c.object, NAME_TEXT, A_TEXT, c.name) } else { Access.free_text(c.name) }
+            open = open && window_now(t) != 0
+        }
+        if c.value != 0 {
+            if open { tell_property(t, c.object, VALUE_TEXT, A_TEXT, c.value) } else { Access.free_text(c.value) }
+            open = open && window_now(t) != 0
+        }
+        if c.state >= 0 && open { tell_property(t, c.object, TOGGLE_STATE, A_NUMBER, c.state.to_u64()) }
+        if c.object != 0 { let _ = object_drop(c.object) }
+    }
+    if !told.focused || told.focus == 0 || word(t, UIA_RAISE) == 0 || !tree_lock(t) { return }
+    let focused = if word(t, TREE_WIN) != 0 && word(t, host.TREE_FOCUS) == told.focus { new_object(t, told.focus) } else { 0 }
+    tree_unlock(t)
+    if focused != 0 {
+        let _ = Uia.raise(word(t, UIA_RAISE), focused, FOCUS_CHANGED)
+        let _ = object_drop(focused)
+    }
+}
+
+/// `ui` dice lo que ha cambiado en la ventana. Falso si no se pudo recoger, y `ui` lo dice otra vez.
+pub fn tree_update(cell: u64, nodes: [ui.engine.A11yNode], removed: [u64], text: [u8], focus: Option<u64>) -> bool needs { Access, Uia, host.Heap, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return false }
+    let t = tree_of(cell, f.win)
+    if t == 0 { return false }
+    let heard = word(t, UIA_LISTENING) != 0 && word(t, UIA_RAISE_PROPERTY) != 0 && Uia.listening(word(t, UIA_LISTENING)) != 0
+    if !tree_lock(t) { return false }
+    // Se tiene desde aquí: lo que se cuenta abajo puede terminar la ventana, y el árbol aún hace falta entonces.
+    set_word(t, TREE_HOLDERS, word(t, TREE_HOLDERS) + 1)
+    let told = host.renew(t, nodes, removed, text, focus, heard)
+    tree_unlock(t)
+    if told.taken && heard { tell(t, told) }
+    tree_drop(t)
+    told.taken
+}
+
+/// Se termina la ventana, u otro bucle de `ui` empieza a describirla desde cero: el árbol se vacía y se
+/// suelta, y a Windows se le dice que suelte lo que tenga para la ventana. `after` es lo que ocupa el
+/// lugar del árbol: nada todavía, o `NO_TREE`.
+fn tree_end(cell: u64, after: u64) needs { Access, Uia, host.Heap, std.Unsafe } {
+    let t = word(cell, 2)
+    set_word(cell, 2, after)
+    if t == 0 || t == NO_TREE || !tree_lock(t) { return }
+    let (win, top) = (word(t, TREE_WIN), word(t, TREE_TOP))
+    set_word(t, TREE_WIN, 0)
+    set_word(t, TREE_TOP, 0)
+    host.empty(t)
+    tree_unlock(t)
+    if word(t, UIA_GIVE) != 0 { let _ = Uia.give(word(t, UIA_GIVE), win, 0, 0, 0) }
+    if top != 0 { let _ = object_drop(top) }
+    tree_drop(t)
+}
+
+/// Lo que tiene que ver un lector de pantalla con los mensajes de la ventana: pregunta qué contiene la
+/// ventana, llega su pulsación de algo, o la ventana se termina.
+fn reader_asks(window: u64, cell: u64, kind: u32, w: u64, l: i64) -> Option<i64> needs { Win, Access, Uia, host.Heap, std.Unsafe } {
+    if kind == WM_DESTROY { tree_end(cell, NO_TREE) }
+    if kind == WM_ACTED {
+        let _ = note(cell, host.event(host.EV_A11Y_ACTION, w.to_u32(), l.to_i32(), (l >> 32).to_i32(), now_ns()))
+        return .Some(0)
+    }
+    // Solo a quien pide el árbol de UI Automation, al que ella llama -25, en 32 bits.
+    if kind != WM_GETOBJECT || (l & 0xFFFFFFFF) != 0xFFFFFFE7 { return .None }
+    let t = tree_of(cell, window)
+    if t == 0 || word(t, UIA_GIVE) == 0 { return .None }
+    let o = object_now(t, 0)
+    if o == 0 { return .None }
+    let said = Uia.give(word(t, UIA_GIVE), window, w, l, o)
+    let _ = object_drop(o)
+    .Some(said)
+}

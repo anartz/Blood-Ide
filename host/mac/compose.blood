@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Los métodos de entrada: chino, japonés, coreano, las letras con tilde que se escriben con dos teclas, y la
+/// elección que da mantener una tecla. Mientras `ui` admite texto, una tecla va primero a macOS, que contesta
+/// con los métodos de `NSTextInputClient`, todos aquí. Los textos y los sitios se le dicen desde el correo.
+namespace host.mac
+
+/// `NSNotFound`, para un intervalo o una letra que no hay.
+const NOWHERE: u64 = 0x7FFFFFFFFFFFFFFF
+
+/// La tecla que está atendiendo el método de entrada, si hay alguna.
+@derive(Copy)
+pub struct Typing {
+    on: bool
+    /// Lleva un rato mantenida.
+    again: bool
+    /// Si macOS hizo algo con ella: si no, es de `ui`.
+    taken: bool
+}
+
+const IDLE: Typing = Typing { on: false, again: false, taken: false }
+
+fn make_client(c: Obj) -> bool needs { Rt, Ours } {
+    let _ = Rt.add_protocol(c, Rt.protocol(c"NSTextInputClient"))
+    method(c, c"insertText:replacementRange:", Ours.insert(), c"v@:@{_NSRange=QQ}")
+        && method(c, c"setMarkedText:selectedRange:replacementRange:", Ours.mark(), c"v@:@{_NSRange=QQ}{_NSRange=QQ}")
+        && method(c, c"unmarkText", Ours.unmark(), NOTHING)
+        && method(c, c"doCommandBySelector:", Ours.command(), c"v@::")
+        && method(c, c"hasMarkedText", Ours.has_marked(), yes_no())
+        && method(c, c"markedRange", Ours.marked(), c"{_NSRange=QQ}@:")
+        && method(c, c"selectedRange", Ours.chosen(), c"{_NSRange=QQ}@:")
+        && method(c, c"attributedSubstringForProposedRange:actualRange:", Ours.part(), c"@@:{_NSRange=QQ}^{_NSRange=QQ}")
+        && method(c, c"validAttributesForMarkedText", Ours.styles(), c"@@:")
+        && method(c, c"firstRectForCharacterRange:actualRange:", Ours.place(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}")
+        && method(c, c"characterIndexForPoint:", Ours.letter_at(), c"Q@:{CGPoint=dd}")
+}
+
+/// El UTF-8 de un texto de macOS, sin estilos o con ellos, hasta lo que se guarda y sin cortar ninguna letra.
+fn bytes_of(thing: u64, mut out: [u8]) -> u64 needs { Kit, std.Unsafe } {
+    if thing == 0 { return 0 }
+    let text = obj(thing)
+    if Kit.is_a(text, Kit.styled_strings()) { text = Kit.plain(text) } else if !Kit.is_a(text, Kit.strings()) { return 0 }
+    let used: [u64; 1] = [0]
+    let _ = Kit.text_into(text, mut out, out.len, mut used, UTF8, 0, Range { at: 0, len: Kit.length(text) }, 0)
+    std.num.min<u64>(used[0], out.len)
+}
+
+/// Marca que macOS hizo algo con la tecla.
+fn take_key(cell: u64, taken: bool) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].typing.taken = taken
+    if !taken { post.mail[0].typing.again = false }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// El texto que se está componiendo es ahora este, con lo elegido en él; ninguno lo termina.
+fn compose(cell: u64, text: [u8], from: u64, to: u64) needs { Kit, C, std.Unsafe } {
+    let now = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].compose.write(mut post.mail[0].inbox, text, from, to, now)
+    post.mail[0].typing.taken = true
+    post.mail[0].typing.again = false
+    std.hot.box_restore<Post>(move lease, move post)
+    rouse(word(cell, APP))
+}
+
+/// Se confirma un texto, o lo escribe una sola tecla.
+fn settle(cell: u64, text: [u8]) needs { Kit, C, std.Unsafe } {
+    let now = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let mods = if post.mail[0].typing.on && post.mail[0].typing.again { host.MOD_REPEAT } else { 0u32 }
+    post.mail[0].compose.settle(mut post.mail[0].inbox, text, mods, now)
+    post.mail[0].typing.taken = true
+    post.mail[0].typing.again = false
+    std.hot.box_restore<Post>(move lease, move post)
+    rouse(word(cell, APP))
+}
+
+/// Da una tecla al método de entrada, si `ui` admite texto ahora. Dice si hizo algo con ella: una tecla
+/// con nombre, como una flecha, solo es suya mientras compone, para moverse por sus opciones.
+fn typed_with_method(cell: u64, view: Obj, e: Obj, is_named: bool) -> bool needs { Kit, std.Unsafe } {
+    let again = Kit.repeats(e)
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return false } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let wanted = post.mail[0].compose.caret.active != 0u32 && (!is_named || post.mail[0].compose.len > 0)
+    // Moviéndose por sus opciones puede no decir nada: la tecla se da por tomada salvo que diga que no lo es.
+    if wanted { post.mail[0].typing = Typing { on: true, again, taken: true } }
+    std.hot.box_restore<Post>(move lease, move post)
+    if !wanted { return false }
+    let words = word(cell, APP)
+    let before = word(words, SENDING)
+    set_word(words, SENDING, 1)
+    Kit.interpret(view, Kit.list_of(Kit.arrays(), e))
+    set_word(words, SENDING, before)
+    // Desde ahí puede haberse cerrado la ventana.
+    let back: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return true } }
+    let (again_lease, now) = std.hot.box_open<Post>(move back)
+    let taken = now.mail[0].typing.taken
+    now.mail[0].typing = IDLE
+    std.hot.box_restore<Post>(move again_lease, move now)
+    taken
+}
+
+/// Dónde está el cursor de `ui`, y si ahí admite texto siquiera.
+pub fn set_caret(cell: u64, caret: ui.ImeCursor) -> u64 needs { Kit, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let view = post.mail[0].facts.view
+    let was = post.mail[0].compose.caret.active != 0u32
+    post.mail[0].compose.caret = caret
+    if caret.active == 0u32 { post.mail[0].compose.len = 0 }
+    std.hot.box_restore<Post>(move lease, move post)
+    if was && caret.active == 0u32 { drop_composing(view) }
+    1
+}
+
+/// Hace que el método de entrada olvide lo que estaba componiendo.
+fn drop_composing(view: u64) needs { Kit } { if view != 0 { if Kit.input_context(obj(view)) is .Some(c) { Kit.discard(c) } } }
+
+pub fn composing_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let n = post.mail[0].compose.read(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}
+
+pub fn settled_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let n = post.mail[0].compose.take(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}
+
+/// `- (void)insertText:(id)string replacementRange:(NSRange)range`
+@target(os: "macos")
+@c_fn("fleam_mac_insert")
+pub fn insert(this: u64, sel: u64, string: u64, move range: Range) {
+    let _ = sel; let _ = range.len
+    provide { std.Unsafe, Sys } {
+        let text: [u8; 1023] = [0u8; 1023]
+        let n = bytes_of(string, mut text)
+        settle(carried(this), text[0..n])
+    }
+}
+
+/// `- (void)setMarkedText:(id)string selectedRange:(NSRange)chosen replacementRange:(NSRange)range`
+@target(os: "macos")
+@c_fn("fleam_mac_mark")
+pub fn mark(this: u64, sel: u64, string: u64, move chosen: Range, move range: Range) {
+    let _ = sel; let _ = range.len
+    provide { std.Unsafe, Sys } {
+        let text: [u8; 1023] = [0u8; 1023]
+        let n = bytes_of(string, mut text)
+        // Sin nada elegido, el cursor está delante del texto.
+        let (from, to) = if chosen.at >= NOWHERE { (0u64, 0u64) } else {
+            (host.byte_of_unit(text[0..n], chosen.at), host.byte_of_unit(text[0..n], chosen.at + std.num.min<u64>(chosen.len, NOWHERE)))
+        }
+        compose(carried(this), text[0..n], from, to)
+    }
+}
+
+/// `- (void)unmarkText`
+@target(os: "macos")
+@c_fn("fleam_mac_unmark")
+pub fn unmark(this: u64, sel: u64) {
+    let _ = sel
+    provide { std.Unsafe, Sys } { compose(carried(this), [], 0, 0) }
+}
+
+/// `- (void)doCommandBySelector:(SEL)command`: la tecla no escribe nada, y es de `ui`.
+@target(os: "macos")
+@c_fn("fleam_mac_command")
+pub fn command(this: u64, sel: u64, what: u64) {
+    let _ = sel; let _ = what
+    provide { std.Unsafe, Sys } { take_key(carried(this), false) }
+}
+
+/// Lo que puede preguntar macOS del texto que se está componiendo. Cuenta en unidades UTF-16, desde donde
+/// `ui` dice que está su selección.
+@derive(Copy)
+struct Marked { is_active: bool, start: u64, units: u64, from: u64, to: u64, x: f32, y: f32, w: f32, h: f32 }
+
+fn marked_now(cell: u64) -> Option<Marked> needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return .None } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let k = post.mail[0].compose.caret
+    let text = post.mail[0].compose.view_of()
+    let from = host.units_before(text, post.mail[0].compose.from)
+    let to = host.units_before(text, post.mail[0].compose.to)
+    let units = host.units_before(text, text.len)
+    std.hot.box_restore<Post>(move lease, move post)
+    let is_active = k.active != 0u32
+    // Si no se compone nada, lo elegido es la propia selección de `ui`.
+    if units == 0 { to = std.num.max<u32>(k.sel_start, k.sel_end).to_u64() - k.sel_start.to_u64() }
+    .Some(Marked { is_active, start: if is_active { k.sel_start.to_u64() } else { 0 }, units, from, to, x: k.x, y: k.y, w: k.w, h: k.h })
+}
+
+const NO_RANGE: Range = Range { at: NOWHERE, len: 0 }
+
+/// Lo que está elegido, del texto que se está componiendo o del propio de `ui`.
+fn chosen_now(cell: u64) -> Range needs { std.Unsafe } {
+    let .Some(m) = marked_now(cell) else { return NO_RANGE }
+    if !m.is_active && m.units == 0 { NO_RANGE } else { Range { at: m.start + m.from, len: m.to - m.from } }
+}
+
+/// `- (BOOL)hasMarkedText`
+@target(os: "macos")
+@c_fn("fleam_mac_has_marked")
+pub fn has_marked(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match marked_now(carried(this)) { .Some(m) => m.units > 0, .None => false } }
+}
+
+/// `- (NSRange)markedRange`
+@target(os: "macos")
+@c_fn("fleam_mac_marked")
+pub fn marked(this: u64, sel: u64) -> Range {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(m) = marked_now(carried(this)) else { return NO_RANGE }
+        if m.units == 0 { NO_RANGE } else { Range { at: m.start, len: m.units } }
+    }
+}
+
+/// `- (NSRange)selectedRange`
+@target(os: "macos")
+@c_fn("fleam_mac_chosen")
+pub fn chosen(this: u64, sel: u64) -> Range {
+    let _ = sel
+    provide { std.Unsafe, Sys } { chosen_now(carried(this)) }
+}
+
+/// `- (NSAttributedString *)attributedSubstringForProposedRange:(NSRange)range actualRange:(NSRange *)actual`:
+/// solo del texto que se está componiendo, que es todo lo que se sabe aquí.
+@target(os: "macos")
+@c_fn("fleam_mac_part")
+pub fn part(this: u64, sel: u64, move range: Range, actual: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        if actual != 0 { std.ffi.MutPtr.from_raw<Range>(actual).write(NO_RANGE) }
+        let .Some(m) = marked_now(cell) else { return 0 }
+        let text: [u8; 1023] = [0u8; 1023]
+        let n = composing_text(cell, mut text)
+        let from = std.num.max<u64>(range.at, m.start)
+        let to = std.num.min<u64>(range.at.saturating_add(range.len), m.start + m.units)
+        if from >= to { return 0 }
+        let (a, b) = (host.byte_of_unit(text[0..n], from - m.start), host.byte_of_unit(text[0..n], to - m.start))
+        if a >= b { return 0 }
+        let .Some(s) = string(text[a..b]) else { return 0 }
+        let start = host.units_before(text[0..n], a)
+        if actual != 0 { std.ffi.MutPtr.from_raw<Range>(actual).write(Range { at: m.start + start, len: host.units_before(text[0..n], b) - start }) }
+        Rt.autorelease(Kit.init_styled(Kit.alloc(Kit.styled_strings()), s)).raw
+    }
+}
+
+/// `- (NSArray *)validAttributesForMarkedText`: sin estilos.
+@target(os: "macos")
+@c_fn("fleam_mac_styles")
+pub fn styles(this: u64, sel: u64) -> u64 {
+    let _ = this; let _ = sel
+    provide { std.Unsafe, Sys } { Kit.no_items(Kit.arrays()).raw }
+}
+
+/// `- (NSRect)firstRectForCharacterRange:(NSRange)range actualRange:(NSRange *)actual`: dónde está el
+/// cursor en la pantalla, para que las opciones se muestren junto a él.
+@target(os: "macos")
+@c_fn("fleam_mac_place")
+pub fn place(this: u64, sel: u64, move range: Range, actual: u64) -> Rect {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        if actual != 0 { std.ffi.MutPtr.from_raw<Range>(actual).write(range) }
+        let .Some(m) = marked_now(carried(this)) else { return NO_RECT }
+        let at = Rect {
+            at: Point { x: finite(m.x, 0.0), y: finite(m.y, 0.0) }
+            size: Size { w: if m.w > 0.0 { finite(m.w, 1.0) } else { 1.0 }, h: if m.h > 0.0 { finite(m.h, 16.0) } else { 16.0 } }
+        }
+        let .Some(win) = Kit.window_of(obj(this)) else { return at }
+        Kit.to_screen(win, Kit.to_window(obj(this), at, 0))
+    }
+}
+
+fn finite(v: f32, other: f64) -> f64 { if std.f32.is_finite(v) { v.to_f64() } else { other } }
+
+/// `- (NSUInteger)characterIndexForPoint:(NSPoint)point`: aquí no se sabe.
+@target(os: "macos")
+@c_fn("fleam_mac_letter_at")
+pub fn letter_at(this: u64, sel: u64, move point: Point) -> u64 {
+    let _ = this; let _ = sel; let _ = point.x
+    NOWHERE
+}

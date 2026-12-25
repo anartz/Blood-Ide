@@ -1,0 +1,447 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las cosas de la ventana como las ve macOS. Cada una tiene un objeto, que se hace cuando hace falta y es el
+/// mismo mientras la cosa está, y que contesta con el árbol de la ventana. Un objeto puede durar más que su
+/// cosa, si lo tiene un lector de pantalla: entonces contesta como uno que no es nada ni está en ninguna parte.
+namespace host.mac
+
+const THING_CLASS: std.ffi.CStr = c"FleamThing"
+/// El campo con el id de la cosa; el habitual tiene el árbol, o 0 cuando la cosa se ha ido.
+const WHICH: std.ffi.CStr = c"thing"
+const AN_OBJECT: std.ffi.CStr = c"@@:"
+const AN_OBJECT_AT: std.ffi.CStr = c"@@:{CGPoint=dd}"
+
+fn make_thing() -> bool needs { Rt, Ours, Ax } {
+    let .Some(c) = begin(Ax.elements(), THING_CLASS) else { return false }
+    let ok = Rt.add_field(c, WHICH, 8, 3u8, c"Q")
+        && method(c, c"isAccessibilityElement", Ours.yes(), yes_no())
+        && method(c, c"accessibilityRole", Ours.thing_role(), AN_OBJECT)
+        && method(c, c"accessibilitySubrole", Ours.thing_subrole(), AN_OBJECT)
+        && method(c, c"accessibilityRoleDescription", Ours.thing_kind(), AN_OBJECT)
+        && method(c, c"accessibilityLabel", Ours.thing_label(), AN_OBJECT)
+        && method(c, c"accessibilityTitle", Ours.thing_title(), AN_OBJECT)
+        && method(c, c"accessibilityValue", Ours.thing_value(), AN_OBJECT)
+        && method(c, c"isAccessibilityEnabled", Ours.thing_enabled(), yes_no())
+        && method(c, c"isAccessibilitySelected", Ours.thing_selected(), yes_no())
+        && method(c, c"isAccessibilityExpanded", Ours.thing_expanded(), yes_no())
+        && method(c, c"isAccessibilityFocused", Ours.thing_focused(), yes_no())
+        && method(c, c"setAccessibilityFocused:", Ours.thing_take_focus(), if std.os.host_cpu() is .X86_64 { c"v@:c" } else { c"v@:B" })
+        && method(c, c"accessibilityNumberOfCharacters", Ours.thing_letters(), c"q@:")
+        && method(c, c"accessibilitySelectedTextRange", Ours.thing_chosen(), c"{_NSRange=QQ}@:")
+        && method(c, c"accessibilitySelectedText", Ours.thing_chosen_text(), AN_OBJECT)
+        && method(c, c"accessibilityIndex", Ours.thing_index(), c"q@:")
+        && method(c, c"accessibilityRowCount", Ours.thing_rows(), c"q@:")
+        && method(c, c"accessibilityParent", Ours.thing_parent(), AN_OBJECT)
+        && method(c, c"accessibilityChildren", Ours.thing_things(), AN_OBJECT)
+        && method(c, c"accessibilityFrame", Ours.thing_frame(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:")
+        && method(c, c"accessibilityPerformPress", Ours.thing_press(), yes_no())
+        && method(c, c"accessibilityHitTest:", Ours.thing_hit(), AN_OBJECT_AT)
+    Rt.register(c)
+    ok
+}
+
+/// Lo que contesta la vista: que por sí misma no es nada, y lo que hay dentro de ella.
+fn make_reader(c: Obj) -> bool needs { Rt, Ours } {
+    method(c, c"isAccessibilityElement", Ours.no(), yes_no())
+        && method(c, c"accessibilityChildren", Ours.view_things(), AN_OBJECT)
+        && method(c, c"accessibilityFocusedUIElement", Ours.view_focus(), AN_OBJECT)
+        && method(c, c"accessibilityHitTest:", Ours.view_hit(), AN_OBJECT_AT)
+}
+
+/// El objeto de la cosa que hay en un sitio.
+fn object_of(t: u64, i: u64) -> Option<Obj> needs { Rt, Kit, std.Unsafe } {
+    let k = host.kin_at(t, i)
+    if k.own != 0 { return .Some(obj(k.own)) }
+    let .Some(class) = Rt.class_named(THING_CLASS) else { return .None }
+    let o = Kit.init(Kit.alloc(class))
+    let _ = Rt.set_field(o, FIELD, t)
+    let _ = Rt.set_field(o, WHICH, host.node_at(t, i).id)
+    host.set_kin(t, i, host.Kin { own: o.raw, ..k })
+    .Some(o)
+}
+
+/// Lo mismo para entregarlo: quien lo recoge lo tiene hasta que acaba la reserva, aunque la cosa se vaya antes.
+fn handed(t: u64, i: u64) -> u64 needs { Rt, Kit, std.Unsafe } {
+    let .Some(o) = object_of(t, i) else { return 0 }
+    Rt.autorelease(Kit.retain(o)).raw
+}
+
+/// La cosa de la que es un objeto: su árbol y su sitio en él.
+@derive(Copy)
+struct Which { t: u64, i: u64 }
+
+fn which(this: u64) -> Option<Which> needs { Rt, std.Unsafe } {
+    let t = carried(this)
+    let id = 0u64
+    if t == 0 || Rt.field(this, WHICH, mut id) == 0 { return .None }
+    let .Some(i) = host.place_of(t, id) else { return .None }
+    set_word(cell_in(t), ASKED, 1)
+    .Some(Which { t, i })
+}
+
+fn flag(this: u64, bit: u8) -> bool needs { Rt, std.Unsafe } {
+    let .Some(w) = which(this) else { return false }
+    (host.node_at(w.t, w.i).flags & bit) != 0u8
+}
+
+/// Un texto del árbol como lo quiere macOS, que se va con la reserva; 0 si no hay texto.
+fn units_text(at: u64, len: u64) -> u64 needs { Rt, Kit, Ax } {
+    if at == 0 || len == 0 { return 0 }
+    let .Some(s) = Ax.init_units(Kit.alloc(Kit.strings()), at, len) else { return 0 }
+    Rt.autorelease(s).raw
+}
+
+/// Las cosas a partir de una, como una lista de macOS.
+fn things_from(t: u64, first: u64) -> u64 needs { Rt, Kit, Ax, std.Unsafe } {
+    let list = Ax.list(Ax.lists(), 8)
+    let at = first
+    while at != 0 {
+        if object_of(t, at - 1) is .Some(o) { Ax.add(list, o) }
+        at = host.kin_at(t, at - 1).after
+    }
+    list.raw
+}
+
+/// `- (BOOL)isAccessibilityElement`, de la vista.
+@target(os: "macos")
+@c_fn("fleam_mac_no")
+pub fn no(this: u64, sel: u64) -> bool { let _ = this; let _ = sel; false }
+
+/// `- (NSArray *)accessibilityChildren`, de la vista: las cosas que no están dentro de ninguna otra.
+@target(os: "macos")
+@c_fn("fleam_mac_view_things")
+pub fn view_things(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        if cell == 0 { return Kit.no_items(Kit.arrays()).raw }
+        // Desde ahora hay alguien que escucha.
+        set_word(cell, ASKED, 1)
+        let t = word(cell, TREE)
+        if t == 0 { Kit.no_items(Kit.arrays()).raw } else { things_from(t, word(t, host.TREE_FIRST)) }
+    }
+}
+
+/// `- (id)accessibilityFocusedUIElement`, de la vista: la cosa que tiene el teclado.
+@target(os: "macos")
+@c_fn("fleam_mac_view_focus")
+pub fn view_focus(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        if cell != 0 {
+            set_word(cell, ASKED, 1)
+            let t = word(cell, TREE)
+            if t != 0 { if host.place_of(t, word(t, host.TREE_FOCUS)) is .Some(i) { return handed(t, i) } }
+        }
+        Ax.parent_focus(obj(this), view_class())
+    }
+}
+
+/// Un punto de la pantalla, contado desde abajo, como uno de la ventana contado desde arriba.
+fn inside(f: Facts, at: Point) -> Point needs { Kit, Ax } {
+    let r = Ax.from_screen(obj(f.win), Rect { at, size: Size { w: 0.0, h: 0.0 } })
+    Kit.from_window(obj(f.view), r.at, 0)
+}
+
+/// `- (id)accessibilityHitTest:(NSPoint)point`, de la vista: la cosa que hay en un punto de la pantalla.
+@target(os: "macos")
+@c_fn("fleam_mac_view_hit")
+pub fn view_hit(this: u64, sel: u64, move at: Point) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let cell = carried(this)
+        if facts(cell) is .Some(f) {
+            set_word(cell, ASKED, 1)
+            let t = word(cell, TREE)
+            if t != 0 {
+                let p = inside(f, at)
+                if host.place_of(t, host.thing_at(t, p.x, p.y)) is .Some(i) { return handed(t, i) }
+            }
+        }
+        Ax.parent_hit(obj(this), view_class(), at)
+    }
+}
+
+fn role_of(n: ui.engine.A11yNode) -> u64 needs { Ax, std.Unsafe } {
+    let name = if host.is_role(n, .Grid) { Ax.grid() } else if host.is_role(n, .ScrollView) { Ax.scroll_area() } else if host.is_role(n, .List) { Ax.list_role() } else if host.is_role(n, .ListItem) { Ax.row() } else if is_text(n) { Ax.plain_text() } else if host.is_role(n, .Button) { Ax.button() } else if host.is_role(n, .TextField) { Ax.text_field() } else if host.is_role(n, .Switch) { Ax.check_box() } else { Ax.group() }
+    name.read()
+}
+
+fn subrole_of(n: ui.engine.A11yNode) -> u64 needs { Ax, std.Unsafe } { if host.is_role(n, .ListItem) { Ax.table_row().read() } else if host.is_role(n, .Dialog) { Ax.dialog().read() } else { 0 } }
+
+/// `- (NSAccessibilityRole)accessibilityRole`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_role")
+pub fn thing_role(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => role_of(host.node_at(w.t, w.i)), .None => Ax.group().read() } }
+}
+
+/// `- (NSAccessibilitySubrole)accessibilitySubrole`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_subrole")
+pub fn thing_subrole(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => subrole_of(host.node_at(w.t, w.i)), .None => 0 } }
+}
+
+/// Las cifras de un número, detrás de lo que ya tiene `out`; cuánto tiene entonces.
+fn digits(v: u32, mut out: [u8; 24], from: u64) -> u64 {
+    let (n, left) = (1u64, v)
+    while left >= 10u32 { left = left / 10u32; n += 1 }
+    left = v
+    for k in 0..n {
+        out[from + n - 1 - k] = 48u8 + (left % 10u32).to_u8()
+        left = left / 10u32
+    }
+    from + n
+}
+
+/// «3 of 12», para una cosa que es una de varias.
+fn one_of(pos: u32, size: u32) -> u64 needs { Rt, Kit } {
+    let line: [u8; 24] = [0u8; 24]
+    let n = digits(pos, mut line, 0)
+    for b in b" of " { line[n] = b; n += 1 }
+    n = digits(size, mut line, n)
+    match string(line[0..n]) { .Some(s) => s.raw, .None => 0 }
+}
+
+/// `- (NSString *)accessibilityRoleDescription`: qué es la cosa, dicho en voz alta después de su nombre.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_kind")
+pub fn thing_kind(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return Ax.describe(Ax.group().read(), 0) }
+        let n = host.node_at(w.t, w.i)
+        if host.is_role(n, .Heading) { return said(c"heading").raw }
+        if host.is_role(n, .Dialog) { return said(c"dialog").raw }
+        if n.set_size > 0u32 && n.pos_in_set > 0u32 { return one_of(n.pos_in_set, n.set_size) }
+        Ax.describe(role_of(n), subrole_of(n))
+    }
+}
+
+/// `- (NSString *)accessibilityLabel`: el nombre de lo que no se conoce por su título, ni dice su nombre
+/// como su valor: nada se ha de leer en voz alta dos veces.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_label")
+pub fn thing_label(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let (n, x) = (host.node_at(w.t, w.i), host.texts_at(w.t, w.i))
+        if host.is_role(n, .Button) || host.is_role(n, .Switch) || (is_text(n) && x.value_len == 0) { return 0 }
+        if x.value_len > 0 && host.same_text(x.label, x.label_len, x.value, x.value_len) { return 0 }
+        units_text(x.label, x.label_len)
+    }
+}
+
+/// `- (NSString *)accessibilityTitle`: el nombre de un botón o de un interruptor.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_title")
+pub fn thing_title(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let (n, x) = (host.node_at(w.t, w.i), host.texts_at(w.t, w.i))
+        if host.is_role(n, .Button) || host.is_role(n, .Switch) { units_text(x.label, x.label_len) } else { 0 }
+    }
+}
+
+/// `- (id)accessibilityValue`: cómo está un interruptor, como 0, 1 o 2 si ni lo uno ni lo otro; el texto
+/// que contiene una cosa, o el propio texto; o 1 para lo que lleva su marca.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_value")
+pub fn thing_value(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let (n, x) = (host.node_at(w.t, w.i), host.texts_at(w.t, w.i))
+        if host.is_role(n, .Switch) { return Kit.number(Kit.numbers(), host.switched(n, x).to_i64()).raw }
+        let is_said = host.is_role(n, .Button) && host.same_text(x.label, x.label_len, x.value, x.value_len)
+        if x.value_len > 0 && !is_said { return units_text(x.value, x.value_len) }
+        if is_text(n) { return units_text(x.label, x.label_len) }
+        if (n.flags & ui.CHECKED) != 0u8 { Kit.number(Kit.numbers(), 1).raw } else { 0 }
+    }
+}
+
+/// `- (BOOL)isAccessibilityEnabled`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_enabled")
+pub fn thing_enabled(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } { which(this) is .Some(_) && !flag(this, ui.DISABLED) }
+}
+
+/// `- (BOOL)isAccessibilitySelected`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_selected")
+pub fn thing_selected(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } { flag(this, ui.SELECTED) }
+}
+
+/// `- (BOOL)isAccessibilityExpanded`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_expanded")
+pub fn thing_expanded(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } { flag(this, ui.EXPANDED) }
+}
+
+fn has_focus(w: Which) -> bool needs { std.Unsafe } { host.node_at(w.t, w.i).id == word(w.t, host.TREE_FOCUS) }
+
+/// `- (BOOL)isAccessibilityFocused`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_focused")
+pub fn thing_focused(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => has_focus(w), .None => false } }
+}
+
+/// Dice a `ui` que un lector quiere que se le haga algo a una cosa.
+fn ask(w: Which, what: u32) -> bool needs { Kit, C, std.Unsafe } {
+    let id = host.node_at(w.t, w.i).id
+    note(cell_in(w.t), host.event(host.EV_A11Y_ACTION, what, (id & 0xFFFFFFFF).to_u32().cast_signed(), (id >> 32).to_u32().cast_signed(), now_ns()))
+}
+
+/// `- (void)setAccessibilityFocused:(BOOL)on`: un lector da el teclado a la cosa.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_take_focus")
+pub fn thing_take_focus(this: u64, sel: u64, on: bool) {
+    let _ = sel
+    provide { std.Unsafe, Sys } { if on { if which(this) is .Some(w) { let _ = ask(w, ui.engine.A11Y_ACT_FOCUS) } } }
+}
+
+/// `- (NSInteger)accessibilityNumberOfCharacters`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_letters")
+pub fn thing_letters(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => host.texts_at(w.t, w.i).value_len, .None => 0 } }
+}
+
+/// Lo que está elegido del texto de un campo que tiene el teclado.
+fn chosen_in(w: Which) -> Range needs { std.Unsafe } {
+    if !host.is_role(host.node_at(w.t, w.i), .TextField) || !has_focus(w) { return NO_RANGE }
+    let (r, len) = (chosen_now(cell_in(w.t)), host.texts_at(w.t, w.i).value_len)
+    // El texto no tiene aún lo que se está componiendo.
+    if r.at > len { NO_RANGE } else { Range { at: r.at, len: std.num.min<u64>(r.len, len - r.at) } }
+}
+
+/// `- (NSRange)accessibilitySelectedTextRange`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_chosen")
+pub fn thing_chosen(this: u64, sel: u64) -> Range {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => chosen_in(w), .None => NO_RANGE } }
+}
+
+/// `- (NSString *)accessibilitySelectedText`
+@target(os: "macos")
+@c_fn("fleam_mac_thing_chosen_text")
+pub fn thing_chosen_text(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let r = chosen_in(w)
+        if r.at == NOWHERE { return 0 }
+        if r.len == 0 { return said(c"").raw }
+        units_text(host.texts_at(w.t, w.i).value + r.at * 2, r.len)
+    }
+}
+
+/// `- (NSInteger)accessibilityIndex`: cuál de su lista es la cosa, desde 0.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_index")
+pub fn thing_index(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => host.node_at(w.t, w.i).pos_in_set.saturating_sub(1u32).to_u64(), .None => 0 } }
+}
+
+/// `- (NSInteger)accessibilityRowCount`: cuántas tiene una lista, con las que no están a la vista.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_rows")
+pub fn thing_rows(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        if !host.is_role(host.node_at(w.t, w.i), .List) { return 0 }
+        let (at, there) = (host.kin_at(w.t, w.i).first, 0u64)
+        while at != 0 {
+            let n = host.node_at(w.t, at - 1)
+            if n.set_size > 0u32 { return n.set_size.to_u64() }
+            there += 1
+            at = host.kin_at(w.t, at - 1).after
+        }
+        there
+    }
+}
+
+/// `- (id)accessibilityParent`: la cosa que la contiene, o la vista.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_parent")
+pub fn thing_parent(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let up = host.kin_at(w.t, w.i).parent
+        if up != 0 { return handed(w.t, up - 1) }
+        match facts(cell_in(w.t)) { .Some(f) => f.view, .None => 0 }
+    }
+}
+
+/// `- (NSArray *)accessibilityChildren`: las cosas que hay dentro de ella.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_things")
+pub fn thing_things(this: u64, sel: u64) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } { match which(this) { .Some(w) => things_from(w.t, host.kin_at(w.t, w.i).first), .None => Kit.no_items(Kit.arrays()).raw } }
+}
+
+/// `- (NSRect)accessibilityFrame`: dónde está la cosa en la pantalla.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_frame")
+pub fn thing_frame(this: u64, sel: u64) -> Rect {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return NO_RECT }
+        let .Some(f) = facts(cell_in(w.t)) else { return NO_RECT }
+        let p = host.whereabouts(w.t, w.i)
+        let r = Rect { at: Point { x: p.x, y: p.y }, size: Size { w: p.w, h: p.h } }
+        Kit.to_screen(obj(f.win), Kit.to_window(obj(f.view), r, 0))
+    }
+}
+
+/// `- (BOOL)accessibilityPerformPress`: un lector aprieta la cosa.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_press")
+pub fn thing_press(this: u64, sel: u64) -> bool {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return false }
+        (host.node_at(w.t, w.i).flags & ui.DISABLED) == 0u8 && ask(w, ui.engine.A11Y_ACT_PRESS)
+    }
+}
+
+/// `- (id)accessibilityHitTest:(NSPoint)point`: la cosa que hay en un punto de la pantalla, entre
+/// esta y las que hay dentro de ella.
+@target(os: "macos")
+@c_fn("fleam_mac_thing_hit")
+pub fn thing_hit(this: u64, sel: u64, move at: Point) -> u64 {
+    let _ = sel
+    provide { std.Unsafe, Sys } {
+        let .Some(w) = which(this) else { return 0 }
+        let .Some(f) = facts(cell_in(w.t)) else { return 0 }
+        let p = inside(f, at)
+        if host.place_of(w.t, host.thing_at(w.t, p.x, p.y)) is .Some(i) {
+            let up = i + 1
+            while up != 0 && up != w.i + 1 { up = host.kin_at(w.t, up - 1).parent }
+            if up != 0 { return handed(w.t, i) }
+        }
+        // Ahí tiene otra cosa encima, o no está ahí siquiera.
+        let own = host.whereabouts(w.t, w.i)
+        if p.x >= own.x && p.x < own.x + own.w && p.y >= own.y && p.y < own.y + own.h { handed(w.t, w.i) } else { 0 }
+    }
+}

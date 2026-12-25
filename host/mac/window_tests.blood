@@ -1,0 +1,660 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La ventana contra el propio macOS: `blood test host` en un Mac. Los sucesos se hacen como los hace
+/// macOS y van por su propia cola, y lo que se mira es lo que se le contaría a `ui`.
+namespace host.mac
+
+/// Lo que solo las pruebas piden a macOS.
+pub extern service Try {
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key(class: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: u64, typed: Obj, plain: Obj, again: bool, code: u16) -> Option<Obj>
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse(class: Obj, kind: u64, move at: Point, flags: u64, time: f64, window: i64, context: u64, n: i64, clicks: i64, pressure: f32) -> Option<Obj>
+    @objc("eventWithCGEvent:") fn from_quartz(class: Obj, event: u64) -> Option<Obj>
+    @objc("windowNumber") fn number(window: Obj) -> i64
+    @objc("insertText:replacementRange:") fn insert(view: Obj, text: Obj, move range: Range)
+    @objc("setMarkedText:selectedRange:replacementRange:") fn mark(view: Obj, text: Obj, move chosen: Range, move range: Range)
+    @objc("hasMarkedText") fn has_marked(view: Obj) -> bool
+    @objc("markedRange") fn marked(view: Obj) -> Range
+    @objc("selectedRange") fn chosen(view: Obj) -> Range
+    @objc("attributedSubstringForProposedRange:actualRange:") fn part(view: Obj, move range: Range, @ptr mut actual: [Range]) -> Option<Obj>
+    @objc("firstRectForCharacterRange:actualRange:") fn place(view: Obj, move range: Range, @ptr mut actual: [Range]) -> Rect
+    @objc("performClose:") fn press_close(window: Obj, sender: u64)
+    @objc("terminate:") fn terminate(app: Obj, sender: u64)
+    @objc("contents") fn contents(layer: Obj) -> u64
+    @objc("title") fn title(thing: Obj) -> Obj
+    @objc("selectedKeyboardInputSource") fn keyboard(context: Obj) -> Option<Obj>
+    fn press(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    fn set_flags(event: u64, flags: u64) = "CGEventSetFlags"
+    fn turn(source: u64, units: u32, wheels: u32, down: i32, right: i32, third: i32) -> u64 = "CGEventCreateScrollWheelEvent2"
+    fn pid() -> i32 = "getpid"
+    fn usage(pid: i32, version: i32, @ptr mut out: [u64]) -> i32 = "proc_pid_rusage"
+    @c_symbol("fleam_mac_test_live") fn live() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_mac_test_close") fn live_close() -> std.ffi.CFn<Code>
+}
+
+bundle All = { Sys, Try }
+
+/// Una ventana a la que no le queda nada que contar.
+fn a_window(w: u64, h: u64, kind: u64) -> (u64, u64) needs { host.Heap, Rt, Ours, Kit, Ax, Surf, Cf, Ct, Cg, C, std.Unsafe } {
+    let window = open(w, h, b"test", kind)
+    assert window != 0
+    let cell = cell_of(window) ?? 0
+    assert cell != 0
+    calm(cell)
+    (window, cell)
+}
+
+/// Deja que macOS diga lo que tenga que decir de una ventana, y lo olvida.
+fn calm(cell: u64) needs { Rt, Kit, C, std.Unsafe } {
+    for _ in 0u64..5 { pump(word(cell, APP), 20) }
+    let _ = told(cell)
+}
+
+/// El final de la ventana, como lo pide `ui`.
+fn end(window: u64) -> bool needs { host.Heap, Rt, Kit, Surf, Cf, Ct, Cg, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return false } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    std.hot.box_retire<Slot>(move lease)
+    drop_slot(move slot)
+    true
+}
+
+/// Termina una ventana, tras asegurarse de que su correo estuvo ahí todas las veces.
+fn shut(window: u64, cell: u64) needs { host.Heap, Rt, Kit, Surf, Cf, Ct, Cg, C, std.Unsafe } {
+    assert word(cell, REFUSED) == 0
+    assert end(window)
+    assert cell_of(window) is .None
+}
+
+/// Lo que hay que contar, salvo lo que puedan traer el puntero del propio equipo de pruebas y otros programas.
+fn told(cell: u64) -> Vec<ui.engine.HostEvent> needs { std.Unsafe } {
+    let room: [ui.engine.HostEvent; 256] = [host.event(0u32, 0u32, 0, 0, 0); 256]
+    let n = collect(cell, 0, mut room)
+    let out: Vec<ui.engine.HostEvent> = []
+    for i in 0..n { if room[i].kind != host.EV_FOCUS && room[i].kind != host.EV_BLUR { out.push(room[i]) } }
+    out
+}
+
+fn only(events: Vec<ui.engine.HostEvent>, kind: u32) -> Vec<ui.engine.HostEvent> {
+    let out: Vec<ui.engine.HostEvent> = []
+    for e in events { if e.kind == kind { out.push(e) } }
+    out
+}
+
+fn is_event(e: ui.engine.HostEvent, kind: u32, mods: u32, a: i32, b: i32) -> bool { e.kind == kind && e.mods == mods && e.a == a && e.b == b }
+
+/// Para el registro: lo que hizo la pantalla de un equipo de pruebas o macOS, cuando no le gusta a una prueba.
+fn say(line: str) needs { C } { let _ = C.write(2, line, line.len()) }
+
+fn a_key(win: u64, kind: u64, flags: u64, text: [u8], plain: [u8], code: u16) -> Option<Obj> needs { Rt, Kit, Try } {
+    let (Option.Some(a), Option.Some(b)) = (string(text), string(plain)) else { return .None }
+    Try.key(Kit.events(), kind, Point { x: 0.0, y: 0.0 }, flags, 0.0, Try.number(obj(win)), 0, a, b, false, code)
+}
+
+/// Una tecla baja o sube en una ventana, por la propia cola de macOS.
+fn key(win: u64, kind: u64, flags: u64, text: [u8], plain: [u8], code: u16) needs { Rt, Kit, Try } {
+    let .Some(e) = a_key(win, kind, flags, text, plain, code) else { assert false; return }
+    Kit.post(Kit.shared(Kit.apps()), e, false)
+}
+
+/// El puntero hace algo en un sitio de la ventana, contado desde su esquina superior izquierda.
+fn point(f: Facts, kind: u64, x: f64, y: f64, flags: u64) needs { Kit, Try } {
+    let at = Point { x, y: f.h.to_f64() - y }
+    let .Some(e) = Try.mouse(Kit.events(), kind, at, flags, 0.0, Try.number(obj(f.win)), 0, 0, 1, 1.0) else { assert false; return }
+    Kit.post(Kit.shared(Kit.apps()), e, false)
+}
+
+/// Otro tamaño por la mano del usuario, o por la de cualquiera que no sea este anfitrión.
+fn stretch(win: u64, w: f64, h: f64) needs { Kit } {
+    let old = Kit.frame(obj(win))
+    Kit.set_frame(obj(win), Kit.outside_of(obj(win), Rect { at: old.at, size: Size { w, h } }), true)
+}
+
+test "las fases de un gesto son las que conoce ui" {
+    let macs: [u64; 7] = [0, 32, 1, 4, 2, 8, 16]
+    for i in 0..7u64 { assert phase_of(macs[i]) == i.to_u32() }
+    assert wheel_mods(COMMAND, 4, 0, true) == (1u32 | (3u32 << 16) | (1u32 << 22))
+    assert wheel_mods(0, 0, 8, false) == (5u32 << 19)
+}
+
+test "un fotograma lleva la hora a la que se verá, si es pronto" {
+    let now: u64 = 5000000000
+    assert shown_at(5.0125, now) == 5012500000
+    assert shown_at(4.9, now) == now
+    assert shown_at(5.2, now) == now
+    assert shown_at(std.f64.NAN, now) == now && shown_at(0.0, now) == now && shown_at(1.0e300, now) == now
+}
+
+@target(os: "macos")
+test "una ventana tiene el tamaño que se le pidió, y solo cuenta los tamaños que no pidió ella" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        assert C.is_main() == 1
+        let (window, cell) = a_window(520, 340, ui.WINDOW_START_HIDDEN)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert f.w == 520.0 && f.h == 340.0 && !f.visible && f.moving == 0u32 && f.scale >= 1.0
+        let top = Kit.frame(obj(f.win)).at.y + Kit.frame(obj(f.win)).size.h
+        // Por la mano de este mismo anfitrión: nada que contar, y la esquina superior izquierda se queda.
+        set_logical_size(cell, 600u32, 400u32)
+        let b = Kit.bounds(obj(f.view))
+        assert b.size.w == 600.0 && b.size.h == 400.0
+        assert Kit.frame(obj(f.win)).at.y + Kit.frame(obj(f.win)).size.h == top
+        assert told(cell).len() == 0
+        // Crece hasta su tamaño mínimo, y no encoge hasta él.
+        assert set_min_size(cell, 700.0, 100.5) == 1
+        assert set_min_size(cell, std.f32.NAN, 1.0) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert g.w == 700.0 && g.h == 400.0 && told(cell).len() == 0
+        set_logical_size(cell, 9u32, 400u32)
+        let .Some(same) = facts(cell) else { assert false; return }
+        assert same.w == 700.0
+        // Por la de otro: a `ui` se le cuenta, una vez.
+        stretch(f.win, 800.0, 450.0)
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_RESIZE, 0u32, 800 * 16, 450 * 16)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "teclas: las que tienen nombre, las combinaciones, el texto y las de la barra de menús" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        key(f.win, 10, 0, b"\xEF\x9C\x82", b"\xEF\x9C\x82", 123u16)
+        key(f.win, 11, 0, b"\xEF\x9C\x82", b"\xEF\x9C\x82", 123u16)
+        key(f.win, 10, SHIFT, b"\t", b"\t", 48u16)
+        key(f.win, 10, 0, b" ", b" ", 49u16)
+        key(f.win, 10, SHIFT, b"\xC3\x91", b"\xC3\x91", 41u16)
+        // Copiar es del programa, y también cerrar una pestaña; la letra llega en minúscula.
+        key(f.win, 10, COMMAND, b"c", b"c", 8u16)
+        key(f.win, 10, COMMAND, b"w", b"w", 13u16)
+        key(f.win, 10, COMMAND | SHIFT, b"Z", b"Z", 6u16)
+        calm_into(cell)
+        let a = listed(told(cell))
+        assert a.len() == 8
+        assert is_event(a[0], host.EV_KEY, 0u32, 0xF702, 123)
+        assert is_event(a[1], host.EV_KEY_UP, 0u32, 0xF702, 123)
+        assert is_event(a[2], host.EV_KEY, host.MOD_SHIFT, 9, 48)
+        assert is_event(a[3], host.EV_KEY, 0u32, 32, 49)
+        assert is_event(a[4], host.EV_TEXT, host.MOD_SHIFT, 0, 0xD1)
+        assert is_event(a[5], host.EV_KEY, host.MOD_CMD, 99, 8)
+        assert is_event(a[6], host.EV_KEY, host.MOD_CMD, 119, 13)
+        assert is_event(a[7], host.EV_KEY, host.MOD_CMD | host.MOD_SHIFT, 122, 6)
+        // Una letra en dos mitades, y lo que no es texto. La cola las cambiaría por la letra de su
+        // tecla, así que no van por ella.
+        let app = Kit.shared(Kit.apps())
+        let (Option.Some(drop), Option.Some(end)) = (a_key(f.win, 10, 0, b"\xF0\x9F\xA9\xB8", b"", 0u16), a_key(f.win, 10, 0, b"\x03", b"", 0u16)) else { assert false; return }
+        handle(app, word(cell, APP), end)
+        handle(app, word(cell, APP), drop)
+        let two = told(cell)
+        assert two.len() == 1 && is_event(two[0], host.EV_TEXT, 0u32, 0, 0x1FA78)
+        // Salir es de la barra de menús, y a quien se le pide es a `ui`.
+        key(f.win, 10, COMMAND, b"q", b"q", 12u16)
+        calm_into(cell)
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_QUIT, ui.QUIT_APP, 0, 0)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+fn is_range(r: Range, at: u64, len: u64) -> bool { r.at == at && r.len == len }
+
+fn a_caret(x: f32, y: f32) -> ui.ImeCursor { ui.ImeCursor { x, y, w: 2.0, h: 20.0, sel_start: 5u32, sel_end: 7u32, active: 1u32, pad: 0u32 } }
+
+@target(os: "macos")
+test "un método de entrada: lo que se está componiendo, lo que se confirma y lo que pregunta macOS" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let view = obj(f.view)
+        let out: [u8; 1024] = [0u8; 1024]
+        // Nadie admite texto: no hay nada que decir de él.
+        assert !Try.has_marked(view) && is_range(Try.marked(view), NOWHERE, 0) && is_range(Try.chosen(view), NOWHERE, 0)
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        assert is_range(Try.chosen(view), 5, 2) && is_range(Try.marked(view), NOWHERE, 0)
+        // Una letra china y una de dos unidades, con la segunda elegida.
+        let .Some(two) = string(b"\xE4\xBD\xA0\xF0\x9F\xA9\xB8") else { assert false; return }
+        Try.mark(view, two, Range { at: 1, len: 2 }, NO_RANGE)
+        assert Try.has_marked(view) && is_range(Try.marked(view), 5, 3) && is_range(Try.chosen(view), 6, 2)
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_PREEDIT, 7u32, 3, 7) && composing_text(cell, mut out) == 7
+        let real: [Range; 1] = [NO_RANGE]
+        let .Some(piece) = Try.part(view, Range { at: 0, len: 6 }, mut real) else { assert false; return }
+        assert is_range(real[0], 5, 1) && Kit.length(Kit.plain(piece)) == 1 && Kit.unit(Kit.plain(piece), 0) == 0x4F60u16
+        assert Try.part(view, Range { at: 0, len: 5 }, mut real) is .None && is_range(real[0], NOWHERE, 0)
+        // El sitio del cursor en la pantalla, que cuenta desde abajo.
+        let at = Try.place(view, Range { at: 5, len: 1 }, mut real)
+        let whole = Kit.frame(obj(f.win))
+        assert at.at.x == whole.at.x + 30.0 && at.size.w == 2.0 && at.size.h == 20.0
+        assert at.at.y == whole.at.y + f.h.to_f64() - 60.0
+        Try.insert(view, two, NO_RANGE)
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_COMMIT, 1u32, 7, 0x4F60) && settled_text(cell, mut out) == 7
+        assert !Try.has_marked(view)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// Una tecla como la hace el teclado: solo su número, y lo que se pulsa con ella. Lo que escribe lo dice macOS.
+fn strike(cell: u64, code: u16, flags: u64) needs { Rt, Kit, Surf, Cf, Ct, Cg, C, Try, std.Unsafe } {
+    let q = Try.press(0, code, true)
+    assert q != 0
+    Try.set_flags(q, flags)
+    let .Some(e) = Try.from_quartz(Kit.events(), q) else { assert false; return }
+    say_units("key ${code}", Kit.typed(e))
+    key_down(Kit.shared(Kit.apps()), cell, e)
+    Surf.release(q)
+}
+
+/// Las unidades de un texto, para el registro.
+fn say_units(what: str, text: Option<Obj>) needs { Kit, C } {
+    say(what)
+    if text is .Some(t) { for i in 0..Kit.length(t) { say(" ${Kit.unit(t, i)}") } } else { say(" none") }
+    say("\n")
+}
+
+fn listed(move events: Vec<ui.engine.HostEvent>) -> Vec<ui.engine.HostEvent> needs { C } {
+    for e in events { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+    move events
+}
+
+@target(os: "macos")
+test "teclas que pasan por el método de entrada: letras, un acento en dos teclas, y las que no son suyas" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, ui.WINDOW_TABBED)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        if Kit.input_context(obj(f.view)) is .Some(c) { say_units("keyboard", Try.keyboard(c)) }
+        for code in [11u16, 123u16, 36u16] { strike(cell, code, 0) }
+        strike(cell, 8u16, COMMAND)
+        let a = listed(told(cell))
+        assert a.len() == 4
+        assert is_event(a[0], host.EV_COMMIT, 0u32, 1, 98) && is_event(a[1], host.EV_KEY, 0u32, 0xF702, 123)
+        assert is_event(a[2], host.EV_KEY, 0u32, 13, 36) && is_event(a[3], host.EV_KEY, host.MOD_CMD, 99, 8)
+        let out: [u8; 1024] = [0u8; 1024]
+        assert settled_text(cell, mut out) == 1 && out[0] == 98u8
+        // Option y E, y luego E.
+        strike(cell, 14u16, OPTION)
+        let b = listed(told(cell))
+        assert b.len() == 1 && b[0].kind == host.EV_PREEDIT && b[0].mods == 2u32
+        strike(cell, 14u16, 0)
+        let c = listed(told(cell))
+        assert c.len() == 1 && is_event(c[0], host.EV_COMMIT, 1u32, 2, 0xE9)
+        // `ui` deja el texto a mitad de una letra: se olvida, aquí y en macOS.
+        strike(cell, 14u16, OPTION)
+        assert composing_text(cell, mut out) == 2 && set_caret(cell, ui.ImeCursor.inactive()) == 1 && composing_text(cell, mut out) == 0
+        let _ = told(cell)
+        assert set_caret(cell, a_caret(30.0, 40.0)) == 1
+        strike(cell, 14u16, 0)
+        let d = listed(told(cell))
+        assert d.len() == 1 && is_event(d[0], host.EV_COMMIT, 0u32, 1, 101)
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// Atiende lo que espera, sin olvidarlo.
+fn calm_into(cell: u64) needs { Rt, Kit, C, std.Unsafe } { for _ in 0u64..5 { pump(word(cell, APP), 10) } }
+
+@target(os: "macos")
+test "el puntero: los sitios, también fuera de la ventana, su botón y su rueda" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        point(f, 1, 200.0, 150.5, SHIFT)
+        point(f, 6, -8.0, 160.0, 0)
+        point(f, 2, -8.0, 160.25, 0)
+        calm_into(cell)
+        let a = listed(told(cell))
+        let downs = only(a, host.EV_DOWN)
+        assert downs.len() == 1 && is_event(downs[0], host.EV_DOWN, host.MOD_SHIFT, 200 * 16, 150 * 16 + 8)
+        let ups = only(a, host.EV_UP)
+        assert ups.len() == 1 && is_event(ups[0], host.EV_UP, 0u32, -8 * 16, 160 * 16 + 4)
+        let moves = only(a, host.EV_MOVE)
+        assert moves.len() >= 2 && is_event(moves[0], host.EV_MOVE, 0u32, -8 * 16, 160 * 16)
+        // Si se suelta fuera, el puntero no está en ninguna parte.
+        assert is_event(moves[1], host.EV_MOVE, 0u32, -16, -16)
+        // Un escalón de una rueda, y una distancia exacta.
+        for unit in 0u32..2u32 {
+            let q = Try.turn(0, unit, 2u32, if unit == 0u32 { -24 } else { -1 }, 0, 0)
+            assert q != 0
+            let .Some(e) = Try.from_quartz(Kit.events(), q) else { assert false; return }
+            wheel(cell, obj(f.view), e)
+            Surf.release(q)
+        }
+        let turns = only(told(cell), host.EV_SCROLL)
+        for e in turns { say("${e.kind} ${e.mods} ${e.a} ${e.b}\n") }
+        assert turns.len() == 2 && turns[0].b == -24 * 16 && (turns[0].mods >> 22) == 1u32 && turns[1].b < 0 && (turns[1].mods >> 22) == 0u32
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "si se le pide cerrar o salir lo dice y se queda, y su pantalla está donde dice" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(420, 300, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_title(cell, b"\xC3\xB1o") == 1 && Kit.length(Try.title(obj(f.win))) == 2
+        assert set_theme(cell, true) == 1 && set_theme(cell, false) == 1 && set_level(cell, 1) == 1 && set_level(cell, 0) == 1
+        assert set_private(cell, true) == 1 && set_private(cell, false) == 1 && set_cursor(cell, 2u32) == 1 && set_cursor(cell, 5u32) == 0
+        Try.press_close(obj(f.win), 0)
+        let a = only(told(cell), host.EV_QUIT)
+        assert a.len() == 1 && a[0].mods == 0u32 && Kit.is_visible(obj(f.win))
+        // Desde el Dock, o porque acaba la sesión.
+        Try.terminate(Kit.shared(Kit.apps()), 0)
+        let b = only(told(cell), host.EV_QUIT)
+        assert b.len() == 1 && b[0].mods == ui.QUIT_APP
+        reopened(Kit.shared(Kit.apps()), true)
+        let c = told(cell)
+        assert c.len() == 1 && is_event(c[0], host.EV_REOPEN, 1u32, 1, 0)
+        let .Some(m) = display(cell) else { assert false; return }
+        let all = std.simd.f32x4.to_array(m.frame)
+        let free = std.simd.f32x4.to_array(m.visible)
+        assert m.scale == f.scale && all[2] >= free[2] && all[3] >= free[3] && free[2] > 0.0 && free[0] >= all[0] && free[1] >= all[1]
+        assert adopt(cell)
+        let d = told(cell)
+        assert d.len() == 1 && is_event(d[0], host.EV_RESIZE, 0u32, 420 * 16, 300 * 16)
+        shut(window, cell)
+        // Cuando se ha ido, se rechaza todo lo que trate de ella.
+        assert !end(window) && cell_of(window) is .None && frame(window, []) == 0
+        Rt.end_pool(pool)
+    }
+}
+
+fn copied(cell: u64, text: Vec<u8>) -> u64 needs { Rt, Kit, std.Unsafe } { clip_write(cell, text.view_of()) }
+
+@target(os: "macos")
+test "el portapapeles guarda cualquier texto, y dice cuánto mide" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, ui.WINDOW_START_HIDDEN)
+        let none: [u8; 0] = []
+        for n in [1u64, 5, 70000, 3000000] {
+            let text: Vec<u8> = Vec.with_capacity(n + 7)
+            for i in 0..n { text.push(33u8 + (i % 90).to_u8()) }
+            // Y una letra de tres bytes, y una de cuatro.
+            for b in b"\xE4\xBD\xA0\xF0\x9F\xA9\xB8" { text.push(b) }
+            assert copied(cell, text) == 1
+            assert clip_read(cell, mut none) == text.len()
+            let back: Vec<u8> = Vec.filled<u8>(text.len() + 10, 0u8)
+            assert clip_read(cell, mut back.slice_mut(0, text.len() + 10)) == text.len()
+            for i in 0..text.len() { assert back[i] == text[i] }
+        }
+        // Lo que no es texto lo deja como estaba, y ningún texto también es un texto.
+        assert clip_write(cell, b"\xFF\xFE") == 0 && clip_read(cell, mut none) == 3000007
+        assert copied(cell, []) == 1
+        assert clip_read(cell, mut none) == 0
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+fn pane(x: f32, y: f32, w: f32, h: f32, rgb: u32) -> ui.engine.QuadInst {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    let z4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let zero = std.simd.f32x4.to_f16(z4)
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([x, y, w, h]), clip: z4, kind: 0u32, flags: 0u32, radii: zero, border: zero
+        fill: std.simd.f32x4.to_f16(std.simd.f32x4.from_array([c.r, c.g, c.b, 1.0])), second_ink: zero, shadow: zero
+    }
+}
+
+/// Dibuja un fotograma de rectángulos, como lo pide `ui`.
+fn frame(window: u64, quads: [ui.engine.QuadInst]) -> u64 needs { Kit, Surf, Cf, Ct, Cg, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let us = present(mut slot.shell[0], quads, [], [], [], 0, 0.0)
+    std.hot.box_restore<Slot>(move lease, move slot)
+    us
+}
+
+/// Lo que tiene en un sitio, en puntos, la imagen que muestra la ventana, como 0xRRGGBB; todo unos si no la hay.
+fn shown(f: Facts, x: f32, y: f32) -> u32 needs { Kit, Surf, Try, std.Unsafe } {
+    let .Some(layer) = Kit.layer(obj(f.view)) else { return 0xFFFFFFFFu32 }
+    let s = Try.contents(layer)
+    if s == 0 || Surf.lock(s, 1u32, 0) != 0 { return 0xFFFFFFFFu32 }
+    let (px, py) = (std.f32.floor(x * f.scale).to_u64(), std.f32.floor(y * f.scale).to_u64())
+    let c = std.ffi.Ptr.from_raw<u32>(Surf.base(s) + py * Surf.stride(s) + px * 4).read()
+    let _ = Surf.unlock(s, 1u32, 0)
+    c & 0xFFFFFFu32
+}
+
+@target(os: "macos")
+test "un fotograma llega a la imagen que muestra la ventana, y a la siguiente solo se copia lo que cambia" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        for i in 0u64..12 {
+            // Un panel rojo que va de un sitio a otro: donde estaba, vuelve el azul de detrás.
+            let x = 20.0 + (i % 6).to_f32() * 45.0
+            assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32), pane(x, 50.0, 30.0, 30.0, 0xCC2211u32)]) > 0
+            for k in 0u64..6 {
+                let there = shown(f, 35.0 + k.to_f32() * 45.0, 65.0)
+                assert there == (if k == i % 6 { 0xCC2211u32 } else { 0x336699u32 })
+            }
+            assert shown(f, 0.0, 0.0) == 0x336699u32 && shown(f, 319.9, 199.9) == 0x336699u32
+            pump(word(cell, APP), 5)
+        }
+        // Otro tamaño, otra imagen.
+        set_logical_size(cell, 400u32, 260u32)
+        assert frame(window, [pane(0.0, 0.0, 400.0, 260.0, 0x226622u32)]) > 0
+        assert shown(f, 399.9, 259.9) == 0x226622u32 && shown(f, 0.0, 259.9) == 0x226622u32
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// El papel de `ui` en un tamaño nuevo: mide, dibuja y contesta si eso es todo. `ctx` cuenta sus llamadas,
+/// y también prueba lo que se le debe negar.
+@target(os: "macos")
+@c_fn("fleam_mac_test_live")
+pub fn drawing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    provide { std.Unsafe, All } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        set_word(ctx, 1, ev.a.to_u64())
+        let out: [ui.engine.HostEvent; 4] = [host.event(0u32, 0u32, 0, 0, 0); 4]
+        let cell = cell_of(window) ?? 0
+        if poll(cell, 0, mut out) != 0 { set_word(ctx, 2, 1) }
+        if adopt(cell) { set_word(ctx, 2, 2) }
+        if frame(window, [pane(0.0, 0.0, 2000.0, 2000.0, 0x226622u32)]) == 0 { set_word(ctx, 2, 3) }
+        // Un tamaño nuevo desde aquí dentro espera: no se dibuja dentro de un dibujo.
+        if word(ctx, 3) != 0 {
+            let win = word(ctx, 3)
+            set_word(ctx, 3, 0)
+            stretch(win, 640.0, 480.0)
+        }
+        word(ctx, 4)
+    }
+}
+
+@target(os: "macos")
+@c_fn("fleam_mac_test_close")
+pub fn closing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    let _ = ev.kind
+    provide { std.Unsafe, All } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        if end(window) { 1 } else { 0 }
+    }
+}
+
+@target(os: "macos")
+test "mientras se arrastra un borde, ui dibuja cada tamaño dentro del propio bucle de AppKit" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let ctx = C.calloc(8, 8)
+        let words = word(cell, APP)
+        set_word(ctx, 4, 1)
+        change(cell, .Live { f: Try.live().raw(), ctx })
+        // Fuera de cualquier bucle de AppKit, un tamaño espera su turno.
+        stretch(f.win, 480.0, 390.0)
+        assert word(ctx, 0) == 0 && only(told(cell), host.EV_RESIZE).len() == 1
+        // Dentro de uno, como mientras se arrastra un borde, se dibuja en el acto.
+        set_word(words, SENDING, 1)
+        stretch(f.win, 500.0, 400.0)
+        assert word(ctx, 0) == 1 && word(ctx, 1) == 500 * 16 && word(ctx, 2) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert !g.in_live && shown(g, 499.0, 399.0) == 0x226622u32
+        // Ya dibujado, no se cuenta otra vez.
+        assert only(told(cell), host.EV_RESIZE).len() == 0
+        // Un tamaño dentro de otro se cuenta después.
+        set_word(ctx, 3, f.win)
+        stretch(f.win, 520.0, 420.0)
+        assert word(ctx, 0) == 2 && word(ctx, 2) == 0
+        let later = only(told(cell), host.EV_RESIZE)
+        assert later.len() == 1 && is_event(later[0], host.EV_RESIZE, 0u32, 640 * 16, 480 * 16)
+        // `ui` puede negarse, y se le cuenta.
+        set_word(ctx, 4, 0)
+        stretch(f.win, 540.0, 440.0)
+        assert only(told(cell), host.EV_RESIZE).len() == 1
+        assert word(cell, REFUSED) == 0
+        // Puede incluso cerrar la ventana desde ahí dentro.
+        change(cell, .Live { f: Try.live_close().raw(), ctx })
+        set_word(ctx, 0, 0)
+        stretch(f.win, 560.0, 460.0)
+        assert word(ctx, 0) == 1
+        assert cell_of(window) is .None
+        set_word(words, SENDING, 0)
+        pump(words, 20)
+        C.free(ctx)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "una espera acaba cuando debe, y los latidos llegan con la pantalla" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        // Nadie dice nada: dura lo que se le pidió, o la acaba antes algún suceso de macOS.
+        let slept = false
+        for _ in 0u64..50 {
+            let t0 = now_ns()
+            let n = poll(cell, 60, mut out)
+            let took = now_ns() - t0
+            assert took < 2000000000
+            slept = n == 0 && took >= 40000000
+            if slept { break }
+        }
+        assert slept
+        // Ya hay algo que contar: no se espera.
+        assert note(cell, host.event(host.EV_MODS, 0u32, 0, 0, 0))
+        let t1 = now_ns()
+        assert poll(cell, 5000, mut out) == 1 && now_ns() - t1 < 1000000000
+        animate(cell, true, now_ns())
+        let ticks: u64 = 0
+        let last: u64 = 0
+        let t2 = now_ns()
+        while ticks < 12 && now_ns() - t2 < 5000000000 {
+            for i in 0..poll(cell, 500, mut out) { if out[i].kind == host.EV_TICK {
+                assert out[i].t_ns >= last
+                last = out[i].t_ns
+                ticks += 1
+            } }
+        }
+        let took = now_ns() - t2
+        say("12 ticks in ${took / 1000} us\n")
+        assert ticks == 12 && took >= 80000000
+        animate(cell, false, 0)
+        calm(cell)
+        assert only(told(cell), host.EV_TICK).len() == 0
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+@target(os: "macos")
+test "pantalla completa, y vuelta al tamaño que tenía" {
+    provide { std.Unsafe, All } {
+        let pool = Rt.pool()
+        let (window, cell) = a_window(520, 340, 0)
+        let .Some(m) = display(cell) else { assert false; return }
+        let all = std.simd.f32x4.to_array(m.frame)
+        assert toggle_full(cell) == 1
+        let t0 = now_ns()
+        let filled = false
+        while !filled && now_ns() - t0 < 20000000000 {
+            pump(word(cell, APP), 100)
+            if facts(cell) is .Some(f) { filled = f.w == all[2] && f.h > all[3] * 0.9 }
+        }
+        say("full screen in ${(now_ns() - t0) / 1000000} ms\n")
+        assert filled
+        // Mientras va, macOS no hace caso si se le pide que vuelva.
+        for _ in 0u64..20 { pump(word(cell, APP), 100) }
+        let _ = told(cell)
+        assert toggle_full(cell) == 1
+        let t1 = now_ns()
+        let back = false
+        while !back && now_ns() - t1 < 20000000000 {
+            pump(word(cell, APP), 100)
+            if facts(cell) is .Some(f) { back = f.w == 520.0 && f.h == 340.0 }
+        }
+        say("and back in ${(now_ns() - t1) / 1000000} ms\n")
+        assert back
+        assert only(told(cell), host.EV_RESIZE).len() >= 1
+        shut(window, cell)
+        Rt.end_pool(pool)
+    }
+}
+
+/// La memoria del proceso, en bytes, como la cuenta macOS: `ri_phys_footprint`.
+fn footprint() -> u64 needs { Try } {
+    let r: [u64; 32] = [0; 32]
+    assert Try.usage(Try.pid(), 0i32, mut r) == 0
+    r[9]
+}
+
+@target(os: "macos")
+test "fotogramas, sucesos y ventanas no dejan memoria atrás" {
+    provide { std.Unsafe, All } {
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        let start = Rt.pool()
+        let (window, cell) = a_window(320, 200, 0)
+        let .Some(f) = facts(cell) else { assert false; return }
+        Rt.end_pool(start)
+        let before: u64 = 0
+        for i in 0u64..4000 {
+            // Lo que tarda en asentarse, como las cachés de macOS, lo hace en los primeros fotogramas.
+            if i == 1000 { before = footprint() }
+            let pool = Rt.pool()
+            assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32), pane((i % 200).to_f32(), 50.0, 30.0, 30.0, 0xCC2211u32)]) > 0
+            assert set_title(cell, if i % 2 == 0 { b"one" } else { b"two" }) == 1
+            assert set_cursor(cell, (i % 3).to_u32()) == 1
+            key(f.win, 10, 0, b"b", b"b", 11u16)
+            let _ = poll(cell, 0, mut out)
+            Rt.end_pool(pool)
+        }
+        let after = footprint()
+        say("frames: ${before / 1024} KB, and then ${after / 1024} KB\n")
+        assert after < before + 3000000
+        for i in 0u64..60 {
+            if i == 20 { before = footprint() }
+            let pool = Rt.pool()
+            let (other, its) = a_window(400, 300, 0)
+            assert frame(other, [pane(0.0, 0.0, 400.0, 300.0, 0x336699u32)]) > 0
+            shut(other, its)
+            Rt.end_pool(pool)
+        }
+        after = footprint()
+        say("windows: ${before / 1024} KB, and then ${after / 1024} KB\n")
+        // Cada una tiene imágenes de medio megabyte o dos, y su propio motor de dibujo.
+        assert after < before + 20000000
+        let end = Rt.pool()
+        shut(window, cell)
+        Rt.end_pool(end)
+    }
+}

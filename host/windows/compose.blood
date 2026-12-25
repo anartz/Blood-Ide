@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Los métodos de entrada: cómo se escriben el chino, el japonés o el coreano. Windows muestra las
+/// opciones junto al cursor, y dice lo que se está componiendo y lo que se confirma.
+namespace host.windows
+
+pub extern service Imm {
+    fn context(window: u64) -> u64 = "ImmGetContext"
+    fn release(window: u64, context: u64) -> i32 = "ImmReleaseContext"
+    /// En `out`, o cuántos bytes hay cuando `n` es 0.
+    fn text(context: u64, which: u32, out: u64, n: u32) -> i32 = "ImmGetCompositionStringW"
+    fn place(context: u64, form: CompositionPlace) -> i32 = "ImmSetCompositionWindow"
+    fn place_choices(context: u64, form: ChoicesPlace) -> i32 = "ImmSetCandidateWindow"
+    fn tell(context: u64, action: u32, index: u32, value: u32) -> i32 = "ImmNotifyIME"
+}
+
+/// `COMPOSITIONFORM` y `CANDIDATEFORM`.
+@repr(C) @derive(Copy)
+pub struct CompositionPlace { style: u32, x: i32, y: i32, area: Rect }
+@repr(C) @derive(Copy)
+pub struct ChoicesPlace { index: u32, style: u32, x: i32, y: i32, area: Rect }
+
+/// Qué texto, como los numera Windows, tanto para pedirlo como para decir lo que ha cambiado.
+const COMPOSING: u32 = 8u32
+const CARET: u32 = 128u32
+const SETTLED: u32 = 2048u32
+
+/// Texto del método de entrada, como UTF-8 en memoria de C, con cuánto de él hay antes del cursor.
+@derive(Copy)
+struct Composed { at: u64, len: u64, caret: u64 }
+
+/// Lee uno de los textos del método de entrada. Con `at` 0 no lo hay; si no, lo libera quien lo pide.
+fn read_composed(context: u64, which: u32, caret: bool) -> Composed needs { Win, Imm, C } {
+    let none = Composed { at: 0, len: 0, caret: 0 }
+    let bytes = Imm.text(context, which, 0, 0u32)
+    if bytes <= 0 { return none }
+    let units = C.calloc(bytes.to_u64() / 2 + 1, 2)
+    if units == 0 { return none }
+    let got = Imm.text(context, which, units, bytes.to_u32())
+    // Cada unidad son tres bytes como mucho.
+    let room = if got > 0 { got / 2 * 3 } else { 0 }
+    let out = if room > 0 { C.calloc(room.to_u64(), 1) } else { 0 }
+    if out == 0 {
+        C.free(units)
+        return none
+    }
+    let n = Win.to_bytes(UTF8, 0u32, units, got / 2, out, room, 0, 0)
+    let before = n
+    if caret {
+        let unit = std.num.min<i32>(Imm.text(context, CARET, 0, 0u32), got / 2)
+        before = if unit > 0 { Win.to_bytes(UTF8, 0u32, units, unit, 0, 0, 0, 0) } else { 0 }
+    }
+    C.free(units)
+    if n <= 0 {
+        C.free(out)
+        return none
+    }
+    Composed { at: out, len: n.to_u64(), caret: std.num.max<i32>(before, 0).to_u64() }
+}
+
+/// El texto que se compone cambió, se confirma, o ambas cosas: algunos confirman uno y empiezan otro a la vez.
+fn composed(window: u64, cell: u64, what: u32) needs { Win, Imm, C, std.Unsafe } {
+    let context = Imm.context(window)
+    if context == 0 { return }
+    if (what & SETTLED) != 0u32 {
+        let t = read_composed(context, SETTLED, false)
+        if t.at != 0 {
+            settle(cell, t, now_ns())
+            C.free(t.at)
+        }
+    }
+    if (what & COMPOSING) != 0u32 {
+        let t = read_composed(context, COMPOSING, (what & CARET) != 0u32)
+        composing(cell, t, now_ns())
+        C.free(t.at)
+    }
+    let _ = Imm.release(window, context)
+}
+
+/// Un byte más de lo que se guarda de un texto: lo justo para ver si la última letra está entera.
+fn start_of(c: Composed, mut out: [u8]) -> u64 needs { C } {
+    let n = if c.at == 0 { 0 } else { std.num.min<u64>(c.len, out.len) }
+    if n > 0 { let _ = C.take(mut out, c.at, n) }
+    n
+}
+
+/// Guarda un texto confirmado para `ui`.
+fn settle(cell: u64, c: Composed, ts: u64) needs { C, std.Unsafe } {
+    let text: [u8; 1024] = [0u8; 1024]
+    let n = start_of(c, mut text)
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].compose.settle(mut post.mail[0].inbox, text[0..n], 0u32, ts)
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// Guarda el texto que se está componiendo, para que `ui` lo dibuje con su cursor; ninguno lo termina.
+fn composing(cell: u64, c: Composed, ts: u64) needs { C, std.Unsafe } {
+    let text: [u8; 1024] = [0u8; 1024]
+    let n = start_of(c, mut text)
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].compose.write(mut post.mail[0].inbox, text[0..n], c.caret, c.caret, ts)
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// El método de entrada ha acabado, o se le dijo que acabara: no se está componiendo nada.
+fn composed_none(cell: u64) needs { Win, C, std.Unsafe } { composing(cell, Composed { at: 0, len: 0, caret: 0 }, now_ns()) }
+
+/// Pone las ventanas del propio método de entrada junto al cursor: lo que compone, en él; sus opciones, debajo.
+fn place_by_caret(window: u64, cell: u64) needs { Imm, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let caret = post.mail[0].compose.caret
+    let scale = post.mail[0].facts.scale
+    std.hot.box_restore<Post>(move lease, move post)
+    if caret.active == 0u32 { return }
+    let context = Imm.context(window)
+    if context == 0 { return }
+    let (x, y) = (pixels(caret.x, scale), pixels(caret.y, scale))
+    let (w, h) = (pixels(std.f32.max(caret.w, 1.0), scale), pixels(if caret.h > 1.0 { caret.h } else { 16.0 }, scale))
+    let _ = Imm.place(context, CompositionPlace { style: 2u32, x, y, area: NO_RECT })
+    // En cualquier parte menos sobre la línea que se está escribiendo.
+    let _ = Imm.place_choices(context, ChoicesPlace { index: 0u32, style: 128u32, x, y: y + h, area: Rect { left: x, top: y, right: x + w, bottom: y + h } })
+    let _ = Imm.release(window, context)
+}
+
+fn pixels(points: f32, scale: f32) -> i32 { std.f32.round(std.f32.clamp(points * scale, -1000000.0, 1000000.0)).to_i32() }
+
+/// Hace que el método de entrada olvide lo que se está componiendo.
+fn cancel_composing(window: u64) needs { Imm } {
+    let context = Imm.context(window)
+    if context == 0 { return }
+    let _ = Imm.tell(context, 21u32, 4u32, 0u32)
+    let _ = Imm.release(window, context)
+}
+
+/// Dónde está el cursor de `ui`, y si ahí admite texto siquiera.
+pub fn set_caret(cell: u64, caret: ui.ImeCursor) -> u64 needs { Imm, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let win = post.mail[0].facts.win
+    let was = post.mail[0].compose.caret.active != 0u32
+    post.mail[0].compose.caret = caret
+    if caret.active == 0u32 { post.mail[0].compose.len = 0 }
+    std.hot.box_restore<Post>(move lease, move post)
+    if caret.active != 0u32 { place_by_caret(win, cell) } else if was { cancel_composing(win) }
+    1
+}
+
+pub fn composing_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let n = post.mail[0].compose.read(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}
+
+pub fn settled_text(cell: u64, mut out: [u8]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let n = post.mail[0].compose.take(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}

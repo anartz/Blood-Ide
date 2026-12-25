@@ -1,0 +1,161 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que se cuenta de la ventana a un lector de pantalla, como VoiceOver. Lo que contiene la ventana se
+/// guarda como un árbol, `host.tree`; macOS lo lee por medio de los objetos de `thing.blood`, uno para
+/// cada cosa, y desde aquí se entera de lo que cambia en él. Todo ocurre en el primer hilo del programa,
+/// el único en el que pregunta macOS.
+namespace host.mac
+
+/// Lo que tiene macOS para los lectores de pantalla.
+pub extern service Ax {
+    @objc_class("NSAccessibilityElement") fn elements() -> Obj
+    @objc("initWithCharacters:length:") fn init_units(string: Obj, units: u64, n: u64) -> Option<Obj>
+    @objc_class("NSMutableArray") fn lists() -> Obj
+    @objc("arrayWithCapacity:") fn list(class: Obj, n: u64) -> Obj
+    @objc("addObject:") fn add(list: Obj, thing: Obj)
+    @objc("convertRectFromScreen:") fn from_screen(window: Obj, move r: Rect) -> Rect
+    @objc_super("accessibilityFocusedUIElement") fn parent_focus(view: Obj, class: Obj) -> u64
+    @objc_super("accessibilityHitTest:") fn parent_hit(view: Obj, class: Obj, move at: Point) -> u64
+    fn post(thing: Obj, what: u64) = "NSAccessibilityPostNotification"
+    /// Cómo llama macOS a un papel, en el idioma del usuario.
+    fn describe(role: u64, subrole: u64) -> u64 = "NSAccessibilityRoleDescription"
+    @c_symbol("NSAccessibilityGroupRole") fn group() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityGridRole") fn grid() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityScrollAreaRole") fn scroll_area() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityListRole") fn list_role() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityRowRole") fn row() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityStaticTextRole") fn plain_text() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityButtonRole") fn button() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityTextFieldRole") fn text_field() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityCheckBoxRole") fn check_box() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityTableRowSubrole") fn table_row() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityDialogSubrole") fn dialog() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityLayoutChangedNotification") fn layout_changed() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityTitleChangedNotification") fn title_changed() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityValueChangedNotification") fn value_changed() -> std.ffi.Ptr<u64>
+    @c_symbol("NSAccessibilityFocusedUIElementChangedNotification") fn focus_changed() -> std.ffi.Ptr<u64>
+}
+
+/// La voz de la ventana: dice a quien escucha que a un objeto le ha pasado algo.
+pub service Voice {
+    fn tell(thing: Obj, what: u64);
+}
+
+pub layer Aloud: Voice needs { Ax } {
+    fn tell(thing: Obj, what: u64) { Ax.post(thing, what) }
+}
+
+/// Las palabras de la celda de una ventana que dicen su árbol, cuando lo hay, y si alguien ha preguntado por él.
+const TREE: u64 = 3
+const ASKED: u64 = 4
+const CELL_WORDS: u64 = 5
+
+// Las palabras de un árbol que son de este anfitrión, detrás de las del propio árbol.
+/// La celda de su ventana.
+const TREE_CELL: u64 = host.TREE_WORDS
+/// Los sitios donde el puntero es una barra de texto, todos en un solo número, para saber cuándo cambian.
+const TREE_BEAMS: u64 = host.TREE_WORDS + 1
+const OWN_WORDS: u64 = host.TREE_WORDS + 2
+
+/// El árbol de una ventana, que se hace si no lo tiene; 0 cuando no se puede.
+fn tree_of(cell: u64) -> u64 needs { host.Heap, std.Unsafe } {
+    if word(cell, TREE) != 0 { return word(cell, TREE) }
+    let t = host.Heap.calloc(OWN_WORDS, 8)
+    if t != 0 { set_word(t, TREE_CELL, cell) }
+    set_word(cell, TREE, t)
+    t
+}
+
+/// Termina el objeto de la cosa que hay en un sitio, si lo tiene. Quien aún lo tenga no encuentra nada ahí.
+fn end_object(t: u64, i: u64) needs { Rt, Kit, std.Unsafe } {
+    let k = host.kin_at(t, i)
+    if k.own == 0 { return }
+    let _ = Rt.set_field(obj(k.own), FIELD, 0)
+    host.set_kin(t, i, host.Kin { own: 0, ..k })
+    Kit.release(obj(k.own))
+}
+
+/// Termina el árbol de una ventana y todos sus objetos.
+fn tree_end(cell: u64) needs { Rt, Kit, host.Heap, std.Unsafe } {
+    let t = word(cell, TREE)
+    if t == 0 { return }
+    set_word(cell, TREE, 0)
+    for i in 0..word(t, host.TREE_LEN) { end_object(t, i) }
+    host.empty(t)
+    host.Heap.free(t)
+}
+
+/// Recoge lo que dice `ui` de la ventana, y cuenta lo que ha cambiado a quien escuche.
+pub fn tree_update(cell: u64, nodes: [ui.engine.A11yNode], removed: [u64], text: [u8], focus: Option<u64>) -> bool needs { Rt, Kit, Ax, Voice, host.Heap, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return false }
+    let t = tree_of(cell)
+    if t == 0 { return false }
+    for id in removed { if host.place_of(t, id) is .Some(i) { end_object(t, i) } }
+    let told = host.renew(t, nodes, removed, text, focus, word(cell, ASKED) != 0)
+    if !told.taken { return false }
+    let beams = beams_of(t, f)
+    if beams != word(t, TREE_BEAMS) {
+        set_word(t, TREE_BEAMS, beams)
+        // Con otro puntero sobre toda la ventana, esperan a que vuelva a ser el de siempre.
+        if f.cursor == 0u32 { Kit.renew_cursors(obj(f.win), obj(f.view)) }
+    }
+    tell_changes(t, f, told)
+    true
+}
+
+/// Dice lo que ha cambiado: de cada cosa, su nombre, si es de las que se conocen por él, o lo que
+/// contiene; y de la ventana, que lo de dentro se ha movido, y qué tiene ahora el teclado.
+fn tell_changes(t: u64, f: Facts, told: host.Told) needs { Rt, Kit, Ax, Voice, std.Unsafe } {
+    if told.shape || told.moved { Voice.tell(obj(f.view), Ax.layout_changed().read()) }
+    if word(cell_in(t), ASKED) != 0 {
+        for i in 0..word(t, host.TREE_LEN) {
+            let k = host.kin_at(t, i)
+            if k.news == 0 { continue }
+            host.set_kin(t, i, host.Kin { news: 0, ..k })
+            let n = host.node_at(t, i)
+            let named = (k.news & host.NEW_NAME) != 0
+            let is_known_by_name = host.is_role(n, .Button) || host.is_role(n, .Switch)
+            if named && is_known_by_name { if object_of(t, i) is .Some(o) { Voice.tell(o, Ax.title_changed().read()) } }
+            let is_its_name = is_text(n) && host.texts_at(t, i).value_len == 0
+            if (k.news & (host.NEW_VALUE | host.NEW_STATE)) != 0 || (named && is_its_name) { if object_of(t, i) is .Some(o) { Voice.tell(o, Ax.value_changed().read()) } }
+        }
+    }
+    if !told.focused { return }
+    let on = obj(f.view)
+    if host.place_of(t, told.focus) is .Some(i) { if object_of(t, i) is .Some(o) { on = o } }
+    Voice.tell(on, Ax.focus_changed().read())
+}
+
+fn cell_in(t: u64) -> u64 needs { std.Unsafe } { word(t, TREE_CELL) }
+
+/// Una cosa que es solo texto para leer.
+fn is_text(n: ui.engine.A11yNode) -> bool { host.is_role(n, .Label) || host.is_role(n, .Heading) }
+
+/// En qué parte de la vista es el puntero una barra de texto sobre la cosa que hay en un sitio: sobre un
+/// campo de texto que se pueda usar, hasta los bordes de la ventana y en puntos enteros.
+fn beam_at(t: u64, i: u64, f: Facts) -> Option<Rect> needs { std.Unsafe } {
+    let n = host.node_at(t, i)
+    if !host.is_role(n, .TextField) || (n.flags & ui.DISABLED) != 0u8 { return .None }
+    let p = host.whereabouts(t, i)
+    let (x, y) = (std.f64.round(std.f64.max(p.x, 0.0)), std.f64.round(std.f64.max(p.y, 0.0)))
+    let w = std.f64.round(std.f64.min(p.x + p.w, f.w.to_f64())) - x
+    let h = std.f64.round(std.f64.min(p.y + p.h, f.h.to_f64())) - y
+    if w <= 0.0 || h <= 0.0 { .None } else { .Some(Rect { at: Point { x, y }, size: Size { w, h } }) }
+}
+
+/// Todos esos sitios en un solo número, que es otro cuando lo es cualquiera de ellos.
+fn beams_of(t: u64, f: Facts) -> u64 needs { std.Unsafe } {
+    let all: u64 = 0
+    for i in 0..word(t, host.TREE_LEN) {
+        if beam_at(t, i, f) is .Some(r) { for v in [r.at.x, r.at.y, r.size.w, r.size.h] { all = (all ^ v.to_bits()).wrapping_mul(0x9E3779B97F4A7C15).rotate_left(29) } }
+    }
+    all
+}
+
+/// Dice a AppKit los sitios donde el puntero es una barra de texto.
+fn add_beams(view: Obj, cell: u64) needs { Kit, std.Unsafe } {
+    let t = word(cell, TREE)
+    if t == 0 { return }
+    let .Some(f) = facts(cell) else { return }
+    for i in 0..word(t, host.TREE_LEN) { if beam_at(t, i, f) is .Some(r) { Kit.add_cursor(view, r, Kit.beam(Kit.cursors())) } }
+}

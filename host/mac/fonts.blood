@@ -1,0 +1,337 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las fuentes del motor de texto. Una casilla de `ui` es un tipo de letra: los siete primeros son los del
+/// sistema, y a partir del decimosexto un programa registra los suyos, por familia o por archivo. Una fuente
+/// es un tipo a un tamaño en puntos, sea cual sea la escala de la ventana, o una que eligió CoreText para
+/// las letras que le faltan a un tipo. Cada una tiene un número, que llevan las letras compuestas con ella y
+/// sus dibujos en el atlas: por eso ninguna se suelta sola, y al llenarse la tabla todo empieza de nuevo.
+namespace host.mac
+
+const FACE_MONO: u64 = 4
+const FACE_LIGHT: u64 = 5
+const FACE_TABULAR: u64 = 6
+const FACE_USER: u64 = 16
+const FACE_SLOTS: u64 = 256
+/// Cuántas fuentes hay en uso a la vez.
+const FONTS: u64 = 512
+
+/// Las fuentes del sistema que se piden a CoreText por su uso: la de ancho fijo, y la de las ventanas.
+const UI_FIXED: u32 = 1
+const UI_SYSTEM: u32 = 2
+/// A lo largo de la línea, no hacia abajo.
+const HORIZONTAL: u32 = 1
+/// Lo que dice CoreText de una fuente: todas sus letras son igual de anchas, y tiene glifos en color.
+const MONO_TRAIT: u32 = 1024
+const COLOR_TRAIT: u32 = 8192
+/// Las características de una fuente que igualan sus cifras de ancho y ajustan su puntuación a las mayúsculas.
+const NUMBER_SPACING: i32 = 6
+const CASE_LAYOUT: i32 = 33
+
+/// Una fuente en uso.
+@derive(Copy)
+struct Font {
+    /// La de CoreText, retenida.
+    ct: u64
+    /// Con qué se da un texto a CoreText para que lo componga en ella; 0 para una fuente que eligió CoreText.
+    attrs: u64
+    /// La casilla y el tamaño para los que se hizo, como dice `slot_key`; 0 para una que eligió CoreText.
+    key: u32
+    size: f64
+    ascent: f64
+    descent: f64
+    leading: f64
+    cap: f64
+    mono: bool
+    color: bool
+}
+
+const NO_FONT: Font = Font { ct: 0, attrs: 0, key: 0u32, size: 0.0, ascent: 0.0, descent: 0.0, leading: 0.0, cap: 0.0, mono: false, color: false }
+
+fn Font.of(ct: u64, key: u32, attrs: u64) -> Font needs { Ct } {
+    let traits = Ct.traits(ct)
+    Font {
+        ct, attrs, key, size: Ct.size(ct), ascent: Ct.ascent(ct), descent: Ct.descent(ct), leading: Ct.leading(ct), cap: Ct.cap_height(ct)
+        mono: (traits & MONO_TRAIT) != 0u32, color: (traits & COLOR_TRAIT) != 0u32
+    }
+}
+
+/// Cuántas letras de ASCII se dibujan o mueven la pluma: del espacio a la virgulilla.
+const PLAIN: u64 = 95
+/// Cuántas fuentes conservan las suyas a la vez: los tamaños de una de ancho fijo que hay en la pantalla.
+const PLAINS: u64 = 8
+
+/// El glifo de cada letra de ASCII en una fuente de ancho fijo, y cuánto mueve la pluma cada una. Una fuente
+/// así del sistema no junta ninguna, y una línea de código se compone desde aquí sin preguntar a CoreText.
+struct Plain { font: u64, glyphs: [u16; 95], advances: [f64; 95] }
+
+pub struct Fonts {
+    /// Para cada casilla, la descripción del tipo que registró en ella un programa; 0 para los del sistema.
+    faces: Vec<u64>
+    /// Las fuentes, de las que están en uso las primeras `count`. El número de una fuente es su sitio más uno.
+    all: Vec<Font>
+    count: u64
+    /// Las letras de ASCII de unas pocas fuentes, con el número de cada una, 0 si no hay; la próxima va en `turn`.
+    plains: Vec<Plain>
+    turn: u64
+    /// No cupo una fuente: antes de componer nada más, todo empieza de nuevo.
+    crowded: bool
+}
+
+pub fn Fonts.new() -> Fonts {
+    let plains: Vec<Plain> = Vec.with_capacity(PLAINS)
+    for _ in 0..PLAINS { plains.push(Plain { font: 0, glyphs: [0u16; 95], advances: [0.0; 95] }) }
+    Fonts { faces: Vec.filled<u64>(FACE_SLOTS, 0), all: Vec.filled<Font>(FONTS, NO_FONT), count: 0, plains: move plains, turn: 0, crowded: false }
+}
+
+/// Suelta todas las fuentes. Nada compuesto o dibujado con ellas se puede volver a usar.
+fn Fonts.clear(mut f: Fonts) needs { Cf } {
+    for i in 0..f.count {
+        let_go(f.all[i].attrs)
+        Cf.release(f.all[i].ct)
+    }
+    for i in 0..PLAINS { f.plains[i].font = 0 }
+    f.count = 0
+    f.crowded = false
+}
+
+fn Fonts.close(mut f: Fonts) needs { Cf } {
+    f.clear()
+    for i in 0..FACE_SLOTS {
+        let_go(f.faces[i])
+        f.faces[i] = 0
+    }
+}
+
+/// Un tamaño como lo escribe `ui` en un tramo, en puntos. No se dibuja nada menor de 6 puntos.
+fn points(milli: u16) -> f64 { std.f64.max(milli.to_f64() / 16.0, 6.0) }
+
+/// Lo que distingue de todas las demás a una casilla a un tamaño. Nunca 0.
+fn slot_key(slot: u64, milli: u16) -> u32 { ((slot << 16) | std.num.max<u64>(milli.to_u64(), 96)).to_u32() + 1u32 }
+
+/// La fuente de una casilla a un tamaño, que se hace la primera vez que se pide. Ninguna para un tamaño
+/// que no lo es, cuando la tabla está llena, o cuando CoreText no tiene ninguna fuente.
+fn Fonts.of_slot(mut f: Fonts, face: u64, milli: u16) -> Option<u64> needs { Cf, Ct, std.Unsafe } {
+    if milli == 0u16 { return .None }
+    let slot = if face < FACE_SLOTS { face } else { 0 }
+    let key = slot_key(slot, milli)
+    for i in 0..f.count { if f.all[i].key == key { return .Some(i) } }
+    if f.count == FONTS {
+        f.crowded = true
+        return .None
+    }
+    let ct = new_font(f.faces[slot], slot, points(milli))
+    if ct == 0 { return .None }
+    let attrs = pair(Ct.font_key().read(), ct)
+    if attrs == 0 {
+        Cf.release(ct)
+        return .None
+    }
+    f.all[f.count] = Font.of(ct, key, attrs)
+    f.count += 1
+    .Some(f.count - 1)
+}
+
+/// El número de una fuente con la que compuso CoreText, que se le da la primera vez que se ve;
+/// 0 cuando la tabla está llena.
+fn Fonts.number(mut f: Fonts, ct: u64) -> u32 needs { Cf, Ct } {
+    for i in 0..f.count { if f.all[i].ct == ct { return (i + 1).to_u32() } }
+    // Para las mismas letras de otra línea, CoreText puede volver a hacer la misma fuente.
+    for i in 0..f.count { if Cf.equal(f.all[i].ct, ct) { return (i + 1).to_u32() } }
+    if f.count == FONTS {
+        f.crowded = true
+        return 0u32
+    }
+    f.all[f.count] = Font.of(Cf.retain(ct), 0u32, 0)
+    f.count += 1
+    f.count.to_u32()
+}
+
+/// Pone un tipo de letra en una casilla, o el del sistema otra vez con 0. La descripción pasa a ser suya. Las
+/// fuentes del tipo de antes no se vuelven a encontrar, pero conservan su número para las letras que lo llevan.
+fn Fonts.set_face(mut f: Fonts, slot: u64, desc: u64) needs { Cf } {
+    let_go(f.faces[slot])
+    f.faces[slot] = desc
+    for i in 0..f.count { if f.all[i].key != 0u32 && ((f.all[i].key - 1u32) >> 16).to_u64() == slot { f.all[i].key = 0u32 } }
+}
+
+/// El peso por el que CoreText conoce un peso de `ui`: normal, media, seminegra y negra; 5 es fina.
+fn weight_of(w: u64) -> f64 { if w == FACE_LIGHT { -0.40 } else if w == 0 { 0.0 } else if w == 1 { 0.23 } else if w == 2 { 0.30 } else { 0.40 } }
+
+/// Números como los guarda CoreFoundation, que nos toca liberar.
+fn real(x: f64) -> u64 needs { Cf } {
+    let v: [f64; 1] = [x]
+    Cf.real(0, CF_REAL, v)
+}
+
+fn whole(x: i32) -> u64 needs { Cf } {
+    let v: [i32; 1] = [x]
+    Cf.whole(0, CF_INT, v)
+}
+
+/// Un diccionario de una sola entrada cuyo valor se suelta aquí; 0 si no hay valor.
+fn keeping(key: u64, value: u64) -> u64 needs { Cf } {
+    if value == 0 { return 0 }
+    let d = pair(key, value)
+    Cf.release(value)
+    d
+}
+
+/// Lo que dice de una fuente cuánto pesa.
+fn weighing(w: u64) -> u64 needs { Cf, Ct, std.Unsafe } { keeping(Ct.weight_key().read(), real(weight_of(w))) }
+
+/// La fuente con unos atributos más, que se sueltan aquí. La fuente dada también se suelta cuando otra
+/// ocupa su lugar; se conserva cuando CoreText no hace ninguna así.
+fn restyled(font: u64, pt: f64, attrs: u64) -> u64 needs { Cf, Ct } {
+    let desc = if attrs == 0 { 0 } else { Ct.descriptor(attrs) }
+    let made = if desc == 0 { 0 } else { Ct.font_with(font, pt, 0, desc) }
+    let_go(desc)
+    let_go(attrs)
+    if made == 0 { return font }
+    Cf.release(font)
+    made
+}
+
+fn weighted(font: u64, pt: f64, w: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if font == 0 || w == 0 { return font }
+    restyled(font, pt, keeping(Ct.traits_key().read(), weighing(w)))
+}
+
+/// Una característica de una fuente puesta en su primera opción.
+fn feature(kind: i32) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let (k, choice) = (whole(kind), whole(0))
+    let keys: [u64; 2] = [Ct.feature_kind_key().read(), Ct.feature_choice_key().read()]
+    let values: [u64; 2] = [k, choice]
+    let made = if k == 0 || choice == 0 { 0 } else { Cf.dictionary(0, keys, values, 2, Cf.key_calls().raw(), Cf.value_calls().raw()) }
+    let_go(choice)
+    let_go(k)
+    made
+}
+
+/// La fuente con las cifras igual de anchas y la puntuación a su altura, para que un número que
+/// cambia no mueva lo que lo sigue.
+fn tabular(font: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if font == 0 { return 0 }
+    let both: [u64; 2] = [feature(NUMBER_SPACING), feature(CASE_LAYOUT)]
+    let list = if both[0] == 0 || both[1] == 0 { 0 } else { Cf.array(0, both, 2, Cf.array_calls().raw()) }
+    let_go(both[1])
+    let_go(both[0])
+    restyled(font, pt, keeping(Ct.features_key().read(), list))
+}
+
+/// Una fuente del sistema dibujada como la pensaron sus diseñadores para este mismo tamaño.
+fn optical(font: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let from = Ct.descriptor_of(font)
+    if from == 0 { return font }
+    let attrs = keeping(Ct.optical_size_key().read(), real(pt))
+    let desc = if attrs == 0 { 0 } else { Ct.descriptor_with(from, attrs) }
+    let made = if desc == 0 { 0 } else { Ct.font_of(desc, pt, 0) }
+    let_go(desc)
+    let_go(attrs)
+    Cf.release(from)
+    if made == 0 { return font }
+    Cf.release(font)
+    made
+}
+
+/// Una fuente por su nombre, sea cual sea la más parecida que tenga CoreText.
+fn named(name: [u8], pt: f64) -> u64 needs { Cf, Ct } {
+    let s = Cf.text(0, name, name.len.to_i64(), CF_UTF8, false)
+    if s == 0 { return 0 }
+    let font = Ct.font_named(s, pt, 0)
+    Cf.release(s)
+    font
+}
+
+/// La fuente del sistema para una casilla en la que nadie registró un tipo, antes de su tamaño óptico.
+fn system_font(slot: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    if slot == FACE_MONO {
+        let fixed = Ct.ui_font(UI_FIXED, pt, 0)
+        return if fixed != 0 { fixed } else { named(b"Menlo-Regular", pt) }
+    }
+    let plain = Ct.ui_font(UI_SYSTEM, pt, 0)
+    if slot == FACE_LIGHT { return weighted(plain, pt, FACE_LIGHT) }
+    if slot == FACE_TABULAR {
+        let digits = tabular(plain, pt)
+        return if digits != 0 { digits } else { Ct.ui_font(UI_FIXED, pt, 0) }
+    }
+    weighted(plain, pt, if slot < FACE_MONO { slot } else { 0 })
+}
+
+/// Una fuente nueva para una casilla a un tamaño en puntos, que nos toca liberar: el tipo registrado, o el
+/// del sistema; 0 cuando CoreText no tiene ninguna.
+fn new_font(desc: u64, slot: u64, pt: f64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let own = if desc == 0 { 0 } else { Ct.font_of(desc, pt, 0) }
+    if own != 0 { return own }
+    let system = system_font(slot, pt)
+    let font = if system != 0 { system } else { named(b"Helvetica", pt) }
+    if font == 0 { 0 } else { optical(font, pt) }
+}
+
+/// La descripción de una fuente instalada que tiene `name` en `key`, con `traits` si los hay, que se
+/// sueltan aquí; 0 cuando ninguna fuente tiene ese nombre.
+fn installed(key: u64, name: u64, traits: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let keys: [u64; 2] = [key, Ct.traits_key().read()]
+    let values: [u64; 2] = [name, traits]
+    let attrs = Cf.dictionary(0, keys, values, if traits == 0 { 1 } else { 2 }, Cf.key_calls().raw(), Cf.value_calls().raw())
+    let_go(traits)
+    let want = if attrs == 0 { 0 } else { Ct.descriptor(attrs) }
+    let_go(attrs)
+    if want == 0 { return 0 }
+    // El nombre no se discute: sin esto, CoreText contesta con cualquier otra fuente.
+    let must: [u64; 1] = [key]
+    let mandatory = Cf.set(0, must, 1, Cf.set_calls().raw())
+    let found = Ct.matching(want, mandatory)
+    let_go(mandatory)
+    Cf.release(want)
+    found
+}
+
+/// La descripción de una familia a un peso, o de una fuente por su propio nombre; 0 si no está instalada.
+fn family_face(spec: [u8], w: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    let name = Cf.text(0, spec, spec.len.to_i64(), CF_UTF8, false)
+    if name == 0 { return 0 }
+    let found = installed(Ct.family_key().read(), name, weighing(w))
+    if found == 0 { found = installed(Ct.name_key().read(), name, 0) }
+    Cf.release(name)
+    found
+}
+
+/// La descripción del primer tipo de un archivo de fuente; 0 cuando no lo es.
+fn file_face(path: [u8]) -> u64 needs { Cf, Ct } {
+    let url = Cf.file(0, path, path.len.to_i64(), false)
+    if url == 0 { return 0 }
+    let faces = Ct.descriptors_in(url)
+    Cf.release(url)
+    if faces == 0 { return 0 }
+    let first = if Cf.count(faces) > 0 { Cf.item(faces, 0) } else { 0 }
+    if first != 0 { let _ = Cf.retain(first) }
+    Cf.release(faces)
+    first
+}
+
+/// La descripción del tipo que nombra un programa: un archivo de fuente cuando el nombre lleva una barra,
+/// y si no una familia o el propio nombre de una fuente.
+fn face_of(spec: [u8], weight: u64) -> u64 needs { Cf, Ct, std.Unsafe } {
+    for b in spec { if b == '/' { return file_face(spec) } }
+    family_face(spec, if weight > 3 { 3 } else { weight })
+}
+
+/// Dónde se guardan las letras de ASCII de una fuente, que se piden a CoreText la primera vez. Nada para
+/// una fuente cuyas letras no son todas igual de anchas o tienen colores, o a la que le falta alguna.
+fn Fonts.plain(mut f: Fonts, own: u64) -> Option<u64> needs { Ct } {
+    for i in 0..PLAINS { if f.plains[i].font == own + 1 { return .Some(i) } }
+    let font = f.all[own]
+    if !font.mono || font.color { return .None }
+    let (units, glyphs, moves): ([u16; 95], [u16; 95], [f64; 190]) = ([0u16; 95], [0u16; 95], [0.0; 190])
+    for i in 0..PLAIN { units[i] = (32 + i).to_u16() }
+    if !Ct.glyphs_of(font.ct, units, mut glyphs, PLAIN.to_i64()) { return .None }
+    let _ = Ct.advances(font.ct, HORIZONTAL, glyphs, mut moves, PLAIN.to_i64())
+    let at = f.turn
+    f.turn = (at + 1) % PLAINS
+    for i in 0..PLAIN {
+        f.plains[at].glyphs[i] = glyphs[i]
+        f.plains[at].advances[i] = moves[i * 2]
+    }
+    f.plains[at].font = own + 1
+    .Some(at)
+}

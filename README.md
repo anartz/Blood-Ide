@@ -16,12 +16,12 @@ hacían las sangrías.
 | Sistema | Desde | Notas |
 |---|---|---|
 | Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
-| Windows 10 y 11 de 64 bits | PC de 2011 | Sin tarjeta gráfica moderna también funciona, dibujando con el procesador |
+| Windows 10 y 11 de 64 bits | PC de 2011 | Con cualquier tarjeta gráfica o sin ella: la ventana la dibuja el procesador |
 | Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
 | Mac con Intel | 2012, con macOS 10.15 | Experimental: Blood no lo admite oficialmente. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
 
-En un Mac de 2011 no puede funcionar con macOS: su tarjeta gráfica no tiene Metal, que es con lo que
-se dibuja la ventana. Con Linux instalado, sí.
+En un Mac de 2011 no funciona con macOS: el último que admite es el 10.13, y hace falta el 10.15. Con
+Linux instalado, sí.
 
 Windows 7 y 8 tampoco sirven.
 
@@ -45,13 +45,13 @@ git clone -b castellano https://github.com/anartz/Blood-Ide.git
 cd Blood-Ide
 ./scripts/setup.sh                       # instala lo que falte; pide sudo
 export PATH="$HOME/.blood/bin:$PATH"
-BLOOD_CC=clang-19 blood build ide.main -o fleam   # la orden exacta la dice setup.sh al terminar
+blood build ide.main -o fleam            # la orden exacta la dice setup.sh al terminar
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt`, la biblioteca gráfica wgpu-native en `/usr/local`
-y Blood 0.0.22 en `~/.blood`. Ese compilador oficial necesita un procesador de 2013 o posterior; para
-uno más antiguo, usa el paquete ya compilado, que lleva el suyo.
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.22 en `~/.blood`. Ese compilador oficial
+necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
+lleva el suyo.
 
 ## Usarlo
 
@@ -188,15 +188,10 @@ GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al public
 versión en GitHub, `publicar.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
 en `licencias/`.
 
-El IDE está escrito en Blood. La ventana la dibuja con la biblioteca del propio Blood, `ui`, que no está
-en este repositorio: `scripts/biblioteca.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos.
-La parte de esa biblioteca que habla con cada sistema está en C y Objective-C.
-
-- `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
-- `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
-- `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
-- `patches/click-keys.patch`: en Linux, los clics no decían si estaban pulsadas Ctrl o Mayús.
-- `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
+El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio Blood, `ui`, que no está en
+este repositorio: `scripts/biblioteca.sh` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
+y habla con el sistema es `host/`, también en Blood, para Linux, Windows y Mac. La de la biblioteca, en
+C y Objective-C, se deja fuera, y `patches/ui-package.blood` es su lista de piezas sin ella.
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel, y `patches/windows-debug.patch`
 al de Windows, para que sus programas se puedan depurar.

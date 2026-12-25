@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Los objetos que tiene un lector de pantalla: uno para la ventana, y uno para cada cosa de ella por la
+/// que ha preguntado el lector. Son los proveedores de UI Automation, y Windows llama a sus métodos por
+/// sus sitios en tablas, como a los de cualquier objeto.
+///
+/// Un objeto son unas pocas palabras de la memoria del árbol. Se le puede pedir por seis puertas, una para
+/// cada interfaz de UI Automation que puede ser, y una puerta son dos palabras: la dirección de la tabla
+/// de métodos de esa interfaz, que es lo que Windows busca ahí, y la dirección del objeto, para que un
+/// método lo encuentre se le llame por la puerta que se le llame. Detrás de las puertas van cuántos tienen
+/// el objeto, su árbol, y el id de su cosa, 0 para la propia ventana.
+///
+/// Un objeto no guarda nada más: cada respuesta se lee del árbol en el momento de la pregunta, con el
+/// cerrojo del árbol. Por eso no importa que la cosa ya no esté, o la ventana: contesta que ahí no hay
+/// nada. Tampoco importa el hilo. Los objetos dicen que se ciñen al hilo de su ventana, y así los llama
+/// entonces Windows, pero no cuentan con ello.
+namespace host.windows
+
+// Las puertas, en el orden en que están en un objeto: lo que es todo elemento, su sitio entre los demás,
+// lo más alto de todos ellos, y lo que se le puede hacer a uno: apretarlo, leer su texto o conmutarlo.
+const SIMPLE: u64 = 0
+const FRAGMENT: u64 = 1
+const WHOLE: u64 = 2
+const INVOKE: u64 = 3
+const VALUE: u64 = 4
+const TOGGLE: u64 = 5
+const DOORS: u64 = 6
+/// Dónde empieza la tabla de cada puerta entre las tablas de un árbol, y qué sigue a la última.
+const TABLE_AT: [u64; 7] = [0, 7, 16, 21, 25, 31, 36]
+const OBJECT_HOLDERS: u64 = 12
+const OBJECT_TREE: u64 = 13
+const OBJECT_ID: u64 = 14
+const OBJECT_WORDS: u64 = 15
+
+// Los nombres de las interfaces, cada uno en dos mitades, como están en memoria. El primero es el
+// que es todo objeto de Windows.
+const IS_ANY: (u64, u64) = (0, 0x46000000000000C0)
+const IS_SIMPLE: (u64, u64) = (0x433286FDD6DD68D1, 0x4CD2A2DEBE9A6686)
+const IS_FRAGMENT: (u64, u64) = (0x439C8359F7063DA8, 0x877D9A29C5BB9792)
+const IS_WHOLE: (u64, u64) = (0x40A9AB8F620CE2A5, 0x589B59753CDECB86)
+const IS_INVOKE: (u64, u64) = (0x47A2E18E54FCB24B, 0xA29975E7CBECD3B4)
+const IS_VALUE: (u64, u64) = (0x42016FB3C7935180, 0x4AF6DB3AF77D74B1)
+const IS_TOGGLE: (u64, u64) = (0x433CC4F456D00BD0, 0x92087EA5521A36A8)
+
+// Lo que contesta un método cuando no puede hacer lo que se le pide, como lo numeran Windows y UI Automation.
+const NOT_THAT: i32 = -2147467262
+const NOWHERE_TO_PUT: i32 = -2147467261
+const NO_MEMORY: i32 = -2147024882
+const NO_TEXT: i32 = -2147024809
+/// La cosa, o la ventana, ya no está.
+const GONE: i32 = -2147220991
+const DISABLED: i32 = -2147220992
+/// La cosa no es de la clase que hace eso.
+const NOT_ITS_KIND: i32 = -2147220988
+/// Es de esa clase, y no lo puede hacer ahora.
+const NOT_NOW: i32 = -2146233079
+
+// Las clases de valor de un `Variant`.
+const A_NUMBER: u16 = 3u16
+const A_TEXT: u16 = 8u16
+const A_YES_NO: u16 = 11u16
+
+// Lo que numera UI Automation: los tres patrones, el suceso de un cambio de foco, y las propiedades.
+const INVOKE_PATTERN: i32 = 10000
+const VALUE_PATTERN: i32 = 10002
+const TOGGLE_PATTERN: i32 = 10015
+const FOCUS_CHANGED: i32 = 20005
+const CONTROL_TYPE: i32 = 30003
+const NAME_TEXT: i32 = 30005
+const HAS_FOCUS: i32 = 30008
+const TAKES_FOCUS: i32 = 30009
+const IS_ENABLED: i32 = 30010
+const HELP_TEXT: i32 = 30013
+const IS_CONTROL: i32 = 30016
+const IS_CONTENT: i32 = 30017
+const VALUE_TEXT: i32 = 30045
+const VALUE_IS_READ_ONLY: i32 = 30046
+const TOGGLE_STATE: i32 = 30086
+const DESCRIPTION: i32 = 30107
+const POSITION_IN_SET: i32 = 30152
+const SIZE_OF_SET: i32 = 30153
+/// Qué clase de control es para un lector cada papel de `ui`, por su número: un grupo, una tabla, un panel,
+/// una lista, un elemento de ella, texto dos veces, un botón, un campo, una casilla, una ventana y un panel.
+const CONTROLS: [i32; 12] = [50026, 50028, 50033, 50008, 50007, 50020, 50020, 50000, 50004, 50002, 50032, 50033]
+const A_WINDOW: i32 = 50032
+const A_PANE: i32 = 50033
+
+/// Escribe las tablas de métodos de los objetos de un árbol.
+fn lay_tables(t: u64) needs { Access, std.Unsafe } {
+    let own: [u64; 18] = [
+        Access.uia_options().raw(), Access.uia_pattern().raw(), Access.uia_property().raw(), Access.uia_host().raw()
+        Access.uia_navigate().raw(), Access.uia_runtime_id().raw(), Access.uia_bounds().raw(), Access.uia_embedded().raw(), Access.uia_set_focus().raw(), Access.uia_whole().raw()
+        Access.uia_at_point().raw(), Access.uia_focused().raw()
+        Access.uia_invoke().raw()
+        Access.uia_set_value().raw(), Access.uia_value().raw(), Access.uia_read_only().raw()
+        Access.uia_toggle().raw(), Access.uia_toggled().raw()
+    ]
+    let next: u64 = 0
+    for door in 0..DOORS {
+        let table = t + (TREE_TABLES + TABLE_AT[door]) * 8
+        // Toda tabla empieza con los tres métodos que tiene todo objeto.
+        set_word(table, 0, Access.uia_also().raw())
+        set_word(table, 1, Access.uia_more().raw())
+        set_word(table, 2, Access.uia_less().raw())
+        for i in 3..TABLE_AT[door + 1] - TABLE_AT[door] {
+            set_word(table, i, own[next])
+            next += 1
+        }
+    }
+}
+
+/// Un objeto para la cosa llamada `id`, uno nuevo, o el de la propia ventana con 0, en poder de quien lo
+/// pidió; 0 si no hay memoria. Con el cerrojo del árbol cogido.
+fn new_object(t: u64, id: u64) -> u64 needs { host.Heap, std.Unsafe } {
+    let top = if id == 0 { word(t, TREE_TOP) } else { 0 }
+    if top != 0 {
+        set_word(top, OBJECT_HOLDERS, word(top, OBJECT_HOLDERS) + 1)
+        return top
+    }
+    let o = host.piece(t, OBJECT_WORDS * 8)
+    if o == 0 { return 0 }
+    for door in 0..DOORS {
+        set_word(o, door * 2, t + (TREE_TABLES + TABLE_AT[door]) * 8)
+        set_word(o, door * 2 + 1, o)
+    }
+    set_word(o, OBJECT_HOLDERS, 1)
+    set_word(o, OBJECT_TREE, t)
+    set_word(o, OBJECT_ID, id)
+    set_word(t, TREE_HOLDERS, word(t, TREE_HOLDERS) + 1)
+    if id == 0 && word(t, TREE_WIN) != 0 {
+        // También lo tiene el árbol, hasta que se termina la ventana.
+        set_word(o, OBJECT_HOLDERS, 2)
+        set_word(t, TREE_TOP, o)
+    }
+    o
+}
+
+/// Un poseedor menos de un objeto: el último lo termina, y con él su parte del árbol. Devuelve cuántos quedan.
+fn object_drop(o: u64) -> u32 needs { Access, host.Heap, std.Unsafe } {
+    let t = word(o, OBJECT_TREE)
+    if !tree_lock(t) { return 1u32 }
+    let left = word(o, OBJECT_HOLDERS) - 1
+    if left == 0 { host.unpiece(t, o) } else { set_word(o, OBJECT_HOLDERS, left) }
+    tree_unlock(t)
+    if left == 0 { tree_drop(t) }
+    left.to_u32()
+}
+
+/// Si se puede llegar a una cosa por una puerta: por las dos primeras, a cualquiera; por las demás, a lo
+/// que se puede apretar, a lo que tiene un texto que leer, y a lo que está encendido o apagado.
+fn opens(n: ui.engine.A11yNode, door: u64) -> bool {
+    if door == INVOKE { return host.is_role(n, .Button) || host.is_role(n, .ListItem) || host.is_role(n, .Switch) }
+    if door == VALUE { return host.is_role(n, .TextField) }
+    if door == TOGGLE { return host.is_role(n, .Switch) }
+    door == SIMPLE || door == FRAGMENT
+}
+
+/// Lo que se pregunta a un objeto y solo se puede contestar con el árbol en la mano. `out` es a dónde va
+/// la respuesta, y quien pregunta ya ha visto que es algún sitio.
+@derive(Copy)
+enum Ask {
+    Also { a: u64, b: u64, out: u64 }
+    More
+    Pattern { pattern: i32, out: u64 }
+    Property { property: i32, out: u64 }
+    Navigate { way: i32, out: u64 }
+    Bounds { out: u64 }
+    Whole { out: u64 }
+    AtPoint { x: f64, y: f64, out: u64 }
+    Focused { out: u64 }
+    Act { action: u32, door: u64 }
+    SetValue
+    Value { out: u64 }
+    ReadOnly
+    Toggled { out: u64 }
+}
+
+/// Contesta a una pregunta sobre un objeto con el cerrojo de su árbol cogido, para que lo que
+/// contesta sea todo del mismo momento.
+fn ask(o: u64, what: Ask) -> i32 needs { Win, Access, host.Heap, std.Unsafe } {
+    let t = word(o, OBJECT_TREE)
+    let id = word(o, OBJECT_ID)
+    if !tree_lock(t) { return GONE }
+    let said = match what {
+        .Also { a, b, out } => also(t, o, (a, b), out)
+        .More => {
+            set_word(o, OBJECT_HOLDERS, word(o, OBJECT_HOLDERS) + 1)
+            word(o, OBJECT_HOLDERS).to_i32()
+        }
+        .Pattern { pattern, out } => {
+            let door = if pattern == INVOKE_PATTERN { INVOKE } else if pattern == VALUE_PATTERN { VALUE } else if pattern == TOGGLE_PATTERN { TOGGLE } else { DOORS }
+            if door != DOORS && host.place_of(t, id) is .Some(i) { if opens(host.node_at(t, i), door) { through(o, door, out) } }
+            0
+        }
+        .Property { property, out } => if id == 0 { window_property(t, property, out) } else { property_of(t, id, property, out) }
+        .Navigate { way, out } => navigate(t, o, way, out)
+        .Bounds { out } => bounds(t, id, out)
+        .Whole { out } => {
+            // El objeto de la propia ventana es lo más alto; una cosa recibe uno nuevo para la ventana.
+            let top = if id == 0 { o } else { new_object(t, 0) }
+            if top == 0 { NO_MEMORY } else {
+                if top == o { set_word(o, OBJECT_HOLDERS, word(o, OBJECT_HOLDERS) + 1) }
+                set_word(out, 0, top + WHOLE * 16)
+                0
+            }
+        }
+        .AtPoint { x, y, out } => at_point(t, o, x, y, out)
+        .Focused { out } => if word(t, TREE_WIN) == 0 { GONE } else { hand(t, word(t, host.TREE_FOCUS), out) }
+        .Act { action, door } => act(t, id, action, door)
+        .SetValue => match thing(t, id, VALUE) {
+            // `ui` no tiene aún manera de recibir un texto: para un lector, todo campo es de solo lectura.
+            .Ok(i) => if (host.node_at(t, i).flags & ui.DISABLED) != 0u8 { DISABLED } else { NOT_NOW }
+            .Err(no) => no
+        }
+        .Value { out } => match thing(t, id, VALUE) {
+            .Ok(i) => {
+                set_word(out, 0, Access.text(host.texts_at(t, i).value, host.texts_at(t, i).value_len.to_u32()))
+                if word(out, 0) == 0 { NO_MEMORY } else { 0 }
+            }
+            .Err(no) => no
+        }
+        .ReadOnly => match thing(t, id, VALUE) {
+            .Ok(_) => 0
+            .Err(no) => no
+        }
+        .Toggled { out } => match thing(t, id, TOGGLE) {
+            .Ok(i) => {
+                std.ffi.MutPtr.from_raw<i32>(out).write(host.switched(host.node_at(t, i), host.texts_at(t, i)))
+                0
+            }
+            .Err(no) => no
+        }
+    }
+    tree_unlock(t)
+    said
+}
+
+/// El sitio de la cosa de un objeto, si sigue ahí y es de la clase que tiene esa puerta; si no, qué contestar.
+fn thing(t: u64, id: u64, door: u64) -> Result<u64, i32> needs { std.Unsafe } {
+    let .Some(i) = host.place_of(t, id) else { return .Err(GONE) }
+    if opens(host.node_at(t, i), door) { .Ok(i) } else { .Err(NOT_ITS_KIND) }
+}
+
+/// Entrega un objeto por una de sus puertas, con un poseedor más.
+fn through(o: u64, door: u64, out: u64) needs { std.Unsafe } {
+    set_word(o, OBJECT_HOLDERS, word(o, OBJECT_HOLDERS) + 1)
+    set_word(out, 0, o + door * 16)
+}
+
+/// Si el objeto es además lo que dice el nombre `iid`, y si es así, él mismo por esa puerta.
+fn also(t: u64, o: u64, iid: (u64, u64), out: u64) -> i32 needs { std.Unsafe } {
+    let id = word(o, OBJECT_ID)
+    let door = if iid == IS_ANY || iid == IS_SIMPLE { SIMPLE } else if iid == IS_FRAGMENT { FRAGMENT } else if iid == IS_WHOLE { WHOLE } else if iid == IS_INVOKE { INVOKE } else if iid == IS_VALUE { VALUE } else if iid == IS_TOGGLE { TOGGLE } else { DOORS }
+    // La ventana es lo más alto y nada de lo que se hace a las cosas; una cosa, al revés.
+    let open = if door == DOORS { false } else if id == 0 { door <= WHOLE } else if door == WHOLE { false } else {
+        match host.place_of(t, id) {
+            .Some(i) => opens(host.node_at(t, i), door)
+            .None => door <= FRAGMENT
+        }
+    }
+    if !open { return NOT_THAT }
+    through(o, door, out)
+    0
+}
+
+/// Pone en `out` un objeto nuevo para la cosa `id`, como un sitio entre los demás; nada si no hay cosa.
+fn hand(t: u64, id: u64, out: u64) -> i32 needs { host.Heap, std.Unsafe } {
+    if id == 0 || host.place_of(t, id) is .None { return 0 }
+    let o = new_object(t, id)
+    if o == 0 { return NO_MEMORY }
+    set_word(out, 0, o + FRAGMENT * 16)
+    0
+}
+
+/// El vecino de un objeto a un paso: hacia arriba, a un lado, o hacia abajo hasta el primero o el último.
+fn navigate(t: u64, o: u64, way: i32, out: u64) -> i32 needs { host.Heap, std.Unsafe } {
+    if word(t, TREE_WIN) == 0 { return GONE }
+    let id = word(o, OBJECT_ID)
+    if id == 0 {
+        // Lo que hay por encima de la ventana, y a su lado, Windows ya lo sabe.
+        return hand(t, host.id_at(t, if way == 3 { word(t, host.TREE_FIRST) } else if way == 4 { word(t, host.TREE_LAST) } else { 0 }), out)
+    }
+    let .Some(i) = host.place_of(t, id) else { return GONE }
+    let e = host.kin_at(t, i)
+    if way == 0 && e.parent == 0 {
+        let window = new_object(t, 0)
+        if window == 0 { return NO_MEMORY }
+        set_word(out, 0, window + FRAGMENT * 16)
+        return 0
+    }
+    hand(t, host.id_at(t, if way == 0 { e.parent } else if way == 1 { e.after } else if way == 2 { e.before } else if way == 3 { e.first } else if way == 4 { e.last } else { 0 }), out)
+}
+
+/// Cuántos píxeles son un punto de `ui` en esta ventana.
+fn pixels_per_point(win: u64) -> f64 needs { Win } {
+    let dpi = Win.dpi(win)
+    if dpi >= 48u32 { dpi.to_f64() / 96.0 } else { 1.0 }
+}
+
+/// Dónde está una cosa en la pantalla, en píxeles: izquierda, arriba, ancho y alto, cuatro números en `out`.
+fn bounds(t: u64, id: u64, out: u64) -> i32 needs { Win, Access, std.Unsafe } {
+    let win = word(t, TREE_WIN)
+    if win == 0 { return GONE }
+    let .Some(i) = host.place_of(t, id) else { return GONE }
+    let scale = pixels_per_point(win)
+    let p = host.whereabouts(t, i)
+    let corner = Spot { x: std.f64.round(p.x * scale).to_i32(), y: std.f64.round(p.y * scale).to_i32() }
+    let _ = Access.to_screen(win, mut corner)
+    let to = std.ffi.MutPtr.from_raw<f64>(out)
+    to.write_at(0, corner.x.to_f64())
+    to.write_at(1, corner.y.to_f64())
+    to.write_at(2, p.w * scale)
+    to.write_at(3, p.h * scale)
+    0
+}
+
+/// La cosa que hay en un sitio de la pantalla. Si no hay ninguna, la propia ventana.
+fn at_point(t: u64, o: u64, x: f64, y: f64, out: u64) -> i32 needs { Win, Access, host.Heap, std.Unsafe } {
+    let win = word(t, TREE_WIN)
+    if win == 0 { return GONE }
+    let scale = pixels_per_point(win)
+    let at = Spot { x: std.f64.round(x).to_i32(), y: std.f64.round(y).to_i32() }
+    let _ = Access.to_window(win, mut at)
+    let hit = host.thing_at(t, at.x.to_f64() / scale, at.y.to_f64() / scale)
+    if hit != 0 { return hand(t, hit, out) }
+    through(o, FRAGMENT, out)
+    0
+}
+
+/// Un lector aprieta una cosa, o le da el teclado: a `ui` se le cuenta como cualquier otro suceso, con un
+/// mensaje a la ventana, que es la única manera que vale desde cualquier hilo.
+fn act(t: u64, id: u64, action: u32, door: u64) -> i32 needs { Win, std.Unsafe } {
+    let win = word(t, TREE_WIN)
+    if win == 0 { return GONE }
+    let n = match thing(t, id, door) {
+        .Ok(i) => host.node_at(t, i)
+        .Err(no) => return no
+    }
+    if (n.flags & ui.DISABLED) != 0u8 { return DISABLED }
+    // Un interruptor que solo muestra cómo está algo.
+    if action == ui.engine.A11Y_ACT_PRESS && host.is_role(n, .Switch) && (n.flags & ui.READ_ONLY) != 0u8 { return NOT_NOW }
+    if Win.post(win, WM_ACTED, action.to_u64(), id.to_i64()) != 0 { 0 } else { GONE }
+}
+
+fn put(out: u64, kind: u16, value: u64) needs { std.Unsafe } {
+    set_word(out, 0, kind.to_u64())
+    set_word(out, 1, value)
+}
+
+fn put_yes_no(out: u64, yes: bool) needs { std.Unsafe } { put(out, A_YES_NO, if yes { 0xFFFF } else { 0 }) }
+
+/// Pone un texto del árbol en `out`, como lo reciben los lectores.
+fn put_text(out: u64, units: u64, len: u64) -> i32 needs { Access, std.Unsafe } {
+    let text = Access.text(units, len.to_u32())
+    if text == 0 { return NO_MEMORY }
+    put(out, A_TEXT, text)
+    0
+}
+
+/// Una propiedad de la propia ventana. Lo que no se dice aquí ya lo dice Windows, de cualquier ventana.
+fn window_property(t: u64, property: i32, out: u64) -> i32 needs { Access, std.Unsafe } {
+    let win = word(t, TREE_WIN)
+    if win == 0 { return GONE }
+    if property == CONTROL_TYPE { put(out, A_NUMBER, A_WINDOW.to_u64()) }
+    if property == IS_CONTENT || property == IS_CONTROL || property == IS_ENABLED { put_yes_no(out, true) }
+    // Mientras tiene el teclado una cosa suya, la ventana no lo tiene: un lector ha de saber de una de las dos.
+    if property == HAS_FOCUS && host.place_of(t, word(t, host.TREE_FOCUS)) is .Some(_) { put_yes_no(out, false) }
+    if property == NAME_TEXT || property == DESCRIPTION {
+        let units: [u16; 256] = [0u16; 256]
+        let n = if property == NAME_TEXT { std.num.max<i32>(Access.title(win, mut units, 256), 0).to_u64() } else {
+            let said = b"Fleam window host"
+            for i in 0..said.len { units[i] = said[i].to_u16() }
+            said.len
+        }
+        if n > 0 {
+            let text = Access.text_of_units(units, n.to_u32())
+            if text == 0 { return NO_MEMORY }
+            put(out, A_TEXT, text)
+        }
+    }
+    0
+}
+
+/// Una propiedad de una cosa.
+fn property_of(t: u64, id: u64, property: i32, out: u64) -> i32 needs { Access, std.Unsafe } {
+    if word(t, TREE_WIN) == 0 { return GONE }
+    let .Some(i) = host.place_of(t, id) else { return GONE }
+    let (n, e) = (host.node_at(t, i), host.texts_at(t, i))
+    let enabled = (n.flags & ui.DISABLED) == 0u8
+    let focused = word(t, host.TREE_FOCUS) == id
+    let field = host.is_role(n, .TextField)
+    if property == CONTROL_TYPE { put(out, A_NUMBER, (if n.role < 12u8 { CONTROLS[n.role.to_u64()] } else { A_PANE }).to_u64()) }
+    if property == NAME_TEXT && e.label != 0 { return put_text(out, e.label, e.label_len) }
+    // Un campo tiene un valor aunque esté vacío.
+    if property == VALUE_TEXT && (e.value != 0 || field) { return put_text(out, e.value, e.value_len) }
+    if property == VALUE_IS_READ_ONLY && field { put_yes_no(out, true) }
+    if property == TOGGLE_STATE && host.is_role(n, .Switch) { put(out, A_NUMBER, host.switched(n, e).to_u64()) }
+    // El valor como ayuda, donde no se dice ya como valor, ni es el estado de un interruptor, ni el nombre otra vez.
+    if property == HELP_TEXT && e.value != 0 && !field && !host.is_role(n, .Label) && !host.is_role(n, .Heading) && !host.is_role(n, .ListItem)
+        && !(host.is_role(n, .Switch) && host.switched(n, e) == 2) && !host.same_text(e.label, e.label_len, e.value, e.value_len) {
+        return put_text(out, e.value, e.value_len)
+    }
+    if property == IS_ENABLED { put_yes_no(out, enabled) }
+    if property == HAS_FOCUS { put_yes_no(out, focused) }
+    if property == TAKES_FOCUS {
+        let can = host.is_role(n, .Button) || field || host.is_role(n, .Switch) || host.is_role(n, .ListItem) || host.is_role(n, .Embed) || (n.flags & ui.SELECTABLE) != 0u8 || focused
+        put_yes_no(out, enabled && can)
+    }
+    if property == IS_CONTENT || property == IS_CONTROL { put_yes_no(out, true) }
+    if n.set_size > 0u32 && property == POSITION_IN_SET { put(out, A_NUMBER, n.pos_in_set.to_u64()) }
+    if n.set_size > 0u32 && property == SIZE_OF_SET { put(out, A_NUMBER, n.set_size.to_u64()) }
+    0
+}
+
+/// Si el objeto es además lo que nombra `iid`; si lo es, `out` lo recibe como tal, con un poseedor más.
+@target(os: "windows")
+@c_fn("fleam_win_uia_also")
+pub fn uia_also(this: u64, iid: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        if iid == 0 { return NOWHERE_TO_PUT }
+        ask(word(this, 1), .Also { a: word(iid, 0), b: word(iid, 1), out })
+    }
+}
+
+/// Un poseedor más.
+@target(os: "windows")
+@c_fn("fleam_win_uia_more")
+pub fn uia_more(this: u64) -> u32 { provide { std.Unsafe, Win, Access, host.Heap } { ask(word(this, 1), .More).to_u32() } }
+
+/// Un poseedor menos.
+@target(os: "windows")
+@c_fn("fleam_win_uia_less")
+pub fn uia_less(this: u64) -> u32 { provide { std.Unsafe, Access, host.Heap } { object_drop(word(this, 1)) } }
+
+/// Cómo hay que llamar al objeto: está en el programa cuya ventana describe, y quiere que se le
+/// llame en el hilo de esa ventana.
+@target(os: "windows")
+@c_fn("fleam_win_uia_options")
+pub fn uia_options(this: u64, out: u64) -> i32 {
+    let _ = this
+    provide { std.Unsafe } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        std.ffi.MutPtr.from_raw<i32>(out).write(0x22)
+        0
+    }
+}
+
+/// El objeto como lo que hace una de las tres acciones sobre una cosa; nada si la suya no es de esa clase.
+@target(os: "windows")
+@c_fn("fleam_win_uia_pattern")
+pub fn uia_pattern(this: u64, pattern: i32, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .Pattern { pattern, out })
+    }
+}
+
+/// Una propiedad; un valor de ninguna clase para una que el objeto no dice.
+@target(os: "windows")
+@c_fn("fleam_win_uia_property")
+pub fn uia_property(this: u64, property: i32, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        for i in 0..3u64 { set_word(out, i, 0) }
+        ask(word(this, 1), .Property { property, out })
+    }
+}
+
+/// El objeto del propio Windows para la ventana, que completa el objeto de la ventana; una cosa no lo tiene.
+@target(os: "windows")
+@c_fn("fleam_win_uia_host")
+pub fn uia_host(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Access } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        let o = word(this, 1)
+        let t = word(o, OBJECT_TREE)
+        if word(o, OBJECT_ID) != 0 || word(t, UIA_HOST) == 0 { return 0 }
+        let win = window_now(t)
+        if win == 0 { return 0 }
+        // Sin tener nada cogido: puede que Windows deba preguntar al hilo de la ventana.
+        let host = 0u64
+        let said = provide { Uia } { Uia.host(word(t, UIA_HOST), win, mut host) }
+        set_word(out, 0, host)
+        said
+    }
+}
+
+/// El vecino a un paso, como dice `way`: 0 hacia arriba, 1 y 2 al siguiente y al anterior, 3 y 4 hacia
+/// abajo hasta el primero y el último. Nada donde no lo hay.
+@target(os: "windows")
+@c_fn("fleam_win_uia_navigate")
+pub fn uia_navigate(this: u64, way: i32, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .Navigate { way, out })
+    }
+}
+
+/// Lo que distingue a una cosa de cualquier otra mientras vive: tres números de 32 bits, uno que dice que
+/// los demás los elige la ventana, y su id en dos mitades. Los de la propia ventana los sabe Windows.
+@target(os: "windows")
+@c_fn("fleam_win_uia_runtime_id")
+pub fn uia_runtime_id(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Access } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        let id = word(word(this, 1), OBJECT_ID)
+        if id == 0 { return 0 }
+        let list = Access.numbers(A_NUMBER, 0, 3u32)
+        if list == 0 { return NO_MEMORY }
+        // Los números de una lista así están donde dice su tercera palabra.
+        let to = std.ffi.MutPtr.from_raw<i32>(word(list, 2))
+        to.write_at(0, 3)
+        to.write_at(1, id.to_i32())
+        to.write_at(2, (id >> 32).to_i32())
+        set_word(out, 0, list)
+        0
+    }
+}
+
+/// Dónde está el objeto en la pantalla, en píxeles: izquierda, arriba, ancho y alto.
+@target(os: "windows")
+@c_fn("fleam_win_uia_bounds")
+pub fn uia_bounds(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        for i in 0..4u64 { set_word(out, i, 0) }
+        let o = word(this, 1)
+        if word(o, OBJECT_ID) != 0 { return ask(o, .Bounds { out }) }
+        let win = window_now(word(o, OBJECT_TREE))
+        if win == 0 { return GONE }
+        // La ventana como se ve, sin los bordes que solo están para arrastrarlos; o toda ella.
+        let r = NO_RECT
+        if Access.frame_shown(win, 9u32, mut r, 16u32) >= 0 || Win.frame(win, mut r) != 0 {
+            let to = std.ffi.MutPtr.from_raw<f64>(out)
+            to.write_at(0, r.left.to_f64())
+            to.write_at(1, r.top.to_f64())
+            to.write_at(2, r.width().to_f64())
+            to.write_at(3, r.height().to_f64())
+        }
+        0
+    }
+}
+
+/// Otros árboles dentro de este: no los hay.
+@target(os: "windows")
+@c_fn("fleam_win_uia_embedded")
+pub fn uia_embedded(this: u64, out: u64) -> i32 {
+    let _ = this
+    provide { std.Unsafe } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        0
+    }
+}
+
+/// Un lector da el teclado a una cosa. La ventana ya lo tiene cuando se pide.
+@target(os: "windows")
+@c_fn("fleam_win_uia_set_focus")
+pub fn uia_set_focus(this: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        let o = word(this, 1)
+        if word(o, OBJECT_ID) == 0 { 0 } else { ask(o, .Act { action: ui.engine.A11Y_ACT_FOCUS, door: FRAGMENT }) }
+    }
+}
+
+/// Lo más alto del árbol en el que está el objeto: la ventana.
+@target(os: "windows")
+@c_fn("fleam_win_uia_whole")
+pub fn uia_whole(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .Whole { out })
+    }
+}
+
+/// La cosa que hay en un sitio de la pantalla, en píxeles.
+@target(os: "windows")
+@c_fn("fleam_win_uia_at_point")
+pub fn uia_at_point(this: u64, x: f64, y: f64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .AtPoint { x, y, out })
+    }
+}
+
+/// La cosa que tiene el teclado; nada si no lo tiene ninguna.
+@target(os: "windows")
+@c_fn("fleam_win_uia_focused")
+pub fn uia_focused(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .Focused { out })
+    }
+}
+
+/// Un lector aprieta un botón, un elemento de una lista o un interruptor.
+@target(os: "windows")
+@c_fn("fleam_win_uia_invoke")
+pub fn uia_invoke(this: u64) -> i32 { provide { std.Unsafe, Win, Access, host.Heap } { ask(word(this, 1), .Act { action: ui.engine.A11Y_ACT_PRESS, door: INVOKE }) } }
+
+/// Un lector escribe en un campo: no puede, todavía.
+@target(os: "windows")
+@c_fn("fleam_win_uia_set_value")
+pub fn uia_set_value(this: u64, text: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } { if text == 0 { NO_TEXT } else { ask(word(this, 1), .SetValue) } }
+}
+
+/// El texto de un campo, que libera quien lo pide.
+@target(os: "windows")
+@c_fn("fleam_win_uia_value")
+pub fn uia_value(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        set_word(out, 0, 0)
+        ask(word(this, 1), .Value { out })
+    }
+}
+
+/// Si un campo solo se puede leer: todos, por ahora.
+@target(os: "windows")
+@c_fn("fleam_win_uia_read_only")
+pub fn uia_read_only(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        std.ffi.MutPtr.from_raw<i32>(out).write(1)
+        ask(word(this, 1), .ReadOnly)
+    }
+}
+
+/// Un lector conmuta un interruptor.
+@target(os: "windows")
+@c_fn("fleam_win_uia_toggle")
+pub fn uia_toggle(this: u64) -> i32 { provide { std.Unsafe, Win, Access, host.Heap } { ask(word(this, 1), .Act { action: ui.engine.A11Y_ACT_PRESS, door: TOGGLE }) } }
+
+/// Cómo está un interruptor: 0 apagado, 1 encendido, 2 ni lo uno ni lo otro.
+@target(os: "windows")
+@c_fn("fleam_win_uia_toggled")
+pub fn uia_toggled(this: u64, out: u64) -> i32 {
+    provide { std.Unsafe, Win, Access, host.Heap } {
+        if out == 0 { return NOWHERE_TO_PUT }
+        std.ffi.MutPtr.from_raw<i32>(out).write(0)
+        ask(word(this, 1), .Toggled { out })
+    }
+}

@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que escribe un método de entrada: chino, japonés o coreano, o una letra con su tilde. `ui` dibuja el
+/// texto mientras se compone, y lo recoge cuando se confirma. La memoria para todo ello se reserva al
+/// abrir la ventana: el sistema llama desde donde no se puede pedir memoria.
+namespace host
+
+/// Los bytes que se guardan de un texto como mucho, que son los que `ui` admite de una vez.
+pub const COMPOSE_MOST: u64 = 1023
+
+/// Cuántos textos confirmados esperan a `ui` como mucho.
+const WAITING: u64 = 16
+
+pub struct Compose {
+    /// Dónde tiene `ui` su cursor, y si ahí admite texto siquiera.
+    caret: ui.ImeCursor
+    /// Cuánto hay del texto que se está componiendo, y qué ha elegido en él el método de entrada, en bytes.
+    len: u64
+    from: u64
+    to: u64
+    priv text: Vec<u8>
+    priv settled: Vec<u8>
+    priv lens: [u64; 16]
+    priv first: u64
+    priv count: u64
+}
+
+pub fn Compose.new() -> Compose {
+    Compose {
+        caret: ui.ImeCursor.inactive(), len: 0, from: 0, to: 0, text: Vec.filled<u8>(COMPOSE_MOST, 0u8), settled: Vec.filled<u8>(COMPOSE_MOST * WAITING, 0u8)
+        lens: [0; 16], first: 0, count: 0
+    }
+}
+
+/// Cuánto de un texto en buen UTF-8 cabe en `room` sin cortar ninguna letra.
+fn whole_letters(text: [u8], room: u64) -> u64 {
+    if text.len <= room { return text.len }
+    let k = room
+    while k > 0 && (text[k] & 0xC0u8) == 0x80u8 { k -= 1 }
+    k
+}
+
+/// El escalar de la primera letra de un buen UTF-8; 0 si no hay ninguna.
+fn first_scalar(text: [u8]) -> u32 {
+    if text.len == 0 { return 0u32 }
+    let b = text[0].to_u32()
+    let (value, more) = if b < 0x80u32 { (b, 0u64) } else if b < 0xE0u32 { (b & 0x1Fu32, 1u64) } else if b < 0xF0u32 { (b & 0xFu32, 2u64) } else { (b & 7u32, 3u64) }
+    if more >= text.len { return 0u32 }
+    for i in 0..more { value = (value << 6) | (text[i + 1] & 0x3Fu8).to_u32() }
+    value
+}
+
+/// El texto que se está componiendo.
+pub fn Compose.view_of(c: Compose) -> [u8] { c.text.view_of()[0..c.len] }
+
+/// Guarda el texto que se está componiendo, con lo elegido en él, y avisa a `ui`; uno vacío lo termina.
+@budget(max_heap_allocs: 0)
+pub fn Compose.write(mut c: Compose, mut q: Queue, text: [u8], from: u64, to: u64, ts: u64) {
+    let was = c.len > 0
+    c.len = whole_letters(text, COMPOSE_MOST)
+    for i in 0..c.len { c.text[i] = text[i] }
+    c.from = std.num.min<u64>(from, c.len)
+    c.to = std.num.min<u64>(std.num.max<u64>(to, from), c.len)
+    // De estos solo se lee el último. Que ahora no haya ninguno es noticia por sí mismo, y se queda.
+    q.forget_composing()
+    if was || c.len > 0 { let _ = q.push(event(EV_PREEDIT, c.len.to_u32(), c.from.to_i32(), c.to.to_i32(), ts)) }
+}
+
+/// Guarda un texto confirmado hasta que lo recoge `ui`, y se lo dice con su longitud y su primera letra.
+/// `mods` es lo que hay que decir además de él cuando no se estaba componiendo.
+@budget(max_heap_allocs: 0)
+pub fn Compose.settle(mut c: Compose, mut q: Queue, text: [u8], mods: u32, ts: u64) {
+    let was = c.len > 0
+    let n = whole_letters(text, COMPOSE_MOST)
+    if n > 0 && c.count < WAITING {
+        let slot = (c.first + c.count) % WAITING
+        for i in 0..n { c.settled[slot * COMPOSE_MOST + i] = text[i] }
+        q.forget_composing()
+        if q.push(event(EV_COMMIT, if was { ui.engine.COMMIT_COMPOSED } else { mods }, n.to_i32(), first_scalar(text[0..n]).to_i32(), ts)) {
+            c.lens[slot] = n
+            c.count += 1
+            c.len = 0
+            return
+        }
+    }
+    c.write(mut q, [], 0, 0, ts)
+}
+
+/// Copia el texto que se está componiendo, en letras enteras, con un cero detrás si hay sitio.
+@budget(max_heap_allocs: 0)
+pub fn Compose.read(c: Compose, mut out: [u8]) -> u64 {
+    let n = whole_letters(c.view_of(), out.len)
+    for i in 0..n { out[i] = c.text[i] }
+    if n < out.len { out[n] = 0u8 }
+    n
+}
+
+/// Entrega el más antiguo de los textos confirmados, o nada si no cabe: espera a que haya más sitio.
+@budget(max_heap_allocs: 0)
+pub fn Compose.take(mut c: Compose, mut out: [u8]) -> u64 {
+    let n = if c.count == 0 { 0 } else { c.lens[c.first] }
+    if n == 0 || n > out.len { return 0 }
+    for i in 0..n { out[i] = c.settled[c.first * COMPOSE_MOST + i] }
+    if n < out.len { out[n] = 0u8 }
+    c.first = (c.first + 1) % WAITING
+    c.count -= 1
+    n
+}
+
+/// Lo olvida todo: otro bucle de `ui` se ha hecho cargo de la ventana.
+pub fn Compose.clear(mut c: Compose) {
+    c.caret = ui.ImeCursor.inactive()
+    c.len = 0
+    c.count = 0
+}
+
+/// Cuántas unidades UTF-16 son los primeros `at` bytes de un texto, que es como cuenta macOS.
+pub fn units_before(text: [u8], at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..std.num.min<u64>(at, text.len) { if (text[i] & 0xC0u8) != 0x80u8 { n += if text[i] >= 0xF0u8 { 2 } else { 1 } } }
+    n
+}
+
+/// El byte donde empieza la letra que tiene esta unidad UTF-16; el final del texto si no hay ninguna.
+pub fn byte_of_unit(text: [u8], unit: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..text.len {
+        if (text[i] & 0xC0u8) == 0x80u8 { continue }
+        let size: u64 = if text[i] >= 0xF0u8 { 2 } else { 1 }
+        if n + size > unit { return i }
+        n += size
+    }
+    text.len
+}

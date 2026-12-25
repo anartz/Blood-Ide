@@ -1,0 +1,408 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las partes de la ventana de Wayland que no necesitan compositor, y luego la ventana en el compositor de
+/// la sesión, donde lo hay: `scripts/linux/con-sway.sh blood test host/linux -k wayland`.
+namespace host.linux
+
+/// Un sitio para notas con poco espacio, como el que tiene una conexión.
+fn notes(room: u64) -> Way needs { C, std.Unsafe } {
+    let w = Way.none()
+    w.pad = C.calloc(1, PAD)
+    std.ffi.MutPtr.from_raw<Pad>(w.pad).write(Pad { notes: C.calloc(room, NOTE), len: 0, room, lost: 0, offer_table: 0 })
+    w
+}
+
+fn throw_away(mut w: Way) needs { C, std.Unsafe } {
+    C.free(u64_at(w.pad, 0))
+    C.free(w.pad)
+    w.pad = 0
+}
+
+@target(os: "linux")
+test "notas de wayland: se guardan todas, en orden, pero de varios movimientos seguidos solo el último" {
+    provide { std.Unsafe, Sys } {
+        let w = notes(4)
+        for i in 0..100u64 { on_key(w.pad, 7, i.to_u32(), 0u32, 30u32, (i % 2).to_u32()) }
+        for i in 0..100i32 { on_point_move(w.pad, 9, 0u32, i * 256, 512) }
+        on_button(w.pad, 9, 5u32, 0u32, 0x110u32, 1u32)
+        on_point_move(w.pad, 9, 0u32, 1, 2)
+        assert w.has_notes() && !w.has_lost()
+        for i in 0..100u64 {
+            let n = w.next_note(i) ?? plain(0u32, 0)
+            assert n.kind == N_KEY
+            assert n.u == i.to_u32()
+            assert n.b == (i % 2).to_i32()
+        }
+        let move_1 = w.next_note(100) ?? plain(0u32, 0)
+        assert move_1.kind == N_POINT_MOVE
+        assert move_1.a == 99 * 256
+        let button = w.next_note(101) ?? plain(0u32, 0)
+        assert button.kind == N_BUTTON
+        assert button.a == 1 && button.b == 1
+        let move_2 = w.next_note(102) ?? plain(0u32, 0)
+        assert move_2.a == 1
+        assert w.next_note(103) is .None
+        w.clear_notes()
+        assert !w.has_notes()
+        throw_away(mut w)
+    }
+}
+
+/// Cuántos argumentos tiene una firma: un `?` va con la letra que lo sigue.
+fn arguments(signature: u64) -> u64 needs { std.Unsafe } {
+    let (i, n) = (0u64, 0u64)
+    while u8_at(signature, i) != 0u8 {
+        if u8_at(signature, i) != '?' { n += 1 }
+        i += 1
+    }
+    n
+}
+
+fn check_messages(at: u64, count: i32) needs { std.Unsafe } {
+    for i in 0..count.to_u64() {
+        let m = at + i * 24
+        assert u64_at(m, 0) != 0 && u8_at(u64_at(m, 0), 0) != 0u8
+        // Donde una firma nombra un objeto hay una interfaz, o la biblioteca no lo haría.
+        let (types, signature) = (u64_at(m, 16), u64_at(m, 8))
+        let (k, at_letter) = (0u64, 0u64)
+        for _ in 0..arguments(signature) {
+            if u8_at(signature, at_letter) == '?' { at_letter += 1 }
+            let letter = u8_at(signature, at_letter)
+            let named = letter == 'o' || letter == 'n'
+            assert (u64_at(types, k * 8) != 0) == named
+            at_letter += 1
+            k += 1
+        }
+    }
+}
+
+@target(os: "linux")
+test "protocolos de wayland: las tablas caben en su bloque, y cada mensaje dice qué son sus objetos" {
+    provide { std.Unsafe, Sys } {
+        let b = Block.new(BLOCK)
+        let p = protocols(mut b)
+        let t = tables(mut b)
+        assert t.source != 0 && b.used + 256 <= b.size
+        for iface in [p.base, p.surface, p.top, p.deco_manager, p.deco] {
+            assert iface != 0
+            let i = std.ffi.Ptr.from_raw<Iface>(iface).read()
+            check_messages(i.methods, i.method_count)
+            check_messages(i.events, i.event_count)
+        }
+        assert text_is(u64_at(p.top, 0), b"xdg_toplevel")
+        // `set_fullscreen` es lo duodécimo que se le pide a una ventana, y `close`, lo segundo que dice ella.
+        assert text_is(u64_at(u64_at(p.top, 16) + 11 * 24, 0), b"set_fullscreen")
+        assert text_is(u64_at(u64_at(p.top, 32) + 24, 0), b"close")
+        C.free(b.at)
+    }
+}
+
+@target(os: "linux")
+test "portapapeles de wayland: un texto largo pasa entero por una tubería, y un lector que se va no hace daño" {
+    provide { std.Unsafe, Sys } {
+        let w = notes(4)
+        let len: u64 = 300000
+        let text = C.calloc(1, len)
+        for i in 0..len { std.ffi.MutPtr.from_raw<u8>(text + i).write((i % 251).to_u8()) }
+        let ends: [i32; 2] = [-1, -1]
+        assert C.pipe2(mut ends, 0) == 0
+        assert w.start_pouring(ends[1], text, len)
+        let clip = Clip.new()
+        // En una tubería caben 64 KB: lo que se escribe espera a lo que se lee.
+        let part = C.calloc(1, PART)
+        let turns: u64 = 0
+        while w.pourings[0].fd >= 0 || clip.taken_len < len {
+            w.pour()
+            let n = C.read_at(ends[0], part, 65536)
+            if n <= 0 { break }
+            assert clip.append(part, n.to_u64())
+            turns += 1
+            assert turns < 1000
+        }
+        w.pour()
+        assert clip.taken_len == len
+        let wrong: u64 = 0
+        for i in 0..len { if u8_at(clip.taken, i) != (i % 251).to_u8() { wrong += 1 } }
+        assert wrong == 0
+        assert w.pourings[0].fd == -1
+        let _ = C.close(ends[0])
+
+        assert C.pipe2(mut ends, 0) == 0
+        assert w.start_pouring(ends[1], text, len)
+        w.pour()
+        assert w.pourings[0].at > 0 && w.pourings[0].at < len
+        let _ = C.close(ends[0])
+        // Escribir ahora mataría al programa con una señal.
+        w.pour()
+        assert w.pourings[0].fd == -1
+        assert w.pourings[0].data == 0
+        clip.close()
+        C.free(part)
+        C.free(text)
+        throw_away(mut w)
+    }
+}
+
+@target(os: "linux")
+test "ofertas de wayland: cada una se conoce por su mejor forma, y la que nadie ha reclamado se puede encontrar" {
+    let w = Way.none()
+    w.news[0] = Offer { obj: 11, rank: 1 }
+    w.news[1] = Offer { obj: 22, rank: 3 }
+    w.news[2] = Offer { obj: 33, rank: 0 }
+    assert w.expected(22).rank == 3
+    assert w.news[1].obj == 33
+    assert w.news[2].obj == 0
+    assert w.expected(0).obj == 0
+    // Una que no se anunció nunca, o que se soltó por ser una de más, no es ningún objeto.
+    assert w.expected(44).obj == 0
+    assert w.expected(22).obj == 0
+    provide { std.Unsafe, Sys } {
+        let b = Block.new(256)
+        assert form_rank(b.text(b"text/plain;charset=utf-8")) == 3
+        assert form_rank(b.text(b"UTF8_STRING")) == 2
+        assert form_rank(b.text(b"text/plain")) == 1
+        assert form_rank(b.text(b"text/plainer")) == 0
+        assert form_rank(b.text(b"image/png")) == 0
+        C.free(b.at)
+    }
+}
+
+@target(os: "linux")
+test "escala de wayland: la mayor de las pantallas en las que está la ventana, o de todas mientras no está en ninguna" {
+    let w = Way.none()
+    w.outputs[0] = Output { obj: 1, scale: 1, w: 1920, h: 1080, ..NO_OUTPUT }
+    w.outputs[2] = Output { obj: 2, scale: 2, w: 3840, h: 2160, ..NO_OUTPUT }
+    assert w.largest_scale() == 2
+    w.outputs[0].on = true
+    assert w.largest_scale() == 1
+    w.outputs[2].on = true
+    assert w.largest_scale() == 2
+}
+
+@target(os: "linux")
+test "búferes de wayland: a uno de otro tamaño que la ventana se le debe todo él, y nada más" {
+    let all = host.Damage { x0: 0, y0: 0, x1: 900, y1: 700, tiles: 0 }
+    let part = host.Damage { x0: 10, y0: 20, x1: 30, y1: 40, tiles: 0 }
+    let b = Buffer { obj: 1, at: 0, w: 900, h: 700, busy: false }
+    // Del tamaño de la ventana: lo que se le debía y lo que ha cambiado ahora.
+    let both = b.owes(part, host.Damage { x0: 100, y0: 5, x1: 200, y1: 30, tiles: 0 }, 900, 700)
+    assert both.x0 == 10 && both.y0 == 5 && both.x1 == 200 && both.y1 == 40
+    assert b.owes(host.NO_DAMAGE, part, 900, 700).x1 == 30
+    // La ventana creció y volvió mientras este lo tenía el compositor: lo que cambió entretanto se midió en un
+    // lienzo más grande, y ninguna fila de este búfer es tan larga.
+    let small = Buffer { obj: 2, at: 0, w: 800, h: 600, busy: true }
+    let kept = small.owes(host.NO_DAMAGE, all, 900, 700)
+    assert kept.x0 == 0 && kept.y0 == 0 && kept.x1 == 800 && kept.y1 == 600
+    let back = small.owes(kept, host.Damage { x0: 0, y0: 0, x1: 800, y1: 600, tiles: 0 }, 800, 600)
+    assert back.x1 == 800 && back.y1 == 600
+    // Encogió y volvió: se debe todo el búfer más grande, no solo lo que tenía el lienzo más pequeño.
+    let large = Buffer { obj: 3, at: 0, w: 1000, h: 800, busy: true }
+    let whole = large.owes(host.NO_DAMAGE, part, 900, 700)
+    assert whole.x0 == 0 && whole.y0 == 0 && whole.x1 == 1000 && whole.y1 == 800
+}
+
+@target(os: "linux")
+test "búferes de wayland: uno que el compositor no devuelve se da por perdido cuando hay en pantalla un fotograma posterior" {
+    let w = Way.none()
+    for i in 0..3u64 { w.buffers[i] = Buffer { obj: 1 + i, at: 0, w: 800, h: 600, busy: true } }
+    w.shown = 2
+    // El último fotograma está aún por mostrar: puede que el compositor esté a punto de devolver uno.
+    w.frame = 7
+    assert w.forgotten() is .None
+    w.frame = 0
+    assert (w.forgotten() ?? 9) == 0
+    // Nunca el que muestra.
+    w.shown = 0
+    assert (w.forgotten() ?? 9) == 1
+    w.buffers[1].busy = false
+    assert (w.forgotten() ?? 9) == 2
+    w.buffers[2] = NO_BUFFER
+    assert w.forgotten() is .None
+}
+
+/// Una ventana en el compositor de esta sesión, de 640 por 400 puntos. Ninguna donde no hay compositor:
+/// las pruebas que piden una no hacen entonces nada.
+fn on_compositor(hidden: bool) -> Vec<Shell> needs { Sys, std.Unsafe } {
+    let out: Vec<Shell> = []
+    if C.getenv(c"WAYLAND_DISPLAY") is .None { return out }
+    if open_on_wayland(640u32, 400u32, b"test", hidden) is .Some(s) { out.push(move s) }
+    out
+}
+
+/// Muestra un fotograma de `w` por `h` puntos que es todo nuevo, y recoge lo que dice de él el
+/// compositor. Falso si no se mostró en dos segundos. Un compositor que pone sus ventanas en mosaico
+/// pide otro tamaño, y recibe este.
+fn draw(mut s: Shell, w: u32, h: u32) -> bool needs { Sys, std.Unsafe } {
+    for _ in 0..100u64 {
+        set_logical_size(mut s, w, h)
+        s.canvas.forget()
+        let _ = present(mut s, [], [], [], [], 0, 0.0)
+        // Mientras el compositor no ha mostrado el último fotograma, este espera en el lienzo.
+        if !s.owed.is_empty() {
+            let _ = way_wait(mut s, 20)
+            way_pump(mut s)
+        }
+        if s.owed.is_empty() && s.w_pt == w && s.h_pt == h {
+            let _ = Wl.roundtrip(s.way.display)
+            take_notes(mut s)
+            return !s.dead
+        }
+    }
+    false
+}
+
+/// Si lo que se debe a cada búfer está dentro de él.
+fn owed_inside(s: Shell) -> bool {
+    for k in 0..3u64 {
+        let (b, o) = (s.way.buffers[k], s.way.stale[k])
+        if b.obj != 0 && !o.is_empty() && (o.x1 > b.w || o.y1 > b.h) { return false }
+    }
+    true
+}
+
+@target(os: "linux")
+test "ventana de wayland: crece durante un fotograma y vuelve al tamaño que tenía" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        // Dos fotogramas, para que el que está en la pantalla no sea el último búfer hecho; luego uno más grande,
+        // mientras el compositor tiene aún ese búfer; y luego otra vez el primer tamaño.
+        for _ in 0..2u64 { assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0]) }
+        assert draw(mut w[0], 700u32, 460u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        // Y al revés: más pequeña durante un fotograma.
+        assert draw(mut w[0], 640u32, 400u32)
+        assert draw(mut w[0], 500u32, 300u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+@target(os: "linux")
+test "ventana de wayland: sigue dibujando en un compositor que no devuelve ningún búfer" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        // Hay tres búferes: con el cuarto fotograma los tiene todos el compositor.
+        for n in 0..6u64 {
+            for k in 0..3u64 { w[0].way.buffers[k].busy = w[0].way.buffers[k].obj != 0 }
+            let before = w[0].tally.frames
+            assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+            assert w[0].tally.frames > before
+            let have: u64 = 0
+            for k in 0..3u64 { if w[0].way.buffers[k].obj != 0 { have += 1 } }
+            assert have == std.num.min<u64>(n + 1, 3)
+        }
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+/// `ui` esconde y muestra una ventana desde una función que no puede pedir memoria.
+@budget(max_heap_allocs: 0)
+fn hide_and_show(mut s: Shell) -> u64 needs { Sys, std.Unsafe } { set_visible(mut s, false) + set_visible(mut s, true) }
+
+@target(os: "linux")
+test "ventana de wayland: escondida y vuelta a mostrar, dibuja como antes y no se pide memoria" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        assert draw(mut w[0], 640u32, 400u32)
+        assert hide_and_show(mut w[0]) == 2
+        assert w[0].visible && w[0].way.configured
+        assert draw(mut w[0], 640u32, 400u32)
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}
+
+/// Lo que toma la ventana cuando el compositor pide `w` por `h`, con un estado que fija su tamaño o no.
+fn asked(mut way: Way, w: i32, h: i32, fixed: bool, has_w: u32, has_h: u32) -> (u32, u32) {
+    way.ask_w = w
+    way.ask_h = h
+    way.ask_fixed = fixed
+    way.size_asked(has_w, has_h)
+}
+
+@target(os: "linux")
+test "tamaños de wayland: si se le deja elegir tras la pantalla completa, la ventana vuelve al tamaño que tenía" {
+    let w = Way.none()
+    // Si se le deja elegir desde el principio, conserva el tamaño con el que se abrió.
+    let a = asked(mut w, 0, 0, false, 1180u32, 760u32)
+    assert a.0 == 1180u32 && a.1 == 760u32
+    // Pantalla completa, en una pantalla y luego en otra más grande.
+    let b = asked(mut w, 1280, 800, true, 1180u32, 760u32)
+    assert b.0 == 1280u32 && b.1 == 800u32
+    let c = asked(mut w, 1920, 1080, true, 1280u32, 800u32)
+    assert c.0 == 1920u32 && c.1 == 1080u32
+    // Fuera de ella y pudiendo elegir: no una ventana del tamaño de la pantalla.
+    let d = asked(mut w, 0, 0, false, 1920u32, 1080u32)
+    assert d.0 == 1180u32 && d.1 == 760u32
+    // Otra vez pudiendo elegir sin que nada lo hubiera fijado: como está, fuera lo que fuera antes.
+    let e = asked(mut w, 0, 0, false, 900u32, 600u32)
+    assert e.0 == 900u32 && e.1 == 600u32
+    // Un compositor que dice el tamaño al salir es el que sabe.
+    let _ = asked(mut w, 1280, 800, true, 900u32, 600u32)
+    let f = asked(mut w, 1000, 700, false, 1280u32, 800u32)
+    assert f.0 == 1000u32 && f.1 == 700u32
+    // Uno que empieza fijando el tamaño (pone en mosaico) y después lo suelta: el tamaño con el que se abrió.
+    let t = Way.none()
+    let _ = asked(mut t, 640, 800, true, 1180u32, 760u32)
+    let g = asked(mut t, 0, 0, false, 640u32, 800u32)
+    assert g.0 == 1180u32 && g.1 == 760u32
+}
+
+/// Recoge lo que dice el compositor hasta que la ventana está a pantalla completa, o no lo está. Falso
+/// si pasan dos segundos sin ello.
+fn until_full(mut s: Shell, full: bool) -> bool needs { Sys, std.Unsafe } {
+    for _ in 0..100u64 {
+        if s.way.full == full && !s.way.due { return true }
+        let _ = way_wait(mut s, 20)
+        way_pump(mut s)
+        // A lo que pidió se contesta con un fotograma de ese tamaño.
+        if s.way.full == full && s.way.due { return draw(mut s, s.w_pt, s.h_pt) }
+    }
+    false
+}
+
+/// Lo que pide `ui` de una ventana desde funciones que no pueden pedir memoria, todo seguido. Entre ir a
+/// la pantalla completa y volver, el compositor tiene dos segundos para contestar.
+@budget(max_heap_allocs: 0)
+fn asked_quietly(mut s: Shell) -> u64 needs { Sys, std.Unsafe } {
+    let events: [ui.engine.HostEvent; 16] = [host.event(0u32, 0u32, 0, 0, 0); 16]
+    let _ = poll(mut s, 20, mut events)
+    let text: [u8; 64] = [0u8; 64]
+    let done = set_min_size(mut s, 320.0, 200.0) + clip_write(mut s, b"copied") + clip_read(mut s, mut text) + toggle_fullscreen(mut s)
+    set_logical_size(mut s, 640u32, 400u32)
+    let seen: u64 = if display(s) is .Some(_) { 1 } else { 0 }
+    let until = now_ns() + 2000000000
+    while !s.way.full && now_ns() < until { let _ = poll(mut s, 20, mut events) }
+    let there: u64 = if s.way.full { 1 } else { 0 }
+    done + seen + there + toggle_fullscreen(mut s)
+}
+
+// Una sola prueba para todo lo que pasa a pantalla completa: las pruebas corren a la vez, y un compositor
+// saca a una ventana de la pantalla completa cuando la pide otra.
+@target(os: "linux")
+test "ventana de wayland: fuera de la pantalla completa tiene el tamaño de antes, y lo que no puede pedir memoria no la pide" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        assert draw(mut w[0], 640u32, 400u32)
+        // Un compositor que pone en mosaico le ha dado ya un tamaño suyo.
+        assert until_full(mut w[0], false)
+        let (bw, bh) = (w[0].w_pt, w[0].h_pt)
+        assert toggle_fullscreen(mut w[0]) == 1
+        assert until_full(mut w[0], true)
+        assert w[0].w_pt >= bw && w[0].h_pt >= bh
+        assert toggle_fullscreen(mut w[0]) == 1
+        assert until_full(mut w[0], false)
+        assert w[0].w_pt == bw && w[0].h_pt == bh
+        // Tamaño mínimo, copia, los seis bytes leídos de vuelta, su pantalla y la completa: pedida, tenida y dejada.
+        assert asked_quietly(mut w[0]) == 1 + 1 + 6 + 1 + 1 + 1 + 1
+        assert until_full(mut w[0], false)
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
+}

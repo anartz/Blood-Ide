@@ -19,10 +19,8 @@ if [ "$system" = windows ]; then
     [ -z "$blood" ] || cp -R "$blood" "$dir/blood"
 elif [ "$system" = linux ]; then
     dir="paquete/Fleam"
-    mkdir -p "$dir/lib"
+    mkdir -p "$dir"
     cp "$program" "$here/linux/"{README.txt,LEEME.txt,preparar.sh} "$dir/"
-    cp /usr/local/lib/libwgpu_native.so "$dir/lib/"
-    patchelf --set-rpath '$ORIGIN/lib' "$dir/$(basename "$program")"
     cp -R "$here/ejemplo" "$dir/ejemplo"
     [ -z "$blood" ] || cp -R "$blood" "$dir/blood"
 else
@@ -40,6 +38,5 @@ else
 fi
 
 cp "$here/../LICENSE" "$here/../NOTICE" "$dir/"
-# El IDE lleva dentro partes de Blood, y en Linux va además con wgpu-native.
+# El IDE lleva dentro partes de Blood.
 cp -R "$here/../licencias" "$dir/licencias"
-[ "$system" = linux ] || rm -r "$dir/licencias/wgpu-native"

@@ -1,0 +1,358 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Una ventana en X11 o en Wayland: su estado, lo que dice el servidor convertido en sucesos de `ui`, y
+/// sus fotogramas dibujados por `host.Canvas` y puestos en la ventana.
+///
+/// El estado de una ventana vive en una caja de `std.hot`, y el identificador de la ventana es el de esa caja.
+/// Toda función de aquí abajo recibe el estado mientras dura la llamada, y nada lo guarda entre una y otra.
+namespace host.linux
+
+
+pub struct Shell {
+    conn: u64
+    win: u32
+    gc: u32
+    root: u32
+    depth: u8
+    screen_w: u32
+    screen_h: u32
+    atoms: [u32; 15]
+    w_pt: u32
+    h_pt: u32
+    scale: f32
+    min_w: f32
+    min_h: f32
+    visible: bool
+    focused: bool
+    dead: bool
+    animating: bool
+    repaint: bool
+    next_tick: u64
+    title: str
+    keys: Keys
+    inbox: host.Queue
+    text: Text
+    canvas: host.Canvas
+    runs: Vec<host.Run>
+    glyphs: Vec<host.Glyph>
+    atlas_epoch: u64
+    clip: Clip
+    /// Si el servidor sabe de monitores.
+    randr: bool
+    shared: Shared
+    /// Lo que la ventana todavía no muestra de lo que contiene el lienzo.
+    owed: host.Damage
+    /// La conexión con un compositor de Wayland, cuando la ventana está ahí.
+    way: Way
+    /// Su marco, donde el compositor no dibuja ninguno.
+    trim: Trim
+    /// Los fotogramas dibujados y lo que tardaron, para `FLEAM_FRAMES`.
+    tally: host.Tally
+}
+
+fn Shell.on_wayland(s: Shell) -> bool { s.way.display != 0 }
+
+/// Lo que contiene la caja: el estado detrás de un solo puntero, para que prestarlo mueva tres palabras, y
+/// `linear`, para que nada pueda copiar una ventana por accidente.
+pub linear struct Slot { shell: Vec<Shell> }
+
+pub const KEY: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
+
+pub fn now_ns() -> u64 needs { C } {
+    let ts = Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock_gettime(1, mut ts)
+    ts.sec.to_u64() * 1000000000 + ts.nsec.to_u64()
+}
+
+/// Abre la ventana, en Wayland si esta es una sesión suya, y en X11 si no lo es o si no se puede. Nada
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Wl, Xcb, Shm, Xkb, Ft, Hb, Fc, Mem, C, std.Unsafe } {
+    let w_pt = if w == 0 { 800u32 } else { std.num.min<u64>(w, 16384).to_u32() }
+    let h_pt = if h == 0 { 600u32 } else { std.num.min<u64>(h, 16384).to_u32() }
+    if C.getenv(c"WAYLAND_DISPLAY") is .Some(_) { if open_on_wayland(w_pt, h_pt, title, (kind & 128) != 0) is .Some(s) { return .Some(move s) } }
+    open_on_x(w_pt, h_pt, title, (kind & 128) != 0)
+}
+
+/// cuando no hay servidor X en el que abrirla, o ningún texto con el que dibujar.
+fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> needs { Xcb, Xkb, Ft, Hb, Fc, C, std.Unsafe } {
+    let screen_n = 0i32
+    let conn = Xcb.connect(.None, mut screen_n)
+    if conn == 0 { return .None }
+    if Xcb.has_error(conn) != 0 {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let it = Xcb.roots(Xcb.get_setup(conn))
+    for _ in 0i32..screen_n { if it.rem > 1 { Xcb.screen_next(mut it) } }
+    let screen = it.data
+    if screen == 0 {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let root = u32_at(screen, 0)
+    let black = u32_at(screen, 12)
+    let visual = u32_at(screen, 32)
+    let depth = u8_at(screen, 38)
+    let win = Xcb.generate_id(conn)
+    // Exposición, estructura, propiedades, teclas, foco, botones y movimiento.
+    let events: u32 = 32768 | 131072 | 4194304 | 1 | 2 | 2097152 | 4 | 8 | 64
+    let _ = Xcb.create_window(conn, 0u8, win, root, 0i16, 0i16, w_pt.to_u16(), h_pt.to_u16(), 0u16, 1u16, visual, 2u32 | 2048u32, [black, events])
+    let gc = Xcb.generate_id(conn)
+    let _ = Xcb.create_gc(conn, gc, win, 0u32, [])
+    let atoms = atoms(conn)
+    if atoms[WM_PROTOCOLS] != 0u32 && atoms[WM_DELETE_WINDOW] != 0u32 { let _ = Xcb.change_property_atoms(conn, 0u8, win, atoms[WM_PROTOCOLS], ATOM_ATOM, 32u8, 1u32, [atoms[WM_DELETE_WINDOW]]) }
+    let .Some(text) = Text.open(1.0) else {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let s = Shell {
+        conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), atoms
+        w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
+        title: host.clean_title(title), keys: Keys.open(conn, root), trim: Trim.new()
+        inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
+        runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: host.NO_DAMAGE, way: Way.none()
+        tally: host.Tally.new()
+    }
+    put_title(s)
+    put_identity(s)
+    if s.visible { let _ = Xcb.map_window(conn, win) }
+    let _ = Xcb.flush(conn)
+    .Some(move s)
+}
+
+/// Con `FLEAM_FRAMES` puesta, dice lo que cuestan los fotogramas.
+fn report(s: Shell) needs { C } {
+    if C.getenv(c"FLEAM_FRAMES") is .None { return }
+    let line: [u8; 200] = [0u8; 200]
+    let n = s.tally.line(s.canvas.cols * s.canvas.rows, mut line)
+    if n > 0 { let _ = C.write(2, line, n) }
+}
+
+pub fn close(move s: Shell) needs { Wl, Xcb, Shm, Xkb, Ft, Hb, C, std.Unsafe } {
+    report(s)
+    s.shared.drop(s.conn)
+    s.clip.close()
+    if s.on_wayland() { s.trim.close() }
+    s.way.close()
+    let Shell { conn, win, keys, text, .. } = move s
+    Text.close(move text)
+    Keys.close(move keys)
+    if conn == 0 { return }
+    let _ = Xcb.destroy_window(conn, win)
+    let _ = Xcb.flush(conn)
+    Xcb.disconnect(conn)
+}
+
+fn set_size(mut s: Shell, w: u32, h: u32) needs { C } {
+    if w < 1u32 || h < 1u32 { return }
+    let w1 = std.num.min<u32>(w, 16384u32)
+    let h1 = std.num.min<u32>(h, 16384u32)
+    if w1 == s.w_pt && h1 == s.h_pt { return }
+    s.w_pt = w1
+    s.h_pt = h1
+    let _ = s.inbox.push(host.event(host.EV_RESIZE, 0u32, (w1 * 16u32).to_i32(), (h1 * 16u32).to_i32(), now_ns()))
+}
+
+/// Los modificadores pulsados durante un suceso del puntero: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
+fn point_mods(state: u16) -> u32 {
+    (if (state & 4u16) != 0u16 { host.MOD_CMD } else { 0u32 }) | (if (state & 1u16) != 0u16 { host.MOD_SHIFT } else { 0u32 })
+        | (if (state & 8u16) != 0u16 { host.MOD_ALT } else { 0u32 }) | (if (state & 64u16) != 0u16 { host.MOD_CTRL } else { 0u32 })
+}
+
+/// Recoge lo que ha enviado el servidor, lo pone en la cola como sucesos de `ui` y muestra lo que se debe. Una
+/// respuesta que hubo que esperar para mostrar puede traer consigo sucesos que no contaría ninguna espera.
+fn pump(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    take_events(mut s)
+    if show(mut s) { take_events(mut s) }
+}
+
+fn take_events(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    let exposed = false
+    loop {
+        let ev = Xcb.poll_for_event(s.conn)
+        if ev == 0 { break }
+        let raw = u8_at(ev, 0)
+        let kind = raw & 0x7Fu8
+        s.keys.heed(ev, kind)
+        if kind == 33u8 {
+            if s.atoms[WM_DELETE_WINDOW] != 0u32 && u32_at(ev, 8) == s.atoms[WM_PROTOCOLS] && u32_at(ev, 12) == s.atoms[WM_DELETE_WINDOW] {
+                let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+            }
+        } else if kind == 22u8 {
+            let es = s.scale
+            let nw = std.f32.round(u16_at(ev, 20).to_f32() / es)
+            let nh = std.f32.round(u16_at(ev, 22).to_f32() / es)
+            if nw >= 1.0 && nh >= 1.0 { set_size(mut s, nw.to_u32(), nh.to_u32()) }
+        } else if kind == 2u8 {
+            let repeat = s.keys.pressed(ev)
+            key_down(mut s, u8_at(ev, 1).to_u32(), repeat)
+        } else if kind == 3u8 {
+            s.keys.released(ev)
+        } else if kind == 9u8 || kind == 10u8 {
+            s.keys.has_rel = false
+            // Ni una captura del teclado (un menú, un arrastre del gestor) ni el foco del propio puntero mueven el foco.
+            if u8_at(ev, 8) == 0u8 && u8_at(ev, 1) != 5u8 {
+                s.keys.unfocus()
+                let on = kind == 9u8
+                if s.focused != on {
+                    s.focused = on
+                    let _ = s.inbox.push(host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now_ns()))
+                }
+            }
+        } else if kind == 6u8 {
+            let _ = s.inbox.push(host.event(host.EV_MOVE, point_mods(u16_at(ev, 28)), host.fp16(i16_at(ev, 24).to_f32() / s.scale), host.fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+        } else if kind == 4u8 || kind == 5u8 {
+            let button = u8_at(ev, 1)
+            if button == 1u8 {
+                let _ = s.inbox.push(host.event(if kind == 4u8 { host.EV_DOWN } else { host.EV_UP }, point_mods(u16_at(ev, 28)), host.fp16(i16_at(ev, 24).to_f32() / s.scale), host.fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+            } else if kind == 4u8 && (button == 4u8 || button == 5u8) {
+                let _ = s.inbox.push(host.event(host.EV_SCROLL, 0u32, 0, (if button == 4u8 { 24 } else { -24 }) * 16, now_ns()))
+            }
+        } else if kind == 12u8 {
+            // El lienzo tiene lo que la ventana ha de mostrar, salvo que todavía no se haya dibujado nada.
+            if s.tally.frames == 0 { exposed = true } else { s.owe(u16_at(ev, 8).to_u64(), u16_at(ev, 10).to_u64(), u16_at(ev, 12).to_u64(), u16_at(ev, 14).to_u64()) }
+        } else if kind == 19u8 {
+            if u32_at(ev, 8) == s.win { exposed = true }
+        } else if kind == 17u8 {
+            // La ha destruido otro programa: ya no queda nada en lo que dibujar.
+            if u32_at(ev, 8) == s.win { die(mut s) }
+        } else if kind == 28u8 {
+            clip_property(mut s, ev)
+        } else if kind == 29u8 {
+            clip_lost(mut s, ev)
+        } else if kind == 30u8 {
+            clip_asked(mut s, ev)
+        } else if kind == 31u8 {
+            clip_answer(mut s, ev)
+        } else if s.shared.event != 0u8 && kind == s.shared.event { s.shared.taken() }
+        C.free(ev)
+    }
+    if exposed && s.visible && !s.dead { s.repaint = true }
+}
+
+/// Se entera de lo que ha pasado, esté donde esté la ventana.
+fn catch_up(mut s: Shell) needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    if s.dead { return }
+    if s.on_wayland() {
+        way_pump(mut s)
+        way_repeat(mut s)
+    } else {
+        pump(mut s)
+        if Xcb.has_error(s.conn) != 0 { die(mut s) }
+    }
+    // El teclado solo anota la combinación de pantalla completa: la que pasa a ella es la ventana.
+    if s.keys.full {
+        s.keys.full = false
+        if !s.dead { let _ = toggle_fullscreen(mut s) }
+    }
+}
+
+/// Espera `wait_ms` como mucho a que haya algo que contar, y lo cuenta.
+pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
+    catch_up(mut s)
+    let now = now_ns()
+    let repaint = (s.repaint || s.trim.stale) && !s.dead && s.visible
+    if s.animating && s.next_tick == 0 { s.next_tick = now }
+    if s.inbox.is_empty() && !repaint {
+        let timeout = std.num.min<u64>(wait_ms, 2000).to_i32()
+        if s.animating { timeout = std.num.min<i32>(timeout, host.ms_until(s.next_tick, now)) }
+        if s.dead {
+            let none: [PollFd; 0] = []
+            let _ = C.poll(mut none, timeout)
+        } else if s.on_wayland() {
+            if s.way.repeats_at() is .Some(when) { timeout = std.num.min<i32>(timeout, host.ms_until(when, now)) }
+            if !way_wait(mut s, timeout) { die(mut s) }
+        } else {
+            let _ = Xcb.flush(s.conn)
+            let fds: [PollFd; 1] = [PollFd { fd: Xcb.get_fd(s.conn), events: 1i16, revents: 0i16 }]
+            if C.poll(mut fds, timeout) > 0 && (fds[0].revents & 0x38i16) != 0i16 { die(mut s) }
+        }
+    }
+    catch_up(mut s)
+    now = now_ns()
+    if s.animating && now >= s.next_tick {
+        let _ = s.inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
+        s.next_tick = now + host.TICK_NS
+    }
+    let n = s.inbox.drain(mut out)
+    // La ventana quedó al descubierto, o ha cambiado su marco: se vuelve a pedir lo que muestra, como un
+    // cambio de tamaño al que ya tiene.
+    if (s.repaint || s.trim.stale) && s.inbox.is_empty() {
+        let had = s.dead || !s.visible
+        for i in 0..n { if out[i].kind == host.EV_RESIZE { had = true } }
+        if !had && n < out.len {
+            out[n] = host.event(host.EV_RESIZE, 0u32, (s.w_pt * 16u32).to_i32(), (s.h_pt * 16u32).to_i32(), now)
+            if s.repaint { s.canvas.forget() }
+            n += 1
+            had = true
+        }
+        if had {
+            s.repaint = false
+            s.trim.stale = false
+        }
+    }
+    n
+}
+
+/// Se ha ido el servidor: a `ui` se le dice que salga, una vez, y la conexión muerta no se vuelve a leer nunca.
+fn die(mut s: Shell) needs { C } {
+    if s.dead { return }
+    s.dead = true
+    let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+}
+
+/// Dibuja un fotograma y muestra lo que cambió. Devuelve los microsegundos que tardó, nunca 0 si se mostró.
+pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], flags: u64, sidebar_w: f32) -> u64 needs { Wl, Xcb, Shm, Ft, Hb, Mem, C, std.Unsafe } {
+    if s.dead { return 0 }
+    if (flags & 8) != 0 { return 0 }
+    let active = (flags & 1) != 0
+    if !s.visible {
+        if !active { s.animating = false }
+        return 0
+    }
+    if active && !s.animating { s.next_tick = now_ns() + host.TICK_NS }
+    s.animating = active
+    let t0 = now_ns()
+    // Un tamaño nuevo se toma aquí y no cuando se sabe: eso ocurre dentro de llamadas que no pueden pedir memoria.
+    s.canvas.resize(std.f32.round(s.w_pt.to_f32() * s.scale).to_u64(), std.f32.round(s.h_pt.to_f32() * s.scale).to_u64(), s.scale)
+    s.text.set_scale(s.scale)
+    s.text.frame(runs, text, clips, mut s.runs, mut s.glyphs)
+    if s.text.atlas.epoch != s.atlas_epoch {
+        s.atlas_epoch = s.text.atlas.epoch
+        s.canvas.forget()
+    }
+    let ts = now_ns()
+    let d = s.canvas.paint(quads, clips, s.runs.view_of(), s.glyphs.view_of(), s.text.atlas.px.view_of(), sidebar_w)
+    // Lo que pidió un fotograma y no se dibujó se va sumando durante toda la vida de la ventana.
+    s.tally.undrawn += s.canvas.skipped
+    s.canvas.skipped = 0
+    let t1 = now_ns()
+    s.owed = host.joined(s.owed, d)
+    if s.on_wayland() {
+        way_trim(mut s)
+        way_show(mut s)
+        let _ = Wl.flush(s.way.display)
+    } else { let _ = show(mut s) }
+    let t2 = now_ns()
+    s.tally.frames += 1
+    s.tally.shape_ns += ts - t0
+    s.tally.paint_ns += t1 - ts
+    s.tally.show_ns += t2 - t1
+    s.tally.tiles += d.tiles
+    std.num.max<u64>((t2 - t0) / 1000, 1)
+}
+
+pub fn set_title(mut s: Shell, title: [u8]) needs { Wl, Xcb, Mem, C, std.Unsafe } {
+    s.title = host.clean_title(title)
+    if s.on_wayland() { if !s.dead { s.way.put_title(s.title); s.trim.titles += 1; trim_changed(mut s) }; return }
+    put_title(s)
+    let _ = Xcb.flush(s.conn)
+}
+
+pub fn set_visible(mut s: Shell, visible: bool) -> u64 needs { Wl, Xcb, Xkb, Mem, C, std.Unsafe } {
+    if s.dead || s.visible == visible { return 0 }
+    s.visible = visible
+    if s.on_wayland() { return way_set_visible(mut s) }
+    let _ = if visible { Xcb.map_window(s.conn, s.win) } else { Xcb.unmap_window(s.conn, s.win) }
+    let _ = Xcb.flush(s.conn)
+    1
+}

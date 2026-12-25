@@ -1,0 +1,279 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las funciones que `ui` pide a su anfitrión, `blood_ui_*`, definidas en Blood. Las que dibujan o miden
+/// toman prestado de su caja el trabajo de la ventana y lo devuelven; las demás solo necesitan su celda, y
+/// llaman a Windows con el trabajo en su caja, porque Windows puede llamar de vuelta.
+///
+/// `ui` marca muchas de las funciones que llaman a estas como que no piden memoria, y la que se pida aquí
+/// cuenta contra ellas: ninguna pide memoria en el montón de Blood salvo `open`, `present_frame`,
+/// `set_title` y `font`, a las que `ui` llama desde sitios sin ese límite.
+namespace host.windows
+
+/// Lo que este anfitrión sabe hacer más allá de lo básico, según pregunta `ui`: esconder la ventana a quien
+/// graba la pantalla, contar a los lectores de pantalla qué hay en ella, y admitir texto de métodos de entrada.
+const CAPS: u64 = 1024 | 8192 | 16384
+
+@target(os: "windows")
+@export("blood_ui_capabilities")
+pub fn ui_capabilities() -> u64 { CAPS }
+
+@target(os: "windows")
+@export("blood_ui_now_ns")
+pub fn ui_now_ns() -> u64 { provide { Sys } { now_ns() } }
+
+@target(os: "windows")
+@export("blood_ui_open")
+pub fn ui_open(w: u64, h: u64, title: [u8], kind: u64) -> u64 { provide { std.Unsafe, Sys } { provide { Dw } { open(w, h, title, kind) } } }
+
+@target(os: "windows")
+@export("blood_ui_close")
+pub fn ui_close(window: u64) -> u64 {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    std.hot.box_retire<Slot>(move lease)
+    provide { std.Unsafe, Sys } { provide { Dw } { drop_slot(move slot) } }
+    0
+}
+
+@target(os: "windows")
+@export("blood_ui_adopt")
+pub fn ui_adopt(window: u64) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys, Access, host.Heap } {
+        if !adopt(cell) { return 0 }
+        // El bucle que se hace cargo de ella la describe a los lectores de pantalla desde cero.
+        provide { Uia } { tree_end(cell, 0) }
+        window
+    }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_visible")
+pub fn ui_set_visible(window: u64, visible: u64) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_visible(cell, visible != 0) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_title")
+pub fn ui_set_title(window: u64, title: [u8]) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_title(cell, title) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_theme")
+pub fn ui_set_theme(window: u64, light: u64) -> u64 {
+    if light > 1 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_theme(cell, light != 0) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_window_level")
+pub fn ui_set_window_level(window: u64, level: u64) -> u64 {
+    if level > 4 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_level(cell, level) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_logical_size")
+pub fn ui_set_logical_size(window: u64, w_pt: u32, h_pt: u32) {
+    let .Some(cell) = cell_of(window) else { return }
+    provide { std.Unsafe, Sys } { set_logical_size(cell, w_pt, h_pt) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_min_size")
+pub fn ui_set_min_size(window: u64, min_w_pt: f32, min_h_pt: f32) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_min_size(cell, min_w_pt, min_h_pt) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_cursor")
+pub fn ui_set_cursor(window: u64, kind: u32) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_cursor(cell, kind) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_overlay_hits")
+pub fn ui_set_overlay_hits(window: u64, rects: [ui.engine.ClipRect], blocking_len: u64) -> u64 {
+    let _ = window
+    if blocking_len > rects.len || rects.len > 16384 { 0 } else { 1 }
+}
+
+@target(os: "windows")
+@export("blood_ui_toggle_fullscreen")
+pub fn ui_toggle_fullscreen(window: u64) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { toggle_full(cell) }
+}
+
+@target(os: "windows")
+@export("blood_ui_post_event")
+pub fn ui_post_event(window: u64, kind: u64, mods: u64, a: i64, b: i64) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { if note(cell, host.event(kind.to_u32(), mods.to_u32(), a.to_i32(), b.to_i32(), now_ns())) { 1 } else { 0 } }
+}
+
+@target(os: "windows")
+@export("blood_ui_poll")
+pub fn ui_poll(window: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 {
+    if ev.len == 0 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { poll(window, cell, wait_ms, mut ev) }
+}
+
+@target(os: "windows")
+@export("blood_ui_poll_live")
+pub fn ui_poll_live(window: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent], on_live: Option<std.ffi.CFn<ui.LiveEventCAbi>>, ctx: u64) -> u64 {
+    if ev.len == 0 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    let .Some(f) = on_live else { return provide { std.Unsafe, Sys } { poll(window, cell, wait_ms, mut ev) } }
+    provide { std.Unsafe, Sys } { provide { Calls } { poll_live(window, cell, wait_ms, mut ev, f.raw(), ctx) } }
+}
+
+@target(os: "windows")
+@export("blood_ui_wait")
+pub fn ui_wait(wait_ms: u64) {
+    if wait_ms == 0 { return }
+    provide { std.Unsafe, Sys } {
+        doze(std.num.min<u64>(wait_ms, 2000).to_i32())
+        pump()
+    }
+}
+
+@target(os: "windows")
+@export("blood_ui_present_frame")
+pub fn ui_present_frame(
+    window: u64, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], icons: [ui.engine.IconRun], runs: [ui.engine.TextRun], text_bytes: [u8]
+    strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect], flags: u64, sidebar_w_milli: u64,
+) -> u64 {
+    let extra = tris.len + icons.len + strokes.len + images.len
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    slot.shell[0].tally.undrawn += extra
+    let us = provide { std.Unsafe, Sys } { provide { Dw } { present(mut slot.shell[0], quads, runs, text_bytes, clips, flags, sidebar_w_milli.to_f32() / 256.0) } }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    us
+}
+
+@target(os: "windows")
+@export("blood_ui_gpu_fence")
+pub fn ui_gpu_fence(window: u64, token: u64) -> u64 { let _ = window; let _ = token; 0 }
+
+@target(os: "windows")
+@export("blood_ui_font")
+pub fn ui_font(window: u64, face: u64, spec: [u8], weight: u64) -> u64 {
+    let name = std.text.from_utf8_lossy(spec)
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let ok = provide { std.Unsafe, Sys } { provide { Dw } { slot.shell[0].text.register(face, name, weight) } }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    if ok { 1 } else { 0 }
+}
+
+@target(os: "windows")
+@export("blood_ui_measure_text")
+pub fn ui_measure_text(window: u64, text: [u8], size_pt: f32, weight: u64, family: [u8]) -> f32 {
+    let _ = family
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0.0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let w = provide { std.Unsafe, Sys } { provide { Dw } { slot.shell[0].text.measure(text, size_pt, weight) } }
+    std.hot.box_restore<Slot>(move lease, move slot)
+    w
+}
+
+@target(os: "windows")
+@export("blood_ui_font_metrics")
+pub fn ui_font_metrics(window: u64, size_pt: f32, face: u64, mut out: [f32]) -> u64 {
+    if out.len < 4 { return 0 }
+    let ticket: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move ticket)
+    let m = slot.shell[0].text.metrics(size_pt, face)
+    std.hot.box_restore<Slot>(move lease, move slot)
+    let .Some(v) = m else { return 0 }
+    for i in 0..4u64 { out[i] = v[i] }
+    4
+}
+
+@target(os: "windows")
+@export("blood_ui_clipboard_read")
+pub fn ui_clipboard_read(window: u64, mut out: [u8]) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { clip_read(cell, mut out) }
+}
+
+@target(os: "windows")
+@export("blood_ui_clipboard_write")
+pub fn ui_clipboard_write(window: u64, text: [u8]) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { clip_write(cell, text) }
+}
+
+@target(os: "windows")
+@export("blood_ui_window_display")
+pub fn ui_window_display(window: u64, mut out: [ui.DisplayMetrics]) -> u64 {
+    if out.len < 1 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    let .Some(d) = provide { std.Unsafe, Sys } { display(cell) } else { return 0 }
+    out[0] = d
+    1
+}
+
+@target(os: "windows")
+@export("blood_ui_a11y_update")
+pub fn ui_a11y_update(window: u64, nodes: [ui.engine.A11yNode], removed: [u64], text_bytes: [u8], focus_id: u64, focus_changed: u64) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    let taken = provide { std.Unsafe, Sys, Access, host.Heap } { provide { Uia } { tree_update(cell, nodes, removed, text_bytes, if focus_changed != 0 { .Some(focus_id) } else { .None }) } }
+    if taken { 1 } else { 0 }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_ime_cursor")
+pub fn ui_set_ime_cursor(window: u64, cursor: [ui.ImeCursor]) -> u64 {
+    if cursor.len == 0 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_caret(cell, cursor[0]) }
+}
+
+@target(os: "windows")
+@export("blood_ui_ime_preedit")
+pub fn ui_ime_preedit(window: u64, mut out: [u8]) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe } { composing_text(cell, mut out) }
+}
+
+@target(os: "windows")
+@export("blood_ui_ime_commit")
+pub fn ui_ime_commit(window: u64, mut out: [u8]) -> u64 {
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe } { settled_text(cell, mut out) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_screen_share_private")
+pub fn ui_set_screen_share_private(window: u64, hidden: u64) -> u64 {
+    if hidden > 1 { return 0 }
+    let .Some(cell) = cell_of(window) else { return 0 }
+    provide { std.Unsafe, Sys } { set_private(cell, hidden != 0) }
+}
+
+@target(os: "windows")
+@export("blood_ui_set_panel_origin")
+pub fn ui_set_panel_origin(window: u64, x: f32, y: f32) -> u64 { let _ = window; let _ = x; let _ = y; 0 }
+
+@target(os: "windows")
+@export("blood_ui_watch_fd")
+pub fn ui_watch_fd(window: u64, fd: i32, event_kind: u32) -> u64 { let _ = window; let _ = fd; let _ = event_kind; 0 }
+
+@target(os: "windows")
+@export("blood_ui_rearm_fd")
+pub fn ui_rearm_fd(watch: u64) -> u64 { let _ = watch; 0 }
+
+@target(os: "windows")
+@export("blood_ui_unwatch_fd")
+pub fn ui_unwatch_fd(watch: u64) -> u64 { let _ = watch; 0 }

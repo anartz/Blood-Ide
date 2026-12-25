@@ -1,0 +1,592 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El teclado contra xkbcommon y las distribuciones que tiene el sistema, sin servidor X: se compila un
+/// mapa de teclas por su nombre y se entrega como texto, como haría un compositor de Wayland, y en él se
+/// pulsan teclas por sus números, que son los de evdev más 8.
+namespace host.linux
+
+/// Lo que solo las pruebas piden a xkbcommon: un mapa de teclas como texto.
+extern service Probe {
+    fn keymap_text(map: u64, form: i32) -> u64 = "xkb_keymap_get_as_string"
+}
+
+const K_2: u32 = 11
+const K_TAB: u32 = 23
+const K_Q: u32 = 24
+const K_W: u32 = 25
+const K_E: u32 = 26
+const K_Y: u32 = 29
+const K_BRACKET: u32 = 34
+const K_ENTER: u32 = 36
+const K_A: u32 = 38
+const K_F: u32 = 41
+const K_K: u32 = 45
+const K_SEMICOLON: u32 = 47
+const K_APOSTROPHE: u32 = 48
+const K_SHIFT: u32 = 50
+const K_Z: u32 = 52
+const K_C: u32 = 54
+const K_SPACE: u32 = 65
+const K_KP4: u32 = 83
+const K_KP1: u32 = 87
+const K_KPDOT: u32 = 91
+const K_F11: u32 = 95
+const K_KPENTER: u32 = 104
+const K_LEFT: u32 = 113
+const K_DELETE: u32 = 119
+
+const HELD_NUM: u32 = 16
+const HELD_ALTGR: u32 = 128
+
+/// Escribe un nombre en `at`, con el cero que lo termina, y devuelve dónde va el siguiente.
+fn put_name(at: u64, name: str) -> u64 needs { std.Unsafe } {
+    for j in 0..name.len() { poke8(at + j, name.byte(j)) }
+    poke8(at + name.len(), 0u8)
+    at + name.len() + 1
+}
+
+/// Un teclado con la distribución que describen unos nombres, dada como texto.
+fn board(layout: str, variant: str, options: str) -> Keys needs { Xkb, Probe, C, std.Unsafe } {
+    let k = Keys.new()
+    // Cinco punteros, y luego aquello a lo que apuntan: reglas, modelo, distribución, variante, opciones.
+    let names = C.calloc(1, 512)
+    let at = names + 40
+    poke64(names, at)
+    at = put_name(at, "evdev")
+    poke64(names + 8, at)
+    at = put_name(at, "pc105")
+    poke64(names + 16, at)
+    at = put_name(at, layout)
+    poke64(names + 24, at)
+    at = put_name(at, variant)
+    poke64(names + 32, at)
+    let _ = put_name(at, options)
+    let map = Xkb.keymap_from_names(k.ctx, names, 0)
+    C.free(names)
+    assert map != 0
+    let text = Probe.keymap_text(map, 1)
+    Xkb.keymap_unref(map)
+    assert text != 0
+    let len: u64 = 0
+    while u8_at(text, len) != 0u8 { len += 1 }
+    assert k.take_text(text, len)
+    C.free(text)
+    k
+}
+
+/// Lo que espera en una cola, en orden: `t` para texto y `k` para una tecla, los modificadores que venían
+/// con ella (C Ctrl, S Shift, A Alt, W Super, R una repetición), y el carácter o el código de la tecla;
+/// `q` para una petición de salir.
+fn told(mut q: host.Queue) -> str {
+    let out: [ui.engine.HostEvent; 64] = [host.event(0u32, 0u32, 0, 0, 0); 64]
+    let n = q.drain(mut out)
+    let s = ""
+    for i in 0..n {
+        let e = out[i]
+        if !s.is_empty() { s.push(" ") }
+        if e.kind == host.EV_QUIT { s.push("q"); continue }
+        s.push(if e.kind == host.EV_TEXT { "t" } else if e.kind == host.EV_KEY { "k" } else { "?" })
+        if (e.mods & host.MOD_CMD) != 0u32 { s.push("C") }
+        if (e.mods & host.MOD_SHIFT) != 0u32 { s.push("S") }
+        if (e.mods & host.MOD_ALT) != 0u32 { s.push("A") }
+        if (e.mods & host.MOD_CTRL) != 0u32 { s.push("W") }
+        if (e.mods & host.MOD_REPEAT) != 0u32 { s.push("R") }
+        s.push(":")
+        let code = if e.kind == host.EV_TEXT { e.b } else { e.a }
+        if code > 32 && code != 127 && code < 0xF700 { std.text.push_scalar(mut s, code.to_u32()) } else { s = "${s}${code}" }
+    }
+    s
+}
+
+/// Pulsa teclas una detrás de otra con unos modificadores mantenidos, y dice qué salió de ellas.
+fn typed(mut k: Keys, held: u32, keys: [u32]) -> str needs { Xkb } {
+    let q = host.Queue.new()
+    k.set_state(held & ~HELD_LOCK & ~HELD_NUM, 0u32, held & (HELD_LOCK | HELD_NUM), 0u32)
+    for key in keys { k.down(mut q, key, false, 7) }
+    told(mut q)
+}
+
+@target(os: "linux")
+test "los cinco nombres de un mapa de teclas se distinguen, y unas opciones que están pero vacías cuentan" {
+    let text: [u8; 1024] = [0u8; 1024]
+    let all = b"evdev\0pc105\0es\0cat\0compose:menu\0"
+    for i in 0..all.len { text[i] = all[i] }
+    let at = name_starts(text, all.len)
+    assert at[0] == 0 && at[1] == 6 && at[2] == 12 && at[3] == 15 && at[4] == 19
+    // Sin variante, y con unas opciones que dicen que no hay ninguna.
+    let plain = b"evdev\0pc105\0us\0\0\0"
+    let text2: [u8; 1024] = [0u8; 1024]
+    for i in 0..plain.len { text2[i] = plain[i] }
+    let at2 = name_starts(text2, plain.len)
+    assert at2[2] == 12 && at2[3] == plain.len && at2[4] == 16
+    // Cortado: lo que no está falta, también las opciones.
+    let short = b"evdev\0pc105\0us"
+    let text3: [u8; 1024] = [0u8; 1024]
+    for i in 0..short.len { text3[i] = short[i] }
+    let at3 = name_starts(text3, short.len)
+    assert at3[2] == 12 && at3[3] == short.len && at3[4] == short.len
+    let none: [u8; 1024] = [0u8; 1024]
+    let at4 = name_starts(none, 4)
+    assert at4[0] == 4 && at4[1] == 4 && at4[2] == 4 && at4[3] == 4
+}
+
+@target(os: "linux")
+test "el texto se lee como UTF-8, solo caracteres enteros" {
+    let text: [u8; 256] = [0u8; 256]
+    // a, ñ, €, y una cara de más allá de los primeros 65.536.
+    let bytes = [0x61u8, 0xC3u8, 0xB1u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    for i in 0..10u64 { text[i] = bytes[i] }
+    assert char_at(text, 0, 10) == (0x61u32, 1) && char_at(text, 1, 10) == (0xF1u32, 2)
+    assert char_at(text, 3, 10) == (0x20ACu32, 3) && char_at(text, 6, 10) == (0x1F600u32, 4)
+    // Cortado por el medio, empezado por el medio, más largo de lo necesario, y la mitad de un par.
+    assert char_at(text, 6, 9) == (0u32, 0) && char_at(text, 2, 10) == (0u32, 0)
+    let odd: [u8; 256] = [0u8; 256]
+    odd[0] = 0xC0u8; odd[1] = 0xAFu8; odd[2] = 0xEDu8; odd[3] = 0xA0u8; odd[4] = 0x80u8
+    assert char_at(odd, 0, 5) == (0u32, 0) && char_at(odd, 2, 5) == (0u32, 0)
+}
+
+@target(os: "linux")
+test "lo que no viaja como texto no se envía como texto" {
+    let q = host.Queue.new()
+    for ch in [0u32, 8u32, 13u32, 27u32, 31u32, 127u32, 0xD800u32, 0xDFFFu32, 0xF700u32, 0xF8FFu32, 0x110000u32] { push_text(mut q, ch, 0u32, 1) }
+    assert q.is_empty()
+    for ch in [32u32, 0xF1u32, 0x20ACu32, 0xF6FFu32, 0xF900u32, 0x1F600u32, 0x10FFFFu32] { push_text(mut q, ch, 0u32, 1) }
+    let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+    assert q.drain(mut out) == 7 && out[0].kind == host.EV_TEXT && out[0].a == 0 && out[0].b == 32 && out[6].b == 0x10FFFF
+}
+
+@target(os: "linux")
+test "un teclado español escribe sus letras, con Shift, AltGr y Caps Lock" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, 0u32, [K_A, K_SEMICOLON, K_2]) == "t:a t:ñ t:2"
+        assert typed(mut k, HELD_SHIFT, [K_A, K_SEMICOLON, K_2]) == "tS:A tS:Ñ tS:\""
+        // El tercer nivel escribe sin ningún modificador en el suceso: AltGr no es Alt.
+        assert typed(mut k, HELD_ALTGR, [K_2, K_E, K_BRACKET, K_Q]) == "t:@ t:€ t:[ t:@"
+        assert typed(mut k, HELD_ALTGR | HELD_SHIFT, [K_Q]) == "tS:Ω"
+        assert typed(mut k, HELD_LOCK, [K_A, K_SEMICOLON, K_2]) == "t:A t:Ñ t:2"
+        assert typed(mut k, HELD_LOCK | HELD_SHIFT, [K_A]) == "tS:a"
+        // Alt también escribe, y dice que estaba pulsado.
+        assert typed(mut k, HELD_ALT, [K_A]) == "tA:a"
+        assert k.mods() == host.MOD_ALT
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "las teclas con nombre son sucesos de tecla con los códigos del Mac" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        assert typed(mut k, 0u32, [K_ENTER, K_TAB, K_SPACE, K_LEFT, K_DELETE, K_KPENTER, 9u32, 22u32]) == "k:13 k:9 k:32 k:63234 k:63272 k:13 k:27 k:127"
+        // Shift+Tab es un símbolo aparte en X, y es Tab de todos modos.
+        assert typed(mut k, HELD_SHIFT, [K_TAB, K_LEFT, K_SPACE]) == "kS:9 kS:63234 kS:32"
+        assert typed(mut k, HELD_CONTROL, [K_LEFT, K_ENTER]) == "kC:63234 kC:13"
+        // De F1 a F12; solo F11 es de la ventana.
+        assert typed(mut k, 0u32, [67u32, 76u32, 96u32]) == "k:63236 k:63245 k:63247"
+        assert typed(mut k, HELD_SHIFT, [K_F11]) == "kS:63246"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "el teclado numérico escribe cifras con Num Lock y mueve sin él, y Shift convierte lo uno en lo otro" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, HELD_NUM, [K_KP1, K_KP4, K_KPDOT]) == "t:1 t:4 t:."
+        assert typed(mut k, 0u32, [K_KP1, K_KP4, K_KPDOT]) == "k:63275 k:63234 k:63272"
+        assert typed(mut k, HELD_NUM | HELD_SHIFT, [K_KP1, K_KP4]) == "kS:63275 kS:63234"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una combinación con Ctrl o Super es un suceso de tecla con la letra en minúscula" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_K, K_C, K_2, K_SEMICOLON]) == "kC:k kC:c kC:2 kC:ñ"
+        assert typed(mut k, HELD_CONTROL | HELD_SHIFT, [K_K, K_2]) == "kCS:k kCS:\""
+        assert typed(mut k, HELD_CONTROL | HELD_LOCK, [K_K]) == "kC:k"
+        assert typed(mut k, HELD_SUPER, [K_K]) == "kW:k"
+        assert typed(mut k, HELD_CONTROL | HELD_ALT, [K_K]) == "kCA:k"
+        // El nivel cuenta: Ctrl+AltGr+` es Ctrl+[ en este teclado, y Ctrl+AltGr+E sigue siendo el euro.
+        assert typed(mut k, HELD_CONTROL | HELD_ALTGR, [K_BRACKET, K_E]) == "kC:[ kC:€"
+        // Una tecla muerta no nombra nada.
+        assert typed(mut k, HELD_CONTROL, [K_APOSTROPHE]) == ""
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "Ctrl+Q pide salir, y F11 o Ctrl+Super+F la pantalla completa, una sola vez si la tecla se mantiene" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_Q]) == "q" && typed(mut k, HELD_CONTROL | HELD_SHIFT, [K_Q]) == "q" && typed(mut k, HELD_CONTROL | HELD_ALT, [K_Q]) == "q"
+        assert typed(mut k, HELD_CONTROL | HELD_SUPER, [K_Q]) == "kCW:q" && typed(mut k, HELD_SUPER, [K_Q]) == "kW:q" && typed(mut k, 0u32, [K_Q]) == "t:q"
+        assert !k.full
+        assert typed(mut k, 0u32, [K_F11]) == "" && k.full
+        k.full = false
+        assert typed(mut k, HELD_CONTROL | HELD_SUPER, [K_F]) == "" && k.full
+        k.full = false
+        assert typed(mut k, HELD_CONTROL, [K_F]) == "kC:f" && typed(mut k, HELD_CONTROL, [K_F11]) == "kC:63246" && !k.full
+        // Mantenida, la tecla llega una y otra vez: la ventana no debe ir y venir.
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_F11, true, 1)
+        assert !k.full && q.is_empty()
+        // Salir no tiene eso en cuenta.
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 0u32)
+        k.down(mut q, K_Q, true, 1)
+        assert told(mut q) == "q"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una repetición lo dice en una tecla, en una combinación y en un texto" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_A, true, 1)
+        k.down(mut q, K_ENTER, true, 1)
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 0u32)
+        k.down(mut q, K_K, true, 1)
+        assert told(mut q) == "tR:a kR:13 kCR:k"
+        assert k.repeats(K_A) && !k.repeats(K_SHIFT)
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una tecla muerta y la letra que la sigue son un carácter, y nada más que eso" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        // ´ y luego a; ` y luego e; ¨ (con Shift) y luego u: el modificador de en medio no la rompe.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_A, K_BRACKET, K_E]) == "t:á t:è"
+        assert typed(mut k, HELD_SHIFT, [K_APOSTROPHE]) == "" && typed(mut k, 0u32, [K_SHIFT, 30u32]) == "t:ü"
+        // Con un espacio es el propio acento, y sin espacio; dos veces, el acento.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_SPACE, K_APOSTROPHE, K_APOSTROPHE]) == "t:' t:´"
+        // Una tecla que no forma nada con ella no escribe nada, y ella después tampoco.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_Q, K_Q]) == "t:q"
+        assert typed(mut k, 0u32, [K_APOSTROPHE, 22u32, 22u32]) == "k:127"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una tecla muerta mantenida calla, y también la tecla que termina su secuencia" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_APOSTROPHE, false, 1)
+        k.down(mut q, K_APOSTROPHE, true, 1)
+        k.down(mut q, K_APOSTROPHE, true, 1)
+        assert q.is_empty()
+        k.down(mut q, K_A, false, 1)
+        k.down(mut q, K_A, true, 1)
+        assert told(mut q) == "t:á"
+        // Una tecla por sí sola se repite como siempre.
+        k.down(mut q, K_A, false, 1)
+        k.down(mut q, K_A, true, 1)
+        assert told(mut q) == "t:a tR:a"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una combinación rompe una secuencia y sigue siendo una combinación, y perder el teclado la abandona" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, 0u32, [K_APOSTROPHE]) == ""
+        assert typed(mut k, HELD_CONTROL, [K_C]) == "kC:c"
+        assert typed(mut k, 0u32, [K_A]) == "t:a"
+        assert typed(mut k, 0u32, [K_APOSTROPHE]) == ""
+        assert typed(mut k, HELD_ALT, [K_A]) == "tA:a"
+        assert typed(mut k, 0u32, [K_A, K_APOSTROPHE]) == "t:a"
+        k.unfocus()
+        assert typed(mut k, 0u32, [K_A]) == "t:a"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "lo que compone una secuencia llega entero, y las teclas del quinto nivel la dejan abierta" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let q = host.Queue.new()
+        // Un acento agudo y una a cirílica: la letra y el acento que lleva encima, dos caracteres.
+        assert k.composes(mut q, 0xfe51u32, 0u32, false, 1) && k.composes(mut q, 0x6c1u32, 0u32, false, 1)
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        assert q.drain(mut out) == 2 && out[0].kind == host.EV_TEXT && out[0].b == 0x430 && out[1].b == 0x301
+        // La tecla Compose, y luego dos más.
+        assert k.composes(mut q, 0xff20u32, 0u32, false, 1) && k.composes(mut q, 0x27u32, 0u32, false, 1) && k.composes(mut q, 0x65u32, 0u32, false, 1)
+        assert told(mut q) == "t:é"
+        // El paso al quinto nivel en medio, como el propio Shift, no forma parte de la secuencia.
+        assert k.composes(mut q, 0xfe51u32, 0u32, false, 1)
+        assert !k.composes(mut q, 0xfe11u32, 0u32, false, 1) && !k.composes(mut q, 0xffe1u32, 0u32, false, 1)
+        assert k.composes(mut q, 0x61u32, 0u32, false, 1) && told(mut q) == "t:á"
+        // Una tecla sin nada que componer no entra.
+        assert !k.composes(mut q, 0x61u32, 0u32, false, 1) && q.is_empty()
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "una combinación en un teclado sin letras latinas se lee en uno estadounidense" {
+    provide { std.Unsafe, Sys, Probe } {
+        let ru = board("ru", "", "")
+        assert typed(mut ru, 0u32, [K_C, K_Z]) == "t:с t:я"
+        assert typed(mut ru, HELD_CONTROL, [K_C, K_Z, K_A, K_SEMICOLON, K_2]) == "kC:c kC:z kC:a kC:; kC:2"
+        assert typed(mut ru, HELD_CONTROL | HELD_SHIFT, [K_Z, K_2]) == "kCS:z kCS:@" && typed(mut ru, HELD_SUPER, [K_C]) == "kW:c"
+        // Ctrl+Q también sale ahí, y Alt escribe lo que escribe el teclado.
+        assert typed(mut ru, HELD_CONTROL, [K_Q]) == "q" && typed(mut ru, HELD_ALT, [K_C]) == "tA:с"
+        Keys.close(move ru)
+        // El griego y el hebreo tienen signos donde están la Q y la W: se lee todo el teclado como uno estadounidense.
+        let gr = board("gr", "", "")
+        assert typed(mut gr, 0u32, [K_Q, K_W]) == "t:; t:ς" && typed(mut gr, HELD_CONTROL, [K_W, K_C, K_Q]) == "kC:w kC:c q"
+        Keys.close(move gr)
+        let il = board("il", "", "")
+        assert typed(mut il, 0u32, [K_Q, K_W]) == "t:/ t:'" && typed(mut il, HELD_CONTROL, [K_W, K_C]) == "kC:w kC:c"
+        Keys.close(move il)
+    }
+}
+
+/// Un teclado con tres teclas, como los que se hacen los programas con solo lo que van a escribir: un
+/// escritorio remoto, un teclado en la pantalla, `wtype`.
+fn small_board(symbols: str) -> Keys needs { Xkb, Mem, C, std.Unsafe } {
+    let k = Keys.new()
+    let whole = "xkb_keymap { xkb_keycodes \"small\" { minimum = 8; maximum = 11; <K1> = 9; <K2> = 10; <K3> = 11; }; xkb_types \"small\" { include \"complete\" }; xkb_compatibility \"small\" { include \"complete\" }; xkb_symbols \"small\" { ${symbols} }; };"
+    let text = std.bytes.of_str(whole)
+    let at = C.calloc(1, text.len() + 1)
+    assert at != 0
+    let _ = Mem.keep(at, text.view_of(), text.len())
+    assert k.take_text(at, text.len())
+    C.free(at)
+    k
+}
+
+@target(os: "linux")
+test "una combinación en un teclado con solo unas pocas teclas es lo que escriben esas teclas" {
+    provide { std.Unsafe, Sys } {
+        // Ninguna es una `a`, y en sus sitios un teclado estadounidense tiene Escape, 1 y 2.
+        let k = small_board("key <K1> {[s]}; key <K2> {[plus]}; key <K3> {[Return]};")
+        assert typed(mut k, HELD_CONTROL, [9u32]) == "kC:s"
+        assert typed(mut k, HELD_CONTROL, [10u32]) == "kC:+"
+        assert typed(mut k, HELD_CONTROL, [11u32]) == "kC:13"
+        assert typed(mut k, 0u32, [9u32, 10u32]) == "t:s t:+"
+        k.close()
+        // Con letras de otra escritura al lado, una latina sigue siendo lo que es.
+        let r = small_board("key <K1> {[s]}; key <K2> {[Cyrillic_zhe]};")
+        assert typed(mut r, HELD_CONTROL, [9u32]) == "kC:s"
+        assert typed(mut r, HELD_CONTROL, [10u32]) == "kC:1"
+        r.close()
+    }
+}
+
+@target(os: "linux")
+test "una combinación toma la letra de la distribución latina del propio usuario antes que la estadounidense" {
+    provide { std.Unsafe, Sys, Probe } {
+        // Primero ruso y segundo alemán: la tecla que es Y en un teclado estadounidense es Z en el alemán.
+        let k = board("ru,de", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_Y, K_Z, K_SEMICOLON]) == "kC:z kC:y kC:ö"
+        // Con el segundo grupo puesto, el alemán es la distribución en uso.
+        let q = host.Queue.new()
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 1u32)
+        k.down(mut q, K_Y, false, 1)
+        k.set_state(0u32, 0u32, 0u32, 1u32)
+        k.down(mut q, K_Y, false, 1)
+        assert told(mut q) == "kC:z t:z"
+        Keys.close(move k)
+        // La primera distribución latina de tres, que no tiene por qué ir la primera.
+        let three = board("gr,ru,fr", "", "")
+        assert typed(mut three, HELD_CONTROL, [K_Q, K_A]) == "kC:a q"
+        Keys.close(move three)
+    }
+}
+
+@target(os: "linux")
+test "una combinación en un teclado latino es el carácter que escribe la tecla, sea cual sea" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("cz", "", "")
+        // En un teclado checo la fila de las cifras escribe letras con tilde, y la Z y la Y se cambian el sitio.
+        assert typed(mut k, HELD_CONTROL, [K_2, K_Y, K_Z]) == "kC:ě kC:z kC:y"
+        Keys.close(move k)
+        // Con una distribución de otra escritura al lado, una latina se sigue leyendo como ella misma.
+        let two = board("es,ru", "", "")
+        assert typed(mut two, HELD_CONTROL, [K_SEMICOLON, K_C]) == "kC:ñ kC:c"
+        Keys.close(move two)
+    }
+}
+
+/// Un suceso del servidor X sobre una tecla, en memoria del sistema, como lo da su biblioteca.
+fn key_event(kind: u8, key: u8, time: u32, state: u16) -> u64 needs { C, std.Unsafe } {
+    let ev = C.calloc(1, 32)
+    poke8(ev, kind)
+    poke8(ev + 1, key)
+    poke16(ev + 4, (time & 0xFFFFu32).to_u16())
+    poke16(ev + 6, (time >> 16).to_u16())
+    poke16(ev + 28, state)
+    ev
+}
+
+@target(os: "linux")
+test "en X11 soltar y pulsar una tecla en un mismo momento es una repetición, salvo que lo inventara otro programa" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let down = key_event(2u8, 38u8, 5000u32, 0u16)
+        let up = key_event(3u8, 38u8, 5000u32, 0u16)
+        assert !k.pressed(down)
+        k.released(up)
+        assert k.pressed(down)
+        // Soltarla cuenta una sola vez.
+        assert !k.pressed(down)
+        // Otra tecla, u otro momento.
+        let other = key_event(2u8, 39u8, 5000u32, 0u16)
+        let later = key_event(2u8, 38u8, 5001u32, 0u16)
+        k.released(up)
+        assert !k.pressed(other)
+        k.released(up)
+        assert !k.pressed(later)
+        // Enviada por un programa: ni cuenta al soltarla, ni tampoco al pulsarla.
+        let sent_up = key_event(0x83u8, 38u8, 5000u32, 0u16)
+        let sent_down = key_event(0x82u8, 38u8, 5000u32, 0u16)
+        k.released(sent_up)
+        assert !k.pressed(down)
+        k.released(up)
+        assert !k.pressed(sent_down)
+        // Sin ninguna hora.
+        let no_up = key_event(3u8, 38u8, 0u32, 0u16)
+        let no_down = key_event(2u8, 38u8, 0u32, 0u16)
+        k.released(no_up)
+        assert !k.pressed(no_down)
+        for ev in [down, up, other, later, sent_up, sent_down, no_up, no_down] { C.free(ev) }
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "en X11 una tecla se lee con los modificadores y el grupo que lleva su propio suceso" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us,es", "", "")
+        let q = host.Queue.new()
+        // Nada pulsado; el segundo grupo; ahí con Shift; y ahí con AltGr (Mod5) en otra tecla.
+        for press in [(47u8, 0u16), (47u8, 0x2000u16), (47u8, 0x2001u16), (11u8, 0x2080u16), (11u8, 0x80u16)] {
+            let ev = key_event(2u8, press.0, 9u32, press.1)
+            let repeat = k.pressed(ev)
+            k.down(mut q, press.0.to_u32(), repeat, 1)
+            C.free(ev)
+        }
+        assert told(mut q) == "t:; t:ñ tS:Ñ t:@ t:2"
+        Keys.close(move k)
+    }
+}
+
+/// Pulsa una tecla en X11 con un estado propio del suceso, y dice qué salió de ella.
+fn x_typed(mut k: Keys, key: u8, state: u16) -> str needs { Xcb, Xkb, C, std.Unsafe } {
+    let q = host.Queue.new()
+    let ev = key_event(2u8, key, 9u32, state)
+    let repeat = k.pressed(ev)
+    C.free(ev)
+    k.down(mut q, key.to_u32(), repeat, 1)
+    told(mut q)
+}
+
+@target(os: "linux")
+test "una tecla libre asignada para una pulsación escribe lo que el servidor dijo que tenía, y ninguna otra lo hace" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        // La tecla 8 no es de nadie en este teclado. El servidor dijo que tenía ñ, y puede haberla retirado.
+        k.spare_key = 8u8
+        k.spare = [0xf1u32, 0xd1u32, 0xf1u32, 0xd1u32]
+        k.stale = true
+        assert x_typed(mut k, 8u8, 0u16) == "t:ñ" && x_typed(mut k, 8u8, 1u16) == "tS:Ñ" && x_typed(mut k, 8u8, 2u16) == "t:Ñ"
+        // No se leyó ningún mapa por ella: eso espera a una tecla que lo necesite.
+        assert k.stale
+        // Un carácter sin mayúscula tiene un símbolo, o el mismo dos veces.
+        k.spare = [0x20acu32, 0u32, 0x20acu32, 0u32]
+        assert x_typed(mut k, 8u8, 0u16) == "t:€" && x_typed(mut k, 8u8, 1u16) == "tS:€"
+        // Si se dice que vuelve a estar vacía, no escribe nada.
+        k.spare = [0u32; 4]
+        assert x_typed(mut k, 8u8, 0u16) == ""
+        // Una tecla propia del teclado se lee con su mapa, se dijera lo que se dijera de sus símbolos.
+        k.spare_key = 38u8
+        k.spare = [0xf1u32, 0xd1u32, 0xf1u32, 0xd1u32]
+        assert x_typed(mut k, 38u8, 0u16) == "t:a" && !k.stale
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "un servidor sin XKB se lee con las reglas del protocolo básico" {
+    provide { std.Unsafe, Sys, Probe } {
+        // a y A; un símbolo que tiene minúscula y mayúscula; uno que no las tiene.
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0x61u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0x41u32
+        assert core_symbol([0xf1u32, 0u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0xf1u32
+        assert core_symbol([0xf1u32, 0u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0xd1u32
+        assert core_symbol([0xd1u32, 0u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0xf1u32
+        assert core_symbol([0x31u32, 0u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0x31u32
+        // Un Lock que significa mayúsculas, un Lock que significa Shift y un Lock que no significa nada.
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 1u8) == 0x41u32
+        assert core_symbol([0x32u32, 0x40u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 1u8) == 0x32u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK | HELD_SHIFT, false, 0u32, 1u8) == 0x61u32
+        assert core_symbol([0x32u32, 0x40u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 2u8) == 0x40u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 0u8) == 0x61u32
+        // El segundo grupo, donde la tecla lo tiene.
+        assert core_symbol([0x65u32, 0x45u32, 0x20acu32, 0xa2u32], 0u32, true, 0u32, 1u8) == 0x20acu32
+        assert core_symbol([0x65u32, 0x45u32, 0x20acu32, 0xa2u32], HELD_SHIFT, true, 0u32, 1u8) == 0xa2u32
+        assert core_symbol([0x65u32, 0x45u32, 0u32, 0u32], 0u32, true, 0u32, 1u8) == 0x65u32
+        // El teclado numérico: cifras con Num Lock (aquí Mod2), y Shift las quita.
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 0u32, false, 16u32, 1u8) == 0xff9cu32
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 16u32, false, 16u32, 1u8) == 0xffb1u32
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 16u32 | HELD_SHIFT, false, 16u32, 1u8) == 0xff9cu32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], 16u32, false, 16u32, 1u8) == 0x61u32
+        // Una tecla sin nada en ella.
+        assert core_symbol([0u32, 0u32, 0u32, 0u32], HELD_SHIFT, true, 0u32, 1u8) == 0u32
+    }
+}
+
+/// Lo que `ui` pide desde sitios que no pueden usar la memoria de Blood: teclas, una secuencia, una
+/// combinación que tiene que buscar su tecla en otra parte.
+@budget(max_heap_allocs: 0)
+fn typed_for_free(mut k: Keys, mut q: host.Queue, ev: u64) needs { Xcb, Xkb, C, std.Unsafe } {
+    let repeat = k.pressed(ev)
+    k.released(ev)
+    k.down(mut q, K_APOSTROPHE, repeat, 1)
+    k.down(mut q, K_A, false, 1)
+    k.set_state(HELD_CONTROL, 0u32, 0u32, 1u32)
+    k.down(mut q, K_C, false, 1)
+    k.set_state(0u32, 0u32, 0u32, 1u32)
+    k.down(mut q, K_C, false, 1)
+    k.down(mut q, K_ENTER, false, 1)
+    k.unfocus()
+    let _ = k.mods()
+    let _ = k.repeats(K_A)
+}
+
+@target(os: "linux")
+test "leer una tecla no gasta memoria de Blood" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es,ru", "", "")
+        let q = host.Queue.new()
+        let ev = key_event(2u8, 48u8, 9u32, 0u16)
+        typed_for_free(mut k, mut q, ev)
+        C.free(ev)
+        assert told(mut q) == "t:á kC:c t:с k:13"
+        Keys.close(move k)
+    }
+}
+
+@target(os: "linux")
+test "un mapa de teclas que no se puede leer deja el que está en uso" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        let junk = C.calloc(1, 16)
+        poke8(junk, 'x')
+        assert !k.take_text(junk, 1) && !k.take_text(0, 10) && !k.take_text(junk, 0)
+        C.free(junk)
+        assert typed(mut k, 0u32, [K_SEMICOLON]) == "t:ñ"
+        Keys.close(move k)
+    }
+}

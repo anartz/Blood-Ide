@@ -1,0 +1,553 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La ventana contra el propio Windows: `blood test host` allí. Los mensajes se envían como los envía
+/// Windows, y lo que se mira es lo que se le contaría a `ui`.
+namespace host.windows
+
+/// Lo que solo las pruebas piden a Windows.
+pub extern service Try {
+    fn set_keyboard(@ptr keys: [u8]) -> i32 = "SetKeyboardState"
+    fn invalidate(window: u64, area: u64, erase: i32) -> i32 = "InvalidateRect"
+    /// Qué clases de mensaje esperan a este hilo, en su mitad alta.
+    fn waiting(kinds: u32) -> u32 = "GetQueueStatus"
+    @c_symbol("fleam_win_test_live") fn live() -> std.ffi.CFn<Code>
+    @c_symbol("fleam_win_test_close") fn live_close() -> std.ffi.CFn<Code>
+}
+
+bundle All = { Win, Imm, C, Try }
+
+/// Una ventana que no está en la pantalla, a la que no le queda nada que contar.
+fn a_window(w: u64, h: u64) -> (u64, u64) needs { Dw, Win, C, std.Unsafe } {
+    let window = open(w, h, b"test", ui.WINDOW_START_HIDDEN)
+    assert window != 0
+    let cell = cell_of(window) ?? 0
+    assert cell != 0
+    pump()
+    let _ = told(cell)
+    (window, cell)
+}
+
+/// El final de la ventana, como lo pide `ui`.
+fn end(window: u64) -> bool needs { Dw, Win, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return false } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    std.hot.box_retire<Slot>(move lease)
+    drop_slot(move slot)
+    true
+}
+
+/// Termina una ventana, tras asegurarse de que su correo estuvo ahí todas las veces.
+fn shut(window: u64, cell: u64) needs { Dw, Win, C, std.Unsafe } {
+    assert word(cell, 1) == 0
+    assert end(window)
+    assert cell_of(window) is .None
+}
+
+/// Lo que hay que contar.
+fn told(cell: u64) -> Vec<ui.engine.HostEvent> needs { std.Unsafe } {
+    let room: [ui.engine.HostEvent; 256] = [host.event(0u32, 0u32, 0, 0, 0); 256]
+    let n = collect(cell, 0, mut room)
+    let out: Vec<ui.engine.HostEvent> = []
+    for i in 0..n { out.push(room[i]) }
+    out
+}
+
+fn is_event(e: ui.engine.HostEvent, kind: u32, mods: u32, a: i32, b: i32) -> bool { e.kind == kind && e.mods == mods && e.a == a && e.b == b }
+
+/// Mantiene pulsadas estas teclas y ninguna otra, tal como las ve el hilo.
+fn hold(vks: [u64]) needs { Try } {
+    let keys: [u8; 256] = [0u8; 256]
+    for vk in vks { keys[vk] = 0x80u8 }
+    assert Try.set_keyboard(keys) != 0
+}
+
+/// Dos números de 16 bits en uno, como llegan los sitios y los tamaños.
+fn pair(low: i64, high: i64) -> i64 { (low & 0xFFFF) | ((high & 0xFFFF) << 16) }
+
+@target(os: "windows")
+test "una ventana tiene el tamaño que se le pidió, y solo cuenta los tamaños que no pidió ella" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(520, 340)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert f.w_pt == 520u32 && f.h_pt == 340u32 && !f.visible && f.moving == 0u32
+        let r = NO_RECT
+        assert Win.client(f.win, mut r) != 0
+        assert px_to_pt(r.width(), f.scale) == 520u32 && px_to_pt(r.height(), f.scale) == 340u32
+        // Por la mano de este mismo anfitrión: nada que contar.
+        set_logical_size(cell, 600u32, 400u32)
+        assert Win.client(f.win, mut r) != 0
+        assert px_to_pt(r.width(), f.scale) == 600u32 && px_to_pt(r.height(), f.scale) == 400u32
+        assert told(cell).len() == 0
+        // Crece hasta su tamaño mínimo, y no encoge hasta él.
+        assert set_min_size(cell, 700.0, 100.5) == 1
+        assert set_min_size(cell, std.f32.NAN, 1.0) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert g.w_pt == 700u32 && g.h_pt == 400u32 && told(cell).len() == 0
+        set_logical_size(cell, 9u32, 400u32)
+        let .Some(same) = facts(cell) else { assert false; return }
+        assert same.w_pt == 700u32
+        // Por la del usuario: Windows la sujeta al tamaño mínimo, y a `ui` se le cuenta una vez.
+        let _ = Win.place(f.win, 0, 0, 0, 200, 60, NOMOVE | NOZORDER | NOACTIVATE)
+        let .Some(k) = facts(cell) else { assert false; return }
+        assert k.w_pt == 700u32 && k.h_pt >= 100u32 && k.h_pt <= 102u32
+        let events = told(cell)
+        assert events.len() == 1
+        assert is_event(events[0], host.EV_RESIZE, 0u32, 700 * 16, k.h_pt.to_i32() * 16)
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "teclas: las que tienen nombre, las combinaciones, las repeticiones, y Alt+F4, que se deja a Windows" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        hold([])
+        let _ = Win.send(f.win, WM_KEYDOWN, 0x25, 0)
+        let _ = Win.send(f.win, WM_KEYDOWN, 0x25, 0x40000000)
+        let _ = Win.send(f.win, WM_KEYDOWN, 0x75, 0)
+        let a = told(cell)
+        assert a.len() == 3
+        assert is_event(a[0], host.EV_KEY, 0u32, 0xF702, 0)
+        assert is_event(a[1], host.EV_KEY, host.MOD_REPEAT, 0xF702, 0)
+        assert is_event(a[2], host.EV_KEY, 0u32, 0xF709, 0)
+        // Ctrl+Shift+K es 'k' con sus modificadores, que se cuentan primero, y una vez.
+        hold([0x11, 0xA2, 0x10])
+        let _ = Win.send(f.win, WM_KEYDOWN, 75, 0)
+        let _ = Win.send(f.win, WM_CHAR, 11, 0)
+        let _ = Win.send(f.win, WM_KEYDOWN, 49, 0)
+        let ctrl_shift = host.MOD_CMD | host.MOD_SHIFT
+        let b = told(cell)
+        assert b.len() == 3
+        assert is_event(b[0], host.EV_MODS, ctrl_shift, 0, 0)
+        assert is_event(b[1], host.EV_KEY, ctrl_shift, 107, 0)
+        assert is_event(b[2], host.EV_KEY, ctrl_shift, 49, 0)
+        hold([])
+        let _ = Win.send(f.win, WM_KEYUP, 0x11, 0xC0000000)
+        let c = told(cell)
+        assert c.len() == 1 && is_event(c[0], host.EV_MODS, 0u32, 0, 0)
+        // Una letra sola llega como texto, con un mensaje propio: la tecla no dice nada.
+        let _ = Win.send(f.win, WM_KEYDOWN, 75, 0)
+        assert told(cell).len() == 0
+        // Alt+F4 pide a la ventana que se cierre, y no la cierra. Windows solo lo oye en una ventana que se muestra.
+        assert set_visible(cell, true) == 1
+        pump()
+        let _ = told(cell)
+        hold([0x12])
+        let _ = Win.send(f.win, WM_SYSKEYDOWN, 0x73, 0x20000000)
+        pump()
+        let d = told(cell)
+        assert d.len() == 2 && is_event(d[0], host.EV_MODS, host.MOD_ALT, 0, 0) && d[1].kind == host.EV_QUIT
+        assert facts(cell) is .Some(_)
+        // Alt solo no abre ningún menú, y con una letra no pita.
+        assert Win.send(f.win, WM_SYSCOMMAND, 0xF100, 0) == 0
+        assert Win.send(f.win, WM_MENUCHAR, 97, 0) == 0x10000
+        hold([])
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "texto: letras, las que vienen en dos mitades, AltGr, y lo que no es texto" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        hold([])
+        for unit in [0xF1u64, 0x4F60, 0xD83E, 0xDE78, 8, 127, 0xF702, 0xDE78, 0x20AC] { let _ = Win.send(f.win, WM_CHAR, unit, 0) }
+        let a = told(cell)
+        assert a.len() == 4
+        assert is_event(a[0], host.EV_TEXT, 0u32, 0, 0xF1)
+        assert is_event(a[1], host.EV_TEXT, 0u32, 0, 0x4F60)
+        assert is_event(a[2], host.EV_TEXT, 0u32, 0, 0x1FA78)
+        assert is_event(a[3], host.EV_TEXT, 0u32, 0, 0x20AC)
+        // Media letra no espera más allá de perder el foco.
+        let _ = Win.send(f.win, WM_SETFOCUS, 0, 0)
+        let _ = Win.send(f.win, WM_CHAR, 0xD83E, 0)
+        let _ = Win.send(f.win, WM_KILLFOCUS, 0, 0)
+        let _ = Win.send(f.win, WM_CHAR, 0xDE78, 0)
+        let b = told(cell)
+        assert b.len() == 2 && b[0].kind == host.EV_FOCUS && b[1].kind == host.EV_BLUR
+        // Ctrl con el Alt derecho es AltGr: escribe, y no es una combinación.
+        hold([0x11, 0xA2, 0x12, 0xA5])
+        let _ = Win.send(f.win, WM_KEYDOWN, 50, 0)
+        let _ = Win.send(f.win, WM_CHAR, 64, 0)
+        let c = told(cell)
+        assert c.len() == 2
+        assert is_event(c[0], host.EV_MODS, host.MOD_CMD | host.MOD_ALT, 0, 0)
+        assert is_event(c[1], host.EV_TEXT, 0u32, 0, 64)
+        // Una letra entera en un mensaje, y la pregunta de si eso se entiende.
+        hold([])
+        assert Win.send(f.win, WM_UNICHAR, 0xFFFF, 0) == 1
+        let _ = Win.send(f.win, WM_UNICHAR, 0x1FA78, 0)
+        let d = told(cell)
+        assert d.len() == 1 && is_event(d[0], host.EV_TEXT, 0u32, 0, 0x1FA78)
+        shut(window, cell)
+    } }
+}
+
+test "la barra espaciadora es una tecla, salvo que termine un acento" {
+    let space: [u16; 4] = [0x20u16, 0u16, 0u16, 0u16]
+    let accent: [u16; 4] = [0xB4u16, 0u16, 0u16, 0u16]
+    assert space_is(0u32, false, .Some(1), space) == .Key
+    assert space_is(0u32, false, .None, space) == .Key
+    assert space_is(0u32, false, .Some(1), accent) == .Text
+    assert space_is(0u32, false, .Some(-1), space) == .Text
+    assert space_is(0u32, false, .Some(0), space) == .Both
+    assert space_is(host.MOD_CMD, false, .Some(1), space) == .Both
+    // Con AltGr algunos teclados escriben un espacio que no es el habitual.
+    assert space_is(host.MOD_CMD | host.MOD_ALT, true, .Some(1), [0xA0u16, 0u16, 0u16, 0u16]) == .Text
+}
+
+@target(os: "windows")
+test "la barra espaciadora, pulsada, es un suceso" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        hold([])
+        assert Win.post(f.win, WM_KEYDOWN, 32, 0x390001) != 0
+        pump()
+        let a = told(cell)
+        assert a.len() == 1 && is_event(a[0], host.EV_KEY, 0u32, 32, 0)
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "el puntero: los sitios, también fuera de la ventana, su botón y su rueda" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        change(cell, .Scale { scale: 2.0 })
+        hold([])
+        let _ = Win.send(f.win, WM_LBUTTONDOWN, 1, pair(30, 41))
+        assert Win.capture() == f.win
+        let _ = Win.send(f.win, WM_MOUSEMOVE, 1, pair(-8, -300))
+        let _ = Win.send(f.win, WM_LBUTTONUP, 0, pair(-8, 5))
+        assert Win.capture() == 0
+        // Alejándose del usuario, un escalón abajo; y medio escalón a la derecha.
+        let _ = Win.send(f.win, WM_MOUSEWHEEL, (pair(0, -120)).to_u64(), 0)
+        let _ = Win.send(f.win, WM_MOUSEHWHEEL, (pair(0, 60)).to_u64(), 0)
+        let a = told(cell)
+        assert a.len() == 5
+        assert is_event(a[0], host.EV_DOWN, 0u32, 15 * 16, 20 * 16 + 8)
+        assert is_event(a[1], host.EV_MOVE, 0u32, -4 * 16, -150 * 16)
+        assert is_event(a[2], host.EV_UP, 0u32, -4 * 16, 40)
+        assert is_event(a[3], host.EV_SCROLL, 0u32, 0, -24 * 16)
+        assert is_event(a[4], host.EV_SCROLL, 0u32, -12 * 16, 0)
+        shut(window, cell)
+    } }
+}
+
+@target(os: "windows")
+test "pantalla completa, y vuelta a donde estaba" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(520, 340)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_visible(cell, true) == 1 && set_visible(cell, true) == 0
+        pump()
+        let before = NO_RECT
+        assert Win.frame(f.win, mut before) != 0
+        let style = Win.long(f.win, GWL_STYLE)
+        let _ = told(cell)
+        // F11, mantenida: va, y no va y viene.
+        hold([])
+        let _ = Win.send(f.win, WM_KEYDOWN, 0x7A, 0)
+        let _ = Win.send(f.win, WM_KEYDOWN, 0x7A, 0x40000000)
+        let .Some(m) = monitor_of(f.win) else { assert false; return }
+        let now = NO_RECT
+        assert Win.frame(f.win, mut now) != 0
+        assert now.left == m.whole.left && now.top == m.whole.top && now.right == m.whole.right && now.bottom == m.whole.bottom
+        assert (Win.long(f.win, GWL_STYLE) & 0x00CF0000) == 0
+        let a = told(cell)
+        let sizes: u64 = 0
+        for e in a { if e.kind == host.EV_RESIZE { sizes += 1; assert e.a == px_to_pt(m.whole.width(), f.scale).to_i32() * 16 } }
+        assert sizes == 1
+        assert toggle_full(cell) == 1
+        assert Win.frame(f.win, mut now) != 0
+        assert now.left == before.left && now.top == before.top && now.right == before.right && now.bottom == before.bottom
+        assert Win.long(f.win, GWL_STYLE) == style
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert g.w_pt == 520u32 && g.h_pt == 340u32
+        shut(window, cell)
+    } }
+}
+
+fn copied(cell: u64, text: Vec<u8>) -> u64 needs { Win, std.Unsafe } { clip_write(cell, text.view_of()) }
+
+@target(os: "windows")
+test "el portapapeles guarda cualquier texto, dice cuánto mide y corta entre letras" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let none: [u8; 0] = []
+        for n in [1u64, 5, 70000, 3000000] {
+            let text: Vec<u8> = Vec.with_capacity(n + 4)
+            for i in 0..n { text.push(33u8 + (i % 90).to_u8()) }
+            // Y una letra de tres bytes, y una de cuatro.
+            for b in b"\xE4\xBD\xA0\xF0\x9F\xA9\xB8" { text.push(b) }
+            assert copied(cell, text) == 1
+            assert clip_read(cell, mut none) == text.len()
+            let back: Vec<u8> = Vec.filled<u8>(text.len() + 10, 0u8)
+            assert clip_read(cell, mut back.slice_mut(0, text.len() + 10)) == text.len()
+            for i in 0..text.len() { assert back[i] == text[i] }
+            // Un byte de menos, y la última letra no viene siquiera.
+            let short: Vec<u8> = Vec.filled<u8>(text.len() - 1, 0u8)
+            assert clip_read(cell, mut short.slice_mut(0, text.len() - 1)) == text.len() - 4
+        }
+        // Ningún texto también es un texto.
+        assert copied(cell, []) == 1
+        assert clip_read(cell, mut none) == 0
+        shut(window, cell)
+    } }
+}
+
+fn pane(x: f32, y: f32, w: f32, h: f32, rgb: u32) -> ui.engine.QuadInst {
+    let c = ui.Color.from_rgb(rgb, 1.0)
+    let z4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let zero = std.simd.f32x4.to_f16(z4)
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([x, y, w, h]), clip: z4, kind: 0u32, flags: 0u32, radii: zero, border: zero
+        fill: std.simd.f32x4.to_f16(std.simd.f32x4.from_array([c.r, c.g, c.b, 1.0])), second_ink: zero, shadow: zero
+    }
+}
+
+/// Dibuja un fotograma de rectángulos, como lo pide `ui`.
+fn frame(window: u64, quads: [ui.engine.QuadInst]) -> u64 needs { Dw, Win, C, std.Unsafe } {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let us = present(mut slot.shell[0], quads, [], [], [], 0, 0.0)
+    std.hot.box_restore<Slot>(move lease, move slot)
+    us
+}
+
+fn at(v: f32, scale: f32) -> i32 { std.f32.round(v * scale).to_i32() }
+
+/// Lo que muestra la ventana en un píxel, como 0xRRGGBB.
+fn shown(win: u64, x: i32, y: i32) -> u32 needs { Win } {
+    let dc = Win.dc(win)
+    let c = Win.pixel(dc, x, y)
+    let _ = Win.release_dc(win, dc)
+    ((c & 255u32) << 16) | (c & 0xFF00u32) | ((c >> 16) & 255u32)
+}
+
+@target(os: "windows")
+test "un fotograma llega a la ventana, y lo que Windows vuelve a pedir se vuelve a mostrar" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        // Escondida, no hay nada que dibujar.
+        assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32)]) == 0
+        assert set_visible(cell, true) == 1
+        assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32), pane(100.0, 50.0, 40.0, 30.0, 0xCC2211u32)]) > 0
+        assert shown(f.win, 5, 5) == 0x336699u32
+        assert shown(f.win, at(120.0, f.scale), at(60.0, f.scale)) == 0xCC2211u32
+        assert shown(f.win, at(120.0, f.scale), at(45.0, f.scale)) == 0x336699u32
+        // Hasta la última fila y la última columna.
+        let r = NO_RECT
+        assert Win.client(f.win, mut r) != 0
+        assert shown(f.win, r.width() - 1, r.height() - 1) == 0x336699u32 && shown(f.win, 0, r.height() - 1) == 0x336699u32 && shown(f.win, r.width() - 1, 0) == 0x336699u32
+        // Solo se envía la tesela que cambia, y cae en su sitio.
+        assert frame(window, [pane(0.0, 0.0, 320.0, 200.0, 0x336699u32), pane(200.0, 150.0, 40.0, 30.0, 0xCC2211u32)]) > 0
+        assert shown(f.win, at(120.0, f.scale), at(60.0, f.scale)) == 0x336699u32
+        assert shown(f.win, at(210.0, f.scale), at(160.0, f.scale)) == 0xCC2211u32
+        // Otra mano pinta encima.
+        let dc = Win.dc(f.win)
+        let white: Vec<u32> = Vec.filled<u32>(64 * 64, 0xFFFFFFu32)
+        let head = BitmapHeader { size: 40u32, width: 64, height: -64, planes: 1u16, bits: 32u16, compression: 0u32, image_size: 0u32, x_per_m: 0, y_per_m: 0, used: 0u32, important: 0u32 }
+        let _ = Win.blit(dc, 0, 0, 64u32, 64u32, 0, 0, 0u32, 64u32, white.view_of(), head, 0u32)
+        let _ = Win.release_dc(f.win, dc)
+        assert shown(f.win, 5, 5) == 0xFFFFFFu32
+        assert Try.invalidate(f.win, 0, 0) != 0
+        let none: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        let _ = poll(window, cell, 0, mut none)
+        assert shown(f.win, 5, 5) == 0x336699u32
+        shut(window, cell)
+    } }
+}
+
+/// El papel de `ui` en un tamaño nuevo: mide, dibuja y contesta si eso es todo. `ctx` cuenta sus llamadas,
+/// y también prueba lo que se le debe negar.
+@target(os: "windows")
+@c_fn("fleam_win_test_live")
+pub fn drawing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    provide { std.Unsafe, All } { provide { Dw } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        set_word(ctx, 1, ev.a.to_u64())
+        let out: [ui.engine.HostEvent; 4] = [host.event(0u32, 0u32, 0, 0, 0); 4]
+        let cell = cell_of(window) ?? 0
+        if poll(window, cell, 0, mut out) != 0 { set_word(ctx, 2, 1) }
+        if adopt(cell) { set_word(ctx, 2, 2) }
+        if frame(window, [pane(0.0, 0.0, 2000.0, 2000.0, 0x226622u32)]) == 0 { set_word(ctx, 2, 3) }
+        // Un tamaño nuevo desde aquí dentro espera: no se dibuja dentro de un dibujo.
+        if word(ctx, 3) != 0 {
+            let win = word(ctx, 3)
+            set_word(ctx, 3, 0)
+            let _ = Win.place(win, 0, 0, 0, 640, 480, NOMOVE | NOZORDER | NOACTIVATE)
+        }
+        word(ctx, 4)
+    } }
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_test_close")
+pub fn closing(window: u64, ev: ui.engine.HostEvent, ctx: u64) -> u64 {
+    let _ = ev.kind
+    provide { std.Unsafe, All } { provide { Dw } {
+        set_word(ctx, 0, word(ctx, 0) + 1)
+        if end(window) { 1 } else { 0 }
+    } }
+}
+
+@target(os: "windows")
+test "mientras se arrastra un borde, ui dibuja cada tamaño dentro del propio bucle de Windows" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_visible(cell, true) == 1
+        let _ = told(cell)
+        let ctx = C.calloc(8, 8)
+        set_word(ctx, 4, 1)
+        change(cell, .Live { f: Try.live().raw(), ctx })
+        // Como hace el bucle: el tamaño cambia desde fuera de cualquier llamada de este anfitrión.
+        let _ = Win.place(f.win, 0, 0, 0, 500, 400, NOMOVE | NOZORDER | NOACTIVATE)
+        assert word(ctx, 0) == 1 && word(ctx, 2) == 0
+        let .Some(g) = facts(cell) else { assert false; return }
+        assert !g.in_live && word(ctx, 1) == (g.w_pt * 16u32).to_u64()
+        assert shown(f.win, 5, 5) == 0x226622u32
+        // Ya dibujado, no se cuenta otra vez.
+        for e in told(cell) { assert e.kind != host.EV_RESIZE }
+        // Un tamaño dentro de otro se cuenta después, y del primero solo hay un dibujo.
+        set_word(ctx, 3, f.win)
+        let _ = Win.place(f.win, 0, 0, 0, 520, 420, NOMOVE | NOZORDER | NOACTIVATE)
+        assert word(ctx, 0) == 2 && word(ctx, 2) == 0
+        let .Some(k) = facts(cell) else { assert false; return }
+        let sizes: Vec<i32> = []
+        for e in told(cell) { if e.kind == host.EV_RESIZE { sizes.push(e.a) } }
+        assert sizes.len() == 1 && sizes[0] == k.w_pt.to_i32() * 16
+        // `ui` puede negarse, y se le cuenta.
+        set_word(ctx, 4, 0)
+        let _ = Win.place(f.win, 0, 0, 0, 540, 440, NOMOVE | NOZORDER | NOACTIVATE)
+        let declined: u64 = 0
+        for e in told(cell) { if e.kind == host.EV_RESIZE { declined += 1 } }
+        assert declined == 1
+        change(cell, .Live { f: 0, ctx: 0 })
+        assert word(cell, 1) == 0
+        // Puede incluso cerrar la ventana desde ahí dentro.
+        change(cell, .Live { f: Try.live_close().raw(), ctx })
+        set_word(ctx, 0, 0)
+        let _ = Win.place(f.win, 0, 0, 0, 560, 460, NOMOVE | NOZORDER | NOACTIVATE)
+        assert word(ctx, 0) == 1
+        assert cell_of(window) is .None
+        C.free(ctx)
+    } }
+}
+
+@target(os: "windows")
+test "si se le pide cerrar lo dice y se queda, y su monitor está donde dice" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        assert set_title(cell, b"\xC3\xB1") == 1
+        assert set_theme(cell, true) == 1 && set_level(cell, 1) == 1 && set_level(cell, 0) == 1
+        assert Win.post(f.win, WM_CLOSE, 0, 0) != 0
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        let n = poll(window, cell, 0, mut out)
+        assert n >= 1 && out[n - 1].kind == host.EV_QUIT
+        let .Some(m) = display(cell) else { assert false; return }
+        let all = std.simd.f32x4.to_array(m.frame)
+        let free = std.simd.f32x4.to_array(m.visible)
+        assert m.scale == f.scale && all[2] >= free[2] && all[3] >= free[3] && free[2] > 0.0 && free[0] >= all[0] && free[1] >= all[1]
+        assert adopt(cell)
+        let a = told(cell)
+        assert a.len() == 2 && a[0].kind == host.EV_RESIZE && (a[1].kind == host.EV_BLUR || a[1].kind == host.EV_FOCUS)
+        shut(window, cell)
+        // Cuando se ha ido, se rechaza todo lo que trate de ella.
+        assert !end(window) && cell_of(window) is .None && frame(window, []) == 0
+    } }
+}
+
+test "una ventana se encaja en lo que el monitor tiene libre" {
+    let room = Rect { left: 0, top: 30, right: 1280, bottom: 770 }
+    let .Some(big) = fitted(Rect { left: 100, top: 100, right: 1600, bottom: 1100 }, room) else { assert false; return }
+    assert big.left == 0 && big.top == 30 && big.right == 1280 && big.bottom == 770
+    let .Some(off) = fitted(Rect { left: -50, top: 700, right: 350, bottom: 900 }, room) else { assert false; return }
+    assert off.left == 0 && off.top == 570 && off.right == 400 && off.bottom == 770
+    assert fitted(NO_RECT, room) is .None && fitted(room, NO_RECT) is .None
+}
+
+@target(os: "windows")
+test "una espera acaba cuando debe" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        // Windows aún tiene cosas que decir a una ventana nueva, y cada una acaba una espera: si es corta, hay algo.
+        let slept = false
+        for _ in 0u64..50 {
+            pump()
+            let t0 = now_ns()
+            doze(60)
+            let took = now_ns() - t0
+            assert took < 1000000000
+            slept = took >= 40000000
+            if slept { break }
+            assert (Try.waiting(0x04FFu32) >> 16) != 0u32
+        }
+        assert slept
+        // Mientras algo se mueve, los latidos llegan uno cada 8,33 ms, y no todos de golpe.
+        animate(cell, true, now_ns())
+        let ticks: u64 = 0
+        let t1 = now_ns()
+        while ticks < 12 && now_ns() - t1 < 2000000000 { for i in 0..poll(window, cell, 500, mut out) { if out[i].kind == host.EV_TICK { ticks += 1 } } }
+        let took = now_ns() - t1
+        assert ticks == 12 && took >= 90000000 && took < 1500000000
+        shut(window, cell)
+    } }
+}
+
+/// Texto en memoria de C, como llega del método de entrada.
+fn as_composed(text: [u8], caret: u64) -> Composed needs { C } {
+    let at = C.calloc(text.len + 1, 1)
+    let _ = C.give(at, text, text.len)
+    Composed { at, len: text.len, caret }
+}
+
+@target(os: "windows")
+test "un método de entrada: el texto que se está componiendo, y los confirmados en su orden" {
+    provide { std.Unsafe, All } { provide { Dw } {
+        let (window, cell) = a_window(320, 200)
+        let .Some(f) = facts(cell) else { assert false; return }
+        let out: [u8; 1024] = [0u8; 1024]
+        assert set_caret(cell, ui.ImeCursor { x: 10.0, y: 20.0, w: 1.5, h: 18.0, sel_start: 0u32, sel_end: 0u32, active: 1u32, pad: 0u32 }) == 1
+        assert Win.send(f.win, WM_IME_START, 0, 0) == 0
+        assert composing_text(cell, mut out) == 0 && settled_text(cell, mut out) == 0
+        // 你好, dos letras de tres bytes, con el cursor entre ellas.
+        let two = as_composed(b"\xE4\xBD\xA0\xE5\xA5\xBD", 3)
+        composing(cell, two, 0)
+        assert composing_text(cell, mut out) == 6 && out[0] == 0xE4u8 && out[5] == 0xBDu8 && out[6] == 0u8
+        assert composing_text(cell, mut out[0..5]) == 3 && composing_text(cell, mut out[0..2]) == 0
+        settle(cell, two, 0)
+        // Confirmado, ya no se está componiendo; el siguiente se escribió a la vez.
+        assert composing_text(cell, mut out) == 0
+        let one = as_composed(b"\xF0\x9F\xA9\xB8", 4)
+        settle(cell, one, 0)
+        let a = told(cell)
+        assert a.len() == 2
+        assert is_event(a[0], host.EV_COMMIT, 1u32, 6, 0x4F60)
+        assert is_event(a[1], host.EV_COMMIT, 0u32, 4, 0x1FA78)
+        // Sin sitio para todo él, se queda.
+        assert settled_text(cell, mut out[0..5]) == 0
+        assert settled_text(cell, mut out) == 6 && out[3] == 0xE5u8
+        assert settled_text(cell, mut out) == 4 && out[0] == 0xF0u8
+        assert settled_text(cell, mut out) == 0
+        // Acaba sin confirmarse: a `ui` se le dice que no hay nada.
+        composing(cell, one, 0)
+        let b = told(cell)
+        assert b.len() == 1 && is_event(b[0], host.EV_PREEDIT, 4u32, 4, 4)
+        assert Win.send(f.win, WM_IME_END, 0, 0) == 0
+        let d = told(cell)
+        assert d.len() == 1 && is_event(d[0], host.EV_PREEDIT, 0u32, 0, 0)
+        C.free(one.at)
+        C.free(two.at)
+        assert set_caret(cell, ui.ImeCursor.inactive()) == 1
+        shut(window, cell)
+    } }
+}

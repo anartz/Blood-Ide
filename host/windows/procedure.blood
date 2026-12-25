@@ -1,0 +1,141 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El procedimiento de la ventana: Windows lo llama con todo lo que le pasa a la ventana.
+namespace host.windows
+
+/// Los 16 bits bajos, que pueden decir un número menor que 0.
+fn low_half(n: i64) -> f32 {
+    let v = n & 0xFFFF
+    (if v >= 0x8000 { v - 0x10000 } else { v }).to_f32()
+}
+
+/// Lo que contesta el procedimiento a un mensaje, o nada cuando Windows ha de hacer lo que haría por su cuenta.
+fn answer(window: u64, cell: u64, kind: u32, w: u64, l: i64) -> Option<i64> needs { Win, Imm, C, Calls, std.Unsafe } {
+    let f = match facts(cell) {
+        .Some(f) => f
+        // Si se le deja solo, Windows termina una ventana a la que se pide que se cierre.
+        .None => return if kind == WM_CLOSE { .Some(0) } else { .None }
+    }
+    if f.closing { return if kind == WM_CLOSE { .Some(0) } else { .None } }
+    if kind == WM_MOUSEMOVE || kind == WM_LBUTTONDOWN || kind == WM_LBUTTONUP {
+        pointer(window, cell, f, kind, l)
+        return .Some(0)
+    }
+    if kind == WM_MOUSELEAVE { change(cell, .Tracked { on: false }); return .Some(0) }
+    if kind == WM_MOUSEWHEEL || kind == WM_MOUSEHWHEEL {
+        // Un escalón son 120, y 24 puntos.
+        let points = low_half((w >> 16).to_i64()) / 120.0 * 24.0
+        let _ = note(cell, if kind == WM_MOUSEWHEEL { host.event(host.EV_SCROLL, held_mods(), 0, host.fp16(points), now_ns()) } else { host.event(host.EV_SCROLL, held_mods(), host.fp16(0.0 - points), 0, now_ns()) })
+        return .Some(0)
+    }
+    if kind == WM_SETCURSOR {
+        // Sobre los bordes y la barra de título, el puntero es cosa de Windows.
+        if (l & 0xFFFF) != 1 { return .None }
+        let _ = Win.set_cursor(f.cursor)
+        return .Some(1)
+    }
+    if kind == WM_KEYDOWN || kind == WM_SYSKEYDOWN { return if key_down(cell, w.to_u32(), l, kind == WM_SYSKEYDOWN) { .Some(0) } else { .None } }
+    if kind == WM_KEYUP || kind == WM_SYSKEYUP {
+        tell_mods(cell, held_mods(), now_ns())
+        return if kind == WM_KEYUP { .Some(0) } else { .None }
+    }
+    if kind == WM_CHAR { typed(cell, (w & 0xFFFFFFFF).to_u32(), l); return .Some(0) }
+    if kind == WM_UNICHAR {
+        // Quien envía 0xFFFF pregunta si se entiende este mensaje.
+        if w == 0xFFFF { return .Some(1) }
+        typed(cell, (w & 0xFFFFFFFF).to_u32(), l)
+        return .Some(0)
+    }
+    // Lo que contesta el propio Windows a estos dibuja el texto sobre la ventana, y lo reenvía letra a letra.
+    if kind == WM_IME_START { place_by_caret(window, cell); return .Some(0) }
+    if kind == WM_IME_COMPOSITION {
+        place_by_caret(window, cell)
+        composed(window, cell, (l & 0xFFFFFFFF).to_u32())
+        return .Some(0)
+    }
+    if kind == WM_IME_END { composed_none(cell); return .Some(0) }
+    if kind == WM_SIZE {
+        let (pw, ph) = ((l & 0xFFFF).to_i32(), ((l >> 16) & 0xFFFF).to_i32())
+        // Minimizada, conserva el tamaño con el que volverá.
+        if w != 1 && pw != 0 && ph != 0 { sized(cell, pw, ph) }
+        return .Some(0)
+    }
+    if kind == WM_PAINT { painted(window, cell); return .Some(0) }
+    if kind == WM_ERASEBKGND { return .Some(1) }
+    if kind == WM_GETMINMAXINFO {
+        if f.min_w <= 0.0 && f.min_h <= 0.0 { return .None }
+        least(f, l.to_u64())
+        return .Some(0)
+    }
+    if kind == WM_DPICHANGED { rescaled(window, cell, ((w >> 16) & 0xFFFF).to_u32(), l.to_u64()); return .Some(0) }
+    if kind == WM_SETFOCUS || kind == WM_KILLFOCUS { focus(cell, kind == WM_SETFOCUS); return .Some(0) }
+    if kind == WM_CLOSE { let _ = note(cell, host.event(host.EV_QUIT, 0u32, 0, 0, now_ns())); return .Some(0) }
+    // Alt solo abriría un menú que esta ventana no tiene, y pararía la ventana hasta otra tecla; Alt y la
+    // barra espaciadora abren el propio de la ventana.
+    if kind == WM_SYSCOMMAND { return if (w & 0xFFF0) == 0xF100 && l != 32 { .Some(0) } else { .None } }
+    // Y Alt con una letra pitaría, a falta de ese menú.
+    if kind == WM_MENUCHAR { return .Some(0x10000) }
+    if kind == WM_SETTINGCHANGE {
+        if is_colors(l.to_u64()) { let _ = paint_title(window, f.light) }
+        return .Some(0)
+    }
+    .None
+}
+
+/// El puntero se mueve, o su botón principal baja o sube. `l` es dónde, en píxeles, en dos mitades que
+/// pueden ser menores que 0: un arrastre sale de la ventana.
+fn pointer(window: u64, cell: u64, f: Facts, kind: u32, l: i64) needs { Win, std.Unsafe } {
+    let what = host.EV_MOVE
+    if kind == WM_LBUTTONDOWN {
+        let _ = Win.set_capture(window)
+        what = host.EV_DOWN
+    } else if kind == WM_LBUTTONUP {
+        if Win.capture() == window { let _ = Win.release_capture() }
+        what = host.EV_UP
+    } else { watch_leave(window, cell) }
+    let x = low_half(l) / f.scale
+    let y = low_half(l >> 16) / f.scale
+    let _ = note(cell, host.event(what, held_mods(), host.fp16(x), host.fp16(y), now_ns()))
+}
+
+/// Hace que Windows diga cuándo sale el puntero de la ventana: lo dice una vez cada vez que se le pide.
+fn watch_leave(window: u64, cell: u64) needs { Win, std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let asked = post.mail[0].tracked
+    post.mail[0].tracked = true
+    std.hot.box_restore<Post>(move lease, move post)
+    if asked { return }
+    let ask = Track { size: 24u32, flags: 2u32, window, hover: 0u32, spare: 0u32 }
+    if Win.track(mut ask) == 0 { change(cell, .Tracked { on: false }) }
+}
+
+fn focus(cell: u64, on: bool) needs { Win, std.Unsafe } {
+    let ts = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if !on { post.mail[0].half = 0u16 }
+    if post.mail[0].facts.focused != on {
+        post.mail[0].facts.focused = on
+        let _ = post.mail[0].inbox.push(host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, ts))
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+@target(os: "windows")
+@c_fn("fleam_win_procedure")
+pub fn on_message(window: u64, kind: u32, w: u64, l: i64) -> i64 {
+    provide { std.Unsafe, Sys } {
+        if kind == WM_NCCREATE {
+            // `CREATESTRUCTW` empieza con lo último que se dio a `CreateWindowExW`: la celda.
+            let _ = Win.set_long(window, USERDATA, word(l.to_u64(), 0))
+            return Win.default(window, kind, w, l)
+        }
+        let cell = Win.long(window, USERDATA)
+        // El primer mensaje llega antes que la celda.
+        if cell == 0 { return Win.default(window, kind, w, l) }
+        if provide { Calls } { answer(window, cell, kind, w, l) } is .Some(said) { return said }
+        let read = provide { Access, host.Heap } { provide { Uia } { reader_asks(window, cell, kind, w, l) } }
+        read ?? Win.default(window, kind, w, l)
+    }
+}

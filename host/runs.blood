@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// En qué queda un tramo de texto antes de que se conozcan sus letras: si se dibuja siquiera, con qué
+/// tinta, dentro de qué recorte, y a qué distancia de su sitio cuando está en movimiento. Es lo mismo sea
+/// cual sea el motor que hace las letras, y cada motor dice después cuáles son y dónde van.
+namespace host
+
+/// Los bits del `align` de un tramo, por encima de los dos que dicen a qué lado va el texto.
+const ON_LIGHT: u8 = 16
+const ON_DARK: u8 = 32
+const CLIP_BY_SLOT: u8 = 64
+const BANDED: u8 = 72
+const RUN_OVERLAY: u8 = 128
+
+/// Un tramo en movimiento: a qué distancia de su reposo se dibuja, en píxeles, y cuánto ha soltado del
+/// redondeo de un texto en reposo.
+@derive(Copy)
+pub struct Motion { shift_x: f32, shift_y: f32, loose: f32 }
+
+/// Un tramo del que se quieren las letras.
+pub struct Laid {
+    /// Dónde va el texto cuando está en reposo, en puntos.
+    rect: [f32; 4]
+    motion: Motion
+    /// Se desplaza dentro de un recorte propio: a lo que no cabe se llega desplazándolo, y no se corta.
+    scrolled: bool
+    /// Todo lo que comparten sus letras; cuáles son lo ha de decir el motor.
+    run: Run
+}
+
+/// Dónde se pide una letra, en píxeles, y el dibujo que va ahí: cuál de los cuatro dentro del
+/// píxel, y en qué píxel entero.
+@derive(Copy)
+pub struct Spot { gx: f32, gy: f32, x: f32, bin: u32 }
+
+/// Una letra en una de las cuatro posiciones dentro de su píxel; ninguna para un sitio que no es un número.
+pub fn Spot.at(gx: f32, gy: f32) -> Option<Spot> {
+    if !std.f32.is_finite(gx) || !std.f32.is_finite(gy) { return .None }
+    let x = std.f32.floor(gx)
+    .Some(Spot { gx, gy, x, bin: std.f32.floor((gx - x) * 4.0).to_u32() & 3u32 })
+}
+
+/// Una letra en el píxel entero más cercano, para las tan grandes que no se les nota un cuarto de píxel.
+pub fn Spot.whole(gx: f32, gy: f32) -> Option<Spot> { if std.f32.is_finite(gx) && std.f32.is_finite(gy) { .Some(Spot { gx, gy, x: std.f32.round(gx), bin: 0u32 }) } else { .None } }
+
+/// Añade una letra a las del fotograma, si tiene algo que dibujar.
+pub fn Motion.put(m: Motion, mut out: Vec<Glyph>, at: Spot, cell: Cell) {
+    if cell.w == 0u16 || cell.h == 0u16 { return }
+    // En reposo, una letra es el dibujo de su cuarto de píxel sobre un píxel entero, con su línea de base sobre
+    // un píxel entero. Un tramo en movimiento es ese mismo dibujo movido por su desplazamiento, entre píxeles.
+    let snap_y = std.f32.round(at.gy)
+    let x = at.x + cell.left.to_f32()
+    let y = snap_y - cell.top.to_f32()
+    if m.shift_x != 0.0 || m.shift_y != 0.0 || m.loose != 0.0 {
+        x = x + m.shift_x + m.loose * (at.gx - at.x - 0.25 * at.bin.to_f32())
+        y = y + m.shift_y + m.loose * (at.gy - snap_y)
+    }
+    out.push(Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+}
+
+/// El tamaño en puntos por 16 que escribe `ui` en un tramo; 0 para un tamaño que no lo es.
+pub fn size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u16 }
+    if size_pt >= 4095.9375 { return 65535u16 }
+    let sm = std.f64.round(size_pt.to_f64() * 16.0).to_i64()
+    if sm < 1 { 1u16 } else { sm.to_u16() }
+}
+
+/// A lo que redondea `ui` un color de camino a la tarjeta gráfica: coma flotante de 16 bits.
+fn half(x: f32) -> f32 { x.to_f16().to_f32() }
+
+fn finite(v: [f32; 4]) -> bool { std.f32.is_finite(v[0]) && std.f32.is_finite(v[1]) && std.f32.is_finite(v[2]) && std.f32.is_finite(v[3]) }
+
+fn is_zero(v: [f32; 4]) -> bool { v[0] == 0.0 && v[1] == 0.0 && v[2] == 0.0 && v[3] == 0.0 }
+
+fn or_zero(x: f32) -> f32 { if std.f32.is_finite(x) { x } else { 0.0 } }
+
+/// Cuánto queda de una esquina redonda de radio `r` donde un rectángulo empieza `dx` y `dy` dentro de ella.
+fn corner(r: f32, dx: f32, dy: f32) -> f32 {
+    if !(r > 0.01 && r < 1e9) || dx >= r || dy >= r { return 0.0 }
+    let (rx, ry) = (r - dx, r - dy)
+    if rx * rx + ry * ry <= r * r { return 0.0 }
+    let d = std.f32.max(dx, dy)
+    if r > d { r - d } else { 0.0 }
+}
+
+/// La parte de un recorte de `ui` que deja un rectángulo de dentro, con lo que conserva este de las
+/// esquinas redondas del recorte: `ui_clip_intersect_aabb`, para un recorte que tiene área.
+fn clipped(parent: ui.engine.ClipRect, x: f32, y: f32, w: f32, h: f32) -> ui.engine.ClipRect {
+    let p = std.simd.f32x4.to_array(parent.rect)
+    let x0 = std.f32.max(p[0], x)
+    let y0 = std.f32.max(p[1], y)
+    let (right, below) = (p[0].to_f64() + p[2].to_f64(), p[1].to_f64() + p[3].to_f64())
+    let cw = (std.f64.min(right, x.to_f64() + w.to_f64()) - x0.to_f64()).to_f32()
+    let ch = (std.f64.min(below, y.to_f64() + h.to_f64()) - y0.to_f64()).to_f32()
+    let rect = std.simd.f32x4.from_array([x0, y0, cw, ch])
+    let r = std.simd.f32x4.to_array(parent.radii)
+    let (left, top) = (std.f32.max(x0 - p[0], 0.0), std.f32.max(y0 - p[1], 0.0))
+    let from_right = std.f64.max(right - (x0.to_f64() + cw.to_f64()), 0.0).to_f32()
+    let from_below = std.f64.max(below - (y0.to_f64() + ch.to_f64()), 0.0).to_f32()
+    let radii: [f32; 4] = if cw < 1e9 && ch < 1e9 { [corner(r[0], left, top), corner(r[1], from_right, top), corner(r[2], from_right, from_below), corner(r[3], left, from_below)] } else { [0.0, 0.0, 0.0, 0.0] }
+    ui.engine.ClipRect { rect, radii: std.simd.f32x4.from_array(radii) }
+}
+
+/// Con qué hay que dibujar un tramo, o nada cuando no se dibuja nada de él: no tiene texto, ni tamaño, ni
+/// tinta, ni sitio, o su recorte no deja nada de él o no lo es. `text_len` son los bytes de texto que
+/// tiene el fotograma y `clips`, sus recortes, de los que un tramo puede nombrar uno.
+pub fn laid(tr: ui.engine.TextRun, text_len: u64, clips: [ui.engine.ClipRect], scale: f32) -> Option<Laid> {
+    if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.byte_off.to_u64() + tr.byte_len.to_u64() > text_len || tr.rgba[3] == 0u8 { return .None }
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    if !finite(rect) || !(rect[2] > 1.0) || !(rect[3] > 1.0) { return .None }
+    let shift = std.simd.f32x2.to_array(tr.shift)
+    let (sx, sy) = (or_zero(shift[0]), or_zero(shift[1]))
+    let nothing = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    // El recorte que lo corta: el suyo, uno de los del fotograma, con sus esquinas, o ninguno.
+    let own = std.simd.f32x4.to_array(tr.clip)
+    let cut = ui.engine.ClipRect { rect: tr.clip, radii: nothing }
+    let band: u8 = 0
+    let by_slot = (tr.align & CLIP_BY_SLOT) != 0u8
+    if by_slot {
+        let banded = (tr.align & BANDED) == BANDED
+        let named = own[0].to_bits()
+        if banded { band = (own[1].to_bits() & 255u32).to_u8() }
+        if banded && named == 0xFFFFFFFFu32 { cut = ui.engine.ClipRect { rect: nothing, radii: nothing } } else {
+            if named.to_u64() >= clips.len { return .None }
+            cut = clips[named.to_u64()]
+        }
+    }
+    let c = std.simd.f32x4.to_array(cut.rect)
+    if !finite(c) { return .None }
+    let has_cut = !is_zero(c)
+    // Las letras se recortan al rectángulo del tramo, donde se dibuja, que llega tan lejos como se haya desplazado.
+    let scrolled = sx < 0.0 && c[2] > 0.0 && c[3] > 0.0 && c[0] >= rect[0] - 0.5 && c[0] + c[2] <= rect[0] + rect[2] + 0.5
+    let (x, y, w, h) = (rect[0] + sx, rect[1] + sy, if scrolled { rect[2] - sx } else { rect[2] }, rect[3])
+    if has_cut {
+        let x1 = std.f32.min(x + w, c[0] + c[2])
+        let y1 = std.f32.min(y + h, c[1] + c[3])
+        x = std.f32.max(x, c[0])
+        y = std.f32.max(y, c[1])
+        w = std.f32.max(0.0, x1 - x)
+        h = std.f32.max(0.0, y1 - y)
+    }
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !(w > 0.5) || !(h > 0.5) { return .None }
+    // Las letras que se apagan en los bordes lo hacen en los del recorte, que están quietos.
+    let feather = 0u32
+    if std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0 && c[2] > 0.0 && c[3] > 0.0 {
+        feather = std.f32.round_ties_even(std.f32.min(255.0, tr.fade_y) * 64.0).to_u32() & 0x3FFFu32
+        y = c[1]
+        h = c[3]
+    }
+    let clip = if by_slot && has_cut { clipped(cut, x, y, w, h) } else { ui.engine.ClipRect { rect: std.simd.f32x4.from_array([x, y, w, h]), radii: nothing } }
+    let a = tr.rgba[3].to_f32() / 255.0
+    .Some(Laid {
+        rect, scrolled
+        motion: Motion { shift_x: sx * scale, shift_y: sy * scale, loose: std.f32.clamp(or_zero(tr.loose), 0.0, 1.0) }
+        run: Run {
+            first: 0u32, count: 0u32
+            r: half(srgb_decode(tr.rgba[0].to_f32() / 255.0) * a), g: half(srgb_decode(tr.rgba[1].to_f32() / 255.0) * a), b: half(srgb_decode(tr.rgba[2].to_f32() / 255.0) * a), a: half(a)
+            pol: if (tr.align & ON_LIGHT) != 0u8 { 1u8 } else if (tr.align & ON_DARK) != 0u8 { 2u8 } else { 0u8 }
+            band, overlay: (tr.align & RUN_OVERLAY) != 0u8, clip, feather
+        }
+    })
+}
+
+/// Añade el tramo a los del fotograma, si su motor le dio alguna letra de `first` en adelante.
+pub fn Laid.end(l: Laid, first: u64, glyphs: u64, mut out: Vec<Run>) { if glyphs > first { out.push(Run { first: first.to_u32(), count: (glyphs - first).to_u32(), ..l.run }) } }

@@ -1,0 +1,234 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La ventana contra un servidor X de verdad: `xvfb-run blood test host`. Dos ventanas de este único
+/// proceso hacen de dos programas, cada una con su propia conexión.
+namespace host.linux
+
+/// Una ventana que está para que le pregunten, y que no se dibuja nunca. Su portapapeles es uno que solo
+/// usa esta prueba: las pruebas corren a la vez, y quien las ejecuta puede tener algo copiado.
+fn a_window(clipboard: str) -> Vec<Shell> needs { Sys, std.Unsafe } {
+    let out: Vec<Shell> = []
+    let got = open_on_x(320u32, 200u32, b"test", true)
+    match move got {
+        .Some(s) => {
+            let name = std.bytes.of_str(clipboard)
+            let reply = Xcb.intern_atom_reply(s.conn, Xcb.intern_atom(s.conn, 0u8, name.len().to_u16(), name.view_of()), 0)
+            if reply != 0 {
+                s.atoms[CLIPBOARD] = u32_at(reply, 8)
+                C.free(reply)
+            }
+            out.push(move s)
+        }
+        .None => ()
+    }
+    out
+}
+
+fn shut(move w: Vec<Shell>) needs { Sys, std.Unsafe } { for s in move w { close(move s) } }
+
+/// Un texto de `n` bytes que no se repite en ninguna parte.
+fn long_text(n: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let v: u32 = 7
+    for _ in 0..n {
+        v = v.wrapping_mul(1103515245u32).wrapping_add(12345u32)
+        out.push(33u8 + ((v >> 16) % 90u32).to_u8())
+    }
+    out
+}
+
+fn taken_text(s: Shell) -> Vec<u8> needs { std.Unsafe } {
+    let out: Vec<u8> = Vec.with_capacity(s.clip.taken_len)
+    for i in 0..s.clip.taken_len { out.push(u8_at(s.clip.taken, i)) }
+    out
+}
+
+/// Lo que recibe `to` cuando pide lo que tiene `from`, en una forma.
+fn handed(mut from: Shell, mut to: Shell, target: u32) -> Option<Vec<u8>> needs { Sys, std.Unsafe } {
+    ask(mut to, target)
+    let start = now_ns()
+    while !to.clip.done && now_ns() - start < 5000000000 {
+        pump(mut from)
+        pump(mut to)
+    }
+    to.clip.asking = false
+    if !to.clip.good { return .None }
+    .Some(taken_text(to))
+}
+
+fn same(a: Option<Vec<u8>>, b: Vec<u8>) -> bool {
+    let .Some(x) = a else { return false }
+    if x.len() != b.len() { return false }
+    for i in 0..b.len() { if x[i] != b[i] { return false } }
+    true
+}
+
+fn written(mut s: Shell, text: Vec<u8>) -> u64 needs { Sys, std.Unsafe } { clip_write(mut s, text.view_of()) }
+
+@target(os: "linux")
+test "un texto copiado en un programa llega a otro, corto o por partes" {
+    provide { std.Unsafe, Sys } {
+        let a = a_window("FLEAM_TEST_1")
+        let b = a_window("FLEAM_TEST_1")
+        assert a.len() == 1 && b.len() == 1
+        let utf8 = a[0].atoms[UTF8_STRING]
+        // Un byte, una parte entera, un byte más y uno menos que ella, y más de lo que cabe en cualquier petición.
+        for n in [1u64, 5, 65536, 262143, 262144, 262145, 3000000] {
+            let text = long_text(n)
+            assert written(mut a[0], text) == 1
+            assert a[0].clip.owned
+            assert same(handed(mut a[0], mut b[0], utf8), text)
+        }
+        // Obligado a ir por partes, sea cual sea la mayor petición de este servidor.
+        let text = long_text(262144 * 3 + 5)
+        assert written(mut a[0], text) == 1
+        let _ = Xcb.delete_property(b[0].conn, b[0].win, b[0].atoms[FLEAM_TEXT])
+        b[0].clip.asking = true
+        b[0].clip.target = utf8
+        b[0].clip.done = false
+        b[0].clip.good = false
+        b[0].clip.in_parts = false
+        b[0].clip.forget_taken()
+        // El borrado solo está de camino hasta que se pregunta algo: antes de que escriba la otra ventana.
+        assert owner(b[0]) == a[0].win
+        pump(mut b[0])
+        let sent = send_in_parts(mut a[0], b[0].win, a[0].atoms[FLEAM_TEXT], utf8)
+        assert sent
+        // Una respuesta del servidor dice que ha hecho todo lo que se le pidió antes: el aviso de que va por
+        // partes está ahí, y se lee como si hubiera llegado con la respuesta a la pregunta.
+        assert owner(a[0]) == a[0].win
+        take_part(mut b[0], b[0].atoms[FLEAM_TEXT])
+        assert b[0].clip.in_parts
+        let start = now_ns()
+        while !b[0].clip.done && now_ns() - start < 5000000000 {
+            pump(mut a[0])
+            pump(mut b[0])
+        }
+        b[0].clip.asking = false
+        assert b[0].clip.good
+        assert b[0].clip.taken_len == text.len()
+        assert same(.Some(taken_text(b[0])), text)
+        // No se guarda nada de lo que se envió.
+        for i in 0..4u64 { assert a[0].clip.sends[i].data == 0 && a[0].clip.sends[i].to == 0u32 }
+        shut(move a)
+        shut(move b)
+    }
+}
+
+@target(os: "linux")
+test "quien copia el último tiene el portapapeles, y un texto viejo no se entrega" {
+    provide { std.Unsafe, Sys } {
+        let a = a_window("FLEAM_TEST_2")
+        let b = a_window("FLEAM_TEST_2")
+        assert a.len() == 1 && b.len() == 1
+        let utf8 = a[0].atoms[UTF8_STRING]
+        assert written(mut a[0], long_text(10)) == 1
+        let out: [u8; 64] = [0u8; 64]
+        let none: [u8; 0] = []
+        // Su propio texto vuelve sin preguntar a nadie, y con demasiado poco sitio no se da nada.
+        assert clip_read(mut a[0], mut none) == 10
+        assert clip_read(mut a[0], mut out) == 10
+        assert clip_read(mut a[0], mut out[0..4]) == 0
+        assert written(mut b[0], long_text(20)) == 1
+        pump(mut a[0])
+        assert !a[0].clip.owned && a[0].clip.data == 0
+        // Si se le pide en una forma que no es texto, o lo pide el dueño de antes, no hay respuesta con un texto.
+        assert handed(mut b[0], mut a[0], a[0].atoms[NET_WM_STATE]) is .None
+        assert same(handed(mut b[0], mut a[0], ATOM_STRING), long_text(20))
+        // Un texto vacío no deja nada que recoger.
+        assert written(mut b[0], []) == 1
+        assert !b[0].clip.owned
+        assert handed(mut b[0], mut a[0], utf8) is .None
+        assert clip_read(mut a[0], mut out) == 0
+        shut(move a)
+        shut(move b)
+    }
+}
+
+@target(os: "linux")
+test "un programa que no contesta nunca no cuelga la ventana" {
+    provide { std.Unsafe, Sys } {
+        let a = a_window("FLEAM_TEST_3")
+        let b = a_window("FLEAM_TEST_3")
+        assert a.len() == 1 && b.len() == 1
+        assert written(mut a[0], long_text(10)) == 1
+        let out: [u8; 64] = [0u8; 64]
+        let start = now_ns()
+        // A `a` no se le da nunca el turno: es un programa que se cuelga.
+        assert clip_read(mut b[0], mut out) == 0
+        let took = now_ns() - start
+        assert took >= ANSWER_NS && took < ANSWER_NS * 2
+        assert !b[0].dead && !b[0].clip.asking
+        shut(move a)
+        shut(move b)
+    }
+}
+
+@target(os: "linux")
+test "una ventana que destruye otro programa cierra el IDE y no el programa que lo pide" {
+    provide { std.Unsafe, Sys } {
+        let a = a_window("FLEAM_TEST_5")
+        let b = a_window("FLEAM_TEST_5")
+        assert a.len() == 1 && b.len() == 1
+        let _ = Xcb.destroy_window(b[0].conn, a[0].win)
+        // Su respuesta llega cuando el servidor lo ha hecho.
+        let _ = owner(b[0])
+        pump(mut a[0])
+        assert a[0].dead && !b[0].dead
+        let out: [ui.engine.HostEvent; 4] = [host.event(0u32, 0u32, 0, 0, 0); 4]
+        let n = poll(mut a[0], 0, mut out)
+        assert n == 1 && out[0].kind == host.EV_QUIT
+        assert poll(mut a[0], 0, mut out) == 0
+        shut(move a)
+        shut(move b)
+    }
+}
+
+/// Lo que contiene una propiedad de la ventana, en palabras de 32 bits.
+fn words(s: Shell, property: u32) -> Vec<u32> needs { Xcb, C, std.Unsafe } {
+    let out: Vec<u32> = []
+    let reply = Xcb.get_property_reply(s.conn, Xcb.get_property(s.conn, 0u8, s.win, property, 0u32, 0u32, 64u32), 0)
+    if reply != 0 {
+        if u8_at(reply, 1) == 32u8 { for i in 0..u32_at(reply, 16).to_u64() { out.push(u32_at(reply, 32 + i * 4)) } }
+        C.free(reply)
+    }
+    out
+}
+
+@target(os: "linux")
+test "la ventana dice su tamaño mínimo y su proceso, y crece hasta él" {
+    provide { std.Unsafe, Sys } {
+        let a = a_window("FLEAM_TEST_4")
+        assert a.len() == 1
+        assert set_min_size(mut a[0], 500.0, 100.5) == 1
+        assert set_min_size(mut a[0], std.f32.NAN, 10.0) == 0
+        assert a[0].w_pt == 500u32 && a[0].h_pt == 200u32
+        let hints = words(a[0], ATOM_WM_NORMAL_HINTS)
+        assert hints.len() == 18 && hints[0] == 16u32 && hints[5] == 500u32 && hints[6] == 101u32
+        let pid = C.getpid()
+        assert words(a[0], a[0].atoms[NET_WM_PID]) == [pid.to_u32()]
+        let size = centre(a[0])
+        assert size.0 >= 250i64 && size.1 >= 100i64
+        let .Some(m) = display(a[0]) else { assert false; return }
+        let frame = std.simd.f32x4.to_array(m.frame)
+        assert frame[0] == 0.0 && frame[1] == 0.0 && frame[2] == a[0].screen_w.to_f32() && frame[3] == a[0].screen_h.to_f32()
+        assert (m.flags & ui.DISPLAY_IS_PRIMARY) != 0u32
+        shut(move a)
+    }
+}
+
+fn class_text(name: str) -> str {
+    let out: [u8; 512] = [0u8; 512]
+    let n = class_of(std.bytes.of_str(name).view_of(), mut out)
+    for i in 0..n { if out[i] == 0u8 { out[i] = '|' } }
+    std.text.from_utf8_lossy(out[0..n])
+}
+
+@target(os: "linux")
+test "el nombre del programa forma la clase de sus ventanas" {
+    assert class_text("fleam") == "fleam|Fleam|"
+    assert class_text("Fleam 2") == "Fleam 2|Fleam 2|"
+    assert class_text("") == "fleam|Fleam|"
+    assert class_text("   ") == "fleam|Fleam|"
+    assert class_text("ñx") == "x|X|"
+}

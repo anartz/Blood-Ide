@@ -1,0 +1,328 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que comparten el procedimiento de la ventana y el resto del anfitrión. Windows llama al
+/// procedimiento cuando quiere, también desde dentro de una llamada que está haciendo este anfitrión, así
+/// que lo que necesita se guarda aparte del trabajo de la ventana, en una caja propia: el correo. Nadie
+/// tiene abierto el correo durante una llamada a Windows que pueda volver aquí.
+namespace host.windows
+
+/// Lo que se sabe de la ventana, copiado fuera para mirarlo con el correo cerrado.
+@derive(Copy)
+pub struct Facts {
+    win: u64
+    w_pt: u32
+    h_pt: u32
+    scale: f32
+    min_w: f32
+    min_h: f32
+    cursor: u64
+    /// Cuántas llamadas de este mismo anfitrión están cambiando su tamaño ahora: de esas no se avisa a `ui`.
+    moving: u32
+    visible: bool
+    focused: bool
+    light: bool
+    closing: bool
+    /// Si `ui` está dibujando, ahora, un tamaño que llegó en medio de uno de los bucles propios de Windows.
+    in_live: bool
+}
+
+/// El sitio y la forma de la ventana de antes de que llenara la pantalla.
+@derive(Copy)
+pub struct Full { on: bool, busy: bool, style: u32, place: Placement }
+
+pub struct Mail {
+    /// La caja con el trabajo de la ventana.
+    window: u64
+    inbox: host.Queue
+    facts: Facts
+    /// La función de `ui` que dibuja en el acto un tamaño nuevo, y lo que se le entrega; 0 fuera de `poll_live`.
+    live: u64
+    live_ctx: u64
+    /// Lo que ha vuelto a pedir Windows de lo que muestra la ventana.
+    owed: host.Damage
+    /// La primera mitad de una letra que Windows envía en dos.
+    half: u16
+    mods: u32
+    compose: host.Compose
+    tracked: bool
+    animating: bool
+    next_tick: u64
+    full: Full
+}
+
+pub linear struct Post { mail: Vec<Mail> }
+
+pub const POST: std.hot.BoxKey<Post> = std.hot.box_key<Post>()
+
+const NO_PLACEMENT: Placement = Placement { size: 44u32, flags: 0u32, how: 0u32, min_x: 0, min_y: 0, max_x: 0, max_y: 0, normal: NO_RECT }
+
+/// Mete el correo de una ventana en su caja, y el identificador de la caja en una celda de tres palabras que
+/// Windows devuelve con cada mensaje; la segunda cuenta las veces que no se pudo abrir el correo, que es
+/// nunca, y de la tercera cuelga lo que se cuenta de la ventana a un lector de pantalla: véase `access.blood`.
+fn new_mail(w_pt: u32, h_pt: u32, light: bool, cursor: u64) -> u64 needs { C, std.Unsafe } {
+    let cell = C.calloc(3, 8)
+    if cell == 0 { return 0 }
+    let facts = Facts { win: 0, w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, cursor, moving: 0u32, visible: false, focused: false, light, closing: false, in_live: false }
+    let one: Vec<Mail> = Vec.with_capacity(1)
+    one.push(Mail {
+        window: 0, inbox: host.Queue.new(), facts, live: 0, live_ctx: 0, owed: host.NO_DAMAGE, half: 0u16, mods: 0u32, compose: host.Compose.new(), tracked: false, animating: false, next_tick: 0
+        full: Full { on: false, busy: false, style: 0u32, place: NO_PLACEMENT }
+    })
+    match std.hot.try_box_new<Post>(Post { mail: move one }) {
+        .Ok(handle) => set_word(cell, 0, handle)
+        .Err(back) => {
+            let Post { mail } = move back
+            let _ = mail.len()
+            C.free(cell)
+            return 0
+        }
+    }
+    cell
+}
+
+/// Un vale para el correo. Solo está abierto unos momentos, así que siempre está ahí mientras está la ventana.
+fn ticket(cell: u64) -> Option<std.hot.BoxTicket<Post>> needs { std.Unsafe } {
+    if cell == 0 { return .None }
+    match std.hot.try_box_ticket<Post>(word(cell, 0), POST) {
+        .Claimed(t) => return .Some(move t)
+        .Invalid => ()
+        .Busy => ()
+    }
+    set_word(cell, 1, word(cell, 1) + 1)
+    .None
+}
+
+/// Termina el correo. Lo que Windows pueda decir después no encuentra a nadie.
+fn end_mail(cell: u64) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    std.hot.box_retire<Post>(move lease)
+    let Post { mail } = move post
+    let _ = mail.len()
+}
+
+fn facts(cell: u64) -> Option<Facts> needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return .None } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let f = post.mail[0].facts
+    std.hot.box_restore<Post>(move lease, move post)
+    .Some(f)
+}
+
+/// Pone en la cola un suceso para `ui`.
+fn note(cell: u64, ev: ui.engine.HostEvent) -> bool needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return false } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let ok = post.mail[0].inbox.push(ev)
+    std.hot.box_restore<Post>(move lease, move post)
+    ok
+}
+
+/// Lo que se cambia en el correo.
+@derive(Copy)
+enum Change {
+    Win { win: u64 }
+    Window { handle: u64 }
+    Scale { scale: f32 }
+    Least { w: f32, h: f32 }
+    Cursor { cursor: u64 }
+    Visible { on: bool }
+    Light { on: bool }
+    Closing
+    Live { f: u64, ctx: u64 }
+    InLive { on: bool }
+    Tracked { on: bool }
+    Animating { on: bool, next: u64 }
+    /// Empieza, o acaba, un cambio de tamaño de este mismo anfitrión.
+    Moving { on: bool }
+    /// El tamaño ya no es ninguno de los que esperan a que se cuenten.
+    SizeKnown
+    Half { unit: u16 }
+}
+
+fn change(cell: u64, what: Change) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    match what {
+        .Win { win } => { post.mail[0].facts.win = win }
+        .Window { handle } => { post.mail[0].window = handle }
+        .Scale { scale } => { post.mail[0].facts.scale = scale }
+        .Least { w, h } => { post.mail[0].facts.min_w = w; post.mail[0].facts.min_h = h }
+        .Cursor { cursor } => { post.mail[0].facts.cursor = cursor }
+        .Visible { on } => { post.mail[0].facts.visible = on }
+        .Light { on } => { post.mail[0].facts.light = on }
+        .Closing => { post.mail[0].facts.closing = true }
+        .Live { f, ctx } => { post.mail[0].live = f; post.mail[0].live_ctx = ctx }
+        .InLive { on } => { post.mail[0].facts.in_live = on }
+        .Tracked { on } => { post.mail[0].tracked = on }
+        .Animating { on, next } => { post.mail[0].animating = on; if on { post.mail[0].next_tick = next } }
+        .Moving { on } => { post.mail[0].facts.moving = if on { post.mail[0].facts.moving + 1u32 } else { post.mail[0].facts.moving.saturating_sub(1u32) } }
+        .SizeKnown => { post.mail[0].inbox.forget(host.EV_RESIZE) }
+        .Half { unit } => { post.mail[0].half = unit }
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+fn px_to_pt(px: i32, scale: f32) -> u32 { std.f32.clamp(std.f32.round(px.to_f32() / scale), 1.0, 16384.0).to_u32() }
+
+fn size_event(w_pt: u32, h_pt: u32, ts: u64) -> ui.engine.HostEvent { host.event(host.EV_RESIZE, 0u32, (w_pt * 16u32).to_i32(), (h_pt * 16u32).to_i32(), ts) }
+
+/// El tamaño que tiene ahora la ventana, en puntos, a partir de lo que mide su interior.
+fn measure(cell: u64) needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    let r = NO_RECT
+    if Win.client(f.win, mut r) == 0 || r.width() <= 0 || r.height() <= 0 { return }
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].facts.w_pt = px_to_pt(r.width(), f.scale)
+    post.mail[0].facts.h_pt = px_to_pt(r.height(), f.scale)
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// Un tamaño nuevo, `w` por `h` píxeles. Mientras el usuario arrastra un borde, Windows da vueltas en un
+/// bucle propio y `ui` dibuja desde aquí dentro, para que lo que hay dentro siga al borde.
+fn sized(cell: u64, w: i32, h: i32) needs { Win, Calls, std.Unsafe } {
+    let ts = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let nw = px_to_pt(w, post.mail[0].facts.scale)
+    let nh = px_to_pt(h, post.mail[0].facts.scale)
+    post.mail[0].facts.w_pt = nw
+    post.mail[0].facts.h_pt = nh
+    let ev = size_event(nw, nh, ts)
+    let live = 0u64
+    let ctx = post.mail[0].live_ctx
+    let window = post.mail[0].window
+    if post.mail[0].facts.moving == 0u32 {
+        if post.mail[0].live != 0 && !post.mail[0].facts.in_live && window != 0 {
+            live = post.mail[0].live
+            post.mail[0].facts.in_live = true
+            post.mail[0].inbox.forget(host.EV_RESIZE)
+        } else { let _ = post.mail[0].inbox.push(ev) }
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+    if live == 0 { return }
+    let handled = Calls.live(live, window, ev, ctx)
+    change(cell, .InLive { on: false })
+    if handled == 0 { let _ = note(cell, ev) }
+}
+
+/// Windows pide parte de lo que muestra la ventana. Se apunta, y se muestra en el acto si nadie trabaja.
+fn painted(window: u64, cell: u64) needs { Win, std.Unsafe } {
+    let p = Painting { dc: 0, erase: 0, area: NO_RECT, restore: 0, update: 0, spare: [0u8; 32], tail: 0u32 }
+    if Win.begin_paint(window, mut p) != 0 { let _ = Win.end_paint(window, p) }
+    let a = p.area
+    if a.width() <= 0 || a.height() <= 0 { return }
+    let d = host.Damage { x0: std.num.max<i32>(a.left, 0).to_u64(), y0: std.num.max<i32>(a.top, 0).to_u64(), x1: std.num.max<i32>(a.right, 0).to_u64(), y1: std.num.max<i32>(a.bottom, 0).to_u64(), tiles: 0 }
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    post.mail[0].owed = host.joined(post.mail[0].owed, d)
+    let work = post.mail[0].window
+    std.hot.box_restore<Post>(move lease, move post)
+    show_owed(work)
+}
+
+/// Lo que ha pedido Windows, para mostrarlo ahora: no se vuelve a pedir.
+fn take_owed(cell: u64) -> host.Damage needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return host.NO_DAMAGE } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let d = post.mail[0].owed
+    post.mail[0].owed = host.NO_DAMAGE
+    std.hot.box_restore<Post>(move lease, move post)
+    d
+}
+
+/// Ha cambiado la escala del monitor, o la ventana está en otro.
+fn rescaled(window: u64, cell: u64, dpi: u32, suggested: u64) needs { Win, std.Unsafe } {
+    if dpi >= 48u32 { change(cell, .Scale { scale: dpi.to_f32() / 96.0 }) }
+    if suggested != 0 {
+        let (left, top) = (i32_at(suggested, 0), i32_at(suggested, 4))
+        change(cell, .Moving { on: true })
+        let _ = Win.place(window, 0, left, top, i32_at(suggested, 8) - left, i32_at(suggested, 12) - top, NOZORDER | NOACTIVATE)
+        change(cell, .Moving { on: false })
+    }
+    measure(cell)
+    let .Some(f) = facts(cell) else { return }
+    let _ = note(cell, size_event(f.w_pt, f.h_pt, now_ns()))
+}
+
+/// El exterior de una ventana cuyo interior es de `w` por `h` puntos, en píxeles.
+fn outside(win: u64, w: f32, h: f32, scale: f32) -> (i32, i32) needs { Win } {
+    let r = Rect { left: 0, top: 0, right: std.f32.round(w * scale).to_i32(), bottom: std.f32.round(h * scale).to_i32() }
+    let dpi = Win.dpi(win)
+    let _ = Win.adjust(mut r, Win.long(win, GWL_STYLE).to_u32(), 0, Win.long(win, GWL_EXSTYLE).to_u32(), if dpi < 48u32 { 96u32 } else { dpi })
+    (r.width(), r.height())
+}
+
+/// El tamaño mínimo, en la estructura que rellena Windows antes de mover un borde.
+fn least(f: Facts, info: u64) needs { Win, std.Unsafe } {
+    let (w, h) = outside(f.win, f.min_w, f.min_h, f.scale)
+    if f.min_w > 0.0 { std.ffi.MutPtr.from_raw<i32>(info + 24).write(w) }
+    if f.min_h > 0.0 { std.ffi.MutPtr.from_raw<i32>(info + 28).write(h) }
+}
+
+/// Llena la pantalla con la ventana, o la vuelve a poner como estaba.
+fn toggle_full(cell: u64) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.closing || f.win == 0 { return 0 }
+    let on = false
+    let busy = true
+    let style = 0u32
+    let place = NO_PLACEMENT
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    busy = post.mail[0].full.busy
+    post.mail[0].full.busy = true
+    on = post.mail[0].full.on
+    style = post.mail[0].full.style
+    place = post.mail[0].full.place
+    std.hot.box_restore<Post>(move lease, move post)
+    if busy { return 0 }
+    let done = false
+    if on {
+        let _ = Win.set_long(f.win, GWL_STYLE, style.to_u64())
+        let _ = Win.set_placement(f.win, place)
+        let _ = Win.place(f.win, 0, 0, 0, 0, 0, NOMOVE | NOSIZE | NOZORDER | NOOWNERZORDER | FRAMECHANGED)
+        done = true
+    } else {
+        style = Win.long(f.win, GWL_STYLE).to_u32()
+        let _ = Win.placement(f.win, mut place)
+        if monitor_of(f.win) is .Some(m) {
+            let _ = Win.set_long(f.win, GWL_STYLE, (style & ~ORDINARY).to_u64())
+            let _ = Win.place(f.win, 0, m.whole.left, m.whole.top, m.whole.width(), m.whole.height(), NOOWNERZORDER | FRAMECHANGED)
+            done = true
+        }
+    }
+    let t2: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease2, post2) = std.hot.box_open<Post>(move t2)
+    post2.mail[0].full.busy = false
+    if done {
+        post2.mail[0].full.on = !on
+        post2.mail[0].full.style = style
+        post2.mail[0].full.place = place
+    }
+    std.hot.box_restore<Post>(move lease2, move post2)
+    if done { 1 } else { 0 }
+}
+
+/// El monitor en el que está una ventana.
+fn monitor_of(win: u64) -> Option<MonitorInfo> needs { Win } {
+    let at = Win.monitor(win, 2u32)
+    let m = MonitorInfo { size: 40u32, whole: NO_RECT, work: NO_RECT, flags: 0u32 }
+    if at == 0 || Win.monitor_info(at, mut m) == 0 { return .None }
+    .Some(m)
+}
+
+/// El color de la barra de título.
+fn paint_title(win: u64, light: bool) -> bool needs { Win } {
+    let dark = if light { 0i32 } else { 1i32 }
+    Win.dwm_set(win, 20u32, mut dark, 4u32) >= 0
+}
+
+/// Si lo que Windows dice que ha cambiado son sus colores.
+fn is_colors(at: u64) -> bool needs { std.Unsafe } {
+    if at == 0 { return false }
+    let name = b"ImmersiveColorSet"
+    for i in 0..name.len { if u16_at(at, i * 2) != name[i].to_u16() { return false } }
+    u16_at(at, name.len * 2) == 0u16
+}

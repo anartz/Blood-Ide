@@ -3,7 +3,8 @@
 # Copyright (C) 2026 anartz
 # Abre el IDE en Linux o en un Mac, escribe en él como lo haría una persona y comprueba el resultado.
 # Uso: probar-ventana.sh PROGRAMA CARPETA_DE_FOTOS [con-compilador]
-# En Linux hacen falta xdotool, xclip, ImageMagick y una pantalla (`xvfb-run`).
+# En Linux hacen falta xdotool, xclip, ImageMagick y una pantalla (`xvfb-run`); o, en Wayland, wtype,
+# grim, wl-clipboard y una sesión de sway (`scripts/linux/con-sway.sh`).
 set -euo pipefail
 ide=$1
 fotos=$(mkdir -p "$2" && cd "$2" && pwd)
@@ -72,10 +73,32 @@ else
     guardar_con_raton() { clic 66 23; }
     portapapeles() { xclip -o -selection clipboard; }
 fi
+if [ "$(uname)" != Darwin ] && [ -n "${WAYLAND_DISPLAY:-}" ]; then
+    retrata() { grim "$fotos/$1.png"; }
+    tecla() {
+        local baja=() sube=() nombre=$1
+        while [[ "$nombre" == *+* ]]; do baja+=(-M "${nombre%%+*}"); sube+=(-m "${nombre%%+*}"); nombre=${nombre#*+}; done
+        sigue; wtype "${baja[@]}" -k "$nombre" "${sube[@]}"; sleep 0.4
+    }
+    delante() { sigue; }
+    escribe() { sigue; wtype -d 25 "$1"; sleep 0.4; }
+    # La ventana ocupa la única pantalla que hay, de 1280 por 800.
+    clic() {
+        local x=$1 y=$2
+        sigue
+        [ "$x" -ge 0 ] || x=$((1280 + x))
+        [ "$y" -ge 0 ] || y=$((800 + y))
+        swaymsg "seat - cursor set $x $y, seat - cursor press button1, seat - cursor release button1" > /dev/null; sleep 0.4
+    }
+    portapapeles() { timeout 5 wl-paste -n; }
+fi
 # Los servidores de lenguaje del IDE, que siguen mientras siga él, y lo demás que tiene en marcha.
 servidores() { for hijo in $(pgrep -P $pid); do ! ps -o args= -p "$hijo" | grep -q ' lsp$' || echo "$hijo"; done; }
 en_marcha() { for hijo in $(pgrep -P $pid); do ps -o args= -p "$hijo" | grep -q ' lsp$' || echo "$hijo"; done; }
-visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
+visible() {
+    [ "$(uname)" != Darwin ] || return 0
+    if [ -n "${WAYLAND_DISPLAY:-}" ]; then swaymsg -t get_tree | grep -q 'Fleam Code Editor'; else xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; fi
+}
 falla() { retrata fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
 # Antes de cada tecla, clic y foto: un IDE que ya no está no puede pasar por uno que no hizo nada.
 sigue() { kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo"; }

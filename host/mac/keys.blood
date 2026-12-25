@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El teclado y la rueda como los cuenta macOS, convertidos en sucesos de `ui`.
+namespace host.mac
+
+const SHIFT: u64 = 131072
+const CONTROL: u64 = 262144
+const OPTION: u64 = 524288
+const COMMAND: u64 = 1048576
+
+fn mods_of(flags: u64) -> u32 {
+    (if (flags & COMMAND) != 0 { host.MOD_CMD } else { 0u32 }) | (if (flags & SHIFT) != 0 { host.MOD_SHIFT } else { 0u32 })
+        | (if (flags & OPTION) != 0 { host.MOD_ALT } else { 0u32 }) | (if (flags & CONTROL) != 0 { host.MOD_CTRL } else { 0u32 })
+}
+
+/// El código por el que `ui` conoce una tecla con nombre, a partir de su número; 0 para una que es una letra.
+fn named_key(code: u16) -> i32 {
+    match code {
+        48u16 => 9
+        36u16 => 13
+        76u16 => 13
+        53u16 => 27
+        51u16 => 127
+        49u16 => 32
+        126u16 => 0xF700
+        125u16 => 0xF701
+        123u16 => 0xF702
+        124u16 => 0xF703
+        122u16 => 0xF704
+        120u16 => 0xF705
+        99u16 => 0xF706
+        118u16 => 0xF707
+        96u16 => 0xF708
+        97u16 => 0xF709
+        98u16 => 0xF70A
+        100u16 => 0xF70B
+        101u16 => 0xF70C
+        109u16 => 0xF70D
+        103u16 => 0xF70E
+        111u16 => 0xF70F
+        117u16 => 0xF728
+        115u16 => 0xF729
+        119u16 => 0xF72B
+        116u16 => 0xF72C
+        121u16 => 0xF72D
+        _ => 0
+    }
+}
+
+/// Una letra que es texto: ni de control, ni de las que usa macOS para las teclas que no escriben nada.
+fn is_letter(c: u32) -> bool { c >= 32u32 && c != 127u32 && (c < 0xF700u32 || c > 0xF8FFu32) }
+
+/// La primera letra de un texto, entera aunque venga en dos unidades; 0 si no hay.
+fn first_letter(text: Option<Obj>) -> u32 needs { Kit } {
+    let .Some(t) = text else { return 0u32 }
+    let n = Kit.length(t)
+    if n == 0 { return 0u32 }
+    let a = Kit.unit(t, 0)
+    if std.utf16.is_high_surrogate(a) && n > 1 {
+        let b = Kit.unit(t, 1)
+        if std.utf16.is_low_surrogate(b) { return std.utf16.surrogate_scalar(a, b) }
+    }
+    if std.utf16.is_high_surrogate(a) || std.utf16.is_low_surrogate(a) { 0u32 } else { a.to_u32() }
+}
+
+/// La letra que lleva escrita una tecla, en minúscula, se pulse lo que se pulse con ella: Cmd+Shift+] es `]`.
+fn plain_letter(e: Obj) -> u32 needs { Kit } {
+    let c = first_letter(Kit.typed_with(e, 0))
+    if c == 0u32 { c = first_letter(Kit.typed_plain(e)) }
+    if c >= 65u32 && c <= 90u32 { c + 32u32 } else { c }
+}
+
+/// La fase de un gesto, como las numera `ui`.
+fn phase_of(p: u64) -> u32 {
+    if (p & 16) != 0 { return 6u32 }
+    if (p & 8) != 0 { return 5u32 }
+    if (p & 1) != 0 { return 2u32 }
+    if (p & 4) != 0 { return 3u32 }
+    if (p & 2) != 0 { return 4u32 }
+    if (p & 32) != 0 { 1u32 } else { 0u32 }
+}
+
+/// Lo que va con un giro de la rueda: los modificadores, la fase de los dedos y la de la inercia que los
+/// sigue, y si la distancia es exacta.
+fn wheel_mods(flags: u64, phase: u64, momentum: u64, exact: bool) -> u32 {
+    mods_of(flags) | (phase_of(phase) << 16) | (phase_of(momentum) << 19) | (if exact { 1u32 << 22 } else { 0u32 })
+}
+
+fn sixteenths(points: f64) -> i32 { std.f64.round(std.f64.clamp(points * 16.0, -160000000.0, 160000000.0)).to_i32() }
+
+/// Si una tecla es la W, en cualquier teclado: donde la W escribe otra cosa, es la tecla que está en su sitio.
+fn is_w(e: Obj) -> bool needs { Kit } {
+    let a = first_letter(Kit.typed_plain(e))
+    let b = first_letter(Kit.typed_with(e, 0))
+    a == 119u32 || a == 87u32 || b == 119u32 || b == 87u32 || Kit.key_code(e) == 13u16
+}
+
+/// Baja una tecla: a la barra de menús si es una de sus combinaciones, y si no a `ui`, como tecla o como texto.
+fn key_down(app: Obj, cell: u64, e: Obj) needs { Kit, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    let ts = now_ns()
+    let flags = Kit.flags(e)
+    let mods = mods_of(flags)
+    let code = Kit.key_code(e)
+    let with = mods | (if Kit.repeats(e) { host.MOD_REPEAT } else { 0u32 })
+    if (mods & host.MOD_CMD) != 0u32 {
+        let has_keys = match Kit.key_window(app) { .Some(k) => k.raw == f.win, .None => false }
+        if has_keys { name_close(app, f.tabbed) }
+        if menu_takes(app, cell, e, !has_keys && f.tabbed) { return }
+    }
+    let named = named_key(code)
+    if (mods & (host.MOD_CMD | host.MOD_CTRL)) == 0u32 && typed_with_method(cell, obj(f.view), e, named != 0) { return }
+    if named != 0 {
+        let _ = note(cell, host.event(host.EV_KEY, with, named, code.to_i32(), ts))
+        return
+    }
+    if (mods & (host.MOD_CMD | host.MOD_ALT | host.MOD_CTRL)) != 0u32 {
+        let c = plain_letter(e)
+        if c >= 32u32 && c < 0xF700u32 { let _ = note(cell, host.event(host.EV_KEY, with, c.to_i32(), code.to_i32(), ts)) }
+        return
+    }
+    let c = first_letter(Kit.typed(e))
+    if is_letter(c) { let _ = note(cell, host.event(host.EV_TEXT, with, 0, c.to_i32(), ts)) }
+}
+
+fn key_up(cell: u64, e: Obj) needs { Kit, C, std.Unsafe } {
+    let code = Kit.key_code(e)
+    let a = named_key(code)
+    if a == 0 {
+        let c = plain_letter(e)
+        if is_letter(c) { a = c.to_i32() }
+    }
+    let _ = note(cell, host.event(host.EV_KEY_UP, mods_of(Kit.flags(e)), a, code.to_i32(), now_ns()))
+}

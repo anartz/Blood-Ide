@@ -1,0 +1,132 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las líneas que un motor de texto ya ha compuesto, para que una ventana que se desplaza o parpadea no
+/// las pida otra vez. Todo lo que va a usar se pide al abrir la ventana. Hay dos mitades: una línea nueva
+/// va a la joven y, cuando esta se llena, la vieja se vacía y pasa a ser la joven. Una línea que se
+/// encuentra en la mitad vieja se copia en la joven, así que lo que está en uso se queda.
+namespace host
+
+/// Una letra de una línea compuesta: su número en la fuente, el byte del que viene, cuánto mueve la pluma
+/// y a qué distancia queda de ella, en píxeles; y si la tiene la letra de reserva.
+@derive(Copy)
+pub struct Shaped { glyph: u32, cluster: u32, adv: f32, dx: f32, dy: f32, fb: bool }
+
+/// Cuántas líneas, letras y bytes de texto caben en una mitad. Una ventana 4K llena de código son unos
+/// 3.000 tramos de 30.000 letras.
+const LINES: u64 = 8192
+const LETTERS: u64 = 65536
+const TEXT: u64 = 262144
+/// La línea más larga que se guarda, en letras: donde escribe `find` hay sitio para otras tantas.
+pub const LONGEST: u64 = 4096
+/// El doble de las líneas, para que una búsqueda acabe pronto. Una potencia de dos.
+const SLOTS: u64 = 16384
+
+@derive(Copy)
+struct Entry { font: u64, text: u32, bytes: u32, first: u32, count: u32, width: f32 }
+
+struct Half {
+    /// Para cada casilla, el hash de la línea, o 0 cuando no hay ninguna.
+    tags: Vec<u64>
+    entries: Vec<Entry>
+    letters: Vec<Shaped>
+    text: Vec<u8>
+    lines: u64
+}
+
+pub struct Lines { priv young: Half, priv old: Half }
+
+fn Half.new() -> Half {
+    Half {
+        tags: Vec.filled<u64>(SLOTS, 0), entries: Vec.filled<Entry>(SLOTS, Entry { font: 0, text: 0u32, bytes: 0u32, first: 0u32, count: 0u32, width: 0.0 })
+        letters: Vec.with_capacity(LETTERS), text: Vec.with_capacity(TEXT), lines: 0
+    }
+}
+
+pub fn Lines.new() -> Lines { Lines { young: Half.new(), old: Half.new() } }
+
+fn Half.clear(mut h: Half) {
+    for t in mut h.tags { t = 0u64 }
+    h.letters.clear()
+    h.text.clear()
+    h.lines = 0
+}
+
+/// Olvida todas las líneas: ha cambiado una fuente o la escala.
+@budget(max_heap_allocs: 0)
+pub fn Lines.clear(mut l: Lines) {
+    l.young.clear()
+    l.old.clear()
+}
+
+/// Nunca 0, que marca una casilla vacía.
+@overflow(wrap)
+fn line_hash(font: u64, s: [u8]) -> u64 {
+    let h = mix(0x9E3779B97F4A7C15u64, font)
+    for b in s { h = (h ^ b.to_u64()) * 0x100000001B3u64 }
+    mix(h, s.len) | 1u64
+}
+
+/// Si la línea de `slot` es exactamente esta: el hash solo dice dónde mirar.
+fn Half.holds(h: Half, slot: u64, font: u64, s: [u8]) -> bool {
+    let e = h.entries[slot]
+    if e.font != font || e.bytes.to_u64() != s.len { return false }
+    let at = e.text.to_u64()
+    for i in 0..s.len { if h.text[at + i] != s[i] { return false } }
+    true
+}
+
+/// La casilla que tiene la línea, o la vacía donde iría.
+fn Half.slot(h: Half, tag: u64, font: u64, s: [u8]) -> (u64, bool) {
+    let at = (tag >> 20) & (SLOTS - 1)
+    loop {
+        if h.tags[at] == 0 { return (at, false) }
+        if h.tags[at] == tag && h.holds(at, font, s) { return (at, true) }
+        at = (at + 1) & (SLOTS - 1)
+    }
+}
+
+fn Half.has_room(h: Half, bytes: u64, letters: u64) -> bool { h.lines < LINES && h.text.len() + bytes <= TEXT && h.letters.len() + letters <= LETTERS }
+
+fn Half.add(mut h: Half, slot: u64, tag: u64, font: u64, s: [u8], letters: [Shaped], width: f32) {
+    h.tags[slot] = tag
+    h.entries[slot] = Entry { font, text: h.text.len().to_u32(), bytes: s.len.to_u32(), first: h.letters.len().to_u32(), count: letters.len.to_u32(), width }
+    for b in s { h.text.push(b) }
+    for g in letters { h.letters.push(g) }
+    h.lines += 1
+}
+
+/// La línea tal como se compuso antes: sus letras en `out`, que tiene sitio para `LONGEST`, y su ancho.
+/// `font` nombra el tipo de letra y el tamaño.
+@budget(max_heap_allocs: 0)
+pub fn Lines.find(mut l: Lines, font: u64, s: [u8], mut out: Vec<Shaped>) -> Option<f32> {
+    let tag = line_hash(font, s)
+    let (at, found) = l.young.slot(tag, font, s)
+    if found {
+        let e = l.young.entries[at]
+        out.clear()
+        for i in e.first.to_u64()..(e.first + e.count).to_u64() { out.push(l.young.letters[i]) }
+        return .Some(e.width)
+    }
+    let (there, older) = l.old.slot(tag, font, s)
+    if !older { return .None }
+    let e = l.old.entries[there]
+    out.clear()
+    for i in e.first.to_u64()..(e.first + e.count).to_u64() { out.push(l.old.letters[i]) }
+    // Sin sitio se queda donde está: solo una línea nueva vacía una mitad.
+    if l.young.has_room(s.len, out.len()) { l.young.add(at, tag, font, s, out.view_of(), e.width) }
+    .Some(e.width)
+}
+
+/// Recuerda una línea recién compuesta, que `find` no tenía. Una demasiado larga para dejar
+/// sitio a otras no se guarda.
+@budget(max_heap_allocs: 0)
+pub fn Lines.keep(mut l: Lines, font: u64, s: [u8], letters: [Shaped], width: f32) {
+    if s.len > 4 * LONGEST || letters.len > LONGEST { return }
+    if !l.young.has_room(s.len, letters.len) {
+        l.old.clear()
+        std.mem.swap(mut l.young, mut l.old)
+    }
+    let tag = line_hash(font, s)
+    let (at, found) = l.young.slot(tag, font, s)
+    if !found { l.young.add(at, tag, font, s, letters, width) }
+}

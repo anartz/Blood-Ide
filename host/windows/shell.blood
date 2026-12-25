@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Una ventana de Windows: su trabajo, que es lo que dibuja y con qué, y cómo se abre, cómo se termina,
+/// su tamaño y su espera. Lo que le pasa llega por el correo.
+namespace host.windows
+
+pub struct Shell {
+    win: u64
+    cell: u64
+    /// Si a esta ventana le toca terminar el uso de COM de este hilo.
+    com: bool
+    text: Text
+    canvas: host.Canvas
+    runs: Vec<host.Run>
+    glyphs: Vec<host.Glyph>
+    atlas_epoch: u64
+    tally: host.Tally
+}
+
+/// Lo que contiene la caja: el trabajo detrás de un solo puntero, para que prestarlo mueva tres palabras, y
+/// `linear`, para que nada pueda copiar una ventana por accidente.
+pub linear struct Slot { shell: Vec<Shell> }
+
+pub const KEY: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
+
+/// Un vale para el trabajo de una ventana, o nada cuando no hay tal ventana o su trabajo está fuera.
+fn claim(window: u64) -> Option<std.hot.BoxTicket<Slot>> {
+    match std.hot.try_box_ticket<Slot>(window, KEY) {
+        .Claimed(t) => .Some(move t)
+        .Invalid => .None
+        .Busy => .None
+    }
+}
+
+/// La celda de una ventana, para trabajar con su correo y con Windows mientras su trabajo está en su caja.
+fn cell_of(window: u64) -> Option<u64> {
+    let t: std.hot.BoxTicket<Slot> = match claim(window) { .Some(t) => move t, .None => { return .None } }
+    let (lease, slot) = std.hot.box_open<Slot>(move t)
+    let cell = slot.shell[0].cell
+    std.hot.box_restore<Slot>(move lease, move slot)
+    .Some(cell)
+}
+
+/// La clase de la ventana, una vez para todo el programa: su nombre se queda donde lo lee Windows.
+fn register(instance: u64) -> u64 needs { Win, C } {
+    let name = wide("FleamWindow")
+    if name == 0 { return 0 }
+    let class = WindowClass { size: 80u32, style: 0u32, procedure: Win.procedure().raw(), class_extra: 0, window_extra: 0, instance, icon: 0, cursor: 0, brush: 0, menu: 0, name, small_icon: 0 }
+    // 1410: ya está ahí.
+    if Win.register(class) == 0u16 && Win.last_error() != 1410u32 {
+        C.free(name)
+        return 0
+    }
+    name
+}
+
+/// Encaja un rectángulo en otro, más pequeño si hace falta. Nada si alguno está vacío.
+fn fitted(r: Rect, room: Rect) -> Option<Rect> {
+    if room.width() <= 0 || room.height() <= 0 || r.width() <= 0 || r.height() <= 0 { return .None }
+    let w = std.num.min<i32>(r.width(), room.width())
+    let h = std.num.min<i32>(r.height(), room.height())
+    let x = std.num.max<i32>(std.num.min<i32>(r.left, room.right - w), room.left)
+    let y = std.num.max<i32>(std.num.min<i32>(r.top, room.bottom - h), room.top)
+    .Some(Rect { left: x, top: y, right: x + w, bottom: y + h })
+}
+
+/// Mete una ventana nueva en lo libre de su monitor. Dos veces como mucho: puede acabar en uno de otra escala.
+fn fit(win: u64, cell: u64) needs { Win, std.Unsafe } {
+    for _ in 0u64..2 {
+        let now = NO_RECT
+        if Win.frame(win, mut now) == 0 { return }
+        let .Some(m) = monitor_of(win) else { return }
+        let .Some(to) = fitted(now, m.work) else { return }
+        if to.left == now.left && to.top == now.top && to.right == now.right && to.bottom == now.bottom { return }
+        let dpi = Win.dpi(win)
+        if Win.place(win, 0, to.left, to.top, to.width(), to.height(), NOZORDER | NOACTIVATE) == 0 { return }
+        measure(cell)
+        if Win.dpi(win) == dpi { return }
+    }
+}
+
+/// Abre la ventana, aún escondida, y devuelve el identificador de la caja de su trabajo; 0 cuando no se puede.
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 needs { Win, C, Dw, std.Unsafe } {
+    // Solo ventanas corrientes: ni paneles ni capas, ni ventanas que no estén en ninguna pantalla.
+    if (kind & (ui.WINDOW_HEADLESS_DAEMON | 0x7F)) != 0 { return 0 }
+    let w_pt = if w == 0 { 800u32 } else { std.num.min<u64>(w, 16384).to_u32() }
+    let h_pt = if h == 0 { 600u32 } else { std.num.min<u64>(h, 16384).to_u32() }
+    let light = (kind & ui.WINDOW_LIGHT) != 0
+    // El manifiesto del programa dice lo mismo; a un programa sin él se le dice aquí.
+    let _ = Win.dpi_aware(-4)
+    let instance = Win.module(0)
+    let class = register(instance)
+    if class == 0 { return 0 }
+    let cell = new_mail(w_pt, h_pt, light, Win.load_cursor(0, 32512))
+    if cell == 0 { return 0 }
+    // UI Automation y los diálogos que eligen carpetas piden un hilo que atienda sus propios mensajes.
+    let com = Win.com_open(0, 6u32) >= 0
+    let name = wide(host.clean_title(title))
+    let r = Rect { left: 0, top: 0, right: w_pt.to_i32(), bottom: h_pt.to_i32() }
+    let _ = Win.adjust(mut r, ORDINARY, 0, 0u32, 96u32)
+    // Windows elige dónde.
+    let anywhere = -2147483648i32
+    change(cell, .Moving { on: true })
+    let win = if name == 0 { 0 } else { Win.create(0u32, class, name, ORDINARY, anywhere, anywhere, r.width(), r.height(), 0, 0, instance, cell) }
+    C.free(name)
+    if win == 0 {
+        abandon(0, cell, com)
+        return 0
+    }
+    change(cell, .Win { win })
+    let dpi = Win.dpi(win)
+    let scale = if dpi >= 48u32 { dpi.to_f32() / 96.0 } else { 1.0 }
+    change(cell, .Scale { scale })
+    if dpi != 96u32 {
+        let (pw, ph) = outside(win, w_pt.to_f32(), h_pt.to_f32(), scale)
+        let _ = Win.place(win, 0, 0, 0, pw, ph, NOMOVE | NOZORDER | NOACTIVATE)
+    }
+    fit(win, cell)
+    measure(cell)
+    change(cell, .Moving { on: false })
+    let _ = paint_title(win, light)
+    let .Some(text) = Text.open(scale) else {
+        abandon(win, cell, com)
+        return 0
+    }
+    // Más pequeña de lo que se pidió: `ui` lo tiene que saber.
+    if facts(cell) is .Some(f) { if f.w_pt != w_pt || f.h_pt != h_pt { let _ = note(cell, size_event(f.w_pt, f.h_pt, now_ns())) } }
+    let one: Vec<Shell> = Vec.with_capacity(1)
+    one.push(Shell { win, cell, com, text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), scale), runs: [], glyphs: [], atlas_epoch: 0, tally: host.Tally.new() })
+    match std.hot.try_box_new<Slot>(Slot { shell: move one }) {
+        .Ok(handle) => {
+            change(cell, .Window { handle })
+            if (kind & ui.WINDOW_START_HIDDEN) == 0 { let _ = set_visible(cell, true) }
+            handle
+        }
+        .Err(back) => {
+            drop_slot(move back)
+            0
+        }
+    }
+}
+
+/// Deshace lo que haya de una ventana.
+fn abandon(win: u64, cell: u64, com: bool) needs { Win, C, std.Unsafe } {
+    let live = match facts(cell) { .Some(f) => f.in_live, .None => false }
+    change(cell, .Closing)
+    if win != 0 { let _ = Win.destroy(win) }
+    end_mail(cell)
+    // Si se cierra desde dentro del dibujo de un tamaño nuevo por `ui`, quien la llamó mira la celda una vez más.
+    if !live { C.free(cell) }
+    if com { Win.com_close() }
+}
+
+fn drop_slot(move slot: Slot) needs { Win, C, Dw, std.Unsafe } {
+    let Slot { shell } = move slot
+    for s in move shell { close(move s) }
+}
+
+/// Con `FLEAM_FRAMES` puesta, dice lo que cuestan los fotogramas.
+fn report(s: Shell) needs { Win, C } {
+    if C.getenv(c"FLEAM_FRAMES") is .None { return }
+    let line: [u8; 200] = [0u8; 200]
+    let n = s.tally.line(s.canvas.cols * s.canvas.rows, mut line)
+    let done = 0u32
+    if n > 0 { let _ = Win.write_file(Win.std_handle(4294967284u32), line, n.to_u32(), mut done, 0) }
+}
+
+pub fn close(move s: Shell) needs { Win, C, Dw, std.Unsafe } {
+    report(s)
+    let Shell { win, cell, com, text, .. } = move s
+    Text.close(move text)
+    abandon(win, cell, com)
+}
+
+pub fn set_title(cell: u64, title: [u8]) -> u64 needs { Win, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    let name = wide(host.clean_title(title))
+    if name == 0 { return 0 }
+    let ok = Win.set_title(f.win, name) != 0
+    C.free(name)
+    if ok { 1 } else { 0 }
+}
+
+pub fn set_visible(cell: u64, visible: bool) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.visible == visible { return 0 }
+    change(cell, .Visible { on: visible })
+    let _ = Win.show(f.win, if visible { 5 } else { 0 })
+    if visible { let _ = Win.update(f.win) }
+    1
+}
+
+pub fn set_theme(cell: u64, light: bool) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    change(cell, .Light { on: light })
+    if paint_title(f.win, light) { 1 } else { 0 }
+}
+
+pub fn set_level(cell: u64, level: u64) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    let _ = Win.place(f.win, if level == 0 { -2 } else { -1 }, 0, 0, 0, 0, NOMOVE | NOSIZE | NOACTIVATE)
+    1
+}
+
+fn up(v: f32) -> u32 { std.f32.ceil(v).to_u32() }
+
+/// Da un tamaño en puntos al interior de la ventana. Lo pidió `ui` y no se le cuenta, salvo que
+/// al final la ventana tenga otro.
+fn resize(cell: u64, w_pt: u32, h_pt: u32) needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return }
+    let (pw, ph) = outside(f.win, w_pt.to_f32(), h_pt.to_f32(), f.scale)
+    change(cell, .Moving { on: true })
+    let _ = Win.place(f.win, 0, 0, 0, pw, ph, NOMOVE | NOZORDER | NOACTIVATE)
+    change(cell, .Moving { on: false })
+    measure(cell)
+    change(cell, .SizeKnown)
+    let .Some(now) = facts(cell) else { return }
+    if now.w_pt != w_pt || now.h_pt != h_pt { let _ = note(cell, size_event(now.w_pt, now.h_pt, now_ns())) }
+}
+
+pub fn set_logical_size(cell: u64, w: u32, h: u32) needs { Win, std.Unsafe } {
+    if w < 10u32 || h < 10u32 { return }
+    let .Some(f) = facts(cell) else { return }
+    resize(cell, std.num.min<u32>(std.num.max<u32>(w, up(f.min_w)), 16384u32), std.num.min<u32>(std.num.max<u32>(h, up(f.min_h)), 16384u32))
+}
+
+/// El tamaño mínimo de la ventana, que crece hasta él si es más pequeña.
+pub fn set_min_size(cell: u64, w: f32, h: f32) -> u64 needs { Win, std.Unsafe } {
+    if !std.f32.is_finite(w) || !std.f32.is_finite(h) { return 0 }
+    let (mw, mh) = (std.f32.clamp(w, 0.0, 16384.0), std.f32.clamp(h, 0.0, 16384.0))
+    change(cell, .Least { w: mw, h: mh })
+    let .Some(f) = facts(cell) else { return 0 }
+    if up(mw) > f.w_pt || up(mh) > f.h_pt { resize(cell, std.num.max<u32>(up(mw), f.w_pt), std.num.max<u32>(up(mh), f.h_pt)) }
+    1
+}
+
+pub fn set_cursor(cell: u64, kind: u32) -> u64 needs { Win, std.Unsafe } {
+    // La flecha, la mano, la barra de texto, y las dos que cambian un tamaño.
+    let names: [u64; 5] = [32512, 32649, 32513, 32644, 32645]
+    if kind > 4u32 { return 0 }
+    let cursor = Win.load_cursor(0, names[kind.to_u64()])
+    if cursor == 0 { return 0 }
+    change(cell, .Cursor { cursor })
+    // El que hay en la pantalla cambia con el próximo movimiento del puntero; sobre esta ventana, ya.
+    let _ = Win.set_cursor(cursor)
+    1
+}
+
+/// Esconde la ventana a quien graba o fotografía la pantalla, o deja de hacerlo.
+pub fn set_private(cell: u64, hidden: bool) -> u64 needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if Win.affinity(f.win, if hidden { 17u32 } else { 0u32 }) != 0 { 1 } else { 0 }
+}
+
+/// Otro bucle de `ui` se hace cargo de la ventana: empieza con su tamaño y su foco, sin nada
+/// pendiente salvo una petición de salir.
+pub fn adopt(cell: u64) -> bool needs { Win, Imm, std.Unsafe } {
+    if facts(cell) is .Some(f) { cancel_composing(f.win) }
+    let cursor = Win.load_cursor(0, 32512)
+    let now = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return false } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let f = post.mail[0].facts
+    let ok = !f.in_live && !f.closing
+    if ok {
+        post.mail[0].facts.cursor = cursor
+        post.mail[0].half = 0u16
+        post.mail[0].mods = 0u32
+        post.mail[0].compose.clear()
+        post.mail[0].inbox.clear()
+        let _ = post.mail[0].inbox.push(size_event(f.w_pt, f.h_pt, now))
+        let _ = post.mail[0].inbox.push(host.event(if f.focused { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now))
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+    ok
+}
+
+fn Rect.points(r: Rect, s: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([r.left.to_f32() / s, r.top.to_f32() / s, r.width().to_f32() / s, r.height().to_f32() / s]) }
+
+/// El monitor en el que está la ventana, en puntos.
+pub fn display(cell: u64) -> Option<ui.DisplayMetrics> needs { Win, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return .None }
+    let .Some(m) = monitor_of(f.win) else { return .None }
+    let s = f.scale
+    .Some(ui.DisplayMetrics {
+        frame: m.whole.points(s), visible: m.work.points(s), safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), aux_top_left_w: 0.0, aux_top_right_w: 0.0, scale: s
+        flags: ui.DISPLAY_TOP_LEFT_ORIGIN | (if (m.flags & 1u32) != 0u32 { ui.DISPLAY_IS_PRIMARY } else { 0u32 })
+    })
+}
+
+/// Si algo espera a que se cuente, y cuándo es el próximo latido, si algo se mueve.
+fn due(cell: u64, now: u64) -> Option<(bool, Option<u64>)> needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return .None } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if post.mail[0].animating && post.mail[0].next_tick == 0 { post.mail[0].next_tick = now }
+    let when: Option<u64> = if post.mail[0].animating { .Some(post.mail[0].next_tick) } else { .None }
+    let empty = post.mail[0].inbox.is_empty()
+    std.hot.box_restore<Post>(move lease, move post)
+    .Some((empty, when))
+}
+
+/// Da un latido si ya es la hora, y entrega lo que haya que contar.
+fn collect(cell: u64, now: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return 0 } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if post.mail[0].animating && post.mail[0].next_tick != 0 && now >= post.mail[0].next_tick {
+        let _ = post.mail[0].inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
+        post.mail[0].next_tick = now + host.TICK_NS
+    }
+    let n = post.mail[0].inbox.drain(mut out)
+    std.hot.box_restore<Post>(move lease, move post)
+    n
+}
+
+/// Duerme hasta que Windows tenga algo para este hilo, o pasen `ms`.
+fn doze(ms: i32) needs { Win } { if ms > 0 { let _ = Win.wait(0u32, 0, ms.to_u32(), 0x04FFu32, 4u32) } }
+
+/// Espera `wait_ms` como mucho a que haya algo que contar, y lo cuenta. El trabajo de la ventana está en su
+/// caja todo el tiempo: Windows puede llamar al procedimiento, y este puede hacer que dibuje `ui`.
+pub fn poll(window: u64, cell: u64, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Win, C, std.Unsafe } {
+    let .Some(f) = facts(cell) else { return 0 }
+    if f.in_live { return 0 }
+    pump()
+    let now = now_ns()
+    let .Some((empty, tick)) = due(cell, now) else { return 0 }
+    if empty {
+        let timeout = std.num.min<u64>(wait_ms, 2000).to_i32()
+        if tick is .Some(when) { timeout = std.num.min<i32>(timeout, host.ms_until(when, now)) }
+        doze(timeout)
+        pump()
+    }
+    show_owed(window)
+    collect(cell, now_ns(), mut out)
+}
+
+/// Lo que se cuenta a `ui` de un tamaño: nunca menos del mínimo, aunque Windows haga más pequeña la ventana.
+fn told_size(cell: u64, ev: ui.engine.HostEvent) -> ui.engine.HostEvent needs { std.Unsafe } {
+    let .Some(f) = facts(cell) else { return ev }
+    let w = std.f32.clamp(std.f32.max(ev.a.to_f32() / 16.0, f.min_w), 10.0, 16384.0)
+    let h = std.f32.clamp(std.f32.max(ev.b.to_f32() / 16.0, f.min_h), 10.0, 16384.0)
+    host.event(ev.kind, ev.mods, host.fp16(w), host.fp16(h), ev.t_ns)
+}
+
+/// Como `poll`, y los tamaños nuevos se dibujan antes de contarse: `live` es la función de `ui` que los dibuja.
+pub fn poll_live(window: u64, cell: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent], live: u64, ctx: u64) -> u64 needs { Win, C, Calls, std.Unsafe } {
+    change(cell, .Live { f: live, ctx })
+    let n = poll(window, cell, wait_ms, mut ev)
+    change(cell, .Live { f: 0, ctx: 0 })
+    let kept: u64 = 0
+    for i in 0..n {
+        let e = ev[i]
+        if e.kind == host.EV_RESIZE {
+            e = told_size(cell, e)
+            change(cell, .InLive { on: true })
+            let handled = Calls.live(live, window, e, ctx)
+            change(cell, .InLive { on: false })
+            if handled != 0 { continue }
+        }
+        ev[kept] = e
+        kept += 1
+    }
+    kept
+}

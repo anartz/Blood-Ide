@@ -1,0 +1,399 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El marco de una ventana cuyo compositor no dibuja ninguno, como el de GNOME: encima de ella, una barra
+/// con el título y tres botones, por la que se mueve, y alrededor un margen donde cae su sombra, por el que
+/// se cambia de tamaño. Cada parte es una superficie propia al lado de la de la ventana, que es la misma
+/// que donde hay marco, y todas cambian en la pantalla a la vez, con el fotograma siguiente de la ventana.
+namespace host.linux
+
+/// El alto de la barra, y el ancho de los márgenes, en puntos.
+const BAR: u32 = 36
+const MARGIN: u32 = 12
+/// A qué distancia de una esquina cambia un margen el tamaño por los dos lados a la vez.
+const CORNER: f32 = 20.0
+
+/// Los botones, de izquierda a derecha.
+const MINIMIZE: u32 = 1
+const MAXIMIZE: u32 = 2
+const CLOSE: u32 = 3
+
+/// Dos pulsaciones en menos de esto, en un mismo sitio, son un doble clic.
+const DOUBLE_NS: u64 = 400000000
+/// El puntero apretado sobre la barra mueve la ventana cuando ha recorrido esta distancia, en puntos.
+const PULL: f32 = 4.0
+
+/// Una parte del marco: su superficie, lo que la pone junto a la de la ventana, y si tiene algo que
+/// mostrar que no está todavía en la pantalla: va con el fotograma siguiente de la ventana.
+@derive(Copy)
+struct Piece { surface: u64, sub: u64, fresh: bool }
+
+const NO_PIECE: Piece = Piece { surface: 0, sub: 0, fresh: false }
+
+/// Todo aquello de lo que depende el aspecto de la barra.
+@derive(Copy, Eq)
+struct Look { w: u64, scale: u32, ground: u32, hover: u32, held: u32, focused: bool, big: bool, titles: u64 }
+
+const NO_LOOK: Look = Look { w: 0, scale: 0u32, ground: 0u32, hover: 0u32, held: 0u32, focused: false, big: false, titles: 0 }
+
+pub struct Trim {
+    /// La barra, y los márgenes de arriba, de abajo, de la izquierda y de la derecha.
+    priv pieces: [Piece; 5]
+    /// Lo último que se dio a cada una, y lo que tenía antes, que la pantalla puede estar mostrando aún.
+    priv shows: [Buffer; 5]
+    priv showed: [Buffer; 5]
+    /// Donde se dibuja la barra, cuando hay una.
+    priv canvas: Vec<host.Canvas>
+    priv runs: Vec<host.Run>
+    priv glyphs: Vec<host.Glyph>
+    priv look: Look
+    /// Cuántos títulos ha tenido la ventana.
+    priv titles: u64
+    /// El tamaño para el que se dibujaron los márgenes, o 0 mientras no los hay.
+    priv around_w: u32
+    priv around_h: u32
+    /// El tamaño de la ventana sin sus márgenes que se dijo al compositor, y si tenía la barra.
+    priv told_w: u32
+    priv told_h: u32
+    priv told_bar: bool
+    /// Si ha cambiado alguna pieza que el fotograma siguiente de la ventana tiene aún que mostrar.
+    priv due: bool
+    /// Si hay que dibujarlo otra vez: se pide un fotograma a `ui`, porque lo que se dibuja se dibuja con uno.
+    stale: bool
+    /// El botón que está bajo el puntero, y el que se apretó.
+    priv hover: u32
+    priv held: u32
+    /// Dónde está el puntero en la pieza en la que está, y dónde y cuándo se apretó la barra por última vez.
+    priv x: f32
+    priv y: f32
+    priv press_x: f32
+    priv press_y: f32
+    priv press_ns: u64
+    /// La pulsación que todavía puede mover la ventana.
+    priv grip: Option<u32>
+}
+
+pub fn Trim.new() -> Trim {
+    Trim {
+        pieces: [NO_PIECE; 5], shows: [NO_BUFFER; 5], showed: [NO_BUFFER; 5], canvas: [], runs: [], glyphs: [], look: NO_LOOK, titles: 0, around_w: 0u32, around_h: 0u32, told_w: 0u32, told_h: 0u32, told_bar: false
+        due: false, stale: false, hover: 0u32, held: 0u32, x: 0.0, y: 0.0, press_x: 0.0, press_y: 0.0, press_ns: 0, grip: .None
+    }
+}
+
+/// Si el marco le toca a este programa: el compositor no dibuja ninguno, y deja juntar superficies.
+fn Way.trims(w: Way) -> bool { w.subcompositor != 0 && (w.deco_manager == 0 || w.deco_mode == 1u32) }
+
+/// Los puntos que quita la barra al alto que pide el compositor.
+fn Way.bar_asked(w: Way) -> u32 { if w.trims() && !w.ask_full { BAR } else { 0u32 } }
+
+/// Qué pieza es una superficie.
+fn Trim.piece_of(t: Trim, surface: u64) -> Option<u64> {
+    for i in 0..5u64 { if surface != 0 && t.pieces[i].surface == surface { return .Some(i) } }
+    .None
+}
+
+/// Dónde empieza una pieza, desde la esquina de la barra, y su tamaño, en una ventana de `w` por `h` con barra.
+fn piece_box(i: u64, w: i32, h: i32) -> (i32, i32, i32, i32) {
+    let m = MARGIN.to_i32()
+    if i == 0 { (0, 0, w, BAR.to_i32()) } else if i == 1 { (-m, -m, w + 2 * m, m) } else if i == 2 { (-m, h, w + 2 * m, m) } else if i == 3 { (-m, 0, m, h) } else { (w, 0, m, h) }
+}
+
+/// Los lados por los que cambia el tamaño un punto de un margen, como los llama el compositor: 1 arriba, 2
+/// abajo, 4 a la izquierda, 8 a la derecha.
+fn sides_at(x: f32, y: f32, w: f32, h: f32) -> u32 {
+    (if y < CORNER { 1u32 } else if y >= h - CORNER { 2u32 } else { 0u32 }) | (if x < CORNER { 4u32 } else if x >= w - CORNER { 8u32 } else { 0u32 })
+}
+
+/// El centro de un botón, desde la izquierda de una barra de `w`.
+fn button_x(button: u32, w: f32) -> f32 { w - 22.0 - (CLOSE - button).to_f32() * 34.0 }
+
+/// El botón que hay en un punto de la barra. Llegan de arriba abajo de ella, y el último hasta la esquina.
+fn button_at(x: f32, w: f32) -> u32 {
+    for b in MINIMIZE..CLOSE + 1u32 { if x >= button_x(b, w) - 17.0 && (b == CLOSE || x < button_x(b, w) + 17.0) { return b } }
+    0u32
+}
+
+/// Cómo de oscura es la sombra a `d` puntos de la ventana: una línea fina junto a ella, y luego cada vez menos.
+fn shadow(d: f32) -> u32 {
+    let far = 1.0 - d / MARGIN.to_f32()
+    let a = if d < 1.0 { 0.5 } else if far > 0.0 { 0.3 * far * far } else { 0.0 }
+    std.f32.round(a * 255.0).to_u32() << 24
+}
+
+/// Consigue las superficies de las piezas. Falso cuando el compositor no da ninguna.
+fn trim_pieces(mut s: Shell) -> bool needs { Wl } {
+    for i in 0..5u64 {
+        if s.trim.pieces[i].sub != 0 { continue }
+        let surface = Wl.make(s.way.compositor, 0u32, Wl.surface_iface().raw(), Wl.version(s.way.compositor), 0u32, 0)
+        if surface == 0 { return false }
+        let sub = Wl.make_sub(s.way.subcompositor, 1u32, Wl.subsurface_iface().raw(), Wl.version(s.way.subcompositor), 0u32, 0, surface, s.way.surface)
+        if sub == 0 { Wl.destroy(surface); return false }
+        s.trim.pieces[i] = Piece { surface, sub, fresh: false }
+    }
+    true
+}
+
+/// Da a una pieza otra cosa que mostrar, o nada, a partir del fotograma siguiente de la ventana.
+fn put_piece(mut s: Shell, i: u64, b: Buffer, scale: i32) needs { Wl, C } {
+    let p = s.trim.pieces[i]
+    // Lo que hay en la pantalla sigue ahí hasta ese fotograma: su memoria se suelta con el cambio siguiente a este.
+    if p.fresh { s.trim.shows[i].drop() } else {
+        s.trim.showed[i].drop()
+        s.trim.showed[i] = s.trim.shows[i]
+    }
+    s.trim.shows[i] = b
+    s.trim.pieces[i].fresh = true
+    let v = Wl.version(p.surface)
+    if b.obj != 0 {
+        let (x, y, _, _) = piece_box(i, s.w_pt.to_i32(), (s.h_pt + BAR).to_i32())
+        let _ = Wl.send_ii(p.sub, 1u32, 0, Wl.version(p.sub), 0u32, x, y - BAR.to_i32())
+        if v >= 3u32 { let _ = Wl.send_i(p.surface, SURFACE_SCALE, 0, v, 0u32, scale) }
+    }
+    let _ = Wl.send_oii(p.surface, SURFACE_ATTACH, 0, v, 0u32, b.obj, 0, 0)
+    let _ = Wl.send_iiii(p.surface, SURFACE_DAMAGE, 0, v, 0u32, 0, 0, 32768, 32768)
+    tell(p.surface, SURFACE_COMMIT)
+    s.trim.due = true
+}
+
+/// Pone el marco al día con lo que es ya la ventana. Va con un fotograma de `ui`: puede pedir memoria.
+fn way_trim(mut s: Shell) needs { Wl, Ft, Hb, Mem, C, std.Unsafe } {
+    s.trim.stale = false
+    if s.way.subcompositor == 0 { return }
+    let bare = !s.way.trims() || s.way.full
+    if bare || s.way.big {
+        if s.trim.around_w != 0u32 { for i in 1..5u64 { put_piece(mut s, i, NO_BUFFER, 1) } }
+        s.trim.around_w = 0u32
+    }
+    if bare {
+        if s.trim.look != NO_LOOK { put_piece(mut s, 0, NO_BUFFER, 1) }
+        s.trim.look = NO_LOOK
+        return
+    }
+    if !trim_pieces(mut s) { return }
+    // La barra continúa lo que tiene justo debajo, sean cuales sean los colores de la ventana.
+    let look = Look { w: s.canvas.w, scale: s.scale.to_bits(), ground: s.canvas.px[0], hover: s.trim.hover, held: s.trim.held, focused: s.focused, big: s.way.big, titles: s.trim.titles }
+    if look != s.trim.look {
+        if draw_bar(mut s, look) is .Some(b) {
+            put_piece(mut s, 0, b, s.scale.to_i32())
+            s.trim.look = look
+        }
+    }
+    if !s.way.big && (s.trim.around_w != s.w_pt || s.trim.around_h != s.h_pt) {
+        for i in 1..5u64 { if draw_margin(s, i) is .Some(b) { put_piece(mut s, i, b, 1) } }
+        s.trim.around_w = s.w_pt
+        s.trim.around_h = s.h_pt
+    }
+}
+
+/// Un margen: transparente salvo la sombra. A un píxel por punto sea cual sea la escala: no tiene detalle.
+fn draw_margin(s: Shell, i: u64) -> Option<Buffer> needs { Wl, C, std.Unsafe } {
+    let (w, h) = (s.w_pt.to_i32(), (s.h_pt + BAR).to_i32())
+    let (x0, y0, bw, bh) = piece_box(i, w, h)
+    let b = s.way.new_buffer(bw.to_u64(), bh.to_u64(), 0u32)?
+    let px = std.ffi.MutPtr.from_raw<u32>(b.at)
+    for y in 0..bh {
+        let v = (y0 + y).to_f32() + 0.5
+        let dy = std.f32.max(std.f32.max(-v, v - h.to_f32()), 0.0)
+        for x in 0..bw {
+            let u = (x0 + x).to_f32() + 0.5
+            let dx = std.f32.max(std.f32.max(-u, u - w.to_f32()), 0.0)
+            px.write_at((y * bw + x).to_u64(), shadow(std.f32.sqrt(dx * dx + dy * dy) - 0.5))
+        }
+    }
+    .Some(b)
+}
+
+/// Un rectángulo de un color, lineal y premultiplicado, o solo su contorno cuando `line` no es 0.
+fn slab(x: f32, y: f32, w: f32, h: f32, round: f32, line: f32, c: [f32; 4]) -> ui.engine.QuadInst {
+    let none = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+    let zero = std.simd.f32x4.to_f16(none)
+    let ink = std.simd.f32x4.to_f16(std.simd.f32x4.from_array(c))
+    ui.engine.QuadInst {
+        rect: std.simd.f32x4.from_array([x, y, w, h]), clip: none, kind: ui.engine.QUAD_RECT, flags: 0u32
+        radii: std.simd.f32x4.to_f16(std.simd.f32x4.from_array([round, round, round, round])), border: std.simd.f32x4.to_f16(std.simd.f32x4.from_array([line, 0.0, 0.0, 0.0]))
+        fill: if line > 0.0 { zero } else { ink }, second_ink: if line > 0.0 { ink } else { zero }, shadow: zero
+    }
+}
+
+fn draw_bar(mut s: Shell, l: Look) -> Option<Buffer> needs { Wl, Ft, Hb, Mem, C, std.Unsafe } {
+    let k = s.scale
+    let (bw, bh) = (l.w, in_pixels(BAR, k))
+    let w = s.w_pt.to_f32()
+    let mid = BAR.to_f32() / 2.0
+    if s.trim.canvas.len() == 0 { s.trim.canvas.push(host.Canvas.new(bw, bh, k)) }
+    s.trim.canvas[0].resize(bw, bh, k)
+    s.trim.canvas[0].forget()
+    let (r, g, b) = (s.canvas.tones.dec[((l.ground >> 16) & 255u32).to_u64()], s.canvas.tones.dec[((l.ground >> 8) & 255u32).to_u64()], s.canvas.tones.dec[(l.ground & 255u32).to_u64()])
+    // Letras oscuras sobre fondo claro y claras sobre uno oscuro, más tenues si el teclado es de otra ventana.
+    let light = 0.2126 * r + 0.7152 * g + 0.0722 * b > 0.3
+    let (tone, much) = (if light { 0.02f32 } else { 0.85f32 }, if l.focused { 1.0f32 } else { 0.5f32 })
+    let ink = [tone * much, tone * much, tone * much, much]
+    let quads: Vec<ui.engine.QuadInst> = [slab(0.0, 0.0, w, BAR.to_f32(), 0.0, 0.0, [r, g, b, 1.0])]
+    for button in MINIMIZE..CLOSE + 1u32 {
+        let a: f32 = if l.held == button && l.hover == button { 0.12 } else if l.hover == button { 0.07 } else { 0.025 }
+        quads.push(slab(button_x(button, w) - 12.0, mid - 12.0, 24.0, 24.0, 12.0, 0.0, [tone * a, tone * a, tone * a, a]))
+    }
+    quads.push(slab(button_x(MINIMIZE, w) - 4.5, mid + 2.5, 9.0, 1.5, 0.0, 0.0, ink))
+    let x = button_x(MAXIMIZE, w)
+    if l.big {
+        // Dos ventanas, una detrás de otra.
+        quads.push(slab(x - 4.5, mid - 2.0, 6.5, 6.5, 0.0, 1.5, ink))
+        quads.push(slab(x - 2.0, mid - 4.5, 6.5, 1.5, 0.0, 0.0, ink))
+        quads.push(slab(x + 3.0, mid - 3.0, 1.5, 5.0, 0.0, 0.0, ink))
+    } else { quads.push(slab(x - 4.5, mid - 4.5, 9.0, 9.0, 0.0, 1.5, ink)) }
+    let text = std.bytes.of_str(s.title)
+    let shade: u8 = if light { 40u8 } else { 238u8 }
+    // Tan lejos de un lado como están los botones del otro, para que quede en el centro de la ventana.
+    let side = 22.0 + 2.0 * 34.0 + 20.0
+    let title = ui.engine.TextRun {
+        rect: std.simd.f32x4.from_array([side, 0.0, w - 2.0 * side, BAR.to_f32()]), clip: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        byte_off: 0u32, byte_len: text.len().to_u32(), size_milli: 208u16, face: ui.FACE_SEMIBOLD, align: CENTRED | (if light { ui.engine.RUN_ON_LIGHT } else { ui.engine.RUN_ON_DARK })
+        rgba: [shade, shade, shade, if l.focused { 255u8 } else { 140u8 }], shift: std.simd.f32x2.from_array([0.0, 0.0]), loose: 0.0, fade_y: 0.0
+    }
+    s.text.frame([title], text.view_of(), [], mut s.trim.runs, mut s.trim.glyphs)
+    let _ = s.trim.canvas[0].paint(quads.view_of(), [], s.trim.runs.view_of(), s.trim.glyphs.view_of(), s.text.atlas.px.view_of(), 0.0)
+    cross(mut s.trim.canvas[0], button_x(CLOSE, w), mid, ink)
+    let out = s.way.new_buffer(bw, bh, 1u32)?
+    let _ = Mem.give(out.at, s.trim.canvas[0].px.view_of(), bw * bh * 4)
+    .Some(out)
+}
+
+/// Un tramo en el centro de su rectángulo, según la altura de sus mayúsculas.
+const CENTRED: u8 = 5
+
+/// El aspa del botón que cierra, que no la dibuja ningún rectángulo.
+fn cross(mut c: host.Canvas, x: f32, y: f32, ink: [f32; 4]) {
+    let k = c.scale
+    let (x0, y0, n) = (std.f32.floor((x - 6.0) * k).to_i64(), std.f32.floor((y - 6.0) * k).to_i64(), std.f32.ceil(12.0 * k).to_i64() + 1)
+    for j in std.num.max<i64>(y0, 0)..std.num.min<i64>(y0 + n, c.h.to_i64()) {
+        for i in std.num.max<i64>(x0, 0)..std.num.min<i64>(x0 + n, c.w.to_i64()) {
+            let (u, v) = ((i.to_f32() + 0.5) / k - x, (j.to_f32() + 0.5) / k - y)
+            // A qué distancia está el píxel de cada una de las dos líneas, y a cuál del centro a lo largo de ella.
+            let (p, q) = (std.f32.abs(u - v) * 0.70710678, std.f32.abs(u + v) * 0.70710678)
+            let one = std.f32.min(0.5 + (0.75 - p) * k, 0.5 + (5.9 - q) * k)
+            let two = std.f32.min(0.5 + (0.75 - q) * k, 0.5 + (5.9 - p) * k)
+            let a = std.f32.clamp(std.f32.max(one, two), 0.0, 1.0)
+            if a > 0.0 {
+                let at = (j * c.w.to_i64() + i).to_u64()
+                c.px[at] = c.tones.over(c.px[at], ink[0] * a, ink[1] * a, ink[2] * a, ink[3] * a)
+            }
+        }
+    }
+}
+
+/// Dice al compositor qué de todo esto es la ventana: ella con su barra, y no la sombra. Se le vuelve a
+/// decir cuando cambia, y con el fotograma que lo cambia.
+fn way_outline(mut s: Shell) needs { Wl } {
+    if s.way.subcompositor == 0 { return }
+    let bar = s.way.trims() && !s.way.full
+    if !bar && s.trim.told_w == 0u32 { return }
+    if s.trim.told_w == s.w_pt && s.trim.told_h == s.h_pt && s.trim.told_bar == bar { return }
+    let up = if bar { BAR } else { 0u32 }
+    let _ = Wl.send_iiii(s.way.xsurface, 3u32, 0, Wl.version(s.way.xsurface), 0u32, 0, -up.to_i32(), s.w_pt.to_i32(), (s.h_pt + up).to_i32())
+    s.trim.told_w = s.w_pt
+    s.trim.told_h = s.h_pt
+    s.trim.told_bar = bar
+}
+
+/// El marco de la ventana se ha ido, y las piezas con él.
+fn Trim.shown(mut t: Trim) {
+    t.due = false
+    for i in 0..5u64 { t.pieces[i].fresh = false }
+}
+
+/// Una ventana que se vuelve a mostrar empieza sin contorno: el compositor lo ha olvidado.
+fn Trim.unsaid(mut t: Trim) {
+    t.told_w = 0u32
+    t.told_h = 0u32
+}
+
+/// Algo de lo que muestra el marco es otro: su título, si la ventana tiene el teclado, o su estado. Donde
+/// lo dibuja el compositor no hay nada que volver a dibujar.
+fn trim_changed(mut s: Shell) { if s.way.trims() { s.trim.stale = true } }
+
+/// El puntero se ha ido a otra parte, o lo ha cogido el compositor para mover la ventana.
+fn Trim.let_go(mut t: Trim) {
+    if t.hover != 0u32 || t.held != 0u32 { t.stale = true }
+    t.hover = 0u32
+    t.held = 0u32
+    t.grip = .None
+}
+
+/// El puntero está en un punto de una pieza. Devuelve la forma que tiene ahí.
+fn trim_point(mut s: Shell, piece: u64, x: f32, y: f32) -> u32 needs { Wl } {
+    s.trim.x = x
+    s.trim.y = y
+    let (w, h) = (s.w_pt, s.h_pt + BAR)
+    if piece != 0 {
+        let (x0, y0, _, _) = piece_box(piece, w.to_i32(), h.to_i32())
+        return SHAPE_SIDES + sides_at(x0.to_f32() + x, y0.to_f32() + y, w.to_f32(), h.to_f32())
+    }
+    let button = button_at(x, w.to_f32())
+    if button != s.trim.hover {
+        s.trim.hover = button
+        s.trim.stale = true
+    }
+    if s.trim.grip is .Some(serial) {
+        if std.f32.abs(x - s.trim.press_x) + std.f32.abs(y - s.trim.press_y) >= PULL {
+            s.trim.let_go()
+            s.trim.press_ns = 0
+            let _ = Wl.send_ou(s.way.top, 5u32, 0, Wl.version(s.way.top), 0u32, s.way.seat, serial)
+        }
+    }
+    SHAPE_ARROW
+}
+
+/// Un botón del puntero sobre una pieza: 1 es el izquierdo y 2, el derecho.
+fn trim_button(mut s: Shell, piece: u64, which: i32, down: bool, serial: u32) needs { Wl, C } {
+    let (w, h, top, v) = (s.w_pt, s.h_pt + BAR, s.way.top, Wl.version(s.way.top))
+    let (x, y) = (s.trim.x, s.trim.y)
+    if piece != 0 {
+        let (x0, y0, _, _) = piece_box(piece, w.to_i32(), h.to_i32())
+        if down && which == 1 { let _ = Wl.send_ouu(top, 6u32, 0, v, 0u32, s.way.seat, serial, sides_at(x0.to_f32() + x, y0.to_f32() + y, w.to_f32(), h.to_f32())) }
+        return
+    }
+    let button = button_at(x, w.to_f32())
+    if which == 2 {
+        // El menú del escritorio para una ventana, donde se pide.
+        if down && button == 0u32 { let _ = Wl.send_ouii(top, 4u32, 0, v, 0u32, s.way.seat, serial, std.f32.round(x).to_i32(), std.f32.round(y).to_i32() - BAR.to_i32()) }
+        return
+    }
+    if which != 1 { return }
+    if !down {
+        let done = s.trim.held
+        s.trim.held = 0u32
+        s.trim.grip = .None
+        if done == 0u32 { return }
+        s.trim.stale = true
+        // Si se suelta en otra parte, no era eso lo que se quería.
+        if done != button { return }
+        if done == MINIMIZE { tell(top, 13u32) } else if done == MAXIMIZE { tell(top, if s.way.big { 10u32 } else { 9u32 }) } else {
+            let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+        }
+        return
+    }
+    if button != 0u32 {
+        s.trim.held = button
+        s.trim.stale = true
+        return
+    }
+    let now = now_ns()
+    if s.trim.press_ns != 0 && now - s.trim.press_ns < DOUBLE_NS && std.f32.abs(x - s.trim.press_x) + std.f32.abs(y - s.trim.press_y) < PULL {
+        s.trim.press_ns = 0
+        s.trim.grip = .None
+        tell(top, if s.way.big { 10u32 } else { 9u32 })
+        return
+    }
+    s.trim.press_ns = now
+    s.trim.press_x = x
+    s.trim.press_y = y
+    s.trim.grip = .Some(serial)
+}
+
+fn Trim.close(mut t: Trim) needs { Wl, C } {
+    for i in 0..5u64 {
+        let_go_of(mut t.pieces[i].sub, 0u32)
+        let_go_of(mut t.pieces[i].surface, 0u32)
+        t.shows[i].drop()
+        t.showed[i].drop()
+    }
+}

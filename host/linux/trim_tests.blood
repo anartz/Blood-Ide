@@ -1,0 +1,175 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El marco que dibuja este anfitrión donde el compositor no dibuja ninguno. En el compositor de estas
+/// pruebas, que sí los dibuja, a la ventana se le dice que no lo hace.
+namespace host.linux
+
+@target(os: "linux")
+test "marco de wayland: cada punto suyo es un botón, un lado por el que cambiar el tamaño, o la barra" {
+    // Los botones están a la derecha, y el último llega a la esquina, donde acaba el puntero lanzado hacia allí.
+    let w: f32 = 1000.0
+    for b in MINIMIZE..CLOSE + 1u32 { assert button_at(button_x(b, w), w) == b }
+    assert button_at(999.9, w) == CLOSE && button_at(0.0, w) == 0u32 && button_at(500.0, w) == 0u32
+    assert button_at(button_x(MINIMIZE, w) - 18.0, w) == 0u32 && button_at(button_x(MAXIMIZE, w) + 16.0, w) == MAXIMIZE
+    // Los márgenes dan la vuelta entera, sin huecos y sin pisarse: sus esquinas son de los de arriba y abajo.
+    let area: i32 = 0
+    for i in 1..5u64 {
+        let (x, y, bw, bh) = piece_box(i, 1000, 736)
+        assert x >= -12 && y >= -12 && x + bw <= 1012 && y + bh <= 748
+        assert x + bw <= 0 || y + bh <= 0 || x >= 1000 || y >= 736
+        area += bw * bh
+    }
+    assert area == 1024 * 760 - 1000 * 736
+    // 1 arriba, 2 abajo, 4 izquierda, 8 derecha; cerca de una esquina, por los dos.
+    assert sides_at(500.0, -6.0, 1000.0, 736.0) == 1u32 && sides_at(500.0, 740.0, 1000.0, 736.0) == 2u32
+    assert sides_at(-6.0, 300.0, 1000.0, 736.0) == 4u32 && sides_at(1006.0, 300.0, 1000.0, 736.0) == 8u32
+    assert sides_at(-6.0, 5.0, 1000.0, 736.0) == 5u32 && sides_at(990.0, -3.0, 1000.0, 736.0) == 9u32
+    assert sides_at(3.0, 740.0, 1000.0, 736.0) == 6u32 && sides_at(1005.0, 730.0, 1000.0, 736.0) == 10u32
+    // La sombra solo se va apagando, y ha desaparecido donde acaba el margen.
+    let last = shadow(1.0)
+    for d in 2..13u32 {
+        let now = shadow(d.to_f32())
+        assert now <= last && (now & 0xFFFFFFu32) == 0u32
+        last = now
+    }
+    assert last == 0u32 && shadow(0.0) > shadow(1.0)
+}
+
+@target(os: "linux")
+test "marco de wayland: la barra sale del alto que da el compositor, y no a pantalla completa" {
+    let w = Way.none()
+    w.subcompositor = 1
+    assert w.trims()
+    let a = asked(mut w, 1200, 836, false, 1180u32, 760u32)
+    assert a.0 == 1200u32 && a.1 == 800u32
+    // Si se le deja elegir, la ventana queda como estaba: la barra va encima.
+    let b = asked(mut w, 0, 0, false, 1180u32, 760u32)
+    assert b.0 == 1180u32 && b.1 == 760u32
+    // Ningún alto, por pequeño que sea, se queda en nada.
+    assert asked(mut w, 300, 20, false, 1180u32, 760u32).1 == 1u32
+    w.ask_full = true
+    assert asked(mut w, 1920, 1080, true, 1180u32, 760u32).1 == 1080u32
+    w.ask_full = false
+    // A un compositor que sabe de marcos se le pide uno, y lo dibuja salvo que diga otra cosa.
+    w.deco_manager = 1
+    assert !w.trims() && asked(mut w, 1200, 836, false, 1180u32, 760u32).1 == 836u32
+    w.deco_mode = 2u32
+    assert !w.trims()
+    w.deco_mode = 1u32
+    assert w.trims() && asked(mut w, 1200, 836, false, 1180u32, 760u32).1 == 800u32
+}
+
+/// Olvida lo que el compositor ha hecho por su cuenta a la ventana: las pruebas que corren a la vez abren
+/// ventanas propias al lado, le quitan el teclado y le cambian el tamaño.
+fn settle(mut s: Shell) {
+    let _ = kinds(mut s)
+    s.trim.stale = false
+}
+
+/// Lo que hace el puntero sobre una superficie, contado como el compositor, y donde no se puede pedir memoria.
+@budget(max_heap_allocs: 0)
+fn point(mut s: Shell, kind: u32, surface: u64, x: f32, y: f32, button: i32, down: bool) needs { Sys, std.Unsafe } {
+    let n = if kind == N_BUTTON { Note { a: button, b: if down { 1 } else { 0 }, u: 1u32, ..plain(kind, 0) } }
+        else { Note { a: (x * 256.0).to_i32(), b: (y * 256.0).to_i32(), u: 1u32, ..plain(kind, surface) } }
+    assert on_input(mut s, n)
+}
+
+/// Las clases de los sucesos que hay para `ui`, un byte cada una, sacados de la ventana.
+fn kinds(mut s: Shell) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let events: [ui.engine.HostEvent; 16] = [host.event(0u32, 0u32, 0, 0, 0); 16]
+    let n = s.inbox.drain(mut events)
+    for i in 0..n { out.push(events[i].kind) }
+    out
+}
+
+fn pixel(b: Buffer, x: u64, y: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(b.at).read_at(y * b.w + x) }
+
+@target(os: "linux")
+test "marco de wayland: donde no lo hay se dibuja, hace lo que tiene que hacer y se va cuando lo hay" {
+    provide { std.Unsafe, Sys } {
+        let ws = on_compositor(false)
+        if ws.len() == 0 { return }
+        assert draw(mut ws[0], 640u32, 400u32)
+        // Este compositor dibuja el marco: no hay nada nuestro.
+        assert ws[0].trim.piece_of(ws[0].way.surface) is .None && ws[0].trim.pieces[0].surface == 0
+        ws[0].way.deco_mode = 1u32
+        ws[0].way.big = false
+        set_title(mut ws[0], b"A window")
+        assert draw(mut ws[0], 640u32, 400u32)
+        let bar = ws[0].trim.shows[0]
+        let k = ws[0].scale.to_u64()
+        assert bar.w == 640 * k && bar.h == 36 * k && !ws[0].trim.due && ws[0].trim.told_bar
+        // La barra continúa la ventana, con su título en el centro y sus botones a la derecha.
+        let ground = ws[0].canvas.px[0]
+        let (left, middle, right) = (0u64, 0u64, 0u64)
+        for y in 0..bar.h {
+            for x in 0..bar.w {
+                if pixel(bar, x, y) == ground { continue }
+                if x < 220 * k { left += 1 } else if x < 420 * k { middle += 1 } else { right += 1 }
+            }
+        }
+        assert left == 0 && middle > 50 && right > 1000
+        // A su alrededor, una sombra que está junto a la ventana y en ningún otro sitio.
+        let above = ws[0].trim.shows[1]
+        assert above.w == 664 && above.h == 12 && pixel(above, 300, 11) > pixel(above, 300, 5) && pixel(above, 0, 0) == 0u32
+        assert ws[0].trim.shows[4].h == 436 && pixel(ws[0].trim.shows[4], 0, 200) == pixel(ws[0].trim.shows[3], 11, 200)
+
+        // La parte propia de la ventana recibe lo que hace ahí el puntero, y lo de la barra se queda en la barra.
+        settle(mut ws[0])
+        let close = button_x(CLOSE, ws[0].w_pt.to_f32())
+        let (content, top) = (ws[0].way.surface, ws[0].trim.pieces[0].surface)
+        point(mut ws[0], N_POINT_ENTER, content, 10.0, 10.0, 0, false)
+        point(mut ws[0], N_POINT_MOVE, 0, 12.0, 10.0, 0, false)
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, true)
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, false)
+        let seen = kinds(mut ws[0])
+        assert seen.len() == 3 && seen[0] == host.EV_MOVE && seen[1] == host.EV_DOWN && seen[2] == host.EV_UP
+        point(mut ws[0], N_POINT_ENTER, top, 300.0, 18.0, 0, false)
+        assert !ws[0].trim.stale
+        point(mut ws[0], N_POINT_MOVE, 0, close, 18.0, 0, false)
+        assert ws[0].trim.hover == CLOSE && ws[0].trim.stale
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, true)
+        // Si se suelta al lado, la ventana se queda.
+        point(mut ws[0], N_POINT_MOVE, 0, 300.0, 18.0, 0, false)
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, false)
+        assert kinds(mut ws[0]).len() == 0
+        point(mut ws[0], N_POINT_MOVE, 0, close, 18.0, 0, false)
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, true)
+        point(mut ws[0], N_BUTTON, 0, 0.0, 0.0, 1, false)
+        let closed = kinds(mut ws[0])
+        assert closed.len() == 1 && closed[0] == host.EV_QUIT
+        point(mut ws[0], N_POINT_LEAVE, 0, 0.0, 0.0, 0, false)
+        assert ws[0].trim.hover == 0u32 && ws[0].way.over == 0
+
+        // Lo que cambia se dibuja con el fotograma siguiente, que se pide a `ui`.
+        assert ws[0].trim.stale
+        let events: [ui.engine.HostEvent; 16] = [host.event(0u32, 0u32, 0, 0, 0); 16]
+        let n = poll(mut ws[0], 0, mut events)
+        let told = false
+        for i in 0..n { if events[i].kind == host.EV_RESIZE { told = true } }
+        assert told && !ws[0].trim.stale
+        // Una barra que sería la misma no se dibuja otra vez.
+        let (before, look) = (ws[0].trim.shows[0].obj, ws[0].trim.look)
+        assert draw(mut ws[0], 640u32, 400u32) && (ws[0].trim.shows[0].obj == before) == (ws[0].trim.look == look)
+        before = ws[0].trim.shows[0].obj
+        set_title(mut ws[0], b"Another title")
+        assert draw(mut ws[0], 640u32, 400u32) && ws[0].trim.shows[0].obj != before
+        // Otro tamaño, otro marco; escondida y vuelta a mostrar, el mismo.
+        assert draw(mut ws[0], 700u32, 460u32) && ws[0].trim.shows[0].w == 700 * k && ws[0].trim.shows[2].w == 724
+        assert hide_and_show(mut ws[0]) == 2 && ws[0].trim.told_w == 0u32
+        ws[0].way.big = false
+        assert draw(mut ws[0], 640u32, 400u32) && ws[0].trim.told_w == 640u32 && ws[0].trim.told_h == 400u32
+
+        // El compositor sí dibuja uno, después de todo.
+        ws[0].way.deco_mode = 2u32
+        assert draw(mut ws[0], 640u32, 400u32)
+        for i in 0..5u64 { assert ws[0].trim.shows[i].obj == 0 }
+        // Su título ya no es entonces asunto de este.
+        settle(mut ws[0])
+        set_title(mut ws[0], b"One more")
+        assert !ws[0].trim.stale
+        assert !ws[0].trim.told_bar && !ws[0].dead && Wl.get_error(ws[0].way.display) == 0
+        shut(move ws)
+    }
+}

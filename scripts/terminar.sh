@@ -45,7 +45,7 @@ case "$target" in
             -Wl,-STACK:8388608 -Wl,-OPT:REF -Wl,-OPT:SAFEICF -Wl,-DEBUG:NONE)
         libs=(kernel32 synchronization bcrypt ws2_32 legacy_stdio_definitions msvcrt ucrt vcruntime)
         if [ "$kind" = ventana ]; then
-            libs+=(d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 uuid shell32 advapi32)
+            libs+=(dwrite dwmapi imm32 ole32 oleaut32 user32 gdi32 shell32 advapi32)
             link+=(-Wl,-SUBSYSTEM:WINDOWS -Wl,-ENTRY:mainCRTStartup)
         fi
         # El nombre y el autor son del IDE: el compilador de Blood, que no tiene ventana, no los lleva.
@@ -61,8 +61,7 @@ case "$target" in
         flag=$(tr ' ' '\n' <<< "$CFLAGS" | grep -e '^--target=' | tail -1)
         libs=(-lm)
         if [ "$kind" = ventana ]; then
-            for f in AppKit Metal QuartzCore CoreText CoreGraphics ImageIO Carbon CoreVideo IOSurface; do libs+=(-framework "$f"); done
-            libs+=(-weak_framework UniformTypeIdentifiers)
+            for f in AppKit QuartzCore CoreText CoreGraphics CoreFoundation IOSurface; do libs+=(-framework "$f"); done
         fi
         "$CC" "$flag" -Wl,-dead_strip -o "$out" @objects.rsp "${libs[@]}"
         ;;

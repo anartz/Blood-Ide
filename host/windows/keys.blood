@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El teclado como lo cuenta Windows, convertido en sucesos de `ui`.
+namespace host.windows
+
+const VK_SPACE: u32 = 0x20u32
+const VK_F4: u32 = 0x73u32
+const VK_F11: u32 = 0x7Au32
+
+fn held(vk: i32) -> bool needs { Win } { (Win.key_state(vk) & (-32768i16)) != 0i16 }
+
+/// Ctrl con el Alt derecho: así cuenta Windows AltGr, que escribe texto y no es una combinación.
+fn is_altgr() -> bool needs { Win } { held(0x11) && held(0xA5) }
+
+/// Los modificadores pulsados cuando se envió el mensaje que se está atendiendo.
+fn held_mods() -> u32 needs { Win } {
+    (if held(0x11) { host.MOD_CMD } else { 0u32 }) | (if held(0x10) { host.MOD_SHIFT } else { 0u32 })
+        | (if held(0x12) { host.MOD_ALT } else { 0u32 }) | (if held(0x5B) || held(0x5C) { host.MOD_CTRL } else { 0u32 })
+}
+
+/// Una tecla que ya estaba bajada cuando se pulsó otra vez, y que no está subiendo.
+fn repeat_mod(l: i64) -> u32 { if (l & 0xC0000000) == 0x40000000 { host.MOD_REPEAT } else { 0u32 } }
+
+/// Si una letra escrita con estos modificadores es texto, y no la mitad de una combinación.
+fn is_text(mods: u32, altgr: bool) -> bool { altgr || (mods & (host.MOD_CMD | host.MOD_CTRL)) == 0u32 }
+
+/// El código por el que `ui` conoce una tecla con nombre, a partir del de Windows: el del Mac.
+fn named_key(vk: u32) -> i32 {
+    if vk == 0x09u32 { return 9 }
+    if vk == 0x0Du32 { return 13 }
+    if vk == 0x1Bu32 { return 27 }
+    if vk == VK_SPACE { return 32 }
+    if vk == 0x08u32 { return 127 }
+    if vk == 0x26u32 { return 0xF700 }
+    if vk == 0x28u32 { return 0xF701 }
+    if vk == 0x25u32 { return 0xF702 }
+    if vk == 0x27u32 { return 0xF703 }
+    if vk >= 0x70u32 && vk <= 0x7Bu32 { return 0xF704 + (vk - 0x70u32).to_i32() }
+    if vk == 0x2Eu32 { return 0xF728 }
+    if vk == 0x24u32 { return 0xF729 }
+    if vk == 0x23u32 { return 0xF72B }
+    if vk == 0x21u32 { return 0xF72C }
+    if vk == 0x22u32 { return 0xF72D }
+    0
+}
+
+/// Una letra que es texto: ni de control, ni la mitad de un par, ni de las que usa el Mac para sus teclas.
+fn is_letter(c: u32) -> bool { c >= 32u32 && c != 127u32 && c <= 0x10FFFFu32 && (c < 0xD800u32 || c > 0xDFFFu32) && (c < 0xF700u32 || c > 0xF8FFu32) }
+
+/// Una unidad de lo que escribe Windows. Una letra más allá de las primeras 65.536 viene en dos, y `half`
+/// guarda la primera hasta que llega la segunda. 0 cuando no hay letra que contar, o aún no la hay.
+fn letter_of(mut half: u16, unit: u32) -> u32 {
+    let before = half
+    half = 0u16
+    if unit <= 0xFFFFu32 {
+        let u = unit.to_u16()
+        if std.utf16.is_high_surrogate(u) { half = u; return 0u32 }
+        if std.utf16.is_low_surrogate(u) { return if before == 0u16 { 0u32 } else { std.utf16.surrogate_scalar(before, u) } }
+    }
+    if is_letter(unit) { unit } else { 0u32 }
+}
+
+/// Cuenta los modificadores cuando no son los últimos que se contaron.
+fn tell_mods(cell: u64, mods: u32, ts: u64) needs { std.Unsafe } {
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    if post.mail[0].mods != mods {
+        post.mail[0].mods = mods
+        let _ = post.mail[0].inbox.push(host.event(host.EV_MODS, mods, 0, 0, ts))
+    }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// La letra que nombra una combinación: la que lleva la tecla, en minúscula, diga lo que diga Shift.
+fn chord_letter(vk: u32) -> u32 needs { Win } {
+    if vk >= 65u32 && vk <= 90u32 { return vk + 32u32 }
+    if vk >= 48u32 && vk <= 57u32 { return vk }
+    let c = Win.map_key(vk, 2u32) & 0xFFFFu32
+    if c >= 65u32 && c <= 90u32 { return c + 32u32 }
+    if c >= 32u32 && c < 0xF700u32 { c } else { 0u32 }
+}
+
+/// Baja una tecla. Cierto cuando no hay más que hacer con ella, y falso cuando Windows le da un uso propio.
+fn key_down(cell: u64, vk: u32, l: i64, system: bool) -> bool needs { Win, std.Unsafe } {
+    let ts = now_ns()
+    let mods = held_mods()
+    tell_mods(cell, mods, ts)
+    // Alt+F4: Windows pide a la ventana que se cierre.
+    if vk == VK_F4 && (mods & host.MOD_ALT) != 0u32 { return false }
+    if vk == VK_F11 && mods == 0u32 {
+        if repeat_mod(l) == 0u32 { let _ = toggle_full(cell) }
+        return true
+    }
+    let code = named_key(vk)
+    if code == 0 && (mods & (host.MOD_CMD | host.MOD_CTRL)) != 0u32 && !is_altgr() { code = chord_letter(vk).to_i32() }
+    if code != 0 {
+        let _ = note(cell, host.event(host.EV_KEY, mods | repeat_mod(l), code, 0, ts))
+        return true
+    }
+    !system
+}
+
+/// Una unidad de texto escrita.
+fn typed(cell: u64, unit: u32, l: i64) needs { Win, std.Unsafe } {
+    let mods = held_mods()
+    let altgr = is_altgr()
+    if !is_text(mods, altgr) { return }
+    if altgr { mods = mods & ~(host.MOD_CMD | host.MOD_ALT) }
+    let ts = now_ns()
+    let t: std.hot.BoxTicket<Post> = match ticket(cell) { .Some(t) => move t, .None => { return } }
+    let (lease, post) = std.hot.box_open<Post>(move t)
+    let half = post.mail[0].half
+    let c = letter_of(mut half, unit)
+    post.mail[0].half = half
+    if c != 0u32 { let _ = post.mail[0].inbox.push(host.event(host.EV_TEXT, mods | repeat_mod(l), 0, c.to_i32(), ts)) }
+    std.hot.box_restore<Post>(move lease, move post)
+}
+
+/// Qué pasa con el mensaje de la barra espaciadora.
+@derive(Copy, Eq)
+enum Space {
+    /// La tecla y su texto: lo habitual en cualquier mensaje.
+    Both
+    /// Solo la tecla: `ui` saca de ella un espacio, y su texto sería otro.
+    Key
+    /// Solo el texto: el espacio termina un acento que esperaba, y lo que escribe es el acento.
+    Text
+}
+
+/// `said` es lo que dice el teclado que escribiría el espacio, en `units`: ninguna, una letra, o menos de
+/// 0 cuando el propio espacio espera a otra tecla. Nada cuando el teclado no lo dice.
+fn space_is(mods: u32, altgr: bool, said: Option<i32>, units: [u16; 4]) -> Space {
+    if !is_text(mods, altgr) { return .Both }
+    let .Some(n) = said else { return .Key }
+    if !altgr && n == 1 && units[0] == 0x20u16 { return .Key }
+    if n < 0 { return .Text }
+    let half = 0u16
+    for i in 0..std.num.min<i32>(n, 4).to_u64() { if letter_of(mut half, units[i].to_u32()) != 0u32 { return .Text } }
+    .Both
+}
+
+/// Pregunta al teclado qué escribiría el espacio, sin gastar el acento que pueda estar esperando.
+fn space_now(l: i64, mods: u32) -> Space needs { Win } {
+    let altgr = is_altgr()
+    let keys: [u8; 256] = [0u8; 256]
+    let units: [u16; 4] = [0u16; 4]
+    let said: Option<i32> = .None
+    if Win.keyboard(mut keys) != 0 { said = .Some(Win.to_unicode(VK_SPACE, ((l >> 16) & 0xFF).to_u32(), keys, mut units, 4, 4u32, Win.layout(0u32))) }
+    space_is(mods, altgr, said, units)
+}
+
+/// Entrega los mensajes que esperan. Entretanto no hay nada nuestro abierto.
+fn pump() needs { Win, std.Unsafe } {
+    let m = Message { window: 0, kind: 0u32, w: 0, l: 0, time: 0u32, x: 0, y: 0, extra: 0u32 }
+    while Win.peek(mut m, 0, 0u32, 0u32, 1u32) != 0 {
+        if m.kind == WM_QUIT { break }
+        let way = Space.Both
+        if m.kind == WM_KEYDOWN && m.w == VK_SPACE.to_u64() && m.window != 0 && Win.long(m.window, -4) == Win.procedure().raw() {
+            let cell = Win.long(m.window, USERDATA)
+            let mods = held_mods()
+            way = space_now(m.l, mods)
+            if way == .Key { change(cell, .Half { unit: 0u16 }) }
+            if way == .Text { tell_mods(cell, mods, now_ns()) }
+        }
+        if way != .Key { let _ = Win.translate(m) }
+        if way != .Text { let _ = Win.dispatch(m) }
+    }
+}

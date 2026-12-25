@@ -1,0 +1,153 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// De dónde salen las letras. `ui` nombra un tipo de letra por su casilla: los siete primeros son los del
+/// propio sistema, normal, media, seminegra y negra de su palo seco, su letra de ancho fijo, su palo seco
+/// fino y otra vez su letra de ancho fijo para cifras en columnas; desde el 16 son los del programa, cada
+/// uno una familia o un archivo de fuente. Lo que le falta al tipo de una casilla lo encuentra DirectWrite
+/// en otra fuente, así que los tipos en uso son más que los de las casillas, y tienen una tabla propia.
+namespace host.windows
+
+const FACE_SLOTS: u64 = 256
+/// La primera casilla que puede llenar un programa.
+const USER_SLOT: u64 = 16
+/// Cuántos tipos puede haber en uso a la vez.
+const FACES: u64 = 256
+
+/// Lo que llena una casilla. Una vacía no tiene tipo.
+@derive(Copy)
+struct Font {
+    /// El nombre de la familia como lo quiere Windows, en memoria de la biblioteca de C: DirectWrite busca lo
+    /// que le falta al tipo partiendo de él. 0 para una familia sin nombre, que no recibe esa ayuda.
+    family: u64
+    weight: u32
+    /// Las fuentes entre las que está la familia cuando son las de un archivo, y 0 para las del sistema.
+    fonts: u64
+    face: u64
+    metrics: FontMetrics
+}
+
+const NO_METRICS: FontMetrics = FontMetrics { units: 0u16, ascent: 0u16, descent: 0u16, gap: 0i16, cap: 0u16, x_height: 0u16, under_at: 0i16, under: 0u16, strike_at: 0i16, strike: 0u16 }
+const NO_FONT: Font = Font { family: 0, weight: 400u32, fonts: 0, face: 0, metrics: NO_METRICS }
+
+/// Un tipo en uso, y cuántas veces más grandes de lo pedido se dibujan sus letras: 1, salvo para algunas
+/// de las fuentes a las que recurre DirectWrite. Su sitio en la tabla, contado desde 1, es el número por
+/// el que lo conocen una letra compuesta y el atlas.
+@derive(Copy)
+struct Face { com: u64, scale: f32 }
+
+/// Un tamaño en píxeles como lo guarda el atlas, en cuartos: nunca por debajo de 6 píxeles.
+fn quarters(px: f32) -> u32 {
+    let q = std.f32.round(px * 4.0)
+    if q < 24.0 { 24u32 } else if q > 65535.0 { 65535u32 } else { q.to_u32() }
+}
+
+/// El tamaño, en cuartos de píxel, al que se dibuja este tipo en una línea de tamaño `line`.
+fn Face.quarters(f: Face, line: u32) -> u32 { if f.scale == 1.0 { line } else { quarters(line.to_f32() * 0.25 * f.scale) } }
+
+/// Los pesos que nombra `ui`, como los numera DirectWrite.
+fn weight_of(w: u64) -> u32 { 400u32 + (std.num.min<u64>(w, 3) * 100).to_u32() }
+
+fn metrics_of(face: u64) -> FontMetrics needs { Dw, std.Unsafe } {
+    let m = NO_METRICS
+    Dw.metrics(method(face, METRICS), face, mut m)
+    m
+}
+
+/// El tipo de una familia más cercano a un peso, recto y de ancho normal; si DirectWrite no da uno, el primero. 0 si no tiene.
+fn face_of(family: u64, weight: u32) -> u64 needs { Dw, std.Unsafe } {
+    let font = 0u64
+    if Dw.matching(method(family, MATCHING_FONT), family, weight, 5u32, 0u32, mut font) < 0 || font == 0 {
+        if Dw.nth(method(family, FONT), family, 0u32, mut font) < 0 || font == 0 { return 0 }
+    }
+    let face = 0u64
+    if Dw.make(method(font, FACE), font, mut face) < 0 { face = 0 }
+    let_go(font)
+    face
+}
+
+/// El nombre de una familia, en inglés si lo tiene, como lo quiere Windows y en memoria de C. 0 si no tiene.
+fn name_of(family: u64) -> u64 needs { Dw, C, std.Unsafe } {
+    let names = 0u64
+    if Dw.make(method(family, NAMES), family, mut names) < 0 || names == 0 { return 0 }
+    defer let_go(names)
+    if Dw.count(method(names, NAME_COUNT), names) == 0u32 { return 0 }
+    let (index, exists) = (0u32, 0i32)
+    let english = wide("en-us")
+    if english == 0 || Dw.find(method(names, FIND_LANGUAGE), names, english, mut index, mut exists) < 0 || exists == 0 { index = 0u32 }
+    C.free(english)
+    let len = 0u32
+    if Dw.text_len(method(names, NAME_LEN), names, index, mut len) < 0 || len == 0u32 { return 0 }
+    let name = C.calloc(len.to_u64() + 1, 2)
+    if name != 0 && Dw.text(method(names, NAME), names, index, name, len + 1u32) < 0 {
+        C.free(name)
+        return 0
+    }
+    name
+}
+
+/// Una familia de `fonts` por su nombre, a un peso. La casilla se queda con `family`, el nombre en memoria
+/// de la biblioteca de C; si no hay tal familia no hay casilla, y el nombre sigue siendo de quien llamó.
+fn font_of_family(fonts: u64, family: u64, weight: u32) -> Option<Font> needs { Dw, std.Unsafe } {
+    let (index, exists) = (0u32, 0i32)
+    if Dw.find(method(fonts, FIND_FAMILY), fonts, family, mut index, mut exists) < 0 || exists == 0 { return .None }
+    let found = 0u64
+    if Dw.nth(method(fonts, FAMILY), fonts, index, mut found) < 0 || found == 0 { return .None }
+    let face = face_of(found, weight)
+    let_go(found)
+    if face == 0 { return .None }
+    .Some(Font { family, weight, fonts: 0, face, metrics: metrics_of(face) })
+}
+
+/// La primera familia de `fonts`, se llame como se llame.
+fn font_of_first(fonts: u64, weight: u32) -> Option<Font> needs { Dw, C, std.Unsafe } {
+    let first = 0u64
+    if Dw.count(method(fonts, FAMILIES), fonts) == 0u32 || Dw.nth(method(fonts, FAMILY), fonts, 0u32, mut first) < 0 || first == 0 { return .None }
+    defer let_go(first)
+    let face = face_of(first, weight)
+    if face == 0 { return .None }
+    .Some(Font { family: name_of(first), weight, fonts: 0, face, metrics: metrics_of(face) })
+}
+
+/// La primera familia de un archivo de fuente. `path` es su nombre como lo quiere Windows.
+fn font_of_file(factory: u64, path: u64, weight: u32) -> Option<Font> needs { Dw, C, std.Unsafe } {
+    let file = 0u64
+    if Dw.file(method(factory, FONT_FILE), factory, path, 0, mut file) < 0 || file == 0 { return .None }
+    defer let_go(file)
+    let plain = 0u64
+    if Dw.make(method(factory, SET_BUILDER), factory, mut plain) < 0 || plain == 0 { return .None }
+    // Solo una clase posterior de constructor admite un archivo entero.
+    let builder = 0u64
+    let asked = Dw.also(method(plain, 0), plain, FILE_BUILDER, mut builder)
+    let_go(plain)
+    if asked < 0 || builder == 0 { return .None }
+    defer let_go(builder)
+    if Dw.add(method(builder, ADD_FILE), builder, file) < 0 { return .None }
+    let set = 0u64
+    if Dw.make(method(builder, FONT_SET), builder, mut set) < 0 || set == 0 { return .None }
+    let fonts = 0u64
+    let made = Dw.make_of(method(factory, FONTS_OF_SET), factory, set, mut fonts)
+    let_go(set)
+    if made < 0 || fonts == 0 { return .None }
+    let .Some(found) = font_of_first(fonts, weight) else {
+        let_go(fonts)
+        return .None
+    }
+    .Some(Font { fonts, ..found })
+}
+
+/// Suelta lo que tiene una casilla.
+fn Font.end(s: Font) needs { Dw, C, std.Unsafe } {
+    let_go(s.face)
+    let_go(s.fonts)
+    C.free(s.family)
+}
+
+/// Si un tipo se nombra por un archivo y no por su familia: lleva carpeta, unidad o terminación de fuente.
+fn is_file(spec: str) -> bool {
+    let n = spec.len()
+    for i in 0..n { if spec.byte(i) == '/' || spec.byte(i) == '\\' { return true } }
+    if n >= 2 && spec.byte(1) == ':' { return true }
+    if n < 4 || spec.byte(n - 4) != '.' { return false }
+    let (a, b, c) = (spec.byte(n - 3) | 0x20u8, spec.byte(n - 2) | 0x20u8, spec.byte(n - 1) | 0x20u8)
+    (a == 't' && b == 't' && (c == 'f' || c == 'c')) || (a == 'o' && b == 't' && c == 'f')
+}

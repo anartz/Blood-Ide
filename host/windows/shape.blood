@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// De los bytes de una línea a sus letras. La línea va a DirectWrite como quiere Windows el texto; de cada
+/// trozo suyo, DirectWrite dice qué fuente tiene esas letras, la propia de la casilla u otra, luego en qué
+/// escrituras está, y para cada trozo de una sola escritura, los glifos y cuánto mueve la pluma cada uno.
+/// Aquí no se dibuja nada, y una línea compuesta una vez no se vuelve a componer.
+///
+/// Una letra se guarda como `host.Shaped`: la mitad alta de `glyph` es el número de su tipo en la tabla de
+/// tipos en uso y la baja, su número en ese tipo; `cluster` es la unidad del texto de la que viene, con el
+/// bit más alto puesto cuando esa unidad es un espacio, por donde se puede partir una línea.
+namespace host.windows
+
+/// El bit de `cluster` que dice que la letra viene de un espacio.
+const SPACE: u32 = 0x80000000u32
+/// Una letra cuya unidad no se conoce todavía.
+const NO_UNIT: u32 = 0xFFFFFFFFu32
+/// El texto más largo que se compone, en unidades: pasado de ahí, una línea no se dibuja siquiera.
+const MOST_UNITS: u64 = 0x400000
+
+/// Lo que rellena DirectWrite mientras compone un trozo: para cada unidad de texto, el primer glifo que
+/// dio y qué es; para cada glifo, su número, qué es, cuánto mueve la pluma y a qué distancia de ella
+/// queda, a lo ancho y hacia arriba. Se pide una sola vez, para el trozo más largo que se compone.
+struct Work { clusters: Vec<u16>, text_props: Vec<u16>, glyphs: Vec<u16>, glyph_props: Vec<u16>, advances: Vec<f32>, offsets: Vec<f32> }
+
+fn Work.new() -> Work {
+    Work {
+        clusters: Vec.filled<u16>(host.LONGEST, 0u16), text_props: Vec.filled<u16>(host.LONGEST, 0u16), glyphs: Vec.filled<u16>(host.LONGEST, 0u16), glyph_props: Vec.filled<u16>(host.LONGEST, 0u16)
+        advances: Vec.filled<f32>(host.LONGEST, 0.0), offsets: Vec.filled<f32>(host.LONGEST * 2, 0.0)
+    }
+}
+
+/// Sitio para `units` de texto en memoria de C, que no cuenta para el límite de `ui` al pedir memoria.
+fn Text.room(mut t: Text, units: u64) -> bool needs { C } {
+    if units <= t.wide_room { return true }
+    if units > MOST_UNITS { return false }
+    let room = std.num.max<u64>(t.wide_room, 512)
+    while room < units { room = room * 2 }
+    let at = C.calloc(room, 2)
+    if at == 0 { return false }
+    C.free(t.wide)
+    t.wide = at
+    t.wide_room = room
+    true
+}
+
+/// Compone `s` en `t.shaped`, salvo que ya se haya compuesto antes, en el tipo de `slot` a `line` cuartos
+/// de píxel. Devuelve el avance completo, en píxeles.
+fn Text.shape(mut t: Text, slot: u64, line: u32, s: [u8]) -> f32 needs { Dw, Win, C, std.Unsafe } {
+    let font = (slot << 16) | line.to_u64()
+    if t.lines.find(font, s, mut t.shaped) is .Some(w) { return w }
+    let home = t.slots[slot]
+    let whole = t.shape_anew(home, line, s)
+    let w: f32 = 0.0
+    for g in t.shaped { w += g.adv }
+    // Con un tipo que no encontró sitio en la tabla la línea no está entera: se compone otra vez cuando haya sitio.
+    if whole { t.lines.keep(font, s, t.shaped.view_of(), w) }
+    w
+}
+
+/// Compone `s` en `t.shaped`. Falso si algún tipo no encontró sitio en la tabla de tipos en uso.
+fn Text.shape_anew(mut t: Text, slot: Font, line: u32, s: [u8]) -> bool needs { Dw, Win, C, std.Unsafe } {
+    t.shaped.clear()
+    // Nunca más unidades que bytes.
+    if !t.room(s.len) { return true }
+    let n = std.num.max<i32>(Win.to_wide(UTF8, 0u32, s, s.len.to_i32(), t.wide, s.len.to_i32()), 0).to_u64()
+    set_word(t.source, SOURCE_TEXT, t.wide)
+    set_word(t.source, SOURCE_UNITS, n)
+    let fonts = if slot.fonts != 0 { slot.fonts } else { t.system }
+    let (at, whole): (u64, bool) = (0, true)
+    while at < n {
+        let (len, lent, scale) = mapped(t.fallback, t.source, slot, fonts, at, n)
+        let face = if lent != 0 { lent } else { slot.face }
+        let id = t.face_id(face, scale)
+        if id == 0u32 { whole = false }
+        let drawn = Face { com: face, scale }
+        let more = t.span(face, id, drawn.quarters(line).to_f32() * 0.25, lent != 0, at, at + len)
+        let_go(lent)
+        if !more { break }
+        at += len
+    }
+    whole
+}
+
+/// La fuente que tiene las letras desde la unidad `at`: para cuántas unidades, su tipo si no es el propio
+/// de la casilla, que suelta quien lo pide, y cuántas veces más grande de lo pedido se dibuja. Lo que no
+/// tiene ninguna fuente se queda en el de la casilla, que lo dibuja como una letra que le falta.
+fn mapped(fallback: u64, source: u64, slot: Font, fonts: u64, at: u64, n: u64) -> (u64, u64, f32) needs { Dw, std.Unsafe } {
+    let rest = n - at
+    if slot.family == 0 { return (rest, 0, 1.0) }
+    let (len, font, scale): (u32, u64, f32) = (0u32, 0, 1.0)
+    let asked = Dw.map(method(fallback, MAP), fallback, source, at.to_u32(), rest.to_u32(), fonts, slot.family, slot.weight, 0u32, 5u32, mut len, mut font, mut scale)
+    let face = 0u64
+    if font != 0 {
+        if asked >= 0 && len > 0u32 && Dw.make(method(font, FACE), font, mut face) < 0 { face = 0 }
+        let_go(font)
+    }
+    if asked < 0 || len == 0u32 { return (rest, 0, 1.0) }
+    (std.num.min<u64>(len.to_u64(), rest), face, if face != 0 && std.f32.is_finite(scale) && scale > 0.1 { scale } else { 1.0 })
+}
+
+/// Dónde empieza el trozo `i` del receptor, cuánto mide, y qué dice de él DirectWrite.
+fn stretch_told(sink: u64, i: u64) -> (u64, u64, Script) needs { std.Unsafe } {
+    let (place, what) = (word(sink, SINK_RUNS + i * 2), word(sink, SINK_RUNS + i * 2 + 1))
+    (place & 0xFFFFFFFF, place >> 32, Script { script: (what & 0xFFFF).to_u16(), shapes: (what >> 32).to_u32() })
+}
+
+/// Compone las unidades desde `from` hasta `to`, que tiene un solo tipo, un trozo de una escritura detrás
+/// de otro. `em` es el tamaño en píxeles. Falso cuando en la línea no caben más letras.
+fn Text.span(mut t: Text, face: u64, id: u32, em: f32, fb: bool, from: u64, to: u64) -> bool needs { Dw, std.Unsafe } {
+    let at = from
+    while at < to {
+        set_word(t.sink, SINK_COUNT, 0)
+        set_word(t.sink, SINK_OVER, 0)
+        let asked = Dw.scripts(method(t.analyzer, SCRIPTS_OF), t.analyzer, t.source, at.to_u32(), (to - at).to_u32(), t.sink)
+        let count = word(t.sink, SINK_COUNT)
+        let next = to
+        if word(t.sink, SINK_OVER) != 0 {
+            // Más trozos de los que le caben al receptor: los que se le dijeron, si van seguidos desde `at`, y lo que
+            // viene detrás de ellos en otra vuelta.
+            let end = at
+            for i in 0..count {
+                let (start, len, _) = stretch_told(t.sink, i)
+                if start != end || len == 0 || len > to - end { count = 0; break }
+                end += len
+            }
+            next = end
+        } else if asked < 0 { count = 0 }
+        if count == 0 {
+            // DirectWrite no dice de él nada que se pueda usar: un solo trozo de ninguna escritura en particular.
+            set_word(t.sink, SINK_RUNS, at | ((to - at) << 32))
+            set_word(t.sink, SINK_RUNS + 1, 0)
+            count = 1
+            next = to
+        }
+        for i in 0..count {
+            let (start, len, script) = stretch_told(t.sink, i)
+            if !t.stretch(face, id, em, fb, start, len, script) { return false }
+        }
+        at = next
+    }
+    true
+}
+
+/// Compone un trozo de una sola escritura y añade sus letras a `t.shaped`. Falso cuando en la línea no
+/// cabe más: tiene tantas letras como guarda una línea, o el trozo es más largo de lo que se compone de
+/// una vez, y entonces solo va su principio, y nada detrás de él.
+fn Text.stretch(mut t: Text, face: u64, id: u32, em: f32, fb: bool, start: u64, len: u64, script: Script) -> bool needs { Dw, std.Unsafe } {
+    let units = word(t.source, SOURCE_UNITS)
+    if len == 0 || start >= units { return true }
+    let all = std.num.min<u64>(len, units - start)
+    let n = std.num.min<u64>(all, host.LONGEST)
+    let room = std.num.min<u64>(n * 3 / 2 + 16, host.LONGEST)
+    let text = t.wide + start * 2
+    let no_language: [u16; 1] = [0u16]
+    let count = 0u32
+    let made = Dw.glyphs(method(t.analyzer, GLYPHS), t.analyzer, text, n.to_u32(), face, 0, 0, script, no_language, 0, 0, 0, 0u32, room.to_u32()
+        mut t.work.clusters.view_of_mut(), mut t.work.text_props.view_of_mut(), mut t.work.glyphs.view_of_mut(), mut t.work.glyph_props.view_of_mut(), mut count)
+    // Un trozo que DirectWrite no compone, o que da más glifos de los que caben, se deja fuera.
+    if made < 0 || count == 0u32 { return n == all }
+    let placed = Dw.placements(method(t.analyzer, PLACEMENTS), t.analyzer, text, t.work.clusters, mut t.work.text_props.view_of_mut(), n.to_u32(), t.work.glyphs, t.work.glyph_props, count, face
+        em, 0, 0, script, no_language, 0, 0, 0u32, mut t.work.advances.view_of_mut(), mut t.work.offsets.view_of_mut())
+    if placed < 0 { return n == all }
+    let first = t.shaped.len()
+    let kept = std.num.min<u64>(count.to_u64(), host.LONGEST - first)
+    for g in 0..kept {
+        t.shaped.push(host.Shaped { glyph: (id << 16) | t.work.glyphs[g].to_u32(), cluster: NO_UNIT, adv: t.work.advances[g], dx: t.work.offsets[g * 2], dy: t.work.offsets[g * 2 + 1], fb })
+    }
+    // Una letra viene de la primera unidad que la dio; una que no nombra ninguna unidad, de la primera del trozo.
+    for u in 0..n {
+        let g = first + t.work.clusters[u].to_u64()
+        if g < first + kept && t.shaped[g].cluster == NO_UNIT { t.shaped[g].cluster = (start + u).to_u32() }
+    }
+    for g in first..first + kept {
+        let unit = if t.shaped[g].cluster == NO_UNIT { start } else { t.shaped[g].cluster.to_u64() }
+        t.shaped[g].cluster = unit.to_u32() | (if u16_at(t.wide, unit * 2) == 0x20u16 { SPACE } else { 0u32 })
+    }
+    n == all && t.shaped.len() < host.LONGEST
+}
