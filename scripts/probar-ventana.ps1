@@ -29,6 +29,8 @@ function Viva {
     $p.Refresh()
     if ($p.HasExited) { Foto 'cerrado'; throw "el IDE se cerró solo con código $($p.ExitCode): $(Get-Content -Raw "$Fotos\errores.txt")" }
 }
+# Los servidores de lenguaje en marcha: los de un proceso, o todos.
+function Servidores($de) { Get-CimInstance Win32_Process -Filter "Name='blood.exe'" | Where-Object { $_.CommandLine -match ' lsp\s*$' -and (-not $de -or $_.ParentProcessId -eq $de) } }
 function Teclas($k) { Viva; [System.Windows.Forms.SendKeys]::SendWait($k); Start-Sleep -Milliseconds 400 }
 # Sin su tipo, un número negativo llega como texto.
 function Clic([int]$x, [int]$y) {
@@ -81,16 +83,25 @@ try {
     if ($ConCompilador) {
         Set-Clipboard 'nada'
         Teclas '{F5}'
-        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'")) { break } }
+        # El servidor de lenguaje sigue mientras siga el IDE: la orden ha acabado cuando no queda otro `blood`.
+        foreach ($i in 1..60) { Start-Sleep 1; if (-not (Get-CimInstance Win32_Process -Filter "ParentProcessId=$($p.Id) AND Name='blood.exe'" | Where-Object { $_.CommandLine -notmatch ' lsp\s*$' })) { break } }
         Start-Sleep 1
         # El botón que copia la salida dice lo que ha escrito el programa.
         Clic -42 -241
         if (-not "$(Get-Clipboard -Raw)".Contains('El total es 42')) { Foto 'sin-ejecutar'; throw "F5 no ejecutó el programa: $(Get-Clipboard -Raw)" }
+        # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
+        if (-not (Servidores $p.Id)) { Foto 'sin-servidor'; throw 'no está el servidor de lenguaje' }
+        Clic 600 300
+        Teclas '^f'; Teclas 'suma{(}Punto {{} x: 40'; Teclas '{ESC}'; Teclas '{LEFT}{F12}'; Start-Sleep 6; Foto '5-definicion'
+        Teclas 'mi_'; Teclas '^s'; Start-Sleep 1
+        if (-not ([IO.File]::ReadAllText($main).Contains('pub fn mi_suma(p'))) { Foto 'sin-definicion'; throw 'F12 no fue a la definición' }
     }
-    Foto '5-final'
+    Foto '6-final'
     Viva
     if (-not $p.CloseMainWindow()) { throw 'no había ventana que cerrar' }
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }
+    Start-Sleep 1
+    if (Servidores) { throw 'el servidor de lenguaje sigue ahí después de cerrar' }
     $codigo = $p.ExitCode
 
     # Con doble clic no hay carpeta: el IDE la pregunta.
@@ -100,10 +111,10 @@ try {
     $p = Start-Process -FilePath $Ide -WorkingDirectory (Split-Path $Ide) -PassThru -RedirectStandardError "$Fotos\errores.txt"
     Start-Sleep 5
     if ($p.HasExited) { throw "con doble clic no arranca: $(Get-Content -Raw "$Fotos\errores.txt")" }
-    Foto '6-elegir'
+    Foto '7-elegir'
     Teclas "$otro{ENTER}"; Start-Sleep 2; Teclas '{ENTER}'
     foreach ($i in 1..20) { Start-Sleep -Milliseconds 500; $p.Refresh(); if ($p.HasExited -or $p.MainWindowTitle -like 'proyecto*') { break } }
-    Start-Sleep 2; Foto '7-elegida'
+    Start-Sleep 2; Foto '8-elegida'
     if ($p.HasExited -or $p.MainWindowTitle -notlike 'proyecto*') { throw "no abrió la carpeta elegida: $($p.MainWindowTitle)" }
     [void]$p.CloseMainWindow()
     if (-not $p.WaitForExit(5000)) { throw 'la segunda ventana no se cerró' }

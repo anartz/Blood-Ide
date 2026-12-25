@@ -15,7 +15,7 @@ pub fn code_font() -> ui.Font { ui.Font.sized(13.0, ui.FACE_MONO) }
 pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
 /// La zona visible del código y el ancho de una letra, en puntos.
-@derive(Copy)
+@derive(Copy, Eq)
 pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0 }
 
 pub struct Doc {
@@ -29,6 +29,8 @@ pub struct Doc {
     marks: Vec<Painter>
     /// Las sugerencias para lo que se está escribiendo, mientras se ven.
     menu: Option<Menu> = .None
+    /// La versión del texto de la que son las marcas del servidor.
+    judged: Option<u64> = .None
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
@@ -272,16 +274,16 @@ pub fn gutter_width(lines: u64, cell: f32) -> f32 {
     (std.num.max<u64>(digits, 3) + 2).to_f32() * cell
 }
 
-/// En qué está el editor: si recibe el teclado, si se está arrastrando el ratón y si espera una respuesta.
+/// Qué está haciendo el editor: si tiene el teclado, si el ratón está arrastrando, si hay una
+/// pregunta esperando, y dónde estaba el texto cuando el puntero llegó a él.
 @derive(Copy)
-pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false }
+pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None }
 
 /// Subraya aquello de lo que habla un error y lo cuenta tras el final de la línea.
 fn draw_flag(mut v: ui.View<Msg>, line: str, f: Flag, s: Slot, w: f32) {
-    let from = if f.col is .Some(c) { std.num.min<u64>(c, line.len()) } else { std.num.min<u64>(indent_of(line), line.len()) }
-    let to = if f.col is .None { line.len() } else { std.num.max<u64>(word_end(line, from), std.num.min<u64>(from + 1, line.len())) }
-    let a = visual(line, line.floor_char_boundary(from))
-    let z = std.num.max<u64>(visual(line, line.floor_char_boundary(to)), a + 1)
+    let (from, to) = f.reach(line)
+    let a = visual(line, from)
+    let z = std.num.max<u64>(visual(line, to), a + 1)
     let _ = v.paint_rect(ui.PaintRect {
         at: ui.Rect.new(PAD + a.to_f32() * s.cell - s.left, s.y + LINE - 2.5, (z - a).to_f32() * s.cell, 2.0)
         fill: rgb(if f.advice { 0xe6c66cu32 } else { 0xf47067u32 })
@@ -296,7 +298,7 @@ fn draw_flag(mut v: ui.View<Msg>, line: str, f: Flag, s: Slot, w: f32) {
     })
 }
 
-pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, w: f32, h: f32, cell: f32, mode: Mode) {
+pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: f32, h: f32, cell: f32, mode: Mode) {
     let count = d.buf.lines.len()
     let gutter = gutter_width(count, cell)
     let first = std.num.min<u64>((d.top / LINE).to_u64(), count - 1)
@@ -345,7 +347,8 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, w: f32, h: f32, cell: f
             let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - d.left
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, LINE - 4.0), fill: rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
 
-            let cover = if d.menu is .Some(m) { place_menu(d, m, Area { w, h, cell }) } else { Cover {} }
+            let area = Area { w: w - gutter, h, cell }
+            let cover = if d.menu is .Some(m) { place_menu(d, m, Area { w, h, cell }) } else if card is .Some(c) { place_card(d, c, area) } else { Cover {} }
             let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
             let painter = d.marks[mark].clone()
             let spans: Vec<syntax.Span> = []
@@ -363,10 +366,10 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, w: f32, h: f32, cell: f
                     if cover.last < s.last { paint_parts(mut v, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
                 } else { paint_parts(mut v, line, parts, s) }
             }
-            if d.menu is .Some(m) { draw_menu(mut v, m, cover, d.top, cell) }
+            if d.menu is .Some(m) { draw_menu(mut v, m, cover, d.top, cell) } else if card is .Some(c) { draw_card(mut v, c, cover, d.top, cell) }
         }
     }
-    v.on_input { move e => if mode.blocked { .Pass } else { on_editor(move e, cell, gutter, mode.dragging) } }
+    v.on_input { move e => if mode.blocked { .Pass } else { on_editor(move e, cell, gutter, mode) } }
 }
 
 /// Dibuja una línea de código, trozo a trozo, en lo que `s` deja ver.
@@ -429,15 +432,26 @@ fn draw_menu(mut v: ui.View<Msg>, m: Menu, c: Cover, scrolled: f32, cell: f32) {
     }
 }
 
-fn on_editor(move e: ui.InputEvent, cell: f32, gutter: f32, dragging: bool) -> ui.Reply<Msg> {
+fn on_editor(move e: ui.InputEvent, cell: f32, gutter: f32, mode: Mode) -> ui.Reply<Msg> {
     let area = Area { w: e.rect.w - gutter, h: e.rect.h, cell }
     let x = e.x - gutter
     let y = e.y
     let mods = e.mods
     match move e.kind {
-        .Down { button, clicks } => if button is .Left { .Send(.Press { x, y, clicks, extend: mods.shift, area }) } else { .Pass }
-        .Move => if dragging { .Send(.Drag { x, y, area }) } else { .Pass }
-        .Up { .. } | .Cancel => if dragging { .Send(.Release) } else { .Pass }
+        .Down { button, clicks } => {
+            if !(button is .Left) { return .Pass }
+            if mods.cmd && !mods.shift && clicks == 1u32 { return .Send(.Follow { x, y, area }) }
+            .Send(.Press { x, y, clicks, extend: mods.shift, area })
+        }
+        .Move => {
+            if mode.dragging { return .Send(.Drag { x, y, area }) }
+            // Una vez sobre el texto, lo sigue el bucle principal.
+            let frame = Frame { x: e.rect.x + gutter, y: e.rect.y, area }
+            if mode.over == .Some(frame) { return .Pass }
+            .Send(.Point { frame, x: e.rect.x + e.x, y: e.rect.y + y })
+        }
+        .Leave => if mode.over is .Some(_) { .Send(.Away) } else { .Pass }
+        .Up { .. } | .Cancel => if mode.dragging { .Send(.Release) } else { .Pass }
         .Wheel { dx, dy, precise } => {
             // Un paso de una rueda corriente llega como 24 puntos (40 en un Mac): que avance tres líneas.
             let k: f32 = if precise { 1.0 } else if std.os.macos() { 1.5 } else { 2.5 }

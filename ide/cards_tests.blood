@@ -1,0 +1,290 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace ide
+
+fn texts(lines: Vec<CardLine>) -> str {
+    let out = ""
+    for l in lines {
+        out.push(match l.look { .Code => "c:", .Plain => "p:", .Error => "e:", .Advice => "a:" })
+        out.push(l.text)
+        out.push("\n")
+    }
+    out
+}
+
+/// Una respuesta del servidor, tal como llega.
+const MIN: str = "```blood\nfn std.num.min<T: std.Ord>(move a: T, move b: T) -> T\n```\n\n---\n\nThe smaller of `a` and `b`; `a` when\nthey are equal."
+
+test "fichas: el texto del servidor pasa a ser código y párrafos" {
+    assert texts(card_lines(MIN, 80)) == "c:fn std.num.min<T: std.Ord>(move a: T, move b: T) -> T\np:\np:The smaller of `a` and `b`; `a` when they are equal.\n"
+    assert texts(card_lines("one\n- two\n- three\n\nfour", 80)) == "p:one\np:- two\np:- three\np:\np:four\n"
+    assert texts(card_lines("", 80)) == ""
+    // Una valla que no se cierra nunca, y un texto sin ninguna.
+    assert texts(card_lines("```blood\nfn a()", 80)) == "c:fn a()\n"
+}
+
+test "fichas: las palabras no se parten donde caben" {
+    assert fold_words("one two three", 7) == ["one two", "three"]
+    assert fold_words("ñandúñandú", 4) == ["ñand", "úñan", "dú"]
+    assert fold_words("", 5) == [""]
+}
+
+test "fichas: al partir en líneas no se pierde nada y se respeta el ancho" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(40) { text.push(["a", "ñ", " ", "word", "→", "`x`"][t.pick(6)]) }
+        let cols = t.pick(12) + 1
+        let joined = ""
+        let fits = true
+        for line in fold_words(text, cols) {
+            fits = fits && std.text.char_count(line) <= cols
+            joined.push(line)
+        }
+        fits && joined.replace(" ", "") == text.replace(" ", "")
+    }
+}
+
+test "fichas: el carácter bajo el puntero, con tabuladores y tildes" {
+    assert byte_under("abc", 0) == .Some(0) && byte_under("abc", 2) == .Some(2) && byte_under("abc", 3) == .None
+    assert byte_under("ñb", 0) == .Some(0) && byte_under("ñb", 1) == .Some(2)
+    assert byte_under("", 0) == .None
+    // Todas las celdas de un tabulador son el tabulador.
+    let line = "\tx"
+    for cell in 0..visual(line, 1) { assert byte_under(line, cell) == .Some(0) }
+    assert byte_under(line, visual(line, 1)) == .Some(1)
+    assert word_at("let total = 1", 6) == .Some((4, 9)) && word_at("let total = 1", 9) == .None && word_at("a", 1) == .None
+    assert has_word(MIN, "min") && !has_word(MIN, "mi") && !has_word(MIN, "needs") && !has_word(MIN, "")
+}
+
+/// El documento de estas pruebas, tal como lo escribe el sistema en el que corren.
+fn a_blood() -> str { normalize("/p/a.blood") }
+
+fn opened(text: str) -> App {
+    let app = App { tree: Tree { root: normalize("/p") }, insight: Insight { root: .Some(normalize("/p")), state: .Ready } }
+    app.docs.push(Doc.new(a_blood(), text, .None))
+    app
+}
+
+/// El puntero en una celda de un documento sin desplazar.
+fn point(line: u64, cell: u64) -> Msg {
+    .Point { frame: Frame { x: 300.0, y: 80.0, area: AREA }, x: 300.0 + PAD + cell.to_f32() * 8.0 + 3.0, y: 80.0 + line.to_f32() * LINE + 5.0 }
+}
+
+fn problem(line: u64, col: u64, end: u64, text: str) -> Mark {
+    Mark { from: Pos { line, col }, to: Pos { line, col: end }, text: "rejected ${text}" }
+}
+
+/// El servidor dice qué está mal en el texto con el número `rev`.
+fn say(mut app: App, rev: u64, move marks: Vec<Mark>) -> bool { reported(mut app, Check { path: a_blood(), rev, marks: move marks }) }
+
+fn tells(q: Query, text: str) -> Hover { Hover { path: q.path.clone(), rev: q.rev, at: q.at, text: text.clone() } }
+
+fn leads(q: Query, to: Option<(str, Pos)>) -> Place { Place { path: q.path.clone(), rev: q.rev, at: q.at, to: to.clone() } }
+
+/// Las marcas de un documento, una por línea.
+fn marks(d: Doc) -> str {
+    let out = ""
+    for f in d.buf.flags {
+        let (from, to) = f.reach(d.buf.lines[f.line])
+        out.push("${f.line}:${from}-${to} ${f.text}\n")
+    }
+    out
+}
+
+test "fichas: al descansar sobre un nombre se pregunta por él, y la respuesta sale mientras siga ahí" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let n = std.num.min(1, 2)\nfn f() {}\n")
+        let _ = send(mut app, point(0, 17))
+        assert app.insight.queries.is_empty() && app.card is .None
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        assert q.hover && q.at == Pos { line: 0, col: 17 }
+        assert explained(mut app, tells(q, MIN))
+        assert app.card is .Some(c) && c.from == 16 && c.to == 19 && c.lines.len() == 3
+        // Sobre la palabra y sobre la ficha se queda; en cualquier otro sitio se va.
+        let _ = send(mut app, point(0, 18))
+        assert app.card is .Some(_)
+        let _ = send(mut app, .Rest)
+        assert app.insight.queries.is_empty()
+        let _ = send(mut app, point(1, 20))
+        assert app.card is .Some(_)
+        let _ = send(mut app, point(0, 5))
+        assert app.card is .None
+        // Una respuesta que llega tarde no se muestra.
+        let _ = send(mut app, point(0, 17))
+        let _ = send(mut app, .Rest)
+        // Tampoco con el puntero ya en otra cosa, o fuera.
+        let q = app.insight.queries.pop()?
+        let _ = track(mut app, 300.0 + PAD + 5.0 * 8.0 + 3.0, 85.0, 1)
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
+        let _ = track(mut app, 300.0 + PAD + 17.0 * 8.0 + 3.0, 85.0, 2)
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        let _ = send(mut app, .Away)
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
+        let _ = send(mut app, point(0, 17))
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert !explained(mut app, tells(q, MIN)) && app.card is .None
+    }
+}
+
+test "fichas: no se pregunta nada de lo que no tiene nombre propio" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn f() needs { std.sys.Fs } { \"word\" } // word 12\n")
+        for cell in [0u64, 8, 13, 31, 34, 41, 45, 49, 200] {
+            let _ = send(mut app, point(0, cell))
+            let _ = send(mut app, .Rest)
+            assert app.insight.queries.is_empty()
+        }
+        // Por debajo de la última línea tampoco hay nada.
+        let _ = send(mut app, point(90, 0))
+        let _ = send(mut app, .Rest)
+        assert app.insight.queries.is_empty() && app.card is .None
+        // El servidor habla de la función entera cuando no conoce un nombre.
+        let _ = send(mut app, point(0, 3))
+        let _ = send(mut app, .Rest)
+        let q = app.insight.queries.pop()?
+        assert explained(mut app, tells(q, "```blood\nfn ide.other()\n```")) && app.card is .None && app.notice.is_empty()
+    }
+}
+
+test "errores al escribir: las marcas son las del texto tal como está ahora" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let a = 1\nlet b: u8 = \"x\"\nlet c = 3\n")
+        let rev = app.docs[0].buf.rev
+        assert say(mut app, rev, [problem(1, 12, 15, "expected u8")])
+        assert marks(app.docs[0]) == "1:12-15 expected u8\n"
+        // Con el texto cambiado, una respuesta anterior no se usa, y una más nueva lo sustituye todo.
+        let _ = send(mut app, .Type { text: "\n", area: AREA })
+        assert marks(app.docs[0]) == "2:12-15 expected u8\n"
+        assert !say(mut app, rev, [problem(0, 0, 3, "old")])
+        assert marks(app.docs[0]) == "2:12-15 expected u8\n"
+        assert say(mut app, app.docs[0].buf.rev, [problem(3, 4, 5, "unused"), problem(90, 0, 1, "below")])
+        assert marks(app.docs[0]) == "3:4-5 unused\n4:0-0 below\n"
+        assert say(mut app, app.docs[0].buf.rev, [])
+        assert marks(app.docs[0]) == ""
+        assert !reported(mut app, Check { path: "/p/other.blood", rev: 0, marks: [problem(0, 0, 1, "not open")] })
+        assert marks(app.docs[0]) == ""
+    }
+}
+
+test "errores al escribir: una prueba que falla sigue marcada, y lo que comprueba una orden no se repite" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("one\ntwo\nthree\n")
+        app.cwd = normalize("/p")
+        app.console.feed(std.bytes.of_str("[check] rejected bad: thing\n --> a.blood:1:1\nblood failure: assert failed in t at a.blood:2:1\n1 != 2\n"))
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 2
+        assert say(mut app, app.docs[0].buf.rev, [problem(2, 0, 5, "bad: other")])
+        assert app.docs[0].buf.flags.len() == 2 && app.docs[0].buf.flag_at(0) is .None
+        // La misma orden otra vez: el servidor ya ha hablado de este mismo texto.
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.len() == 2 && app.docs[0].buf.flag_at(0) is .None && app.docs[0].buf.flag_at(1) is .Some(_) && app.docs[0].buf.flag_at(2) is .Some(_)
+        // Cambiado desde que corrió la orden: solo lo que dice el servidor del texto nuevo.
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        mark_faults(mut app)
+        assert app.docs[0].buf.flags.is_empty()
+    }
+}
+
+test "fichas: sale el texto entero de un error, también desde el final de su línea" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("let b: u8 = \"x\"\n")
+        let long = "type_mismatch: expected `u8`, found `str`, and a good deal more to say about it than what fits after the line"
+        assert say(mut app, app.docs[0].buf.rev, [problem(0, 12, 15, long)])
+        for cell in [12u64, 60] {
+            let _ = send(mut app, point(0, cell))
+            let _ = send(mut app, .Rest)
+            let told = ""
+            if app.card is .Some(c) { for l in c.lines { assert l.look is .Error; told.push(l.text); told.push(" ") } }
+            assert told.trim() == long
+        }
+        let _ = send(mut app, point(0, 4))
+        let _ = send(mut app, .Rest)
+        assert app.card is .None
+        // Con el teclado, desde el cursor.
+        app.docs[0].buf.place(Pos { line: 0, col: 13 }, false)
+        let _ = send(mut app, .Explain { area: AREA })
+        assert app.card is .Some(_)
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert app.card is .None
+    }
+}
+
+test "definiciones: va allí, dice si no hay ninguna, y vuelve" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.blood")?
+        let b = t.join("b.blood")?
+        std.sys.write_text(a, "fn main() { other() }\n")?
+        std.sys.write_text(b, "\n\nfn other() {}\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, insight: Insight { root: .Some(t.path().clone()) } }
+        let _ = send(mut app, .Open(a.clone()))
+        // Ctrl y un clic, en mitad del nombre.
+        let _ = send(mut app, .Follow { x: 10.0 + 14.0 * 8.0, y: 4.0, area: AREA })
+        let q = app.insight.queries.pop()?
+        assert !q.hover && q.at.line == 0 && q.at.col >= 12 && q.at.col <= 17
+        assert defined(mut app, leads(q, .Some((b.clone(), Pos { line: 2, col: 3 }))))
+        assert app.docs[app.active].path == b && app.docs[app.active].buf.caret == Pos { line: 2, col: 3 }
+        // La respuesta a una pregunta sobre otro documento no es para este.
+        assert !defined(mut app, leads(q, .Some((a.clone(), Pos {}))))
+        assert app.docs[app.active].path == b
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[app.active].path == a && app.docs[app.active].buf.caret == q.at && app.trail.is_empty()
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.docs[app.active].path == a
+        // Justo después del nombre también cuenta, y un sitio que ya no existe no hace daño.
+        app.docs[app.active].buf.place(Pos { line: 0, col: 17 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let again = app.insight.queries.pop()?
+        assert defined(mut app, leads(again, .None)) && !app.notice.is_empty() && app.docs[app.active].path == a
+        let _ = send(mut app, .Define { area: AREA })
+        assert defined(mut app, leads(again, .Some((b.clone(), Pos { line: 900, col: 900 })))) && app.docs[app.active].path == b
+        let _ = send(mut app, .Do { cmd: .Go { to: .Up, extend: false }, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Go { to: .End, extend: false }, area: AREA })
+        app.docs[app.active].buf.place(Pos { line: 2, col: 4 }, false)
+        let _ = send(mut app, .Define { area: AREA })
+        let last = app.insight.queries.pop()?
+        assert defined(mut app, leads(last, .Some((t.join("gone.blood")?, Pos {}))))
+        assert app.docs[app.active].path == b && app.trail.len() == 1
+    }
+}
+
+test "definiciones: a nadie se le lleva a otro sitio si ya está con otra cosa" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn main() { other() }\nfn other() {}\n")
+        // Soltar el botón, mover el puntero o desplazar el texto no es ponerse con otra cosa.
+        let still: Vec<Msg> = [.Release, .Away, .Scroll { dx: 0.0, dy: 5.0, area: AREA }, .Window(false)]
+        for m in move still {
+            app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+            let _ = send(mut app, .Define { area: AREA })
+            let q = app.insight.queries.pop()?
+            let _ = send(mut app, move m)
+            assert defined(mut app, leads(q, .Some((a_blood(), Pos { line: 1, col: 3 })))) && app.docs[0].buf.caret.line == 1
+        }
+        let other: Vec<Msg> = [.Do { cmd: .Go { to: .Left, extend: false }, area: AREA }, .Type { text: "x", area: AREA }, .FindOpen { swap: false }, .Press { x: 0.0, y: 0.0, clicks: 1u32, extend: false, area: AREA }]
+        for m in move other {
+            app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+            let _ = send(mut app, .Define { area: AREA })
+            let q = app.insight.queries.pop()?
+            let _ = send(mut app, move m)
+            assert !defined(mut app, leads(q, .Some((a_blood(), Pos { line: 1, col: 3 })))) && app.docs[0].buf.caret.line == 0
+        }
+    }
+}
+
+test "definiciones: fuera de un proyecto, o sin nadie a quien preguntar, dice por qué" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = opened("fn main() { other() }\n")
+        app.docs[0].buf.place(Pos { line: 0, col: 14 }, false)
+        app.insight.root = .Some("/q")
+        let _ = send(mut app, .Define { area: AREA })
+        assert app.insight.queries.is_empty() && app.seeking is .None && !app.notice.is_empty()
+        app.insight.root = .Some(normalize("/p"))
+        for why in [Why.Idle, Why.Missing, Why.Old, Why.Failing] { for l in [Lang.En, Lang.Es] { assert !no_answer(l, why, "").is_empty() } }
+        assert no_answer(.En, .Old, "no lsp here") == "Blood: no lsp here"
+    }
+}

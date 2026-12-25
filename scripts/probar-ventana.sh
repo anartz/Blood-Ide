@@ -23,6 +23,8 @@ if [ "$(uname)" = Darwin ]; then
     escape() { sys 'key code 53'; }
     en_todo() { sys 'keystroke "f" using {command down, shift down}'; }
     ejecutar() { sys 'key code 96'; }
+    izquierda() { sys 'key code 123'; }
+    definicion() { sys 'key code 111'; }
     raton=$(mktemp -d)/raton
     clang -x c - -framework ApplicationServices -o "$raton" <<'C'
 #include <ApplicationServices/ApplicationServices.h>
@@ -59,6 +61,8 @@ else
     escape() { tecla Escape; }
     en_todo() { tecla ctrl+shift+f; }
     ejecutar() { tecla F5; }
+    izquierda() { tecla Left; }
+    definicion() { tecla F12; }
     clic() {
         local x=$1 y=$2 id WIDTH HEIGHT
         sigue
@@ -71,6 +75,9 @@ else
     guardar_con_raton() { clic 66 23; }
     portapapeles() { xclip -o -selection clipboard; }
 fi
+# Los servidores de lenguaje del IDE, que siguen mientras siga él, y lo demás que tiene en marcha.
+servidores() { for hijo in $(pgrep -P $pid); do ! ps -o args= -p "$hijo" | grep -q ' lsp$' || echo "$hijo"; done; }
+en_marcha() { for hijo in $(pgrep -P $pid); do ps -o args= -p "$hijo" | grep -q ' lsp$' || echo "$hijo"; done; }
 visible() { [ "$(uname)" = Darwin ] || xdotool search --onlyvisible --name 'Fleam' > /dev/null 2>&1; }
 falla() { retrata fallo; echo "$1" >&2; cat "$fotos/errores.txt" >&2; exit 1; }
 # Antes de cada tecla, clic y foto: un IDE que ya no está no puede pasar por uno que no hizo nada.
@@ -137,7 +144,7 @@ if [ "${3:-}" = con-compilador ]; then
     dicho=
     for _ in $(seq 120); do
         sleep 1
-        ocupado=$(pgrep -P $pid || true)
+        ocupado=$(en_marcha)
         clic -35 -234
         dicho=$(portapapeles 2> /dev/null || true)
         [[ "$dicho" != *"El total es 42"* ]] || break
@@ -145,13 +152,23 @@ if [ "${3:-}" = con-compilador ]; then
         [[ "$dicho" != *'$ blood'* ]] || [ -n "$ocupado" ] || break
     done
     [[ "$dicho" == *"El total es 42"* ]] || falla "F5 no ejecutó el ejemplo; la salida dice: $dicho"
-    for _ in $(seq 60); do pgrep -P $pid > /dev/null || break; sleep 1; done
+    for _ in $(seq 60); do [ -n "$(en_marcha)" ] || break; sleep 1; done
+    # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
+    servidor=$(servidores)
+    [ -n "$servidor" ] || falla "no está el servidor de lenguaje"
+    orden f; escribe "suma(Punto { x: 40"; escape; izquierda; definicion; sleep 6; foto 5-definicion
+    escribe "mi_"; orden s; sleep 1
+    grep -q "pub fn mi_suma(p" "$main" || falla "F12 no fue a la definición"
     sleep 1
 fi
-foto 5-final
+foto 6-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"
+if [ -n "${servidor:-}" ]; then
+    sleep 1
+    ! kill -0 $servidor 2>/dev/null || falla "el servidor de lenguaje sigue ahí después de cerrar"
+fi
 
 # Con doble clic no hay carpeta: el IDE la pregunta.
 if [ "$(uname)" = Darwin ]; then
@@ -166,7 +183,7 @@ if [ "$(uname)" = Darwin ]; then
     done
     [ -n "$pid" ] || falla "con doble clic no arranca"
     sleep 3
-    foto 6-elegir
+    foto 7-elegir
     # En un equipo lento el panel puede perder alguna tecla: se repite mientras la carpeta no se abra.
     titulo=
     for intento in 1 2 3; do
@@ -182,7 +199,7 @@ if [ "$(uname)" = Darwin ]; then
         kill -0 "$pid" 2>/dev/null || falla "el IDE se cerró solo al elegir carpeta"
         echo "intento $intento: ventanas [$titulo], delante: $(osascript -e 'tell application "System Events" to get name of first process whose frontmost is true' 2>/dev/null)"
     done
-    foto 7-elegida
+    foto 8-elegida
     [[ "$titulo" == *"proyecto — Fleam"* ]] || falla "no abrió la carpeta elegida: [$titulo]"
     orden q
 fi

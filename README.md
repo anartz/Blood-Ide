@@ -74,16 +74,29 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Mayús+F5 | Detener lo que esté en marcha |
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
+| F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
+| F12, o Ctrl y clic | Ir a donde se define el nombre |
+| Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
 | Ctrl+Q | Salir |
 
-En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
+En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
-- Haz clic en un error de la salida para ir a su línea. Los errores también se marcan sobre el código,
-  con lo que falla al lado, hasta que cambies esa línea.
+- Los errores se marcan sobre el código mientras escribes, más o menos un segundo después de parar (tres
+  en un proyecto grande), con lo que falla al lado. No hace falta guardar. También se marca lo que
+  encuentran F7, F8 y F5, y al hacer clic en un error de la salida se va a su línea.
+- Deja el ratón sobre un nombre para ver qué es: cómo se declara y qué dice su documentación. Sobre un
+  error, o al final de su línea, sale el texto entero del error.
+- Para todo esto Fleam arranca el servidor de lenguaje del propio Blood, `blood lsp`, cuando en la
+  carpeta hay un proyecto de Blood. Ocupa 100 MB de memoria con un proyecto pequeño y unos 900 con uno
+  tan grande como Fleam. «Errores al momento», abajo a la derecha, lo apaga y lo enciende; si arrancas
+  Fleam con la variable `FLEAM_SERVER` a `0`, se queda apagado. Abrir una carpeta nunca descarga nada
+  ni ejecuta los programas del proyecto. Si el proyecto tiene código que escribe código (`@deriver`),
+  se calcula dentro del compilador, que lo para si tarda demasiado y no le deja llegar a archivos ni a
+  programas.
 - Los botones sobre la lista de archivos crean un archivo o una carpeta junto a lo que está resaltado, y
   renombran o borran lo que está resaltado. Nunca se pisa algo que ya existe. Borrar pregunta antes y no
   pasa por la papelera.
@@ -102,7 +115,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio. En Windows y Mac, Ctrl+O
 ## Lo que aún no hace
 
 - Reemplazar en todos los archivos del proyecto a la vez: solo en el abierto.
-- Marcar errores mientras escribes: salen al comprobar, probar o ejecutar.
+- Ir a las definiciones de la biblioteca de Blood, o listar dónde se usa un nombre: el servidor de
+  lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
 - Enviar texto a un programa en marcha.
 - Cambiar el tamaño de la letra.
@@ -130,6 +144,8 @@ El código del IDE está en `ide/`:
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
+| `server.blood` | La conversación con el servidor de lenguaje de Blood |
+| `cards.blood` | El recuadro sobre lo que hay bajo el puntero |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
@@ -155,6 +171,7 @@ en `licencias/`.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
 - `patches/intel-gpu.patch`: letras con píxeles de más en los Mac con Intel.
 - `patches/win-close.patch`: en Windows 10, la ventana se colgaba a veces al acabar un programa.
+- `patches/click-keys.patch`: en Linux, los clics no decían si estaban pulsadas Ctrl o Mayús.
 - `patches/win-clipboard.patch`: en Windows, copiar fallaba si otro programa estaba usando el portapapeles.
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel.

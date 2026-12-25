@@ -10,9 +10,23 @@ fn no_window(l: Lang) -> str {
     "${l.say("The window cannot be opened.", "No se puede abrir la ventana.")} ${needed}"
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui.WindowHost, std.sys.Fs } {
+/// Dónde se vio por última vez el puntero en la ventana, en puntos.
+fn pointer(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<(f32, f32)> {
+    let .Some(ix) = r.find_slot(ui.app.MAIN) else { return .None }
+    let .Some(lw) = r.take_slot(ix) else { return .None }
+    let at = (lw.session.scene.eph.pointer_x, lw.session.scene.eph.pointer_y)
+    r.restore_slot(ix, move lw)
+    .Some(at)
+}
+
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server) -> bool needs { ui.WindowHost, std.sys.Fs, std.sys.Process } {
     app.host = r.window_handle(ui.app.MAIN)
-    r.next(
+    // No se espera ni al servidor de lenguaje ni a una orden en marcha: el bucle vuelve
+    // solo a mirar si hay algo de ellos. Lo hace sin mensaje, para que no se dibuje nada
+    // otra vez si no lo hay.
+    let idle = rest(app.insight.wake, ui.WindowHost.now_ns())
+    r.set_idle_wait_ms(if app.running { std.num.min<u64>(idle, 40) } else { idle })
+    let open = r.next(
         mut app,
         { s, mut sh => {
             // `tabbed` deja ⌘W para las pestañas: sin él, en un Mac esa tecla cierra la ventana desde el menú.
@@ -21,14 +35,97 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App) -> bool needs { ui
             })
             sh.on_close(.Quit)
             sh.on_change { info => .Window(info.focused) }
-            // Mientras hay un proceso, el bucle despierta a menudo para recoger lo que escribe.
             if s.first is .Some(path) { sh.every("primero", std.time.millis(1), .Open(path.clone())) }
-            if s.running { sh.every("salida", std.time.millis(40), .Tick) }
+            if s.over is .Some(o) && !o.told { sh.at("reposo", o.since + REST_NS, .Rest) }
             if s.searching() { sh.every("busca", std.time.millis(1), .SearchTick) }
         } },
         { _w, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
     )
+    if !open { return false }
+    let now = ui.WindowHost.now_ns()
+    let gone = if app.over is .Some(_) && pointer(mut r) is .Some((x, y)) { track(mut app, x, y, now) } else { false }
+    if serve(mut app, mut server, now) || gone { r.invalidate(ui.app.MAIN) }
+    true
+}
+
+/// Cuánto puede dormir el bucle sin nada que hacer, en milisegundos: hasta `wake`, o lo que quiera.
+fn rest(wake: Option<u64>, now: u64) -> u64 {
+    let .Some(at) = wake else { return ui.app.DEFAULT_IDLE_WAIT_MS }
+    std.num.clamp<u64>((at.saturating_sub(now) + 999999) / 1000000, 1, ui.app.DEFAULT_IDLE_WAIT_MS)
+}
+
+/// El proyecto en el que está una carpeta: su espacio de trabajo o, si no hay, su paquete.
+fn project_of(dir: str) -> Option<str> needs { std.sys.Fs } {
+    if above(dir, "package.blood") is .Some(pkg) { return .Some(above(pkg, "workspace.blood") ?? pkg) }
+    above(dir, "workspace.blood")
+}
+
+/// El proyecto que mira el servidor de lenguaje: aquel en el que está la carpeta abierta o, si no
+/// está en ninguno, el del archivo que se ve. Solo se busca otra vez cuando cambia uno de los dos.
+fn home(mut app: App) -> Option<str> needs { std.sys.Fs } {
+    let here = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
+    if app.insight.folder != app.tree.root || app.insight.file != here {
+        let found = project_of(app.tree.root)
+        if found is .None && extension(here) == "blood" { found = project_of(parent(here) ?? here.clone()) }
+        app.insight.root = move found
+        app.insight.folder = app.tree.root.clone()
+        app.insight.file = move here
+    }
+    if app.insight.wanted { app.insight.root.clone() } else { .None }
+}
+
+/// El archivo de `path` se llama `name`.
+fn named(path: str, name: str) -> bool {
+    if !path.ends_with(name) || path.len() == name.len() { return false }
+    let c = path.byte(path.len() - name.len() - 1)
+    c == '/' || c == '\\'
+}
+
+/// De qué se habla al servidor: del código de Blood de su proyecto. Un manifiesto no es código que comprobar.
+fn checked(path: str, root: str) -> bool {
+    path.ends_with(".blood") && within(path, root) && !named(path, "package.blood") && !named(path, "workspace.blood")
+}
+
+/// Cuenta al servidor de lenguaje qué ha cambiado en los documentos abiertos y muestra lo que ha dicho.
+/// Devuelve si por ello hay que dibujar la ventana.
+pub fn serve(mut app: App, mut server: Server, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let root = home(mut app)
+    server.aim(root)
+    if std.mem.take(mut app.insight.retry) { server.revive() }
+    let gone = std.mem.take(mut app.insight.gone)
+    for path in gone { server.forget(path) }
+    let at = root ?? ""
+    server.keep { path => checked(path, at) && find_doc(app, path) is .Some(_) }
+    // Lo que se pregunta mientras arranca lo espera aquí.
+    if server.state() is .Ready | .Busy {
+        let queries = std.mem.take(mut app.insight.queries)
+        for q in move queries { server.ask(move q) }
+    } else if app.seeking is .Some(q) { app.insight.ask(q.clone()) }
+    for d in app.docs {
+        // El texto solo se monta cuando está a punto de enviarse.
+        if checked(d.path, at) && server.wants(d.path, d.buf.rev, now) { server.tell(d.path, d.buf.text(), d.buf.rev) }
+    }
+    let news = false
+    for e in server.poll(now) {
+        let used = match e {
+            .Marks(check) => reported(mut app, check.clone())
+            .Hover(h) => explained(mut app, h)
+            .Place(p) => defined(mut app, p)
+        }
+        news = news || used
+    }
+    let state = server.state()
+    if state != app.insight.state { news = true }
+    app.insight.state = state
+    if app.insight.note != server.note { app.insight.note = server.note.clone() }
+    if state is .Off(why) {
+        app.insight.queries.clear()
+        app.about = .None
+        if std.mem.take(mut app.seeking) is .Some(_) { app.notice = no_answer(app.lang, why, app.insight.note); news = true }
+    }
+    app.insight.wake = server.wake()
+    news
 }
 
 fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
@@ -47,7 +144,7 @@ fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, pty.PtyS
 }
 
 /// Lanza una orden y la acompaña hasta que acaba. Devuelve falso si hay que salir del programa.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, pty.PtySys, std.os.Libc } {
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, pty.PtySys, std.os.Libc } {
     let begun = ui.WindowHost.now_ns()
     let p = launch(job) catch {
         std.sys.IoError { kind, .. } => {
@@ -61,7 +158,7 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -
     }
     let bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
-        if !turn(mut r, mut app) {
+        if !turn(mut r, mut app, mut server) {
             let _ = pty.Pty.kill_and_close(move p)
             return false
         }
@@ -91,6 +188,8 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, move job: Job) -
     app.stop = false
     resync(mut app)
     mark_faults(mut app)
+    // Una orden puede haber arreglado lo que dejaba apagado al servidor de lenguaje.
+    server.revive()
     r.invalidate(ui.app.MAIN)
     true
 }
@@ -137,16 +236,21 @@ pub fn main() -> u8 {
                 return 2u8
             }
         }
+        // `FLEAM_SERVER=0` deja apagado el servidor de lenguaje.
+        app.insight.wanted = std.sys.Env.var("FLEAM_SERVER") != .Some("0")
+        // Se termina el último, con la ventana ya cerrada.
+        let server = Server.new(compilers())
+        defer Server.stop(move server)
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
         defer r.close()
-        while turn(mut r, mut app) && r.open_error_count() == 0 {
+        while turn(mut r, mut app, mut server) && r.open_error_count() == 0 {
             if app.picking {
                 app.picking = false
                 if pick_folder() is .Some(path) { open_folder(mut app, path) }
                 r.invalidate(ui.app.MAIN)
             }
             if std.mem.take(mut app.job) is .Some(job) {
-                if !attend(mut r, mut app, move job) { break }
+                if !attend(mut r, mut app, mut server, move job) { break }
             }
         }
         if r.open_error_count() > 0 {

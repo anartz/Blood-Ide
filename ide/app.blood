@@ -11,6 +11,8 @@ const TOOLS: f32 = 32.0
 const FIND: f32 = 40.0
 /// Cuánto trabaja cada vez la búsqueda en la carpeta antes de dejar seguir a la ventana.
 const SEARCH_NS: u64 = 8000000
+/// Cuántos sitios a los que volver se recuerdan.
+const MOST_TRAIL: u64 = 50
 const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
@@ -36,6 +38,9 @@ pub struct Naming { act: Act, at: str, field: ui.TextField = ui.TextField {}, tr
 /// Lo que se va a borrar. Una carpeta dice cuántos archivos tiene dentro.
 pub struct Doomed { path: str, files: Option<u64> = .None }
 
+/// Un sitio de un archivo, para volver a él.
+pub struct Bookmark { path: str, at: Pos }
+
 pub enum Msg {
     Open(str)
     Fold(str)
@@ -45,6 +50,18 @@ pub enum Msg {
     Save
     Start(Action)
     Stop
+    /// El puntero llegó al texto, lleva un rato sobre un carácter o se ha ido.
+    Point { frame: Frame, x: f32, y: f32 }
+    Rest
+    Away
+    /// Activa o desactiva los errores que salen al escribir.
+    Live
+    /// Cuenta qué es lo que hay en el cursor.
+    Explain { area: Area }
+    /// Va a donde está definido el nombre del cursor, o el que se pulsa.
+    Define { area: Area }
+    Follow { x: f32, y: f32, area: Area }
+    GoBack { area: Area }
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
@@ -56,7 +73,6 @@ pub enum Msg {
     OutPick(u64)
     OutCopy
     Window(bool)
-    Tick
     Quit
     Reply(Answer)
     PickFolder
@@ -125,6 +141,18 @@ pub struct App {
     hits_top: u64 = 0
     /// El último resultado al que se fue.
     hit: Option<u64> = .None
+    /// Dónde está el puntero sobre el código.
+    over: Option<Over> = .None
+    card: Option<Card> = .None
+    /// Dónde empezaron los saltos a las definiciones.
+    trail: Vec<Bookmark> = []
+    /// El servidor de lenguaje, hasta donde sabe la ventana.
+    insight: Insight = Insight {}
+    /// Lo último que se le preguntó y aún importa: qué es un nombre y dónde se define uno.
+    about: Option<Query> = .None
+    seeking: Option<Query> = .None
+    /// El tamaño del texto cuando se preguntó.
+    asked: Area = Area {}
 }
 
 /// La búsqueda en la carpeta no ha acabado.
@@ -193,28 +221,175 @@ pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
     true
 }
 
-/// Pone en un documento las marcas de sus errores.
+/// Pone en un documento las marcas de sus errores: las de la última orden, salvo que el texto haya
+/// cambiado desde entonces, y las del servidor, si son de este mismo texto.
 fn flag_doc(mut app: App, i: u64) {
+    let sure = app.docs[i].judged is .Some(rev) && rev == app.docs[i].buf.rev
     let flags: Vec<Flag> = []
-    for f in app.faults {
-        if f.path == app.docs[i].path && f.line < app.docs[i].buf.lines.len() {
-            flags.push(Flag { line: f.line, col: f.col, text: f.text.clone(), advice: f.advice })
+    let old = std.mem.take(mut app.docs[i].buf.flags)
+    if sure { for f in move old { if f.live { flags.push(move f) } } }
+    if !app.docs[i].buf.dirty() {
+        for f in app.faults {
+            // Lo que dice el servidor del código es más nuevo que lo que dijo una orden.
+            if f.path == app.docs[i].path && f.line < app.docs[i].buf.lines.len() && !(sure && f.checked) { flags.push(flag_of(f, false)) }
         }
     }
     app.docs[i].buf.flags = move flags
 }
 
-/// Marca sobre el código lo que ha señalado la última orden. Un documento cambiado desde entonces se
-/// queda sin marcas: estarían donde no toca.
+fn flag_of(f: Fault, live: bool) -> Flag {
+    Flag { line: f.line, col: f.col, end: f.end, text: f.text.clone(), advice: f.advice, checked: f.checked, live }
+}
+
+/// Marca en el código aquello de lo que se quejó la última orden.
 pub fn mark_faults(mut app: App) {
     if stale_notes(app.console.lines) {
         app.console.note(app.lang.say("This project was last checked by another version of Blood. Press F7 once and try again.", "Este proyecto se comprobó por última vez con otra versión de Blood. Pulsa F7 una vez y repite."))
     }
     app.faults = faults(app.console.lines, app.cwd)
-    for i in 0..app.docs.len() { if app.docs[i].buf.dirty() { app.docs[i].buf.flags.clear() } else { flag_doc(mut app, i) } }
+    for i in 0..app.docs.len() { flag_doc(mut app, i) }
 }
 
-/// Los errores de un archivo dejan de valer cuando su texto es otro.
+/// Recoge lo que el servidor ve mal en un documento. De una versión anterior del texto las marcas
+/// caerían en mal sitio, así que no se usan. Devuelve si se usan.
+pub fn reported(mut app: App, move c: Check) -> bool {
+    let .Some(i) = find_doc(app, c.path) else { return false }
+    if app.docs[i].buf.rev != c.rev { return false }
+    let found: Vec<Fault> = []
+    let flags: Vec<Flag> = []
+    for m in c.marks {
+        let from = app.docs[i].buf.clamp(m.from)
+        let to = app.docs[i].buf.clamp(m.to)
+        // La que sigue en otras líneas se marca hasta el final de la primera.
+        let end = if to.line > from.line { app.docs[i].buf.lines[from.line].len() } else { std.num.max<u64>(from.col, to.col) }
+        let text = if m.text.starts_with("rejected ") { m.text[9..m.text.len()].clone() } else { m.text.clone() }
+        let f = Fault { path: c.path.clone(), line: from.line, col: .Some(from.col), end: .Some(end), text: move text, advice: m.advice, checked: true }
+        flags.push(flag_of(f, true))
+        found.push(move f)
+    }
+    // Lo que dijeron las pruebas y el revisor se queda hasta que cambie su línea.
+    let old = std.mem.take(mut app.docs[i].buf.flags)
+    for f in move old { if !f.checked { flags.push(move f) } }
+    app.docs[i].buf.flags = move flags
+    app.docs[i].judged = .Some(c.rev)
+    // La próxima vez que se abra el archivo, los errores viejos no valdrían.
+    let kept: Vec<Fault> = []
+    let before = std.mem.take(mut app.faults)
+    for f in move before { if !(f.checked && f.path == c.path) { kept.push(move f) } }
+    if !app.docs[i].buf.dirty() { for f in move found { kept.push(move f) } }
+    app.faults = move kept
+    true
+}
+
+fn forget_card(mut app: App) {
+    app.card = .None
+    app.over = .None
+    app.about = .None
+}
+
+/// Pregunta al servidor por un sitio del documento que se ve, si hay un nombre ahí.
+fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
+    let i = app.active
+    let .Some((_, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
+    // De `fn` o `needs` el servidor hablaría de la función en la que están.
+    if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return false }
+    if !app.insight.reaches(app.docs[i].path) { return false }
+    let q = Query { hover, path: app.docs[i].path.clone(), at, rev: app.docs[i].buf.rev }
+    app.asked = area
+    app.insight.ask(q.clone())
+    if hover { app.about = .Some(move q) } else { app.seeking = .Some(move q) }
+    true
+}
+
+/// Muestra la ficha de un sitio: lo que dice su error y, después, lo que conteste el servidor. Pasado
+/// el final de la línea está el texto del error, que puede haberse cortado.
+fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
+    let i = app.active
+    let text = app.docs[i].buf.lines[line].clone()
+    let card = Card { line, from: text.len(), to: text.len() }
+    if col is .Some(c) && word_at(text, c) is .Some((from, to)) { card.from = from; card.to = to }
+    for f in app.docs[i].buf.flags {
+        if f.line != line { continue }
+        let (from, to) = f.reach(text)
+        if col is .Some(c) {
+            if c < from || c >= to { continue }
+            if word_at(text, c) is .None { card.from = from; card.to = to }
+        }
+        add_wrapped(mut card.lines, f.text, if f.advice { .Advice } else { .Error }, card_cols(area))
+    }
+    app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
+    if col is .Some(c) { let _ = ask_about(mut app, Pos { line, col: c }, true, area) }
+}
+
+/// Pregunta dónde se define el nombre del cursor.
+fn define(mut app: App, area: Area) {
+    app.notice = ""
+    let at = app.docs[app.active].buf.caret
+    let line = app.docs[app.active].buf.lines[at.line].clone()
+    let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
+    if !ask_about(mut app, Pos { line: at.line, col }, false, area) && !app.insight.reaches(app.docs[app.active].path) {
+        app.notice = app.lang.say("Definitions are only known in the code of a Blood project.", "Solo se conocen las definiciones en el código de un proyecto de Blood.")
+    }
+}
+
+/// Una respuesta es de lo último que se preguntó, sobre el documento que se ve y con el mismo texto.
+fn answers(app: App, asked: Option<Query>, path: str, rev: u64, at: Pos) -> bool {
+    let .Some(q) = asked else { return false }
+    q.path == path && q.rev == rev && q.at == at && app.docs.len() > 0 && app.docs[app.active].path == path
+        && app.docs[app.active].buf.rev == rev && at.line < app.docs[app.active].buf.lines.len()
+}
+
+/// Añade a la ficha lo que dice el servidor de un nombre. Devuelve si había algo que añadir.
+pub fn explained(mut app: App, h: Hover) -> bool {
+    if !answers(app, app.about, h.path, h.rev, h.at) { return false }
+    app.about = .None
+    let .Some(o) = app.over else { return false }
+    let line = app.docs[app.active].buf.lines[h.at.line].clone()
+    let .Some((from, to)) = word_at(line, h.at.col) else { return false }
+    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to } }
+    // De lo que no conoce, habla de la función que lo rodea.
+    if has_word(h.text, line[from..to].clone()) {
+        if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
+        for l in card_lines(h.text, card_cols(app.asked)) { card.lines.push(CardLine { text: l.text.clone(), look: l.look }) }
+    } else if o.frame is .None && card.lines.is_empty() {
+        app.notice = app.lang.say("Nothing is known about this name.", "No se sabe nada de este nombre.")
+    }
+    app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
+    true
+}
+
+/// Va a la definición que ha encontrado el servidor y recuerda de dónde salió.
+/// Devuelve si eso aún hacía falta.
+pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
+    if !answers(app, app.seeking, p.path, p.rev, p.at) { return false }
+    app.seeking = .None
+    if app.busy() { return true }
+    let .Some((path, at)) = p.to else {
+        app.notice = app.lang.say("No definition to go to: it is this one, or it is in Blood's library.", "No hay definición a la que ir: es esta misma, o es de la biblioteca de Blood.")
+        return true
+    }
+    let area = app.asked
+    if !go_to(mut app, Bookmark { path: path.clone(), at }, area) { return true }
+    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return true }
+    app.trail.push(Bookmark { path: p.path.clone(), at: p.at })
+    true
+}
+
+fn go_to(mut app: App, to: Bookmark, area: Area) -> bool needs { std.sys.Fs } {
+    forget_card(mut app)
+    let before = app.active
+    if !open_file(mut app, to.path) { return false }
+    let i = app.active
+    app.picked = app.docs[i].path.clone()
+    app.docs[i].menu = .None
+    app.docs[i].buf.place(app.docs[i].buf.clamp(to.at), false)
+    app.docs[i].show(area)
+    if before != i { app.find.stale = true }
+    app.docs[i].prime()
+    look_again(mut app)
+    true
+}
+
 fn drop_faults(mut app: App, path: str) {
     let kept: Vec<Fault> = []
     let old = std.mem.take(mut app.faults)
@@ -267,6 +442,7 @@ fn drop_doc(mut app: App, i: u64) {
     let gone = app.docs.remove(i) catch { NotFound {} => return }
     // Con su pestaña cerrada, ya no es aquello con lo que trabajan los botones de la lista.
     if app.picked == gone.path { app.picked = "" }
+    app.insight.gone.push(gone.path.clone())
     if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
 }
 
@@ -284,6 +460,8 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
     let d = Doc.new(path, text, at)
+    // Es otro texto: lo que se dijo del anterior no puede pasar por ser de este.
+    d.buf.rev = app.docs[i].buf.rev + 1
     d.buf.place(app.docs[i].buf.caret, false)
     d.top = std.f32.min(app.docs[i].top, d.buf.lines.len().to_f32() * LINE - LINE)
     d.left = app.docs[i].left
@@ -484,7 +662,7 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
-    if app.busy() && msg is .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } { return }
     // Tampoco cambia nada de lo que hay detrás.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) { return }
     let open = app.docs.len() > 0
@@ -493,8 +671,57 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
     let resume = msg is .Save | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
     // Las sugerencias solo siguen mientras se sigue escribiendo.
-    if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Tick | .Window(_)) { app.docs[now].menu = .None }
+    if open && !(msg is .Do { .. } | .Type { .. } | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
+    if !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
+    // La respuesta puede tardar: a nadie se le lleva a otro sitio si ya está con otra cosa.
+    if !(msg is .Point { .. } | .Rest | .Away | .Release | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
     match move msg {
+        .Point { frame, x, y } => {
+            app.over = .Some(Over { frame: .Some(frame) })
+            let _ = track(mut app, x, y, ui.WindowHost.now_ns())
+        }
+        .Rest => {
+            let .Some(o) = app.over else { return }
+            if !open || o.told { return }
+            app.over = .Some(Over { told: true, ..o })
+            if o.at is .Some((line, cell)) && o.frame is .Some(f) && line < app.docs[now].buf.lines.len() && app.docs[now].menu is .None {
+                look_at(mut app, line, byte_under(app.docs[now].buf.lines[line], cell), f.area)
+            }
+        }
+        .Away => ()
+        .Live => {
+            app.notice = ""
+            // El que no pudo seguir se intenta otra vez; el que funciona se desactiva.
+            if app.insight.wanted && app.insight.state is .Off(_) { app.insight.retry = true } else { app.insight.wanted = !app.insight.wanted }
+            if !app.insight.wanted {
+                for d in mut app.docs {
+                    d.judged = .None
+                    d.buf.flags.retain { f => !f.live }
+                }
+            }
+        }
+        .Explain { area } => {
+            if !open { return }
+            app.notice = ""
+            let at = app.docs[now].buf.caret
+            let line = app.docs[now].buf.lines[at.line].clone()
+            // Justo después de una palabra también cuenta como estar en ella.
+            let col = if word_at(line, at.col) is .None && at.col > 0 && word_at(line, at.col - 1) is .Some(_) { at.col - 1 } else { at.col }
+            app.over = .Some(Over { told: true })
+            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, area)
+        }
+        .Define { area } => { if open { define(mut app, area) } }
+        .Follow { x, y, area } => {
+            if !open { return }
+            app.typing = true
+            let p = app.docs[now].hit(x, y, area)
+            app.docs[now].buf.place(p, false)
+            define(mut app, area)
+        }
+        .GoBack { area } => {
+            let to = app.trail.pop() catch { NotFound {} => return }
+            if go_to(mut app, to, area) { focus_editor(mut app, mut cmds) }
+        }
         .Open(path) => {
             app.notice = ""
             app.first = .None
@@ -586,7 +813,6 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if focused && !app.focused { resync(mut app) }
             app.focused = focused
         }
-        .Tick => ()
         .PickFolder => { app.picking = PICKER && !app.running }
         .Name(act) => {
             app.notice = ""
@@ -725,6 +951,11 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
             v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
             v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
+            v.key(.F { n: 1u8 }, ui.Mods {}, .Explain { area })
+            v.key(.F { n: 12u8 }, ui.Mods {}, .Define { area })
+            // En un Mac ⌥← se mueve por palabras.
+            if std.os.macos() { v.key(.Char { ch: 45u32 }, ui.Mods { ctrl: true }, .GoBack { area }) }
+                else { v.key(.Left, ui.Mods { opt: true }, .GoBack { area }) }
             v.key(.F { n: 5u8 }, ui.Mods {}, .Start(.Run))
             v.key(.F { n: 5u8 }, ui.Mods { shift: true }, .Stop)
             v.key(.F { n: 7u8 }, ui.Mods {}, .Start(.Check))
@@ -740,10 +971,11 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     ui.kit.divider_h(mut v, "d3", .Dark)
                     if finding { draw_find(app, mut v, area) }
                     if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, main_w, edit_h, cell, Mode {
+                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, edit_h, cell, Mode {
                             typing: app.typing && app.focused
                             dragging: app.dragging
                             blocked: app.busy()
+                            over: if app.over is .Some(o) { o.frame } else { .None }
                         })
                     } else { draw_empty(mut v, edit_h, app.lang) }
                     ui.kit.divider_h(mut v, "d4", .Dark)
@@ -1100,8 +1332,27 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
         if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+            else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
             else if flag is .Some(i) { v.text("fault", brief_to(app.docs[app.active].buf.flags[i].text, 110), loud) }
             else { v.text("credit", CREDIT, quiet) }
+        if app.insight.root is .Some(_) { draw_live(mut v, app.lang, app.insight, app.busy()) }
+    }
+}
+
+/// Si los errores salen al escribir. Al pulsarlo se activan o se desactivan.
+fn draw_live(mut v: ui.View<Msg>, l: Lang, n: Insight, blocked: bool) {
+    let state = if !n.wanted { l.say("off", "apagados") } else {
+        match n.state {
+            .Ready => l.say("on", "encendidos")
+            .Busy => l.say("checking…", "comprobando…")
+            .Off(.Missing) | .Off(.Old) | .Off(.Failing) => l.say("not available", "no disponibles")
+            _ => l.say("starting…", "arrancando…")
+        }
+    }
+    v.row("live", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+        v.text("state", "${l.say("Live errors:", "Errores al momento:")} ${state}", quiet)
+        v.on_input { move e => if !blocked && e.kind is .Down { button: .Left, .. } { .Send(.Live) } else { .Pass } }
     }
 }
 
