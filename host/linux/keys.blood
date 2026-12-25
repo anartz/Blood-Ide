@@ -1,0 +1,685 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The keyboard: what a pressed key means in the layout in use, told as `ui`'s events.
+///
+/// On X11 the keymap is the one the server has, handed over whole by libxkbcommon-x11: the layout
+/// with its variant and options, every group and level, what `xmodmap` or `xkbcomp` changed and
+/// the keys `xdotool` binds while it types. The C host compiled a keymap from the names in
+/// `_XKB_RULES_NAMES` and patched it against the server's core table; with a keymap those names
+/// do not describe (one loaded by `xkbcomp`) AltGr typed `2` for `@`. The library is loaded as
+/// the window opens and not linked, so the program starts without it: the keymap is then the one
+/// the names describe, right for a layout set the usual way and blind to live remaps. A server
+/// with no XKEYBOARD extension (TightVNC's) is read by the core protocol's own rules.
+///
+/// The state of the modifiers and the group is taken from each key event, which carries what was
+/// held when the key went down, so a key sent with a state of its own is read as sent. Wayland
+/// gives the keymap as text and the state in events of its own: `take_text` and `set_state`.
+namespace host.linux
+
+// The modifiers of the X protocol that an event's own are made from: Mod1 is Alt and Mod4 is Super.
+const HELD_SHIFT: u32 = 1
+const HELD_LOCK: u32 = 2
+const HELD_CONTROL: u32 = 4
+const HELD_ALT: u32 = 8
+const HELD_SUPER: u32 = 64
+
+const SYM_F11: u32 = 0xffc8
+const SYM_NUM_LOCK: u32 = 0xff7f
+const SYM_MODE_SWITCH: u32 = 0xff7e
+const SYM_CAPS_LOCK: u32 = 0xffe5
+const SYM_SHIFT_LOCK: u32 = 0xffe6
+
+/// Where the keymap in use came from.
+const FROM_NOTHING: u8 = 0
+const FROM_DEVICE: u8 = 1
+const FROM_NAMES: u8 = 2
+const FROM_CORE: u8 = 3
+const FROM_TEXT: u8 = 4
+
+// Memory of the system's, kept for what its libraries read: the vector and the description of a
+// request sent by hand and the request itself, two sets of names for a keymap, and the text of
+// the names twice: the one the keymap in use was made from, and the one last read.
+const AT_VECTOR: u64 = 0
+const AT_REQUEST_KIND: u64 = 64
+const AT_REQUEST: u64 = 96
+const AT_NAMES: u64 = 128
+const AT_US_NAMES: u64 = 168
+const AT_TEXT: u64 = 256
+const AT_READ: u64 = 1280
+const SCRATCH: u64 = 2304
+const TEXT_MAX: u64 = 1023
+
+/// What is known of the keyboard.
+pub struct Keys {
+    /// xkbcommon's context, the keymap in use and the state of its modifiers and group. No state
+    /// where there is no keymap: the core table is read then, if there is one.
+    ctx: u64
+    map: u64
+    state: u64
+    from: u8
+    /// A US keymap and a state of it, where a chord looks a key up when its own layout has no
+    /// Latin letter for it.
+    us_map: u64
+    us: u64
+    /// The sequence being composed (a dead key, the Compose key), 0 with no table of them, and
+    /// whether the last key went into it: its repeats type nothing.
+    compose: u64
+    held: bool
+    /// The chord for full screen was pressed: the window sees to it and clears this.
+    full: bool
+    /// The last release on X11, to tell a repeat: a release and a press of one key at one time.
+    rel_key: u8
+    rel_time: u32
+    has_rel: bool
+    /// The X server: its connection, its root window, and what it says of the XKB extension (its
+    /// opcode, its first event, the keyboard that is the core one).
+    conn: u64
+    root: u32
+    xkb: bool
+    xkb_major: u8
+    xkb_event: u8
+    device: u8
+    /// `xkb_x11_keymap_new_from_device`, where libxkbcommon-x11 could be loaded.
+    lib_keymap: u64
+    /// `_XKB_RULES_NAMES`, and whether changes of the root window's properties are told.
+    names_atom: u32
+    names_len: u64
+    watching: bool
+    scratch: u64
+    /// A server without XKB: its table of keysyms, how many each key has, the first and last key,
+    /// the modifiers that are Num Lock and Mode_switch, what Lock means (1 capitals, 2 Shift),
+    /// and the symbol and modifiers of the key being pressed.
+    core: u64
+    core_per: u8
+    key_min: u8
+    key_max: u8
+    num_mask: u32
+    switch_mask: u32
+    lock_kind: u8
+    core_sym: u32
+    core_mask: u32
+}
+
+fn poke8(at: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(at).write(v) }
+fn poke16(at: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(v) }
+fn poke64(at: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(at).write(v) }
+
+/// libxkbcommon-x11 where it was loaded: the one function of it that is used, called at its address.
+pub extern service Loaded {
+    @indirect fn keymap(f: u64, ctx: u64, conn: u64, device: i32, flags: i32) -> u64
+}
+
+/// The keymap the X server has for a keyboard, as libxkbcommon-x11 reads it. It is reached by its
+/// C name, as `ui` reaches this host: a call through an address has to be let in where it is made,
+/// and this way no function between `poll` and the keys has to hold anything for it.
+@target(os: "linux")
+@export("host_linux_device_keymap")
+pub fn device_keymap(f: u64, ctx: u64, conn: u64, device: i32) -> u64 {
+    if f == 0 || ctx == 0 || conn == 0 { return 0 }
+    provide { std.Unsafe } { provide { Loaded } { Loaded.keymap(f, ctx, conn, device, 0) } }
+}
+
+/// The locale whose table of sequences is used: `LC_ALL`, `LC_CTYPE` or `LANG`, the first that says
+/// something. Text is Unicode whatever the locale, so C and POSIX, whose table is Latin-1 only,
+/// count as saying nothing.
+fn compose_locale() -> Option<std.ffi.CStr> needs { C, std.Unsafe } {
+    for name in [c"LC_ALL", c"LC_CTYPE", c"LANG"] {
+        let .Some(v) = C.getenv(name) else { continue }
+        let p = v.as_ptr()
+        if u8_at(p, 0) == 0u8 { continue }
+        let c = u8_at(p, 0) == 'C' && u8_at(p, 1) == 0u8
+        let posix = u8_at(p, 0) == 'P' && u8_at(p, 1) == 'O' && u8_at(p, 2) == 'S' && u8_at(p, 3) == 'I' && u8_at(p, 4) == 'X' && u8_at(p, 5) == 0u8
+        return if c || posix { .None } else { .Some(v) }
+    }
+    .None
+}
+
+/// A keyboard with no keymap yet: xkbcommon's context, the sequences of the user's locale (those of
+/// en_US.UTF-8 when it has none of its own) and the US keymap chords fall back on.
+pub fn Keys.new() -> Keys needs { Xkb, C, std.Unsafe } {
+    let ctx = Xkb.context_new(0)
+    let compose: u64 = 0
+    if ctx != 0 {
+        let table: u64 = 0
+        if compose_locale() is .Some(locale) { table = Xkb.compose_table(ctx, locale, 0) }
+        if table == 0 { table = Xkb.compose_table(ctx, c"en_US.UTF-8", 0) }
+        if table != 0 {
+            compose = Xkb.compose_new(table, 0)
+            Xkb.compose_table_unref(table)
+        }
+    }
+    let k = Keys {
+        ctx, map: 0, state: 0, from: FROM_NOTHING, us_map: 0, us: 0, compose, held: false, full: false
+        rel_key: 0u8, rel_time: 0u32, has_rel: false
+        conn: 0, root: 0u32, xkb: false, xkb_major: 0u8, xkb_event: 0u8, device: 0u8, lib_keymap: 0, names_atom: 0u32, names_len: 0, watching: false
+        scratch: C.calloc(1, SCRATCH)
+        core: 0, core_per: 0u8, key_min: 0u8, key_max: 0u8, num_mask: 0u32, switch_mask: 0u32, lock_kind: 0u8, core_sym: 0u32, core_mask: 0u32
+    }
+    k.us_keymap(0, 0)
+    k
+}
+
+pub fn Keys.close(move k: Keys) needs { Xkb, C } {
+    if k.compose != 0 { Xkb.compose_unref(k.compose) }
+    if k.us != 0 { Xkb.state_unref(k.us) }
+    if k.us_map != 0 { Xkb.keymap_unref(k.us_map) }
+    if k.state != 0 { Xkb.state_unref(k.state) }
+    if k.map != 0 { Xkb.keymap_unref(k.map) }
+    if k.ctx != 0 { Xkb.context_unref(k.ctx) }
+    if k.core != 0 { C.free(k.core) }
+    if k.scratch != 0 { C.free(k.scratch) }
+}
+
+/// The US keymap of a set of rules and a model (the defaults for 0): the keys are then numbered as
+/// the server numbers them.
+fn Keys.us_keymap(mut k: Keys, rules: u64, model: u64) needs { Xkb, std.Unsafe } {
+    if k.ctx == 0 || k.scratch == 0 { return }
+    let names = k.scratch + AT_US_NAMES
+    poke64(names, rules)
+    poke64(names + 8, model)
+    poke64(names + 16, c"us".as_ptr())
+    poke64(names + 24, 0)
+    poke64(names + 32, c"".as_ptr())
+    let map = Xkb.keymap_from_names(k.ctx, names, 0)
+    if map == 0 { return }
+    let state = Xkb.state_new(map)
+    if state == 0 {
+        Xkb.keymap_unref(map)
+        return
+    }
+    if k.us != 0 { Xkb.state_unref(k.us) }
+    if k.us_map != 0 { Xkb.keymap_unref(k.us_map) }
+    k.us_map = map
+    k.us = state
+}
+
+/// Puts a keymap in the place of the one in use. False, and nothing changes, when it is none.
+fn Keys.install(mut k: Keys, map: u64, from: u8) -> bool needs { Xkb } {
+    if map == 0 { return false }
+    let state = Xkb.state_new(map)
+    if state == 0 {
+        Xkb.keymap_unref(map)
+        return false
+    }
+    if k.state != 0 { Xkb.state_unref(k.state) }
+    if k.map != 0 { Xkb.keymap_unref(k.map) }
+    k.map = map
+    k.state = state
+    k.from = from
+    true
+}
+
+/// A keymap given as text, as a Wayland compositor gives it. False when it cannot be read: the one
+/// in use stays.
+pub fn Keys.take_text(mut k: Keys, text: u64, len: u64) -> bool needs { Xkb } {
+    if k.ctx == 0 || text == 0 || len == 0 { return false }
+    k.install(Xkb.keymap_from_buffer(k.ctx, text, len, 1, 0), FROM_TEXT)
+}
+
+/// The modifiers and the group as a compositor tells them.
+pub fn Keys.set_state(mut k: Keys, depressed: u32, latched: u32, locked: u32, group: u32) needs { Xkb } {
+    if k.state != 0 { let _ = Xkb.update_mask(k.state, depressed, latched, locked, 0u32, 0u32, group) }
+}
+
+/// Whether a key repeats while held, for whoever times the repeats.
+pub fn Keys.repeats(k: Keys, key: u32) -> bool needs { Xkb } { k.map != 0 && Xkb.key_repeats(k.map, key) != 0 }
+
+/// The modifier bits of an event for a mask of X's: Shift, Control, Mod1 (Alt) and Mod4 (Super).
+fn event_mods(mask: u32) -> u32 {
+    (if (mask & HELD_CONTROL) != 0u32 { host.MOD_CMD } else { 0u32 }) | (if (mask & HELD_SHIFT) != 0u32 { host.MOD_SHIFT } else { 0u32 })
+        | (if (mask & HELD_ALT) != 0u32 { host.MOD_ALT } else { 0u32 }) | (if (mask & HELD_SUPER) != 0u32 { host.MOD_CTRL } else { 0u32 })
+}
+
+/// The modifier bits of an event for what a state of xkbcommon's holds.
+pub fn key_mods(state: u64) -> u32 needs { Xkb } { event_mods(Xkb.mods(state, 8)) }
+
+/// The modifiers held, as an event names them: for a pointer event that has no state of its own.
+pub fn Keys.mods(k: Keys) -> u32 needs { Xkb } { if k.state != 0 { key_mods(k.state) } else { event_mods(k.core_mask) } }
+
+/// A sequence being composed is dropped: the keyboard went elsewhere.
+pub fn Keys.unfocus(mut k: Keys) needs { Xkb } { if k.compose != 0 { Xkb.compose_reset(k.compose) } }
+
+/// The code `ui` knows a named key by, the Mac's; 0 for a key that has no name.
+fn named_key(sym: u32) -> i32 {
+    if sym == 0xff09u32 || sym == 0xfe20u32 { return 9 }
+    if sym == 0xff0du32 || sym == 0xff8du32 { return 13 }
+    if sym == 0xff1bu32 { return 27 }
+    if sym == 0xff08u32 { return 127 }
+    if sym == 0x20u32 { return 32 }
+    // The arrows, and the keypad's with Num Lock off.
+    if sym == 0xff52u32 || sym == 0xff97u32 { return 0xF700 }
+    if sym == 0xff54u32 || sym == 0xff99u32 { return 0xF701 }
+    if sym == 0xff51u32 || sym == 0xff96u32 { return 0xF702 }
+    if sym == 0xff53u32 || sym == 0xff98u32 { return 0xF703 }
+    if sym >= 0xffbeu32 && sym <= 0xffc9u32 { return 0xF704 + (sym - 0xffbeu32).to_i32() }
+    if sym == 0xffffu32 || sym == 0xff9fu32 { return 0xF728 }
+    if sym == 0xff50u32 || sym == 0xff95u32 { return 0xF729 }
+    if sym == 0xff57u32 || sym == 0xff9cu32 { return 0xF72B }
+    if sym == 0xff55u32 || sym == 0xff9au32 { return 0xF72C }
+    if sym == 0xff56u32 || sym == 0xff9bu32 { return 0xF72D }
+    0
+}
+
+/// Typed text: a character that is not text on the wire is dropped.
+fn push_text(mut inbox: host.Queue, ch: u32, mods: u32, ts: u64) {
+    if ch >= 32u32 && ch != 127u32 && (ch < 0xD800u32 || ch > 0xDFFFu32) && (ch < 0xF700u32 || ch > 0xF8FFu32) && ch <= 0x10FFFFu32 {
+        let _ = inbox.push(host.event(host.EV_TEXT, mods, 0, ch.to_i32(), ts))
+    }
+}
+
+/// The character at `at` of UTF-8 text `n` bytes long, and how many bytes it takes: none for
+/// bytes that are not a character.
+fn char_at(text: [u8; 256], at: u64, n: u64) -> (u32, u64) {
+    let b0 = text[at].to_u32()
+    if b0 < 0x80u32 { return (b0, 1) }
+    let size: u64 = if b0 >= 0xC2u32 && b0 <= 0xDFu32 { 2 } else if b0 >= 0xE0u32 && b0 <= 0xEFu32 { 3 } else if b0 >= 0xF0u32 && b0 <= 0xF4u32 { 4 } else { 0 }
+    if size == 0 || at + size > n { return (0u32, 0) }
+    let cp = if size == 2 { b0 & 0x1Fu32 } else if size == 3 { b0 & 0x0Fu32 } else { b0 & 0x07u32 }
+    for i in 1..size {
+        let b = text[at + i].to_u32()
+        if (b & 0xC0u32) != 0x80u32 { return (0u32, 0) }
+        cp = (cp << 6) | (b & 0x3Fu32)
+    }
+    // No longer forms than needed, no halves of a pair, nothing past the last character.
+    let least: u32 = if size == 2 { 0x80 } else if size == 3 { 0x800 } else { 0x10000 }
+    if cp < least || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 { return (0u32, 0) }
+    (cp, size)
+}
+
+/// Gives a pressed key to the sequence being composed. True when the sequence took it: it has
+/// typed what it composed, or it types nothing, as a key that breaks a sequence does in Xlib.
+fn Keys.composes(mut k: Keys, mut inbox: host.Queue, sym: u32, mods: u32, repeat: bool, ts: u64) -> bool needs { Xkb } {
+    if k.compose == 0 { return false }
+    if repeat { return k.held }
+    // The keys that shift to the fifth level leave a sequence open like any other modifier;
+    // xkbcommon takes them for keys that break it.
+    if sym >= 0xfe11u32 && sym <= 0xfe13u32 { return false }
+    // Shift, AltGr and the other modifiers are not taken, and leave the sequence open.
+    if Xkb.compose_feed(k.compose, sym) == 0 { return false }
+    if (mods & (host.MOD_CMD | host.MOD_ALT | host.MOD_CTRL)) != 0u32 {
+        // A chord breaks the sequence and is a chord all the same.
+        Xkb.compose_reset(k.compose)
+        k.held = false
+        return false
+    }
+    let status = Xkb.compose_status(k.compose)
+    if status == 2 {
+        let out: [u8; 256] = [0u8; 256]
+        let need = Xkb.compose_utf8(k.compose, mut out, 256)
+        let n: u64 = 0
+        if need > 0 { while n < 255 && out[n] != 0u8 { n += 1 } }
+        let at: u64 = 0
+        while at < n {
+            let (ch, size) = char_at(out, at, n)
+            if size == 0 { break }
+            push_text(mut inbox, ch, mods, ts)
+            at += size
+        }
+    }
+    if status == 2 || status == 3 { Xkb.compose_reset(k.compose) }
+    k.held = status != 0
+    k.held
+}
+
+/// Whether a character is Latin, or one every layout has: a digit, a sign.
+fn is_latin(ch: u32) -> bool { ch >= 0x20u32 && (ch < 0x250u32 || (ch >= 0x1E00u32 && ch < 0x1F00u32)) }
+
+fn lower_ascii(ch: u32) -> u32 { if ch >= 65u32 && ch <= 90u32 { ch + 32u32 } else { ch } }
+
+/// The character a chord names its key by: the one it types, in lowercase, so that Ctrl+K is `k`
+/// with or without Shift. A key that types a letter of another script (Greek, Cyrillic) is named
+/// as in the first layout of the keymap that has a Latin character there, and failing that as on
+/// a US keyboard: Ctrl+C is then the same key in every layout. `mask` is what is held.
+fn Keys.chord_char(k: Keys, key: u32, sym: u32, mask: u32) -> u32 needs { Xkb } {
+    let ch = lower_ascii(Xkb.sym_to_utf32(sym))
+    if ch == 0u32 || is_latin(ch) || k.state == 0 || k.map == 0 { return ch }
+    let probe = Xkb.state_new(k.map)
+    if probe == 0 { return ch }
+    let own = Xkb.layout_of(k.state, key)
+    // What the key types with nothing held says what kind of key it is: AltGr+E is still the E key.
+    let _ = Xkb.update_mask(probe, 0u32, 0u32, 0u32, 0u32, 0u32, own)
+    let plain = Xkb.sym_to_utf32(Xkb.one_sym(probe, key))
+    let found = 0u32
+    if plain != 0u32 && !is_latin(plain) {
+        for layout in 0..Xkb.layouts_of(k.map, key) {
+            if layout == own || found != 0u32 { continue }
+            let _ = Xkb.update_mask(probe, mask, 0u32, 0u32, 0u32, 0u32, layout)
+            let there = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(probe, key)))
+            if is_latin(there) { found = there }
+        }
+        if found == 0u32 && k.us != 0 {
+            let _ = Xkb.update_mask(k.us, mask, 0u32, 0u32, 0u32, 0u32, 0u32)
+            let there = lower_ascii(Xkb.sym_to_utf32(Xkb.one_sym(k.us, key)))
+            if is_latin(there) { found = there }
+        }
+    }
+    Xkb.state_unref(probe)
+    if found != 0u32 { found } else { ch }
+}
+
+/// One pressed key as the events the Mac host would send for it: a named key and a chord with Ctrl
+/// or Super are key events, everything else is the text it types.
+pub fn Keys.down(mut k: Keys, mut inbox: host.Queue, key: u32, repeat: bool, ts: u64) needs { Xkb } {
+    if k.state == 0 && k.core == 0 { return }
+    let sym = if k.state != 0 { Xkb.one_sym(k.state, key) } else { k.core_sym }
+    let mask = if k.state != 0 { Xkb.mods(k.state, 8) } else { k.core_mask }
+    let mods = event_mods(mask)
+    if k.composes(mut inbox, sym, mods, repeat, ts) { return }
+    let ev_mods = if repeat { mods | host.MOD_REPEAT } else { mods }
+    let named = named_key(sym)
+    let primary = (mods & host.MOD_CMD) != 0u32
+    let super = (mods & host.MOD_CTRL) != 0u32
+    let ch = if (primary || super) && named == 0 { k.chord_char(key, sym, mask) } else { 0u32 }
+    // The chords the window owns, as the Mac's menu bar owns Quit and Enter Full Screen.
+    if primary && !super && ch == 113u32 {
+        let _ = inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, ts))
+    } else if (sym == SYM_F11 && mods == 0u32) || (primary && super && ch == 102u32) {
+        // Once for a key held down: the window would go back and forth.
+        if !repeat { k.full = true }
+    } else if named != 0 {
+        let _ = inbox.push(host.event(host.EV_KEY, ev_mods, named, 0, ts))
+    } else if primary || super {
+        if ch >= 32u32 && ch < 0xF700u32 { let _ = inbox.push(host.event(host.EV_KEY, ev_mods, ch.to_i32(), 0, ts)) }
+    } else {
+        // The character with Shift, Alt and the level applied; a key that types nothing is not text.
+        push_text(mut inbox, if k.state != 0 { Xkb.utf32(k.state, key) } else { Xkb.sym_to_utf32(sym) }, ev_mods, ts)
+    }
+}
+
+/// One pressed key of a window, into its queue.
+fn key_down(mut s: Shell, key: u32, repeat: bool) needs { Xkb, C } { s.keys.down(mut s.inbox, key, repeat, now_ns()) }
+
+// ---- X11 ----
+
+/// Sends a request of the XKB extension, which libxcb itself has no functions for: the two
+/// opcodes and the length, then `body`. Returns its number in the connection, 0 when not sent.
+fn Keys.send(k: Keys, minor: u8, body: [u16; 6], words: u64, void: bool) -> u32 needs { Xcb, std.Unsafe } {
+    let at = k.scratch
+    if at == 0 { return 0u32 }
+    let request = at + AT_REQUEST
+    poke8(request + 1, minor)
+    for i in 0..words { poke16(request + 4 + i * 2, body[i]) }
+    // The library is given no extension to look the opcode up in: it writes the one it is told, and the length.
+    poke64(at + AT_REQUEST_KIND, 1)
+    poke64(at + AT_REQUEST_KIND + 8, 0)
+    poke8(at + AT_REQUEST_KIND + 16, k.xkb_major)
+    poke8(at + AT_REQUEST_KIND + 17, if void { 1u8 } else { 0u8 })
+    for i in 0..8u64 { poke64(at + AT_VECTOR + i * 8, 0) }
+    poke64(at + AT_VECTOR + 32, request)
+    poke64(at + AT_VECTOR + 40, 4 + words * 2)
+    Xcb.send_request(k.conn, 1, at + AT_VECTOR + 32, at + AT_REQUEST_KIND)
+}
+
+/// Agrees on XKB with the server, so that key events say which group is on, learns which keyboard
+/// is the core one and asks to be told when its keymap changes. Without the extension, nothing.
+fn Keys.agree(mut k: Keys) needs { Xcb, C, std.Unsafe } {
+    let ext = Xcb.query_extension_reply(k.conn, Xcb.query_extension(k.conn, 9u16, b"XKEYBOARD"), 0)
+    if ext == 0 { return }
+    let present = u8_at(ext, 8) != 0u8
+    let major = u8_at(ext, 9)
+    let first = u8_at(ext, 10)
+    C.free(ext)
+    if !present { return }
+    k.xkb_major = major
+    // UseExtension, version 1.0.
+    let used = Xcb.wait_for_reply(k.conn, k.send(0u8, [1u16, 0u16, 0u16, 0u16, 0u16, 0u16], 2, false), 0)
+    if used == 0 { return }
+    let ok = u8_at(used, 1) != 0u8
+    C.free(used)
+    if !ok { return }
+    k.xkb = true
+    // GetState of the core keyboard (0x100) answers with its number.
+    let state = Xcb.wait_for_reply(k.conn, k.send(4u8, [0x100u16, 0u16, 0u16, 0u16, 0u16, 0u16], 2, false), 0)
+    if state != 0 {
+        k.device = u8_at(state, 1)
+        C.free(state)
+    }
+    // SelectEvents: a new keyboard (1) with all its details, and a changed map (2) in the parts a
+    // keymap is made of: types, symbols, modifiers, explicit parts, actions and virtual modifiers.
+    let parts = 0xDFu16
+    let refused = Xcb.request_check(k.conn, k.send(1u8, [0x100u16, 3u16, 0u16, 1u16, parts, parts], 6, true))
+    if refused != 0 { C.free(refused) } else if first >= 64u8 { k.xkb_event = first }
+}
+
+/// Where each of the five names in `_XKB_RULES_NAMES` starts (rules, model, layout, variant,
+/// options), or `len` for one that is not there or empty. The last one counts when empty too: it
+/// says there are no options, where a missing one leaves the system's own.
+fn name_starts(text: [u8; 1024], len: u64) -> [u64; 5] {
+    let out: [u64; 5] = [len; 5]
+    let at: u64 = 0
+    for i in 0..5u64 {
+        if at >= len { break }
+        let end = at
+        while end < len && text[end] != 0u8 { end += 1 }
+        if end > at || i == 4 { out[i] = at }
+        at = end + 1
+    }
+    out
+}
+
+/// The names of the server's keymap, as the root window has them, into `text`. Returns their
+/// length: 0 when the server gives none.
+fn Keys.read_names(k: Keys, mut text: [u8; 1024]) -> u64 needs { Xcb, C, std.Unsafe } {
+    if k.names_atom == 0u32 { return 0 }
+    let reply = Xcb.get_property_reply(k.conn, Xcb.get_property(k.conn, 0u8, k.root, k.names_atom, 31u32, 0u32, 256u32), 0)
+    if reply == 0 { return 0 }
+    let len = u32_at(reply, 16).to_u64()
+    // A string of bytes, whole, and as long as the reply says it is.
+    let good = u32_at(reply, 8) == 31u32 && u8_at(reply, 1) == 8u8 && u32_at(reply, 12) == 0u32 && len > 0 && len <= TEXT_MAX && len <= u32_at(reply, 4).to_u64() * 4
+    if good { for i in 0..len { text[i] = u8_at(reply, 32 + i) } }
+    C.free(reply)
+    if !good { return 0 }
+    let starts = name_starts(text, len)
+    if starts[0] == len && starts[1] == len && starts[2] == len && starts[3] == len { return 0 }
+    len
+}
+
+/// Copies the text of some names to `to` in the scratch, with a zero after it, and returns where
+/// each of the five is there: 0 for one that is missing.
+fn Keys.put_names(k: Keys, text: [u8; 1024], len: u64, to: u64) -> [u64; 5] needs { std.Unsafe } {
+    for i in 0..len { poke8(k.scratch + to + i, text[i]) }
+    poke8(k.scratch + to + len, 0u8)
+    let starts = name_starts(text, len)
+    let out: [u64; 5] = [0; 5]
+    for i in 0..5u64 { if starts[i] < len { out[i] = k.scratch + to + starts[i] } }
+    out
+}
+
+/// The keymap the server's names describe, or the system's default when it gives none. 0 when it
+/// is the one already in use, or cannot be made.
+fn Keys.named_keymap(mut k: Keys) -> u64 needs { Xcb, Xkb, C, std.Unsafe } {
+    let text: [u8; 1024] = [0u8; 1024]
+    let len = k.read_names(mut text)
+    if k.from == FROM_NAMES {
+        // The same names again: the keymap they make is in use.
+        let same = len == k.names_len
+        if same { for i in 0..len { if u8_at(k.scratch + AT_TEXT, i) != text[i] { same = false } } }
+        if same { return 0 }
+    }
+    k.names_len = len
+    let map: u64 = 0
+    if len > 0 {
+        let at = k.put_names(text, len, AT_TEXT)
+        for i in 0..5u64 { poke64(k.scratch + AT_NAMES + i * 8, at[i]) }
+        map = Xkb.keymap_from_names(k.ctx, k.scratch + AT_NAMES, 0)
+    }
+    // Names this system has no files for must not leave the keyboard dead.
+    if map == 0 && k.map == 0 { map = Xkb.keymap_from_names(k.ctx, 0, 0) }
+    map
+}
+
+/// Reads the server's core table of keysyms and what its modifiers are, for a server without XKB.
+fn Keys.read_core(mut k: Keys) needs { Xcb, C, std.Unsafe } {
+    if k.key_min < 8u8 || k.key_max < k.key_min { return }
+    let count = k.key_max - k.key_min + 1u8
+    let table = Xcb.get_keyboard_mapping_reply(k.conn, Xcb.get_keyboard_mapping(k.conn, k.key_min, count), 0)
+    if table == 0 { return }
+    let per = u8_at(table, 1)
+    if per == 0u8 || count.to_u64() * per.to_u64() > u32_at(table, 4).to_u64() {
+        C.free(table)
+        return
+    }
+    if k.core != 0 { C.free(k.core) }
+    k.core = table
+    k.core_per = per
+    k.from = FROM_CORE
+    k.num_mask = 0u32
+    k.switch_mask = 0u32
+    k.lock_kind = 0u8
+    let held = Xcb.get_modifier_mapping_reply(k.conn, Xcb.get_modifier_mapping(k.conn), 0)
+    if held == 0 { return }
+    let each = u8_at(held, 1).to_u64()
+    if each * 2 <= u32_at(held, 4).to_u64() {
+        // Lock (the second modifier) and Mod1 to Mod5 (the fourth to the eighth), by the first symbol of their keys.
+        for which in 1..8u64 {
+            if which == 2 { continue }
+            for i in 0..each {
+                let key = u8_at(held, 32 + which * each + i)
+                if key < k.key_min || key > k.key_max { continue }
+                let row = k.core + 32 + (key - k.key_min).to_u64() * per.to_u64() * 4
+                let first = u32_at(row, 0)
+                let second = if per > 1u8 { u32_at(row, 4) } else { 0u32 }
+                if which == 1 {
+                    if first == SYM_CAPS_LOCK || second == SYM_CAPS_LOCK { k.lock_kind = 1u8 } else if (first == SYM_SHIFT_LOCK || second == SYM_SHIFT_LOCK) && k.lock_kind == 0u8 { k.lock_kind = 2u8 }
+                } else {
+                    let sym = if first != 0u32 { first } else { second }
+                    if sym == SYM_NUM_LOCK { k.num_mask = k.num_mask | (1u32 << which.to_u32()) }
+                    if sym == SYM_MODE_SWITCH { k.switch_mask = k.switch_mask | (1u32 << which.to_u32()) }
+                }
+            }
+        }
+    }
+    C.free(held)
+}
+
+/// The symbol of a key by the rules of the core protocol, from the first four of its keysyms: two
+/// groups of two, the second group when `second` says so and the key has one; within a group, the
+/// second symbol with Shift, capitals with Lock, and the keypad's figures with Num Lock. As in
+/// the C host, Shift with capitals locked gives the small letter.
+fn core_symbol(row: [u32; 4], held: u32, second: bool, num_mask: u32, lock_kind: u8) -> u32 needs { Xkb } {
+    let base: u64 = if second && (row[2] != 0u32 || row[3] != 0u32) { 2 } else { 0 }
+    let low = row[base]
+    let high = row[base + 1]
+    if low == 0u32 && high == 0u32 { return 0u32 }
+    if high == 0u32 {
+        // One symbol stands for its two cases when it has them, and for itself twice when not.
+        high = Xkb.sym_upper(low)
+        low = Xkb.sym_lower(low)
+    }
+    let caps = (held & HELD_LOCK) != 0u32 && lock_kind == 1u8
+    let shift = (held & HELD_SHIFT) != 0u32 || ((held & HELD_LOCK) != 0u32 && lock_kind == 2u8)
+    let keypad = (low >= 0xFF80u32 && low <= 0xFFBDu32) || (high >= 0xFF80u32 && high <= 0xFFBDu32)
+    if num_mask != 0u32 && (held & num_mask) != 0u32 && keypad { return if shift { low } else { high } }
+    if shift { return if caps { Xkb.sym_lower(high) } else { high } }
+    if caps { Xkb.sym_upper(low) } else { low }
+}
+
+/// The symbol of the key of a press on a server whose keymap is its core table.
+fn Keys.core_look(k: Keys, key: u8, state: u16) -> u32 needs { Xkb, std.Unsafe } {
+    if k.core == 0 || key < k.key_min || key > k.key_max { return 0u32 }
+    let at = k.core + 32 + (key - k.key_min).to_u64() * k.core_per.to_u64() * 4
+    let row: [u32; 4] = [0u32; 4]
+    for i in 0..std.num.min<u64>(k.core_per.to_u64(), 4) { row[i] = u32_at(at, i * 4) }
+    let held = (state & 0xFFu16).to_u32()
+    // With XKB the event says the group; without, the modifier that Mode_switch is on does.
+    let second = if k.xkb { ((state >> 13) & 3u16) == 1u16 } else { (held & k.switch_mask) != 0u32 }
+    core_symbol(row, held, second, k.num_mask, k.lock_kind)
+}
+
+/// Brings the keymap up to date with the server's: the keyboard's own through libxkbcommon-x11,
+/// else the one its names describe, else the core table. One that cannot be had leaves the last.
+fn Keys.reload(mut k: Keys) needs { Xcb, Xkb, C, std.Unsafe } {
+    if k.xkb && k.ctx != 0 {
+        if k.lib_keymap != 0 && k.install(Xkb.keymap_from_device(k.lib_keymap, k.ctx, k.conn, k.device.to_i32()), FROM_DEVICE) { return }
+        if k.from != FROM_DEVICE && k.install(k.named_keymap(), FROM_NAMES) && !k.watching {
+            // The names are written after the keymap changes: only the property tells when.
+            k.watching = true
+            let _ = Xcb.change_window_attributes(k.conn, k.root, 2048u32, [0x400000u32])
+        }
+    }
+    if k.state == 0 { k.read_core() }
+}
+
+/// The keyboard of an X server, as its window opens.
+pub fn Keys.open(conn: u64, root: u32) -> Keys needs { Xcb, Xkb, C, std.Unsafe } {
+    let k = Keys.new()
+    k.conn = conn
+    k.root = root
+    let setup = Xcb.get_setup(conn)
+    if setup != 0 {
+        k.key_min = u8_at(setup, 34)
+        k.key_max = u8_at(setup, 35)
+    }
+    if k.scratch == 0 { return k }
+    k.agree()
+    if k.xkb {
+        // Loaded and never let go of: the program ends with it.
+        let lib = C.dlopen(c"libxkbcommon-x11.so.0", 2)
+        if lib != 0 { k.lib_keymap = C.dlsym(lib, c"xkb_x11_keymap_new_from_device") }
+        let name = Xcb.intern_atom_reply(conn, Xcb.intern_atom(conn, 0u8, 16u16, b"_XKB_RULES_NAMES"), 0)
+        if name != 0 {
+            k.names_atom = u32_at(name, 8)
+            C.free(name)
+        }
+        // The server's rules and model say how its keys are numbered: the US keymap follows them.
+        let text: [u8; 1024] = [0u8; 1024]
+        let len = k.read_names(mut text)
+        if len > 0 {
+            let at = k.put_names(text, len, AT_READ)
+            k.us_keymap(at[0], at[1])
+        }
+    }
+    k.reload()
+    k
+}
+
+/// A key went down on X11: takes the modifiers and the group the event carries, and says whether
+/// it is a repeat, which X tells as a release and a press of one key at one time.
+pub fn Keys.pressed(mut k: Keys, ev: u64) -> bool needs { Xkb, std.Unsafe } {
+    let sent = (u8_at(ev, 0) & 0x80u8) != 0u8
+    let key = u8_at(ev, 1)
+    let time = u32_at(ev, 4)
+    let state = u16_at(ev, 28)
+    // An event another program made up has no time to go by.
+    let repeat = !sent && time != 0u32 && k.has_rel && k.rel_key == key && k.rel_time == time
+    k.has_rel = false
+    if k.state != 0 {
+        let _ = Xkb.update_mask(k.state, (state & 0xFFu16).to_u32(), 0u32, 0u32, 0u32, 0u32, ((state >> 13) & 3u16).to_u32())
+    } else {
+        k.core_mask = (state & 0xFFu16).to_u32()
+        k.core_sym = k.core_look(key, state)
+    }
+    repeat
+}
+
+/// A key went up on X11.
+pub fn Keys.released(mut k: Keys, ev: u64) needs { std.Unsafe } {
+    let time = u32_at(ev, 4)
+    k.has_rel = (u8_at(ev, 0) & 0x80u8) == 0u8 && time != 0u32
+    k.rel_key = u8_at(ev, 1)
+    k.rel_time = time
+}
+
+/// Looks at an event of the X server for news of the keymap: XKB's own events, the core
+/// protocol's where there is no XKB, and the names on the root window where they are what the
+/// keymap is made from.
+pub fn Keys.heed(mut k: Keys, ev: u64, kind: u8) needs { Xcb, Xkb, C, std.Unsafe } {
+    if k.xkb_event != 0u8 && kind == k.xkb_event {
+        let what = u8_at(ev, 1)
+        let device = u8_at(ev, 8)
+        if what == 0u8 {
+            // A new keyboard: only the core one matters, under its old number or its new one.
+            if device != k.device && u8_at(ev, 9) != k.device { return }
+            let changed = u16_at(ev, 16)
+            if (changed & 4u16) != 0u16 && device != 0u8 { k.device = device }
+            if (changed & 5u16) != 0u16 { k.reload() }
+        } else if what == 1u8 && device == k.device {
+            // The same keyboard with a key changed: `xmodmap`, or `xdotool` typing a character no key has.
+            k.reload()
+        }
+    } else if kind == 34u8 {
+        if k.from == FROM_CORE && u8_at(ev, 4) != 2u8 { k.read_core() }
+    } else if kind == 28u8 {
+        if k.watching && u32_at(ev, 4) == k.root && u32_at(ev, 8) == k.names_atom && u8_at(ev, 16) == 0u8 { k.reload() }
+    }
+}

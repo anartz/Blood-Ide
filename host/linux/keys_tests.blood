@@ -1,0 +1,496 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The keyboard against xkbcommon and the layouts the system has, with no X server: a keymap is
+/// compiled by name and handed over as text, as a Wayland compositor would, and keys are pressed
+/// on it by their numbers, which are evdev's plus 8.
+namespace host.linux
+
+/// What only the tests ask of xkbcommon: a keymap as text.
+extern service Probe {
+    fn keymap_text(map: u64, form: i32) -> u64 = "xkb_keymap_get_as_string"
+}
+
+const K_2: u32 = 11
+const K_TAB: u32 = 23
+const K_Q: u32 = 24
+const K_W: u32 = 25
+const K_E: u32 = 26
+const K_Y: u32 = 29
+const K_BRACKET: u32 = 34
+const K_ENTER: u32 = 36
+const K_A: u32 = 38
+const K_F: u32 = 41
+const K_K: u32 = 45
+const K_SEMICOLON: u32 = 47
+const K_APOSTROPHE: u32 = 48
+const K_SHIFT: u32 = 50
+const K_Z: u32 = 52
+const K_C: u32 = 54
+const K_SPACE: u32 = 65
+const K_KP4: u32 = 83
+const K_KP1: u32 = 87
+const K_KPDOT: u32 = 91
+const K_F11: u32 = 95
+const K_KPENTER: u32 = 104
+const K_LEFT: u32 = 113
+const K_DELETE: u32 = 119
+
+const HELD_NUM: u32 = 16
+const HELD_ALTGR: u32 = 128
+
+/// Writes a name at `at`, with the zero that ends it, and returns where the next one goes.
+fn put_name(at: u64, name: str) -> u64 needs { std.Unsafe } {
+    for j in 0..name.len() { poke8(at + j, name.byte(j)) }
+    poke8(at + name.len(), 0u8)
+    at + name.len() + 1
+}
+
+/// A keyboard with the layout some names describe, given to it as text.
+fn board(layout: str, variant: str, options: str) -> Keys needs { Xkb, Probe, C, std.Unsafe } {
+    let k = Keys.new()
+    // Five pointers, then what they point at: rules, model, layout, variant, options.
+    let names = C.calloc(1, 512)
+    let at = names + 40
+    poke64(names, at)
+    at = put_name(at, "evdev")
+    poke64(names + 8, at)
+    at = put_name(at, "pc105")
+    poke64(names + 16, at)
+    at = put_name(at, layout)
+    poke64(names + 24, at)
+    at = put_name(at, variant)
+    poke64(names + 32, at)
+    let _ = put_name(at, options)
+    let map = Xkb.keymap_from_names(k.ctx, names, 0)
+    C.free(names)
+    assert map != 0
+    let text = Probe.keymap_text(map, 1)
+    Xkb.keymap_unref(map)
+    assert text != 0
+    let len: u64 = 0
+    while u8_at(text, len) != 0u8 { len += 1 }
+    assert k.take_text(text, len)
+    C.free(text)
+    k
+}
+
+/// What waits in a queue, in order: `t` for text and `k` for a key, the modifiers that came with
+/// it (C Ctrl, S Shift, A Alt, W Super, R a repeat), and the character or the key's code; `q`
+/// for a request to quit.
+fn told(mut q: host.Queue) -> str {
+    let out: [ui.engine.HostEvent; 64] = [host.event(0u32, 0u32, 0, 0, 0); 64]
+    let n = q.drain(mut out)
+    let s = ""
+    for i in 0..n {
+        let e = out[i]
+        if !s.is_empty() { s.push(" ") }
+        if e.kind == host.EV_QUIT { s.push("q"); continue }
+        s.push(if e.kind == host.EV_TEXT { "t" } else if e.kind == host.EV_KEY { "k" } else { "?" })
+        if (e.mods & host.MOD_CMD) != 0u32 { s.push("C") }
+        if (e.mods & host.MOD_SHIFT) != 0u32 { s.push("S") }
+        if (e.mods & host.MOD_ALT) != 0u32 { s.push("A") }
+        if (e.mods & host.MOD_CTRL) != 0u32 { s.push("W") }
+        if (e.mods & host.MOD_REPEAT) != 0u32 { s.push("R") }
+        s.push(":")
+        let code = if e.kind == host.EV_TEXT { e.b } else { e.a }
+        if code > 32 && code != 127 && code < 0xF700 { std.text.push_scalar(mut s, code.to_u32()) } else { s = "${s}${code}" }
+    }
+    s
+}
+
+/// Presses keys one after another with some modifiers held, and says what came of them.
+fn typed(mut k: Keys, held: u32, keys: [u32]) -> str needs { Xkb } {
+    let q = host.Queue.new()
+    k.set_state(held & ~HELD_LOCK & ~HELD_NUM, 0u32, held & (HELD_LOCK | HELD_NUM), 0u32)
+    for key in keys { k.down(mut q, key, false, 7) }
+    told(mut q)
+}
+
+test "the five names of a keymap are told apart, and options that are there but empty count" {
+    let text: [u8; 1024] = [0u8; 1024]
+    let all = b"evdev\0pc105\0es\0cat\0compose:menu\0"
+    for i in 0..all.len { text[i] = all[i] }
+    let at = name_starts(text, all.len)
+    assert at[0] == 0 && at[1] == 6 && at[2] == 12 && at[3] == 15 && at[4] == 19
+    // No variant, and options that say there are none.
+    let plain = b"evdev\0pc105\0us\0\0\0"
+    let text2: [u8; 1024] = [0u8; 1024]
+    for i in 0..plain.len { text2[i] = plain[i] }
+    let at2 = name_starts(text2, plain.len)
+    assert at2[2] == 12 && at2[3] == plain.len && at2[4] == 16
+    // Cut short: what is not there is missing, the options too.
+    let short = b"evdev\0pc105\0us"
+    let text3: [u8; 1024] = [0u8; 1024]
+    for i in 0..short.len { text3[i] = short[i] }
+    let at3 = name_starts(text3, short.len)
+    assert at3[2] == 12 && at3[3] == short.len && at3[4] == short.len
+    let none: [u8; 1024] = [0u8; 1024]
+    let at4 = name_starts(none, 4)
+    assert at4[0] == 4 && at4[1] == 4 && at4[2] == 4 && at4[3] == 4
+}
+
+test "text is read as UTF-8, whole characters only" {
+    let text: [u8; 256] = [0u8; 256]
+    // a, ñ, €, and a face from beyond the first 65,536.
+    let bytes = [0x61u8, 0xC3u8, 0xB1u8, 0xE2u8, 0x82u8, 0xACu8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8]
+    for i in 0..10u64 { text[i] = bytes[i] }
+    assert char_at(text, 0, 10) == (0x61u32, 1) && char_at(text, 1, 10) == (0xF1u32, 2)
+    assert char_at(text, 3, 10) == (0x20ACu32, 3) && char_at(text, 6, 10) == (0x1F600u32, 4)
+    // Cut in the middle, started in the middle, longer than it need be, and half of a pair.
+    assert char_at(text, 6, 9) == (0u32, 0) && char_at(text, 2, 10) == (0u32, 0)
+    let odd: [u8; 256] = [0u8; 256]
+    odd[0] = 0xC0u8; odd[1] = 0xAFu8; odd[2] = 0xEDu8; odd[3] = 0xA0u8; odd[4] = 0x80u8
+    assert char_at(odd, 0, 5) == (0u32, 0) && char_at(odd, 2, 5) == (0u32, 0)
+}
+
+test "what is not text on the wire is not sent as text" {
+    let q = host.Queue.new()
+    for ch in [0u32, 8u32, 13u32, 27u32, 31u32, 127u32, 0xD800u32, 0xDFFFu32, 0xF700u32, 0xF8FFu32, 0x110000u32] { push_text(mut q, ch, 0u32, 1) }
+    assert q.is_empty()
+    for ch in [32u32, 0xF1u32, 0x20ACu32, 0xF6FFu32, 0xF900u32, 0x1F600u32, 0x10FFFFu32] { push_text(mut q, ch, 0u32, 1) }
+    let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+    assert q.drain(mut out) == 7 && out[0].kind == host.EV_TEXT && out[0].a == 0 && out[0].b == 32 && out[6].b == 0x10FFFF
+}
+
+test "a Spanish keyboard types its letters, with Shift, AltGr and Caps Lock" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, 0u32, [K_A, K_SEMICOLON, K_2]) == "t:a t:ñ t:2"
+        assert typed(mut k, HELD_SHIFT, [K_A, K_SEMICOLON, K_2]) == "tS:A tS:Ñ tS:\""
+        // The third level types with no modifier of an event: AltGr is not Alt.
+        assert typed(mut k, HELD_ALTGR, [K_2, K_E, K_BRACKET, K_Q]) == "t:@ t:€ t:[ t:@"
+        assert typed(mut k, HELD_ALTGR | HELD_SHIFT, [K_Q]) == "tS:Ω"
+        assert typed(mut k, HELD_LOCK, [K_A, K_SEMICOLON, K_2]) == "t:A t:Ñ t:2"
+        assert typed(mut k, HELD_LOCK | HELD_SHIFT, [K_A]) == "tS:a"
+        // Alt types too, and says it was held.
+        assert typed(mut k, HELD_ALT, [K_A]) == "tA:a"
+        assert k.mods() == host.MOD_ALT
+        Keys.close(move k)
+    }
+}
+
+test "named keys are key events with the Mac's codes" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        assert typed(mut k, 0u32, [K_ENTER, K_TAB, K_SPACE, K_LEFT, K_DELETE, K_KPENTER, 9u32, 22u32]) == "k:13 k:9 k:32 k:63234 k:63272 k:13 k:27 k:127"
+        // Shift+Tab is a symbol of its own in X, and Tab all the same.
+        assert typed(mut k, HELD_SHIFT, [K_TAB, K_LEFT, K_SPACE]) == "kS:9 kS:63234 kS:32"
+        assert typed(mut k, HELD_CONTROL, [K_LEFT, K_ENTER]) == "kC:63234 kC:13"
+        // F1 to F12; F11 alone belongs to the window.
+        assert typed(mut k, 0u32, [67u32, 76u32, 96u32]) == "k:63236 k:63245 k:63247"
+        assert typed(mut k, HELD_SHIFT, [K_F11]) == "kS:63246"
+        Keys.close(move k)
+    }
+}
+
+test "the keypad types figures with Num Lock and moves without, and Shift turns each into the other" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, HELD_NUM, [K_KP1, K_KP4, K_KPDOT]) == "t:1 t:4 t:."
+        assert typed(mut k, 0u32, [K_KP1, K_KP4, K_KPDOT]) == "k:63275 k:63234 k:63272"
+        assert typed(mut k, HELD_NUM | HELD_SHIFT, [K_KP1, K_KP4]) == "kS:63275 kS:63234"
+        Keys.close(move k)
+    }
+}
+
+test "a chord with Ctrl or Super is a key event with the letter in lowercase" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_K, K_C, K_2, K_SEMICOLON]) == "kC:k kC:c kC:2 kC:ñ"
+        assert typed(mut k, HELD_CONTROL | HELD_SHIFT, [K_K, K_2]) == "kCS:k kCS:\""
+        assert typed(mut k, HELD_CONTROL | HELD_LOCK, [K_K]) == "kC:k"
+        assert typed(mut k, HELD_SUPER, [K_K]) == "kW:k"
+        assert typed(mut k, HELD_CONTROL | HELD_ALT, [K_K]) == "kCA:k"
+        // The level counts: Ctrl+AltGr+` is Ctrl+[ on this keyboard, and Ctrl+AltGr+E stays the euro.
+        assert typed(mut k, HELD_CONTROL | HELD_ALTGR, [K_BRACKET, K_E]) == "kC:[ kC:€"
+        // A dead key names nothing.
+        assert typed(mut k, HELD_CONTROL, [K_APOSTROPHE]) == ""
+        Keys.close(move k)
+    }
+}
+
+test "Ctrl+Q asks to quit, and F11 or Ctrl+Super+F for full screen, once for a key held down" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_Q]) == "q" && typed(mut k, HELD_CONTROL | HELD_SHIFT, [K_Q]) == "q" && typed(mut k, HELD_CONTROL | HELD_ALT, [K_Q]) == "q"
+        assert typed(mut k, HELD_CONTROL | HELD_SUPER, [K_Q]) == "kCW:q" && typed(mut k, HELD_SUPER, [K_Q]) == "kW:q" && typed(mut k, 0u32, [K_Q]) == "t:q"
+        assert !k.full
+        assert typed(mut k, 0u32, [K_F11]) == "" && k.full
+        k.full = false
+        assert typed(mut k, HELD_CONTROL | HELD_SUPER, [K_F]) == "" && k.full
+        k.full = false
+        assert typed(mut k, HELD_CONTROL, [K_F]) == "kC:f" && typed(mut k, HELD_CONTROL, [K_F11]) == "kC:63246" && !k.full
+        // Held down, the key comes again and again: the window must not go back and forth.
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_F11, true, 1)
+        assert !k.full && q.is_empty()
+        // Quitting takes no account of that.
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 0u32)
+        k.down(mut q, K_Q, true, 1)
+        assert told(mut q) == "q"
+        Keys.close(move k)
+    }
+}
+
+test "a repeat says so on a key, a chord and a text" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_A, true, 1)
+        k.down(mut q, K_ENTER, true, 1)
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 0u32)
+        k.down(mut q, K_K, true, 1)
+        assert told(mut q) == "tR:a kR:13 kCR:k"
+        assert k.repeats(K_A) && !k.repeats(K_SHIFT)
+        Keys.close(move k)
+    }
+}
+
+test "a dead key and the letter after it are one character, and nothing but that" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        // ´ then a; ` then e; ¨ (with Shift) then u: the modifier in between does not break it.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_A, K_BRACKET, K_E]) == "t:á t:è"
+        assert typed(mut k, HELD_SHIFT, [K_APOSTROPHE]) == "" && typed(mut k, 0u32, [K_SHIFT, 30u32]) == "t:ü"
+        // With a space it is the accent itself, and no space; twice, the accent.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_SPACE, K_APOSTROPHE, K_APOSTROPHE]) == "t:' t:´"
+        // A key that makes nothing with it types nothing, and neither does it afterwards.
+        assert typed(mut k, 0u32, [K_APOSTROPHE, K_Q, K_Q]) == "t:q"
+        assert typed(mut k, 0u32, [K_APOSTROPHE, 22u32, 22u32]) == "k:127"
+        Keys.close(move k)
+    }
+}
+
+test "a dead key held down is silent, and so is the key that ends its sequence" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        let q = host.Queue.new()
+        k.set_state(0u32, 0u32, 0u32, 0u32)
+        k.down(mut q, K_APOSTROPHE, false, 1)
+        k.down(mut q, K_APOSTROPHE, true, 1)
+        k.down(mut q, K_APOSTROPHE, true, 1)
+        assert q.is_empty()
+        k.down(mut q, K_A, false, 1)
+        k.down(mut q, K_A, true, 1)
+        assert told(mut q) == "t:á"
+        // A key of its own repeats as ever.
+        k.down(mut q, K_A, false, 1)
+        k.down(mut q, K_A, true, 1)
+        assert told(mut q) == "t:a tR:a"
+        Keys.close(move k)
+    }
+}
+
+test "a chord breaks a sequence and is a chord all the same, and losing the keyboard drops it" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        assert typed(mut k, 0u32, [K_APOSTROPHE]) == ""
+        assert typed(mut k, HELD_CONTROL, [K_C]) == "kC:c"
+        assert typed(mut k, 0u32, [K_A]) == "t:a"
+        assert typed(mut k, 0u32, [K_APOSTROPHE]) == ""
+        assert typed(mut k, HELD_ALT, [K_A]) == "tA:a"
+        assert typed(mut k, 0u32, [K_A, K_APOSTROPHE]) == "t:a"
+        k.unfocus()
+        assert typed(mut k, 0u32, [K_A]) == "t:a"
+        Keys.close(move k)
+    }
+}
+
+test "what a sequence composes arrives whole, and the keys of the fifth level leave it open" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let q = host.Queue.new()
+        // An acute and a Cyrillic a: the letter and the accent that goes on it, two characters.
+        assert k.composes(mut q, 0xfe51u32, 0u32, false, 1) && k.composes(mut q, 0x6c1u32, 0u32, false, 1)
+        let out: [ui.engine.HostEvent; 8] = [host.event(0u32, 0u32, 0, 0, 0); 8]
+        assert q.drain(mut out) == 2 && out[0].kind == host.EV_TEXT && out[0].b == 0x430 && out[1].b == 0x301
+        // The Compose key, then two more.
+        assert k.composes(mut q, 0xff20u32, 0u32, false, 1) && k.composes(mut q, 0x27u32, 0u32, false, 1) && k.composes(mut q, 0x65u32, 0u32, false, 1)
+        assert told(mut q) == "t:é"
+        // The shift to the fifth level in the middle, like Shift itself, is no part of the sequence.
+        assert k.composes(mut q, 0xfe51u32, 0u32, false, 1)
+        assert !k.composes(mut q, 0xfe11u32, 0u32, false, 1) && !k.composes(mut q, 0xffe1u32, 0u32, false, 1)
+        assert k.composes(mut q, 0x61u32, 0u32, false, 1) && told(mut q) == "t:á"
+        // A key with nothing to compose is not taken.
+        assert !k.composes(mut q, 0x61u32, 0u32, false, 1) && q.is_empty()
+        Keys.close(move k)
+    }
+}
+
+test "a chord on a keyboard of another script is the key it is on a Latin one" {
+    provide { std.Unsafe, Sys, Probe } {
+        // Russian alone: no layout of the keymap has Latin letters, so the US keyboard names them.
+        let ru = board("ru", "", "")
+        assert typed(mut ru, 0u32, [K_C, K_Z]) == "t:с t:я"
+        assert typed(mut ru, HELD_CONTROL, [K_C, K_Z, K_A, K_SEMICOLON]) == "kC:c kC:z kC:a kC:;"
+        assert typed(mut ru, HELD_CONTROL | HELD_SHIFT, [K_Z]) == "kCS:z" && typed(mut ru, HELD_SUPER, [K_C]) == "kW:c"
+        // Its figures are everybody's: they stay what they are.
+        assert typed(mut ru, HELD_CONTROL, [K_2]) == "kC:2" && typed(mut ru, HELD_CONTROL | HELD_SHIFT, [K_2]) == "kCS:\""
+        // Ctrl+Q quits there too.
+        assert typed(mut ru, HELD_CONTROL, [K_Q]) == "q"
+        Keys.close(move ru)
+        // Greek has a semicolon where Q is, and that is what the key is called.
+        let gr = board("gr", "", "")
+        assert typed(mut gr, HELD_CONTROL, [K_W, K_C, K_Q]) == "kC:w kC:c kC:;"
+        Keys.close(move gr)
+    }
+}
+
+test "a chord takes the letter of the user's own Latin layout before the US one" {
+    provide { std.Unsafe, Sys, Probe } {
+        // Russian first, German second: the key that is Y on a US keyboard is Z on the German one.
+        let k = board("ru,de", "", "")
+        assert typed(mut k, HELD_CONTROL, [K_Y, K_Z, K_SEMICOLON]) == "kC:z kC:y kC:ö"
+        // With the second group on, German is the layout in use.
+        let q = host.Queue.new()
+        k.set_state(HELD_CONTROL, 0u32, 0u32, 1u32)
+        k.down(mut q, K_Y, false, 1)
+        k.set_state(0u32, 0u32, 0u32, 1u32)
+        k.down(mut q, K_Y, false, 1)
+        assert told(mut q) == "kC:z t:z"
+        Keys.close(move k)
+    }
+}
+
+test "a chord on a Latin keyboard is the character the key types, whatever it is" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("cz", "", "")
+        // The row of figures types letters with accents on a Czech keyboard, and Z and Y change places.
+        assert typed(mut k, HELD_CONTROL, [K_2, K_Y, K_Z]) == "kC:ě kC:z kC:y"
+        Keys.close(move k)
+    }
+}
+
+/// An event of the X server's about a key, in memory of the system's as its library gives them.
+fn key_event(kind: u8, key: u8, time: u32, state: u16) -> u64 needs { C, std.Unsafe } {
+    let ev = C.calloc(1, 32)
+    poke8(ev, kind)
+    poke8(ev + 1, key)
+    poke16(ev + 4, (time & 0xFFFFu32).to_u16())
+    poke16(ev + 6, (time >> 16).to_u16())
+    poke16(ev + 28, state)
+    ev
+}
+
+test "on X11 a release and a press of one key at one time are a repeat, unless another program made them up" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us", "", "")
+        let down = key_event(2u8, 38u8, 5000u32, 0u16)
+        let up = key_event(3u8, 38u8, 5000u32, 0u16)
+        assert !k.pressed(down)
+        k.released(up)
+        assert k.pressed(down)
+        // The release counts once.
+        assert !k.pressed(down)
+        // Another key, or another time.
+        let other = key_event(2u8, 39u8, 5000u32, 0u16)
+        let later = key_event(2u8, 38u8, 5001u32, 0u16)
+        k.released(up)
+        assert !k.pressed(other)
+        k.released(up)
+        assert !k.pressed(later)
+        // Sent by a program: its release does not count, and neither does its press.
+        let sent_up = key_event(0x83u8, 38u8, 5000u32, 0u16)
+        let sent_down = key_event(0x82u8, 38u8, 5000u32, 0u16)
+        k.released(sent_up)
+        assert !k.pressed(down)
+        k.released(up)
+        assert !k.pressed(sent_down)
+        // No time at all.
+        let no_up = key_event(3u8, 38u8, 0u32, 0u16)
+        let no_down = key_event(2u8, 38u8, 0u32, 0u16)
+        k.released(no_up)
+        assert !k.pressed(no_down)
+        for ev in [down, up, other, later, sent_up, sent_down, no_up, no_down] { C.free(ev) }
+        Keys.close(move k)
+    }
+}
+
+test "on X11 a key is read with the modifiers and the group its own event carries" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("us,es", "", "")
+        let q = host.Queue.new()
+        // Nothing held; the second group; Shift there; and AltGr there (Mod5) on another key.
+        for press in [(47u8, 0u16), (47u8, 0x2000u16), (47u8, 0x2001u16), (11u8, 0x2080u16), (11u8, 0x80u16)] {
+            let ev = key_event(2u8, press.0, 9u32, press.1)
+            let repeat = k.pressed(ev)
+            k.down(mut q, press.0.to_u32(), repeat, 1)
+            C.free(ev)
+        }
+        assert told(mut q) == "t:; t:ñ tS:Ñ t:@ t:2"
+        Keys.close(move k)
+    }
+}
+
+test "a server without XKB is read by the rules of the core protocol" {
+    provide { std.Unsafe, Sys, Probe } {
+        // a and A; one symbol that has two cases; one that has none.
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0x61u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0x41u32
+        assert core_symbol([0xf1u32, 0u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0xf1u32
+        assert core_symbol([0xf1u32, 0u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0xd1u32
+        assert core_symbol([0xd1u32, 0u32, 0u32, 0u32], 0u32, false, 0u32, 1u8) == 0xf1u32
+        assert core_symbol([0x31u32, 0u32, 0u32, 0u32], HELD_SHIFT, false, 0u32, 1u8) == 0x31u32
+        // Lock that means capitals, Lock that means Shift, and Lock that means nothing.
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 1u8) == 0x41u32
+        assert core_symbol([0x32u32, 0x40u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 1u8) == 0x32u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK | HELD_SHIFT, false, 0u32, 1u8) == 0x61u32
+        assert core_symbol([0x32u32, 0x40u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 2u8) == 0x40u32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], HELD_LOCK, false, 0u32, 0u8) == 0x61u32
+        // The second group, where the key has one.
+        assert core_symbol([0x65u32, 0x45u32, 0x20acu32, 0xa2u32], 0u32, true, 0u32, 1u8) == 0x20acu32
+        assert core_symbol([0x65u32, 0x45u32, 0x20acu32, 0xa2u32], HELD_SHIFT, true, 0u32, 1u8) == 0xa2u32
+        assert core_symbol([0x65u32, 0x45u32, 0u32, 0u32], 0u32, true, 0u32, 1u8) == 0x65u32
+        // The keypad: figures with Num Lock (here Mod2), and Shift takes them back.
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 0u32, false, 16u32, 1u8) == 0xff9cu32
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 16u32, false, 16u32, 1u8) == 0xffb1u32
+        assert core_symbol([0xff9cu32, 0xffb1u32, 0u32, 0u32], 16u32 | HELD_SHIFT, false, 16u32, 1u8) == 0xff9cu32
+        assert core_symbol([0x61u32, 0x41u32, 0u32, 0u32], 16u32, false, 16u32, 1u8) == 0x61u32
+        // A key with nothing on it.
+        assert core_symbol([0u32, 0u32, 0u32, 0u32], HELD_SHIFT, true, 0u32, 1u8) == 0u32
+    }
+}
+
+/// What `ui` asks for from places that may not use Blood's memory: keys, a sequence, a chord that
+/// has to look its key up elsewhere.
+@budget(max_heap_allocs: 0)
+fn typed_for_free(mut k: Keys, mut q: host.Queue, ev: u64) needs { Xkb, std.Unsafe } {
+    let repeat = k.pressed(ev)
+    k.released(ev)
+    k.down(mut q, K_APOSTROPHE, repeat, 1)
+    k.down(mut q, K_A, false, 1)
+    k.set_state(HELD_CONTROL, 0u32, 0u32, 1u32)
+    k.down(mut q, K_C, false, 1)
+    k.set_state(0u32, 0u32, 0u32, 1u32)
+    k.down(mut q, K_C, false, 1)
+    k.down(mut q, K_ENTER, false, 1)
+    k.unfocus()
+    let _ = k.mods()
+    let _ = k.repeats(K_A)
+}
+
+test "reading a key takes no memory of Blood's" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es,ru", "", "")
+        let q = host.Queue.new()
+        let ev = key_event(2u8, 48u8, 9u32, 0u16)
+        typed_for_free(mut k, mut q, ev)
+        C.free(ev)
+        assert told(mut q) == "t:á kC:c t:с k:13"
+        Keys.close(move k)
+    }
+}
+
+test "a keymap that cannot be read leaves the one in use" {
+    provide { std.Unsafe, Sys, Probe } {
+        let k = board("es", "", "")
+        let junk = C.calloc(1, 16)
+        poke8(junk, 'x')
+        assert !k.take_text(junk, 1) && !k.take_text(0, 10) && !k.take_text(junk, 0)
+        C.free(junk)
+        assert typed(mut k, 0u32, [K_SEMICOLON]) == "t:ñ"
+        Keys.close(move k)
+    }
+}
