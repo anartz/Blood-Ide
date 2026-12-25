@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// The parts of the Wayland window that need no compositor. With one, `scripts/test-wayland.sh`.
+/// The parts of the Wayland window that need no compositor, and then the window on the compositor of
+/// the session, where there is one: `scripts/linux/with-sway.sh blood test host/linux -k wayland`.
 namespace host.linux
 
 /// A place for notes with little room, as the one a connection has.
@@ -174,4 +175,85 @@ test "wayland scale: the largest of the screens the window is on, or of all whil
     assert w.largest_scale() == 1
     w.outputs[2].on = true
     assert w.largest_scale() == 2
+}
+
+@target(os: "linux")
+test "wayland buffers: one of another size than the window owes all of itself, and no more" {
+    let all = host.Damage { x0: 0, y0: 0, x1: 900, y1: 700, tiles: 0 }
+    let part = host.Damage { x0: 10, y0: 20, x1: 30, y1: 40, tiles: 0 }
+    let b = Buffer { obj: 1, at: 0, w: 900, h: 700, busy: false }
+    // Of the window's size: what it owed and what has changed now.
+    let both = b.owes(part, host.Damage { x0: 100, y0: 5, x1: 200, y1: 30, tiles: 0 }, 900, 700)
+    assert both.x0 == 10 && both.y0 == 5 && both.x1 == 200 && both.y1 == 40
+    assert b.owes(NONE, part, 900, 700).x1 == 30
+    // The window grew and came back while the compositor had this one: what changed meanwhile was
+    // measured on a larger canvas, and no row of this buffer is that long.
+    let small = Buffer { obj: 2, at: 0, w: 800, h: 600, busy: true }
+    let kept = small.owes(NONE, all, 900, 700)
+    assert kept.x0 == 0 && kept.y0 == 0 && kept.x1 == 800 && kept.y1 == 600
+    let back = small.owes(kept, host.Damage { x0: 0, y0: 0, x1: 800, y1: 600, tiles: 0 }, 800, 600)
+    assert back.x1 == 800 && back.y1 == 600
+    // It shrank and came back: all of the larger buffer is owed, not only what the smaller canvas had.
+    let large = Buffer { obj: 3, at: 0, w: 1000, h: 800, busy: true }
+    let whole = large.owes(NONE, part, 900, 700)
+    assert whole.x0 == 0 && whole.y0 == 0 && whole.x1 == 1000 && whole.y1 == 800
+}
+
+/// A window on the compositor of this session, of 640 by 400 points. None where there is no
+/// compositor: the tests that ask for one then do nothing.
+fn on_compositor(hidden: bool) -> Vec<Shell> needs { Sys, std.Unsafe } {
+    let out: Vec<Shell> = []
+    if C.getenv(c"WAYLAND_DISPLAY") is .None { return out }
+    if open_on_wayland(640u32, 400u32, b"test", hidden) is .Some(s) { out.push(move s) }
+    out
+}
+
+/// Shows a frame of `w` by `h` points that is all new, and takes what the compositor says of it.
+/// False if it was not shown in two seconds. A compositor that tiles its windows asks for another
+/// size, and gets this one.
+fn draw(mut s: Shell, w: u32, h: u32) -> bool needs { Sys, std.Unsafe } {
+    for _ in 0..100u64 {
+        set_logical_size(mut s, w, h)
+        s.canvas.forget()
+        let _ = present(mut s, [], [], [], [], 0, 0.0)
+        // While the compositor has not shown the last frame, this one waits in the canvas.
+        if !s.owed.is_empty() {
+            let _ = way_wait(mut s, 20)
+            way_pump(mut s)
+        }
+        if s.owed.is_empty() && s.w_pt == w && s.h_pt == h {
+            let _ = Wl.roundtrip(s.way.display)
+            take_notes(mut s)
+            return !s.dead
+        }
+    }
+    false
+}
+
+/// Whether what each buffer is owed is inside it.
+fn owed_inside(s: Shell) -> bool {
+    for k in 0..3u64 {
+        let (b, o) = (s.way.buffers[k], s.way.stale[k])
+        if b.obj != 0 && !o.is_empty() && (o.x1 > b.w || o.y1 > b.h) { return false }
+    }
+    true
+}
+
+@target(os: "linux")
+test "wayland window: it grows for one frame and comes back to the size it had" {
+    provide { std.Unsafe, Sys } {
+        let w = on_compositor(false)
+        if w.len() == 0 { return }
+        // Two frames, so that the one on the screen is not the last buffer made; then a larger
+        // one, while the compositor still has that buffer; then the first size again.
+        for _ in 0..2u64 { assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0]) }
+        assert draw(mut w[0], 700u32, 460u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        // And the other way: smaller for one frame.
+        assert draw(mut w[0], 640u32, 400u32)
+        assert draw(mut w[0], 500u32, 300u32) && owed_inside(w[0])
+        assert draw(mut w[0], 640u32, 400u32) && owed_inside(w[0])
+        assert !w[0].dead && Wl.get_error(w[0].way.display) == 0
+        shut(move w)
+    }
 }
