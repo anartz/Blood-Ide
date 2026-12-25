@@ -1,34 +1,456 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 anartz
-/// STAND-IN while DirectWrite is written: a box for each letter, half as wide as the text is tall.
+/// Text on Windows: DirectWrite finds the faces, says which font has each letter, shapes a line into
+/// glyphs and gives each glyph's coverage, in shades of grey, kept in the atlas in four positions
+/// within the pixel. Sizes are in pixels, a point times the window's scale. A single line is centred
+/// on its rectangle and ends in an ellipsis when it does not fit; a run more than 2.2 lines tall is
+/// wrapped at its spaces.
 namespace host.windows
 
-pub struct Text { scale: f32, atlas: host.Atlas }
+const MAX_LINES: u64 = 64
+/// A glyph larger than this is not drawn.
+const GLYPH_MAX_PX: u64 = 256
 
-pub fn Text.open(scale: f32) -> Option<Text> { .Some(Text { scale, atlas: host.Atlas.new() }) }
-
-pub fn Text.close(move t: Text) { let _ = t.scale }
-
-pub fn Text.set_scale(mut t: Text, scale: f32) { t.scale = scale }
-
-pub fn Text.begin_frame(mut t: Text) { if t.atlas.full { t.atlas.reset() } }
-
-pub fn Text.register(mut t: Text, face: u64, spec: str, weight: u64) -> bool { let _ = t.scale; let _ = face; let _ = spec; let _ = weight; true }
-
-pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 {
-    let _ = t.scale
-    let _ = face
-    let n: u64 = 0
-    for b in text { if (b & 0xC0u8) != 0x80u8 { n += 1 } }
-    n.to_f32() * size_pt / 2.0
+pub struct Text {
+    scale: f32
+    atlas: host.Atlas
+    lines: host.Lines
+    /// The letters of the line shaped last.
+    shaped: Vec<host.Shaped>
+    // DirectWrite's: what makes the rest, the fonts of the system, what shapes, and what knows which font has a letter.
+    factory: u64
+    system: u64
+    analyzer: u64
+    fallback: u64
+    // Ours, which DirectWrite calls.
+    source: u64
+    sink: u64
+    slots: Vec<Font>
+    faces: Vec<Face>
+    /// The line being shaped as Windows wants text, in the C library's memory, and the units it has room for.
+    wide: u64
+    wide_room: u64
+    work: Work
+    /// The lists of a run of one glyph, in the C library's memory: its number, and zeros for how far it moves the pen and sits from it.
+    one: u64
+    /// The coverage of a glyph as DirectWrite gives it, before it goes to the atlas.
+    cover: Vec<u8>
 }
 
-pub fn Text.metrics(mut t: Text, size_pt: f32, face: u64) -> Option<[f32; 4]> {
-    let _ = t.scale
-    let _ = face
-    .Some([size_pt * 0.9, size_pt * 0.25, size_pt * 1.2, size_pt * 0.7])
+pub fn Text.open(scale: f32) -> Option<Text> needs { Dw, C, std.Unsafe } {
+    let t = Text {
+        scale: if std.f32.is_finite(scale) && scale >= 0.5 { scale } else { 1.0 }, atlas: host.Atlas.new(), lines: host.Lines.new(), shaped: Vec.with_capacity(host.LONGEST)
+        factory: 0, system: 0, analyzer: 0, fallback: 0, source: new_source(), sink: new_sink()
+        slots: Vec.filled<Font>(FACE_SLOTS, NO_FONT), faces: Vec.with_capacity(FACES), wide: 0, wide_room: 0, work: Work.new()
+        one: C.calloc(2, 8), cover: Vec.filled<u8>(GLYPH_MAX_PX * GLYPH_MAX_PX, 0u8)
+    }
+    if t.start() { return .Some(move t) }
+    Text.close(move t)
+    .None
 }
 
-pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], frame_clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) {
-    let _ = t.scale; let _ = runs.len; let _ = text.len; let _ = frame_clips.len; let _ = out_runs.len(); let _ = out.len()
+/// DirectWrite's objects and the system's faces. False if any of the first is missing, or the system has no font at all.
+fn Text.start(mut t: Text) -> bool needs { Dw, C, std.Unsafe } {
+    if t.source == 0 || t.sink == 0 || t.one == 0 { return false }
+    if Dw.factory(0u32, FACTORY, mut t.factory) < 0 || t.factory == 0 { return false }
+    if Dw.system_fonts(method(t.factory, SYSTEM_FONTS), t.factory, mut t.system, 0) < 0 || t.system == 0 { return false }
+    if Dw.make(method(t.factory, ANALYZER), t.factory, mut t.analyzer) < 0 || t.analyzer == 0 { return false }
+    if Dw.make(method(t.factory, FALLBACK), t.factory, mut t.fallback) < 0 || t.fallback == 0 { return false }
+    let (sans, mono) = (["Segoe UI", "Arial"], ["Cascadia Mono", "Consolas"])
+    for w in 0..4u64 { t.fill(w, sans, weight_of(w)) }
+    t.fill(4, mono, 400u32)
+    t.fill(5, sans, 300u32)
+    t.fill(6, mono, 400u32)
+    // A Windows with neither Segoe UI nor Arial: whatever family comes first.
+    if t.slots[0].face == 0 { if font_of_first(t.system, 400u32) is .Some(s) { t.slots[0] = s } }
+    t.slots[0].face != 0
+}
+
+/// Fills a slot of the system's with the first of some families that there is.
+fn Text.fill(mut t: Text, slot: u64, families: [str], weight: u32) needs { Dw, C, std.Unsafe } {
+    for name in families {
+        let family = wide(name)
+        if family == 0 { continue }
+        if font_of_family(t.system, family, weight) is .Some(s) {
+            t.slots[slot] = s
+            return
+        }
+        C.free(family)
+    }
+}
+
+pub fn Text.close(move t: Text) needs { Dw, C, std.Unsafe } {
+    for s in t.slots { s.end() }
+    for f in t.faces { let_go(f.com) }
+    let_go(t.fallback)
+    let_go(t.analyzer)
+    let_go(t.system)
+    let_go(t.factory)
+    C.free(t.source)
+    C.free(t.sink)
+    C.free(t.wide)
+    C.free(t.one)
+}
+
+/// A new scale: glyphs are sized in pixels, and what the atlas holds was drawn at the old one.
+pub fn Text.set_scale(mut t: Text, scale: f32) {
+    if !std.f32.is_finite(scale) || scale < 0.5 || scale == t.scale { return }
+    t.scale = scale
+    t.atlas.full = true
+}
+
+/// Before a frame shapes anything: everything starts over when the last frame filled the atlas or
+/// the table of faces, or a face or the scale has changed. The lines go too: their letters name faces by their place in the table.
+pub fn Text.begin_frame(mut t: Text) needs { Dw, std.Unsafe } {
+    if !t.atlas.full { return }
+    t.atlas.reset()
+    t.lines.clear()
+    for f in t.faces { let_go(f.com) }
+    t.faces.clear()
+}
+
+/// The slot a face of `ui`'s is drawn from: the regular sans for one nobody has filled, and for those between the system's and the program's.
+fn Text.slot(t: Text, face: u64) -> u64 { if face >= FACE_SLOTS || (face > 6 && face < USER_SLOT) || t.slots[face].face == 0 { 0 } else { face } }
+
+/// The number of a face in use, drawn `scale` times as large as asked: it is given one the first
+/// time, while the table has room. With no room it gets 0, its letters are not drawn, and
+/// everything starts over before the next frame.
+fn Text.face_id(mut t: Text, com: u64, scale: f32) -> u32 needs { Dw, std.Unsafe } {
+    for i in 0..t.faces.len() { if t.faces[i].com == com && t.faces[i].scale == scale { return (i + 1).to_u32() } }
+    if t.faces.len() >= FACES {
+        t.atlas.full = true
+        return 0u32
+    }
+    let _ = Dw.hold(method(com, 1), com)
+    t.faces.push(Face { com, scale })
+    t.faces.len().to_u32()
+}
+
+/// Registers a face of the program's own in a slot: a family of the system's, or a font file.
+pub fn Text.register(mut t: Text, face: u64, spec: str, weight: u64) -> bool needs { Dw, C, std.Unsafe } {
+    if face < USER_SLOT || face >= FACE_SLOTS || spec.is_empty() || spec.len() >= 1024 { return false }
+    for i in 0..spec.len() { if spec.byte(i) == 0u8 { return false } }
+    let name = wide(spec)
+    if name == 0 { return false }
+    let found = if is_file(spec) { font_of_file(t.factory, name, weight_of(weight)) } else { font_of_family(t.system, name, weight_of(weight)) }
+    // A file's slot has its family's own name; only a family's keeps the one it was asked by.
+    let kept = match found { .Some(s) => s.family == name, .None => false }
+    if !kept { C.free(name) }
+    t.slots[face].end()
+    t.slots[face] = found ?? NO_FONT
+    t.lines.clear()
+    t.atlas.full = true
+    found is .Some(_)
+}
+
+/// The coverage of a glyph at one of the four positions within the pixel, drawn the first time.
+/// `glyph` is the letter as it was shaped, and `line` the size of its line in quarters of a pixel.
+fn Text.raster(mut t: Text, glyph: u32, line: u32, bin: u32) -> Option<host.Cell> needs { Dw, std.Unsafe } {
+    let id = (glyph >> 16).to_u64()
+    if id == 0 || id > t.faces.len() { return .None }
+    let face = t.faces[id - 1]
+    let size = face.quarters(line)
+    let key = (id << 34) | (size.to_u64() << 18) | ((glyph & 0xFFFFu32).to_u64() << 2) | (bin & 3u32).to_u64()
+    if t.atlas.find(key) is .Some(cell) { return .Some(cell) }
+    std.ffi.MutPtr.from_raw<u16>(t.one).write((glyph & 0xFFFFu32).to_u16())
+    let run = GlyphRun { face: face.com, em: size.to_f32() * 0.25, count: 1u32, glyphs: t.one, advances: t.one + 4, offsets: t.one + 8, sideways: 0, level: 0u32 }
+    // As Windows draws text when it is told nothing else: outlines fitted to the pixels, smoothed
+    // along both axes, in shades of grey; the pen a quarter of a pixel further for each position.
+    let drawing = 0u64
+    let r = NO_RECT
+    if Dw.analysis(method(t.factory, ANALYSIS), t.factory, run, 0, 5u32, 0u32, 2u32, 1u32, (bin & 3u32).to_f32() * 0.25, 0.0, mut drawing) >= 0 && drawing != 0 {
+        if Dw.bounds(method(drawing, BOUNDS), drawing, 0u32, mut r) < 0 { r = NO_RECT }
+        let (w, h) = (r.width(), r.height())
+        if w <= 0 || h <= 0 || w > GLYPH_MAX_PX.to_i32() || h > GLYPH_MAX_PX.to_i32() || Dw.coverage(method(drawing, COVERAGE), drawing, 0u32, r, mut t.cover.view_of_mut(), (w * h).to_u32()) < 0 { r = NO_RECT }
+        let_go(drawing)
+    }
+    let (gw, gh) = (r.width().to_u64(), r.height().to_u64())
+    // Nothing to draw (a space, a glyph too large): remembered, so that it is not asked for again.
+    if gw == 0 || gh == 0 {
+        t.atlas.keep_empty(key)
+        return t.atlas.find(key)
+    }
+    // The rectangle is where the coverage falls from the pen, rows downwards; the atlas counts upwards from the baseline.
+    let .Some(cell) = t.atlas.place(key, gw, gh, r.left.to_i16(), (0 - r.top).to_i16()) else { return .None }
+    for row in 0..gh {
+        let at = (cell.y.to_u64() + row) * host.ATLAS + cell.x.to_u64()
+        let _ = std.slice.copy_bytes(mut t.atlas.px.items.slice_mut(at, at + gw), t.cover.view_of()[row * gw..(row + 1) * gw])
+    }
+    .Some(cell)
+}
+
+/// What a run adds to every glyph it places, and the size of its lines in quarters of a pixel.
+@derive(Copy)
+struct Emit { shift_x: f32, shift_y: f32, loose: f32, line: u32 }
+
+fn Text.emit_glyph(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, glyph: u32, gx: f32, base: f32, dy: f32) needs { Dw, std.Unsafe } {
+    if !std.f32.is_finite(gx) || !std.f32.is_finite(base) || !std.f32.is_finite(dy) { return }
+    let fl = std.f32.floor(gx)
+    let bin = std.f32.floor((gx - fl) * 4.0).to_u32() & 3u32
+    let .Some(cell) = t.raster(glyph, em.line, bin) else { return }
+    if cell.w == 0u16 || cell.h == 0u16 { return }
+    // At rest a glyph is the drawing of its quarter-pixel position on a whole pixel, its baseline on
+    // a whole pixel. A run in motion is that same drawing moved by its shift, between pixels.
+    let snap_y = std.f32.round(base - dy)
+    let x = fl + cell.left.to_f32()
+    let y = snap_y - cell.top.to_f32()
+    if em.shift_x != 0.0 || em.shift_y != 0.0 || em.loose != 0.0 {
+        x = x + em.shift_x + em.loose * (gx - fl - 0.25 * bin.to_f32())
+        y = y + em.shift_y + em.loose * (base - dy - snap_y)
+    }
+    out.push(host.Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+}
+
+fn Text.emit_range(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, i0: u64, i1: u64, x: f32, base: f32) needs { Dw, std.Unsafe } {
+    let pen = x
+    for i in i0..i1 {
+        let g = t.shaped[i]
+        t.emit_glyph(mut out, em, g.glyph, pen + g.dx, base, g.dy)
+        pen += g.adv
+    }
+}
+
+/// Ascent, descent and the height of a line of a face at a size, in the size's own measure. The
+/// font's design says them, whatever the pixels do to its outlines.
+fn heights(m: FontMetrics, size: f32) -> (f32, f32, f32) {
+    let k = size / units(m)
+    let (ascent, descent) = (m.ascent.to_f32() * k, m.descent.to_f32() * k)
+    (ascent, descent, ascent + descent + std.f32.max(m.gap.to_f32() * k, 0.0))
+}
+
+fn units(m: FontMetrics) -> f32 { if m.units > 0u16 { m.units.to_f32() } else { 2048.0 } }
+
+fn Text.emit_line(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, slot: u64, px: f32, s: [u8], tr: ui.engine.TextRun) needs { Dw, Win, C, std.Unsafe } {
+    let sc = t.scale
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let home = t.slots[slot]
+    let tw = t.shape(slot, em.line, s)
+    let n = t.shaped.len()
+    let keep = n
+    let ell: [u16; 1] = [0u16]
+    if tw > (rect[2] + 1.0) * sc && rect[2] > 20.0 {
+        // Too wide: as many glyphs as fit beside an ellipsis, then the ellipsis.
+        let ell_adv: f32 = 0.0
+        let scalar: [u32; 1] = [0x2026u32]
+        if Dw.glyph_of(method(home.face, GLYPH_OF), home.face, scalar, 1u32, mut ell) < 0 { ell[0] = 0u16 }
+        if ell[0] != 0u16 {
+            let gm = GlyphMetrics { left: 0, advance: 0u32, right: 0, top: 0, advance_down: 0u32, bottom: 0, origin_y: 0 }
+            if Dw.glyph_metrics(method(home.face, GLYPH_METRICS), home.face, ell, 1u32, mut gm, 0) >= 0 { ell_adv = gm.advance.to_f32() * px / units(home.metrics) }
+        }
+        let w: f32 = 0.0
+        keep = 0
+        while keep < n && w + t.shaped[keep].adv <= box_w - ell_adv {
+            w += t.shaped[keep].adv
+            keep += 1
+        }
+        tw = w + ell_adv
+    }
+    let ox = box_x
+    let al = tr.align & 3u8
+    if al == 1u8 && tw < box_w { ox += (box_w - tw) * 0.5 } else if al == 2u8 && tw < box_w { ox += box_w - tw }
+    let (ascent, descent, _) = heights(home.metrics, px)
+    let cap = home.metrics.cap.to_f32() * (px / units(home.metrics))
+    let base: f32 = if (tr.align & 4u8) != 0u8 && cap > 0.0 {
+        rect[1] * sc + (rect[3] * sc + cap) * 0.5
+    } else {
+        rect[1] * sc + (rect[3] * sc + ascent - descent) * 0.5
+    }
+    t.emit_range(mut out, em, 0, keep, ox, base)
+    if keep < n && ell[0] != 0u16 {
+        let pen = ox
+        for i in 0..keep { pen += t.shaped[i].adv }
+        let id = t.face_id(home.face, 1.0)
+        t.emit_glyph(mut out, em, (id << 16) | ell[0].to_u32(), pen, base, 0.0)
+    }
+}
+
+/// A run taller than 2.2 lines: each paragraph wrapped greedily at its spaces.
+fn Text.emit_wrapped(mut t: Text, mut out: Vec<host.Glyph>, em: Emit, slot: u64, px: f32, s: [u8], tr: ui.engine.TextRun) needs { Dw, Win, C, std.Unsafe } {
+    let sc = t.scale
+    let rect = std.simd.f32x4.to_array(tr.rect)
+    let box_x = rect[0] * sc
+    let box_w = rect[2] * sc
+    let bottom = (rect[1] + rect[3]) * sc
+    let (_, descent, pitch) = heights(t.slots[slot].metrics, px)
+    let base = rect[1] * sc + pitch - descent
+    let lines: u64 = 0
+    let p0: u64 = 0
+    while p0 <= s.len {
+        let p1 = p0
+        while p1 < s.len && s[p1] != '\n' { p1 += 1 }
+        let n: u64 = 0
+        if p1 > p0 {
+            let _ = t.shape(slot, em.line, s[p0..p1])
+            n = t.shaped.len()
+        } else { t.shaped.clear() }
+        let start: u64 = 0
+        loop {
+            if base + descent > bottom + 0.5 || lines >= MAX_LINES { return }
+            let w: f32 = 0.0
+            let i = start
+            let brk: Option<u64> = .None
+            while i < n {
+                let a = t.shaped[i].adv
+                if w + a > box_w && i > start { break }
+                if (t.shaped[i].cluster & SPACE) != 0u32 { brk = .Some(i) }
+                w += a
+                i += 1
+            }
+            let end = i
+            let next = i
+            if i < n {
+                if brk is .Some(b) {
+                    if b > start { end = b; next = b + 1 }
+                }
+            }
+            t.emit_range(mut out, em, start, end, box_x, base)
+            lines += 1
+            base += pitch
+            start = next
+            if start >= n { break }
+        }
+        if p1 >= s.len { break }
+        p0 = p1 + 1
+    }
+}
+
+/// What `ui` rounds a colour to on its way to the graphics card: 16-bit floating point.
+fn half(x: f32) -> f32 { x.to_f16().to_f32() }
+
+/// How much of a rounded corner of radius `r` is left where a rectangle begins `dx` and `dy` inside it.
+fn corner(r: f32, dx: f32, dy: f32) -> f32 {
+    if !(r > 0.01 && r < 1e9) || dx >= r || dy >= r { return 0.0 }
+    let (rx, ry) = (r - dx, r - dy)
+    if rx * rx + ry * ry <= r * r { return 0.0 }
+    let d = std.f32.max(dx, dy)
+    if r > d { r - d } else { 0.0 }
+}
+
+/// The part of a clip of `ui`'s that a rectangle inside it leaves, with what the rectangle keeps of
+/// the clip's rounded corners: `ui_clip_intersect_aabb`, for a clip that has an area.
+fn clipped(parent: ui.engine.ClipRect, x: f32, y: f32, w: f32, h: f32) -> ui.engine.ClipRect {
+    let p = std.simd.f32x4.to_array(parent.rect)
+    let x0 = std.f32.max(p[0], x)
+    let y0 = std.f32.max(p[1], y)
+    let (right, below) = (p[0].to_f64() + p[2].to_f64(), p[1].to_f64() + p[3].to_f64())
+    let cw = (std.f64.min(right, x.to_f64() + w.to_f64()) - x0.to_f64()).to_f32()
+    let ch = (std.f64.min(below, y.to_f64() + h.to_f64()) - y0.to_f64()).to_f32()
+    let rect = std.simd.f32x4.from_array([x0, y0, cw, ch])
+    let r = std.simd.f32x4.to_array(parent.radii)
+    let (left, top) = (std.f32.max(x0 - p[0], 0.0), std.f32.max(y0 - p[1], 0.0))
+    let from_right = std.f64.max(right - (x0.to_f64() + cw.to_f64()), 0.0).to_f32()
+    let from_below = std.f64.max(below - (y0.to_f64() + ch.to_f64()), 0.0).to_f32()
+    let radii: [f32; 4] = if cw < 1e9 && ch < 1e9 { [corner(r[0], left, top), corner(r[1], from_right, top), corner(r[2], from_right, from_below), corner(r[3], left, from_below)] } else { [0.0, 0.0, 0.0, 0.0] }
+    ui.engine.ClipRect { rect, radii: std.simd.f32x4.from_array(radii) }
+}
+
+/// Shapes the runs of a frame into glyphs, each run with its ink and its clip. `frame_clips` are
+/// the clips `ui` sent, which a run may name.
+pub fn Text.shape_runs(mut t: Text, runs: [ui.engine.TextRun], text: [u8], frame_clips: [ui.engine.ClipRect], mut out_runs: Vec<host.Run>, mut out: Vec<host.Glyph>) needs { Dw, Win, C, std.Unsafe } {
+    for tr in runs {
+        if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.byte_off.to_u64() + tr.byte_len.to_u64() > text.len { continue }
+        let rect = std.simd.f32x4.to_array(tr.rect)
+        if !std.f32.is_finite(rect[0]) || !std.f32.is_finite(rect[1]) || !std.f32.is_finite(rect[2]) || !std.f32.is_finite(rect[3]) { continue }
+        if !(rect[2] > 1.0) || !(rect[3] > 1.0) || tr.rgba[3] == 0u8 { continue }
+        let shift = std.simd.f32x2.to_array(tr.shift)
+        let sx: f32 = if std.f32.is_finite(shift[0]) { shift[0] } else { 0.0 }
+        let sy: f32 = if std.f32.is_finite(shift[1]) { shift[1] } else { 0.0 }
+        let by_slot = (tr.align & 64u8) != 0u8
+        let banded = (tr.align & 72u8) == 72u8
+        let clip = std.simd.f32x4.to_array(tr.clip)
+        let zero4 = std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0])
+        let ref_clip = ui.engine.ClipRect { rect: zero4, radii: zero4 }
+        let has_ref = false
+        let band: u8 = 0
+        // Glyphs are clipped to the run's rectangle, where it is drawn, cut by its clip when it has one.
+        let cx = rect[0] + sx
+        let cy = rect[1] + sy
+        let cw = rect[2]
+        let ch = rect[3]
+        if by_slot {
+            let named = clip[0].to_bits()
+            if banded { band = (clip[1].to_bits() & 255u32).to_u8() }
+            if !(banded && named == 0xFFFFFFFFu32) {
+                if named.to_u64() >= frame_clips.len { continue }
+                ref_clip = frame_clips[named.to_u64()]
+                let rc = std.simd.f32x4.to_array(ref_clip.rect)
+                if !std.f32.is_finite(rc[0]) || !std.f32.is_finite(rc[1]) || !std.f32.is_finite(rc[2]) || !std.f32.is_finite(rc[3]) { continue }
+                if rc[0] != 0.0 || rc[1] != 0.0 || rc[2] != 0.0 || rc[3] != 0.0 {
+                    let x0 = std.f32.max(cx, rc[0])
+                    let y0 = std.f32.max(cy, rc[1])
+                    let x1 = std.f32.min(cx + cw, rc[0] + rc[2])
+                    let y1 = std.f32.min(cy + ch, rc[1] + rc[3])
+                    cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
+                    has_ref = true
+                }
+            }
+        } else if clip[0] != 0.0 || clip[1] != 0.0 || clip[2] != 0.0 || clip[3] != 0.0 {
+            if !std.f32.is_finite(clip[0]) || !std.f32.is_finite(clip[1]) || !std.f32.is_finite(clip[2]) || !std.f32.is_finite(clip[3]) { continue }
+            let x0 = std.f32.max(cx, clip[0])
+            let y0 = std.f32.max(cy, clip[1])
+            let x1 = std.f32.min(cx + cw, clip[0] + clip[2])
+            let y1 = std.f32.min(cy + ch, clip[1] + clip[3])
+            cx = x0; cy = y0; cw = std.f32.max(0.0, x1 - x0); ch = std.f32.max(0.0, y1 - y0)
+        }
+        if !std.f32.is_finite(cx) || !std.f32.is_finite(cy) || !(cw > 0.5) || !(ch > 0.5) { continue }
+        let clip_y = cy
+        let clip_h = ch
+        let feather = 0u32
+        let rc = std.simd.f32x4.to_array(ref_clip.rect)
+        let has_fade_rect = if by_slot { has_ref && rc[2] > 0.0 && rc[3] > 0.0 } else { clip[2] > 0.0 && clip[3] > 0.0 }
+        if std.f32.is_finite(tr.fade_y) && tr.fade_y > 0.0 && has_fade_rect {
+            feather = std.f32.round_ties_even(std.f32.min(255.0, tr.fade_y) * 64.0).to_u32() & 0x3FFFu32
+            clip_y = if by_slot { rc[1] } else { clip[1] }
+            clip_h = if by_slot { rc[3] } else { clip[3] }
+        }
+        let run_clip = if has_ref { clipped(ref_clip, cx, clip_y, cw, clip_h) } else { ui.engine.ClipRect { rect: std.simd.f32x4.from_array([cx, clip_y, cw, clip_h]), radii: zero4 } }
+        let pol: u8 = if (tr.align & 16u8) != 0u8 { 1u8 } else if (tr.align & 32u8) != 0u8 { 2u8 } else { 0u8 }
+        let a = tr.rgba[3].to_f32() / 255.0
+        let slot = t.slot(tr.face.to_u64())
+        // Sizes are in pixels: a point of `ui`'s is one of them at scale 1. Nothing is drawn smaller than 6 points.
+        let size_pt = std.f32.max(tr.size_milli.to_f32() / 16.0, 6.0)
+        let px = size_pt * t.scale
+        let em = Emit { shift_x: sx * t.scale, shift_y: sy * t.scale, loose: if std.f32.is_finite(tr.loose) { std.f32.clamp(tr.loose, 0.0, 1.0) } else { 0.0 }, line: quarters(px) }
+        let first = out.len()
+        let s = text[tr.byte_off.to_u64()..tr.byte_off.to_u64() + tr.byte_len.to_u64()]
+        if (tr.align & 4u8) == 0u8 && rect[3] > size_pt * 2.2 { t.emit_wrapped(mut out, em, slot, px, s, tr) } else { t.emit_line(mut out, em, slot, px, s, tr) }
+        if out.len() == first { continue }
+        out_runs.push(host.Run {
+            first: first.to_u32(), count: (out.len() - first).to_u32()
+            r: half(host.srgb_decode(tr.rgba[0].to_f32() / 255.0) * a), g: half(host.srgb_decode(tr.rgba[1].to_f32() / 255.0) * a), b: half(host.srgb_decode(tr.rgba[2].to_f32() / 255.0) * a), a: half(a)
+            pol, band, overlay: (tr.align & 128u8) != 0u8, clip: run_clip, feather
+        })
+    }
+}
+
+/// The size in points times 16 that `ui` writes in a run; 0 for a size that is no size.
+fn size_milli(size_pt: f32) -> u16 {
+    if !(size_pt > 0.0) || !std.f32.is_finite(size_pt) { return 0u16 }
+    if size_pt >= 4095.9375 { return 65535u16 }
+    let sm = std.f64.round(size_pt.to_f64() * 16.0).to_i64()
+    if sm < 1 { 1u16 } else { sm.to_u16() }
+}
+
+/// The width of one line of text in points, by the advances its glyphs are placed with, drawing
+/// nothing. The size is taken as `ui` writes it in a run, so that what is measured is what is drawn.
+pub fn Text.measure(mut t: Text, text: [u8], size_pt: f32, face: u64) -> f32 needs { Dw, Win, C, std.Unsafe } {
+    if text.len == 0 || text.len > 1048576 { return 0.0 }
+    let milli = size_milli(size_pt)
+    if milli == 0u16 { return 0.0 }
+    t.shape(t.slot(face), quarters(std.f32.max(milli.to_f32() / 16.0, 6.0) * t.scale), text) / t.scale
+}
+
+/// Ascent, descent (positive), leading and cap height of a slot at a size, in points.
+pub fn Text.metrics(t: Text, size_pt: f32, face: u64) -> Option<[f32; 4]> {
+    let milli = size_milli(size_pt)
+    if milli == 0u16 { return .None }
+    let pt = std.f32.max(milli.to_f32() / 16.0, 6.0)
+    let m = t.slots[t.slot(face)].metrics
+    let (ascent, descent, line) = heights(m, pt)
+    let lead = std.f32.max(line - ascent - descent, 0.0)
+    let cap = m.cap.to_f32() * (pt / units(m))
+    if !std.f32.is_finite(ascent) || !(ascent > 0.0) || !std.f32.is_finite(descent) || !std.f32.is_finite(lead) || !std.f32.is_finite(cap) { return .None }
+    .Some([ascent, descent, lead, cap])
 }
