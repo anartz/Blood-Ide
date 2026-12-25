@@ -129,7 +129,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
 - Enviar texto a un programa lanzado con F5. Con F6 sí se puede.
 - Depurar las pruebas, pasarle argumentos al programa, cambiar una variable o parar solo cuando se
   cumpla algo.
-- Enseñar en el depurador la variable de un `for`: Blood no escribe dónde está.
+- Enseñar en el depurador la variable de un `for`, o lo que hay dentro de un `Option` o de una tupla:
+  Blood aún no se lo describe a los depuradores.
+- Distinguir, en el depurador del Mac, dos tipos con el mismo nombre. Lo dice.
+- Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
 - Cambiar el tamaño de la letra.
 
 ## Desarrollo

@@ -127,7 +127,10 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and 
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a program started with F5. With F6 you can.
 - Debug the tests, give the program arguments, change a variable, or stop only when something is true.
-- Show the variable of a `for` in the debugger: Blood does not write where it is.
+- Show the variable of a `for` in the debugger, or what is inside an `Option` or a tuple: Blood does not
+  describe them to debuggers yet.
+- Tell apart, in the debugger of Mac, two types with the same name. It says so.
+- Open a list of your own structures in the debugger of Windows: it says how many it has.
 - Change the font size.
 
 ## Development
