@@ -300,6 +300,13 @@ fn Wrong.has(mut w: Wrong, what: str, got: str, part: str) { if !got.contains(pa
 
 fn Wrong.unless(mut w: Wrong, what: str, fine: bool) { if !fine { w.all.push("${what}\n") } }
 
+/// Lo que estos avisos dejan dicho de dónde están los puntos de parada: la última palabra de cada archivo.
+fn marks_in(reports: Vec<Report>) -> str {
+    let last = ""
+    for i in 0..reports.len() { if reports[i] is .Marked { .. } { last = in_words([reports[i].clone()]) } }
+    last
+}
+
 /// Los números de las funciones de la última parada que hay en estos avisos.
 fn calls_in(reports: Vec<Report>) -> Vec<u64> {
     let out: Vec<u64> = []
@@ -351,9 +358,8 @@ fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.s
     let said = in_words(got)
     // Se compiló, los dos puntos de parada están donde se pidieron, y se ha parado en el primero al que llegó.
     w.has("the build", said, "say $$ blood --no-color build probe.main --dev --symbols -o ${program}|")
-    w.has("the breakpoints", said, "marked main.blood: 47>47 20>20\n")
-    let last_said = for i in 0..got.len() { if got[got.len() - 1 - i] is .Marked { lines, .. } { break lines.all { p => p.line == .Some(p.asked) } } } else { false }
-    w.unless("and the last that is said of them is that", last_said)
+    // Lo último que se dice de ellos es lo que se queda en la pantalla: no basta con que antes se dijera bien.
+    w.same("the breakpoints, when it stops at one", marks_in(got), "marked main.blood: 47>47 20>20\n")
     w.has("the first stop", said, "stopped breakpoint at main.blood:20 in probe.sum probe.main main")
     w.unless("stopped, without holding anybody (${longest} ms)", d.phase == .Stopped && longest < 100 && is_dir(dir) && stamp(program) is .Some(_))
     let pid = d.pid()
@@ -393,7 +399,7 @@ fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.s
     d.go()
     let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) }
     let next = in_words(got)
-    w.has("the breakpoints, changed", next, "marked main.blood: 47>47\n")
+    w.same("the breakpoints, changed, when it stops at the one left", marks_in(got), "marked main.blood: 47>47\n")
     w.has("the second stop", next, "stopped breakpoint at main.blood:47 in probe.main")
     w.same("now it has them all", var_named(inside(mut d, calls_in(got)[0]), "deep").text, "5")
     // Hasta el final: lo que escribe llega según lo escribe, y después cómo terminó.
@@ -757,5 +763,119 @@ test "debugger: con lldb, de dos tipos de un mismo nombre se dice que no sabe di
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
         defer Debugger.stop(move d)
         assert namesakes(mut d, false) == ""
+    }
+}
+
+/// Los nombres de las llamadas de la última parada que hay en estos avisos, la más interior primero.
+fn names_in(reports: Vec<Report>) -> Vec<str> {
+    let out: Vec<str> = []
+    for r in reports { if r is .Stopped { calls, .. } { out = [c.name.clone() for c in calls] } }
+    out
+}
+
+/// Un paso de una clase, y dónde deja el programa: la línea y las llamadas en marcha.
+fn stepped(mut d: Debugger, how: Step) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    d.step(how)
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    let words = in_words(got)
+    let from = words.find("stopped ") ?? words.len()
+    words[from..words.len()].trim().clone()
+}
+
+/// A una función del programa, fuera de ella, y por encima de una línea que llama a la biblioteca:
+/// entrar en una línea así no entra en la biblioteca, cuyo código no le toca ver al programa.
+fn stepping(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("the stop", in_words(got), "stopped breakpoint at main.blood:46 in probe.main")
+    let inside = stepped(mut d, .Into)
+    w.unless("into a function of the program: ${inside}", inside.starts_with("stopped step at main.blood:2") && inside.contains(" in probe.down probe.main"))
+    let again = stepped(mut d, .Into)
+    w.unless("and on inside it: ${again}", again.starts_with("stopped step at main.blood:2") && again.contains(" in probe.down "))
+    // Fuera, tantas veces como entró, hasta volver a donde se la llamó.
+    let back = stepped(mut d, .Out)
+    for _ in 0..8 { if back.contains(" in probe.down ") { back = stepped(mut d, .Out) } }
+    w.unless("out of it: ${back}", back.starts_with("stopped step at main.blood:4") && back.contains(" in probe.main"))
+    // Hasta la línea que escribe, que es toda llamadas a la biblioteca.
+    let at = back.clone()
+    for _ in 0..4 { if !at.starts_with("stopped step at main.blood:47 ") { at = stepped(mut d, .Over) } }
+    w.unless("over to the next line: ${at}", at.starts_with("stopped step at main.blood:47 in probe.main"))
+    let into = stepped(mut d, .Into)
+    w.unless("a step into a line of calls to the library stays in the program: ${into}", into.starts_with("stopped step at main.blood:4") && into.contains(" in probe.main"))
+    d.halt(std.sys.Clock.now())
+    got.clear()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.all
+}
+
+test "debugger: con gdb, los pasos entran en las funciones del programa y no en las de la biblioteca" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("steps")?, PROBE)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert stepping(mut d) == ""
+    }
+}
+
+test "debugger: con lldb, los pasos entran en las funciones del programa y no en las de la biblioteca" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("steps")?, PROBE)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert stepping(mut d) == ""
+    }
+}
+
+/// Una señal de fuera para el programa, y se dice cuál es; al seguir, el programa la recibe
+/// y termina.
+fn signalled(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+    let pid = d.pid()
+    w.unless("it runs: ${in_words(got)}", d.phase == .Running && pid != 0)
+    if pid == 0 { return w.all }
+    got.clear()
+    // La primera de las dos que el sistema deja a los programas: su número no es el mismo en todas partes.
+    let _ = UnixSys.signal(pid.to_i32(), if std.os.macos() { 30 } else { 10 })
+    let _ = pump(mut d, 10000, mut got) { g => has_stopped(g) || is_done(g) }
+    let words = in_words(got)
+    w.unless("stopped by it, and it is named: ${words}", words.starts_with("stopped signal signal SIGUSR1") && words.contains(" probe.main"))
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 10000, mut got) { g => is_done(g) }
+    w.unless("it takes the signal and ends: ${in_words(got)}", in_words(got).starts_with("running\n") && in_words(got).contains("ended "))
+    w.unless("nothing is left", d.phase == .Idle && is_over("${pid}"))
+    w.all
+}
+
+test "debugger: con gdb, se dice el nombre de la señal que para el programa" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert signalled(mut d) == ""
+    }
+}
+
+test "debugger: con lldb, se dice el nombre de la señal que para el programa" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("slow")?, SLOW)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+        defer Debugger.stop(move d)
+        assert signalled(mut d) == ""
     }
 }

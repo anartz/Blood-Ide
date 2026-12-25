@@ -108,7 +108,10 @@ try {
         Teclas '{F6}'
         foreach ($i in 1..180) { Start-Sleep 1; Viva; if (Depurado) { break } }
         if (-not (Depurado)) { Foto 'sin-depurar'; throw "F6 no arrancó el programa que lee: $(Dicho)" }
-        Start-Sleep 3; Clic 300 -50; Teclas 'Ana{ENTER}'
+        # Cuando pregunta ya hay a quien escribirle: antes no hay dónde.
+        foreach ($i in 1..60) { Start-Sleep 1; $dicho = Dicho; if ($dicho.Contains('Dime tu nombre.')) { break } }
+        if (-not $dicho.Contains('Dime tu nombre.')) { Foto 'sin-pregunta'; throw "el programa que lee no preguntó: $dicho" }
+        Clic 300 -50; Teclas 'Ana{ENTER}'
         foreach ($i in 1..30) { Start-Sleep 1; $dicho = Dicho; if ($dicho.Contains('Ana')) { break } }
         # Puede haberse parado en el punto de parada que había.
         Start-Sleep 1; if (Depurado) { Teclas '{F5}' }

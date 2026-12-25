@@ -153,7 +153,8 @@ if [ "${3:-}" = con-compilador ]; then
     # El programa con el depurador: parado donde va a escribir, luego un paso, luego hasta el final.
     orden f; escribe "write_out("; escape; para_aqui; foto 5-punto
     depurar
-    depurado() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
+    # El propio programa: el compilador que lo construye lleva su ruta entre los argumentos, al final.
+    depurado() { pgrep -f '^[^ ]*/[Ff]leam/debug/[^ ]*/demo-main$' || true; }
     for _ in $(seq 180); do sleep 1; sigue; [ -z "$(depurado)" ] || break; done
     [ -n "$(depurado)" ] || falla "F6 no arrancó el programa con el depurador; la salida dice: $(clic -35 -234; portapapeles)"
     # El sistema dice cuándo lo tiene parado el depurador; en un equipo ocupado puede tardar.
@@ -176,7 +177,10 @@ if [ "${3:-}" = con-compilador ]; then
     depurar
     for _ in $(seq 180); do sleep 1; sigue; [ -z "$(depurado)" ] || break; done
     [ -n "$(depurado)" ] || falla "F6 no arrancó el programa que lee; la salida dice: $(clic -35 -234; portapapeles)"
-    sleep 3; clic 300 -43; escribe "Ana"; intro
+    # Cuando pregunta ya hay a quien escribirle: antes no hay dónde.
+    for _ in $(seq 60); do sleep 1; clic -35 -234; dicho=$(portapapeles); [[ "$dicho" != *"Dime tu nombre."* ]] || break; done
+    [[ "$dicho" == *"Dime tu nombre."* ]] || falla "el programa que lee no preguntó; la salida dice: $dicho"
+    clic 300 -43; escribe "Ana"; intro
     for _ in $(seq 30); do sleep 1; clic -35 -234; dicho=$(portapapeles); [[ "$dicho" != *"Ana"* ]] || break; done
     # Puede haberse parado en el punto de parada que había.
     sleep 1; [ -z "$(depurado)" ] || ejecutar
