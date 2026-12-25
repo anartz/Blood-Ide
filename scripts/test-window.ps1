@@ -94,7 +94,9 @@ try {
         Start-Sleep 8; $said = Said; Photo '6-stopped'
         if (-not (Traced)) { throw "the program did not wait at the breakpoint: $said" }
         if (-not $said.Contains('--symbols') -or $said.Contains('The total is')) { throw "the program did not stop at the breakpoint: $said" }
-        Keys '{F10}'; Start-Sleep 3; $said = Said; Photo '7-stepped'
+        Keys '{F10}'
+        foreach ($i in 1..20) { Start-Sleep 1; $said = Said; if ($said.Contains('The total is 42')) { break } }
+        Photo '7-stepped'
         if (-not $said.Contains('The total is 42')) { throw "the step did not run the line: $said" }
         if (-not (Traced)) { throw 'the program did not wait after the step' }
         Keys '{F5}'

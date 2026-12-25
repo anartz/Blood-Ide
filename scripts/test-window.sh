@@ -156,12 +156,15 @@ if [ "${3:-}" = with-compiler ]; then
     traced() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
     for _ in $(seq 180); do sleep 1; there; [ -z "$(traced)" ] || break; done
     [ -n "$(traced)" ] || fail "F6 did not start the program under the debugger; the output says: $(click -35 -234; clipboard)"
-    sleep 8; click -35 -234; photo 6-stopped
+    # The system says when the debugger has it stopped; on a busy machine that may take a while.
+    for _ in $(seq 60); do case "$(ps -o stat= -p "$(traced | sed -n 1p)" || true)" in *[tT]*) break ;; esac; sleep 0.5; done
+    sleep 3; click -35 -234; photo 6-stopped
     said=$(clipboard)
     [ -n "$(traced)" ] || fail "the program did not wait at the breakpoint; the output says: $said"
     [[ "$said" == *'--symbols'* && "$said" != *"The total is"* ]] || fail "the program did not stop at the breakpoint; the output says: $said"
-    step; sleep 3; click -35 -234; photo 7-stepped
-    said=$(clipboard)
+    step
+    for _ in $(seq 20); do sleep 1; click -35 -234; said=$(clipboard); [[ "$said" != *"The total is 42"* ]] || break; done
+    photo 7-stepped
     [[ "$said" == *"The total is 42"* ]] || fail "the step did not run the line; the output says: $said"
     [ -n "$(traced)" ] || fail "the program did not wait after the step"
     run
