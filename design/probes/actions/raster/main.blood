@@ -1,0 +1,170 @@
+namespace raster
+
+const W: u64 = 3840
+const H: u64 = 2160
+
+@derive(Copy)
+struct Rng { s: u64 }
+
+@overflow(wrap)
+fn Rng.next(mut r: Rng) -> u64 {
+    r.s = r.s * 6364136223846793005 + 1442695040888963407
+    r.s >> 33
+}
+
+/// An opaque rectangle: what a pane's background is.
+fn fill(mut fb: Vec<u32>, x0: u64, y0: u64, x1: u64, y1: u64, color: u32) {
+    let v = std.simd.u32x8.splat(color)
+    for y in y0..y1 {
+        let row = fb.items.slice_mut(y * W + x0, y * W + x1)
+        let n = row.len
+        let i: u64 = 0
+        while i + 8 <= n {
+            std.simd.u32x8.store_slice(v, mut row, i)
+            i += 8
+        }
+        while i < n {
+            row[i] = color
+            i += 1
+        }
+    }
+}
+
+/// A glyph over a flat background: the result depends only on the coverage, so it is read from a table.
+@overflow(wrap)
+fn glyph_flat(mut fb: Vec<u32>, atlas: Vec<u8>, ax: u64, ay: u64, gw: u64, gh: u64, x: u64, y: u64, bg: u32, lut: [u32; 256]) -> u64 {
+    let slow: u64 = 0
+    for r in 0..gh {
+        let src = atlas.view_of()[(ay + r) * 2048 + ax..(ay + r) * 2048 + ax + gw]
+        let dst = fb.items.slice_mut((y + r) * W + x, (y + r) * W + x + gw)
+        for i in 0..gw {
+            let c = src[i]
+            if c > 0u8 {
+                if dst[i] == bg { dst[i] = lut[c.to_u64()] } else { slow += 1 }
+            }
+        }
+    }
+    slow
+}
+
+/// A glyph over anything: decoded to linear light, blended and encoded again, as the graphics card does.
+@overflow(wrap)
+fn glyph_any(mut fb: Vec<u32>, atlas: Vec<u8>, ax: u64, ay: u64, gw: u64, gh: u64, x: u64, y: u64, ink: [f32; 3], cov: [f32; 256], dec: [f32; 256], enc: Vec<u8>) {
+    for r in 0..gh {
+        let src = atlas.view_of()[(ay + r) * 2048 + ax..(ay + r) * 2048 + ax + gw]
+        let dst = fb.items.slice_mut((y + r) * W + x, (y + r) * W + x + gw)
+        for i in 0..gw {
+            let c = src[i]
+            if c > 0u8 {
+                let a = cov[c.to_u64()]
+                let d = dst[i]
+                let ia = 1.0 - a
+                let rr = ink[0] * a + dec[((d >> 16) & 255u32).to_u64()] * ia
+                let gg = ink[1] * a + dec[((d >> 8) & 255u32).to_u64()] * ia
+                let bb = ink[2] * a + dec[(d & 255u32).to_u64()] * ia
+                let er = enc[(rr * 4095.0 + 0.5).to_u64()].to_u32()
+                let eg = enc[(gg * 4095.0 + 0.5).to_u64()].to_u32()
+                let eb = enc[(bb * 4095.0 + 0.5).to_u64()].to_u32()
+                dst[i] = 0xff000000u32 | (er << 16) | (eg << 8) | eb
+            }
+        }
+    }
+}
+
+/// A rounded rectangle with a border, every pixel through the distance to its edge, as the shader does.
+fn rounded(mut fb: Vec<u32>, x0: u64, y0: u64, w: u64, h: u64, rad: f32, dec: [f32; 256], enc: Vec<u8>) {
+    let hx = w.to_f32() * 0.5
+    let hy = h.to_f32() * 0.5
+    for yy in 0..h {
+        let dst = fb.items.slice_mut((y0 + yy) * W + x0, (y0 + yy) * W + x0 + w)
+        let py = yy.to_f32() + 0.5 - hy
+        for xx in 0..w {
+            let px = xx.to_f32() + 0.5 - hx
+            let qx = std.f32.abs(px) - (hx - rad)
+            let qy = std.f32.abs(py) - (hy - rad)
+            let mx = if qx > 0.0 { qx } else { 0.0 }
+            let my = if qy > 0.0 { qy } else { 0.0 }
+            let inner = if qx > qy { qx } else { qy }
+            let d = std.f32.sqrt(mx * mx + my * my) + (if inner < 0.0 { inner } else { 0.0 }) - rad
+            let cov = std.num.clamp<f32>(0.5 - d, 0.0, 1.0)
+            let ring = std.num.clamp<f32>(cov - std.num.clamp<f32>(0.5 - (d + 2.0), 0.0, 1.0), 0.0, 1.0)
+            if cov > 0.0005 {
+                let dpx = dst[xx]
+                let a = cov
+                let ia = 1.0 - a
+                let ink = 0.02 + 0.04 * ring
+                let rr = ink * a + dec[((dpx >> 16) & 255u32).to_u64()] * ia
+                let e = enc[(rr * 4095.0 + 0.5).to_u64()].to_u32()
+                dst[xx] = 0xff000000u32 | (e << 16) | (e << 8) | e
+            }
+        }
+    }
+}
+
+fn srgb_dec(c: f32) -> f32 { if c <= 0.04045 { c / 12.92 } else { std.f32.pow((c + 0.055) / 1.055, 2.4) } }
+fn srgb_enc(l: f32) -> f32 { if l <= 0.0031308 { l * 12.92 } else { 1.055 * std.f32.pow(l, 1.0 / 2.4) - 0.055 } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let fb: Vec<u32> = Vec.filled<u32>(W * H, 0u32)
+        let atlas: Vec<u8> = Vec.filled<u8>(2048 * 2048, 0u8)
+        let r = Rng { s: 7 }
+        // A third of every glyph's pixels are ink, as in real text.
+        for i in 0..2048 * 2048u64 { if r.next() % 3 == 0 { atlas[i] = (r.next() % 255 + 1).to_u8() } }
+        let dec: [f32; 256] = [0.0; 256]
+        for i in 0..256u64 { dec[i] = srgb_dec(i.to_f32() / 255.0) }
+        let enc: Vec<u8> = Vec.filled<u8>(4097, 0u8)
+        for i in 0..4096u64 { enc[i] = (srgb_enc(i.to_f32() / 4095.0) * 255.0 + 0.5).to_u8() }
+        let cov: [f32; 256] = [0.0; 256]
+        for i in 0..256u64 { cov[i] = i.to_f32() / 255.0 }
+        let lut: [u32; 256] = [0u32; 256]
+        for i in 0..256u64 { lut[i] = 0xff000000u32 | ((i.to_u32() * 0x010101u32) & 0xffffffu32) }
+        let bg: u32 = 0xff111113u32
+        let frames: u64 = 20
+        let slow: u64 = 0
+
+        let t0 = std.sys.Clock.now()
+        for _ in 0..frames {
+            // Measured: the rectangles of a frame add up to 1.75 times the window.
+            fill(mut fb, 0, 0, W, H, 0xff18181bu32)
+            fill(mut fb, 520, 150, W, H - 90, bg)
+            fill(mut fb, 0, 0, 520, H, 0xff18181bu32)
+        }
+        let t1 = std.sys.Clock.now()
+        for _ in 0..frames {
+            fill(mut fb, 520, 150, W, H - 90, bg)
+            // Measured: 3822 letters at two pixels per point, each some 14 by 22 pixels.
+            let n: u64 = 0
+            for row in 0..80u64 {
+                for col in 0..48u64 {
+                    let ax = (n * 37) % 2000
+                    let ay = (n * 91) % 2000
+                    slow += glyph_flat(mut fb, atlas, ax, ay, 14, 22, 560 + col * 16, 160 + row * 24, bg, lut)
+                    n += 1
+                }
+            }
+        }
+        let t2 = std.sys.Clock.now()
+        for _ in 0..frames {
+            fill(mut fb, 520, 150, W, H - 90, bg)
+            let n: u64 = 0
+            for row in 0..80u64 {
+                for col in 0..48u64 {
+                    let ax = (n * 37) % 2000
+                    let ay = (n * 91) % 2000
+                    glyph_any(mut fb, atlas, ax, ay, 14, 22, 560 + col * 16 + 800, 160 + row * 24, [0.8, 0.8, 0.85], cov, dec, enc)
+                    n += 1
+                }
+            }
+        }
+        let t3 = std.sys.Clock.now()
+        for _ in 0..frames {
+            for k in 0..7u64 { rounded(mut fb, 40 + k * 180, 20, 160, 48, 10.0, dec, enc) }
+        }
+        let t4 = std.sys.Clock.now()
+        let sum: u64 = 0
+        for i in 0..1000u64 { sum += fb[i * 8291 + 3].to_u64() & 255 }
+        std.sys.Stdio.eprintln("4K frame, one thread: fills(15.8Mpx) ${(t1 - t0) / frames / 1000} us  fill(6.4Mpx)+3840 glyphs flat ${(t2 - t1) / frames / 1000} us  fill+3840 glyphs general ${(t3 - t2) / frames / 1000} us  7 rounded ${(t4 - t3) / frames / 1000} us  (check ${sum}, slow ${slow})")
+        0u8
+    }
+}

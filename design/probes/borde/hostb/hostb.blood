@@ -1,0 +1,79 @@
+namespace hostb
+
+pub struct Shell {
+    w: u64
+    h: u64
+    frames: u64
+    sum: u64
+    title: str
+    events: Vec<u64>
+    pad: [u64; 96]
+}
+
+priv const KEY: std.hot.BoxKey<Shell> = std.hot.box_key<Shell>()
+
+@export("sonda_open")
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> u64 {
+    let _ = kind
+    let name = std.text.from_utf8_slice(title) catch { std.Malformed { .. } => "" }
+    std.hot.box_new<Shell>(Shell { w, h, frames: 0, sum: 0, title: move name, events: [], pad: [0; 96] })
+}
+
+/// The slow way: the type's tag is worked out on every call.
+@export("sonda_add")
+pub fn add(host: u64, n: u64) -> u64 {
+    std.hot.try_with_box_mut<Shell, u64>(host) { mut s => { s.sum += n; s.sum } } ?? 0
+}
+
+/// The fast way: a lease with the key worked out once.
+@export("sonda_present")
+pub fn present(host: u64, quads: [iface.Quad], text: [u8], flags: u64) -> u64 {
+    let _ = flags
+    let .Claimed((lease, s)) = std.hot.try_box_lease<Shell>(host, KEY) else { return 0 }
+    s.frames += 1
+    let out = quads.len + text.len
+    std.hot.box_restore<Shell>(move lease, move s)
+    out
+}
+
+@export("sonda_measure")
+pub fn measure(host: u64, text: [u8], size_pt: f32) -> f32 {
+    let _ = host
+    text.len.to_f32() * size_pt * 0.6
+}
+
+@export("sonda_poll")
+pub fn poll(host: u64, mut out: [u64]) -> u64 {
+    let .Claimed((lease, s)) = std.hot.try_box_lease<Shell>(host, KEY) else { return 0 }
+    if out.len > 0 { out[0] = s.frames }
+    std.hot.box_restore<Shell>(move lease, move s)
+    1
+}
+
+pub extern service Calls {
+    @indirect fn live(f: u64, target: u64, ev: iface.Ev, ctx: u64) -> u64
+}
+
+/// As a system loop would: three resizes arrive while the host is inside the call, and each is
+/// handed to the callback, which draws through the host again.
+@export("sonda_poll_live")
+pub fn poll_live(host: u64, mut ev: [iface.Ev], on_live: Option<std.ffi.CFn<iface.LiveSig>>, ctx: u64) -> u64 {
+    let handled: u64 = 0
+    let kept: u64 = 0
+    for i in 0..3u64 {
+        let e = iface.Ev { kind: 2u32, mods: 0u32, a: 100 + i.to_i32(), b: 50, t_ns: i }
+        // Nothing of the host is held here: the callback is free to come back in.
+        let took = if on_live is .Some(f) {
+            provide { std.Unsafe } { provide { Calls } { Calls.live(f.raw(), host, e, ctx) } }
+        } else { 0 }
+        if took != 0 { handled += 1 } else if kept < ev.len { ev[kept] = e; kept += 1 }
+    }
+    // And what happens to a careless host: with its own state held, the callback's drawing is refused.
+    let .Claimed((lease, s)) = std.hot.try_box_lease<Shell>(host, KEY) else { return 0 }
+    let e = iface.Ev { kind: 2u32, mods: 0u32, a: 7, b: 7, t_ns: 9 }
+    let refused = if on_live is .Some(f) {
+        provide { std.Unsafe } { provide { Calls } { Calls.live(f.raw(), host, e, ctx) } }
+    } else { 1 }
+    std.hot.box_restore<Shell>(move lease, move s)
+    handled * 10 + kept + (if refused == 0 { 100 } else { 0 })
+}
