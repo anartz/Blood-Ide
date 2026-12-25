@@ -33,6 +33,7 @@ wtype -s 7200000 > /dev/null 2>&1 &
 ours="$ours $!"
 setsid gdb -q -batch -ex 'catch syscall exit_group' -ex run -ex 'shell sleep 7200' -ex kill --args wlrctl pointer move 1 1 < /dev/null > "$dir/pointer" 2>&1 &
 pointer=$!
+disown $pointer
 for _ in $(seq 100); do sleep 0.1; [ "$(swaymsg -t get_seats | jq '.[0].capabilities')" != 3 ] || break; done
 [ "$(swaymsg -t get_seats | jq '.[0].capabilities')" = 3 ] || { echo "there is no keyboard or no pointer:" >&2; cat "$dir/pointer" >&2; exit 1; }
 "$@"
