@@ -785,10 +785,16 @@ fn namesakes(mut d: Debugger, apart: bool) -> str needs { std.sys.Clock, std.sys
         w.same("the two", "${show_var(var_named(here, "place"))} ${show_var(var_named(here, "dot"))}", "place=:Point+ dot=:Point+")
         w.same("one of them", listed_as(inside(mut d, var_named(here, "place").ref)), "lat=43.25:f64 lon=-2.5:f64 ")
         w.same("the other", listed_as(inside(mut d, var_named(here, "dot").ref)), "x=3:i64 y=4:i64 ")
-        let places = inside(mut d, var_named(here, "places").ref)
-        let dots = inside(mut d, var_named(here, "dots").ref)
-        w.same("a list of one of them", listed_as(inside(mut d, var_named(places, "[0]").ref)), "lat=1.5:f64 lon=2.5:f64 ")
-        w.same("a list of the other", listed_as(inside(mut d, var_named(dots, "[0]").ref)), "x=7:i64 y=8:i64 ")
+        if std.os.windows() {
+            // El nombre de una lista de estructuras no dice cuál de las dos tiene, así que no se abre.
+            let unlisted = "1 item (this debugger cannot tell what they are):Vec_Point"
+            w.same("their lists", "${show_var(var_named(here, "places"))} ${show_var(var_named(here, "dots"))}", "places=${unlisted} dots=${unlisted}")
+        } else {
+            let places = inside(mut d, var_named(here, "places").ref)
+            let dots = inside(mut d, var_named(here, "dots").ref)
+            w.same("a list of one of them", listed_as(inside(mut d, var_named(places, "[0]").ref)), "lat=1.5:f64 lon=2.5:f64 ")
+            w.same("a list of the other", listed_as(inside(mut d, var_named(dots, "[0]").ref)), "x=7:i64 y=8:i64 ")
+        }
     } else {
         let mixed = "(this program has more than one type called Point, and this debugger takes them for one)?:Point"
         w.same("the two", "${show_var(var_named(here, "place"))} ${show_var(var_named(here, "dot"))}", "place=${mixed} dot=${mixed}")
@@ -821,15 +827,15 @@ test "debugger: con gdb, dos tipos de un mismo nombre se enseñan cada uno como 
     }
 }
 
-test "debugger: con lldb, de dos tipos de un mismo nombre se dice que no sabe distinguirlos" {
+test "debugger: con lldb, dos tipos con un mismo nombre no se enseñan nunca el uno como el otro" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
-        if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = twins_in(t.join("twins")?)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
         defer Debugger.stop(move d)
-        assert namesakes(mut d, false) == ""
+        // En Windows `lldb` sí los distingue; en los demás los toma por uno solo, y eso se dice.
+        assert namesakes(mut d, std.os.windows()) == ""
     }
 }
 
@@ -1309,5 +1315,297 @@ test "debugger: con lldb, un paso en marcha no se pierde por un punto de parada 
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
         defer Debugger.stop(move d)
         assert step_kept(mut d, path, true) == ""
+    }
+}
+
+/// Archivos de arranque de los dos depuradores en una carpeta. Cada uno dejaría un archivo en `marks` si se ejecutara.
+fn plant(dir: str, marks: str, who: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(join(dir, ".gdbinit"), "shell touch ${join(marks, "gdbinit-${who}")}\n")?
+    std.sys.write_text(join(dir, ".lldbinit"), "script open(r'${join(marks, "lldbinit-${who}")}', 'w').close()\n")?
+}
+
+/// Una sesión entera en un proyecto que trae archivos de arranque para el depurador, en su propia carpeta
+/// y junto al programa, que es donde se arranca el depurador. Devuelve lo que salió mal; ninguno de ellos
+/// puede haberse ejecutado.
+fn untouched(speaks: Speaks, root: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError } {
+    let with = on_hand(speaks)
+    if with.is_empty() {
+        std.sys.Stdio.eprintln("skipped: there is no ${if speaks is .Gdb { "gdb" } else { "lldb-dap" }} here")
+        return ""
+    }
+    let w = Wrong {}
+    let marks = join(root, "marks")
+    std.sys.Fs.make_dir_all(marks)?
+    let path = project(join(root, "proj"), PROBE)?
+    let dir = parent(path) ?? ""
+    plant(dir, marks, "project")?
+    let plan = plan_in(dir, move with)?
+    let (beside, program) = (plan.dir.clone(), plan.program.clone())
+    // Junto al programa, también lo que `gdb` carga para un programa por su nombre.
+    plant(beside, marks, "beside")?
+    std.sys.write_text("${program}-gdb.gdb", "shell touch ${join(marks, "gdb-commands-by-name")}\n")?
+    std.sys.write_text("${program}-gdb.py", "open(r'${join(marks, "gdb-script-by-name")}', 'w').close()\n")?
+    let d = Debugger.new(.En)
+    d.mark([Stops { path: path.clone(), lines: [47] }])
+    d.start(move plan, std.sys.Clock.now())
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("it stops where it was told", in_words(got), "stopped breakpoint at main.blood:47 in probe.main")
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.has("and ends", in_words(got), "ended 0\n")
+    Debugger.stop(move d)
+    let ran: Vec<str> = []
+    for e in std.sys.Fs.list(marks)? { ran.push(e.name.clone()) }
+    w.same("the start-up files that ran", std.text.join(ran, " "), "")
+    // La carpeta ya estaba antes de la sesión, así que la sesión la deja: es de esta prueba.
+    std.sys.Fs.remove_tree(beside)?
+    w.all
+}
+
+test "debugger: con gdb, los archivos de arranque de la carpeta del proyecto y de junto al programa no se ejecutan" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert untouched(.Gdb, t.path())? == ""
+    }
+}
+
+test "debugger: con lldb, los archivos de arranque de la carpeta del proyecto y de junto al programa no se ejecutan" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert untouched(.Lldb, t.path())? == ""
+    }
+}
+
+/// Un proyecto al que se llega por un enlace: el depurador conoce sus archivos por donde están de verdad, y
+/// la ventana por la ruta que abrió. Los puntos de parada y las paradas se dicen con la de la ventana.
+fn through_link(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.unless("the link is a link", real_path(path) != path)
+    let (marked, stopped) = ("", "")
+    for r in got {
+        match r {
+            .Marked { path: p, .. } => marked = p.clone()
+            .Stopped { calls, at, .. } => if at is .Some(i) { if calls[i].path is .Some(p) { stopped = p.clone() } }
+            _ => ()
+        }
+    }
+    w.same("the file the breakpoint is said to be in", marked, path)
+    w.same("the file it is said to have stopped in", stopped, path)
+    w.same("where the breakpoint is", marks_in(got), "marked main.blood: 20>20\n")
+    w.has("the stop", in_words(got), "stopped breakpoint at main.blood:20 in probe.sum probe.main")
+    // Y lo que se le pide desde ahí se entiende: un paso, y seguir hasta el final.
+    let after = stepped(mut d, .Over)
+    w.unless("a step: ${after}", after.starts_with("stopped step at main.blood:1"))
+    got.clear()
+    d.mark([])
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.has("the end", in_words(got), "ended 0\n")
+    w.all
+}
+
+test "debugger: con gdb, un proyecto al que se llega por un enlace se cuenta con la ruta que tiene la ventana" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let real = project(join(t.join("real")?, "proj"), PROBE)?
+        std.sys.Fs.symlink(t.join("real")?, t.join("link")?)?
+        let path = join(join(t.join("link")?, "proj"), "main.blood")
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [20] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert real != path && through_link(mut d, path) == ""
+    }
+}
+
+test "debugger: con lldb, un proyecto al que se llega por un enlace se cuenta con la ruta que tiene la ventana" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let real = project(join(t.join("real")?, "proj"), PROBE)?
+        std.sys.Fs.symlink(t.join("real")?, t.join("link")?)?
+        let path = join(join(t.join("link")?, "proj"), "main.blood")
+        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [20] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert real != path && through_link(mut d, path) == ""
+    }
+}
+
+/// Algo que no es un depurador, para probarlo como si lo fuera: un intérprete de órdenes que hace lo que se le dice.
+fn not_one(speaks: Speaks, script: str) -> Adapter { Adapter { speaks, program: "/bin/sh", args: ["-c", script.clone()] } }
+
+/// Una sesión con estos depuradores para probar, en un proyecto con este código. Con `patience`, a un
+/// depurador se le da ese tiempo para saludar, en milésimas de segundo.
+fn session_with(dir: str, move adapters: Vec<Adapter>, stops: Vec<Stops>, patience: u64) -> Debugger needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble } {
+    let plan = plan_in(dir, move adapters)?
+    if patience > 0 { plan.patience = patience * 1000000 }
+    let d = Debugger.new(.En)
+    d.mark(stops)
+    d.start(move plan, std.sys.Clock.now())
+    d
+}
+
+/// Cuántos de los procesos que arrancó este mismo proceso llevan `text` en aquello con lo que se
+/// arrancaron: el compilador de una sesión de esta prueba, que se conoce por el programa que se le pidió.
+fn started_here(text: str) -> u64 needs { std.sys.Process } {
+    let me = "${std.sys.Process.pid()}"
+    let cmd = std.sys.Command { program: "ps", args: ["-ax", "-o", "ppid=,args="], cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 5000000000 }
+    let out = std.sys.Process.run(cmd) catch { std.sys.IoError { .. } => return 0, std.sys.Nonzero { .. } => return 0 }
+    let n: u64 = 0
+    for line in std.text.from_utf8_lossy(out.stdout).split("\n") {
+        let l = line.trim()
+        if l.starts_with("${me} ") && l.contains(text) { n += 1 }
+    }
+    n
+}
+
+/// Lo último que dicen estos avisos, en palabras.
+fn last_word(reports: Vec<Report>) -> str {
+    let lines = in_words(reports).trim().split("\n")
+    if lines.len() > 0 { lines[lines.len() - 1].clone() } else { "" }
+}
+
+test "debugger: si no hay ningún depurador, se dice cuál instalar y cómo" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("none")?, PROBE)?
+        let plan = plan_for(path)?
+        let d = session_with(parent(path) ?? "", [], [], 0)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        let how = if std.os.windows() { "Open Prepare.cmd once" } else if std.os.macos() { "xcode-select --install" } else { "sudo apt install gdb" }
+        assert last_word(got).starts_with("failed No debugger was found") && last_word(got).contains(how)
+        // El programa no llegó a ejecutarse, y no queda nada.
+        assert !in_words(got).contains("running\n") && d.phase == .Idle && stamp(plan.dir) is .None && d.wake() is .None
+    }
+}
+
+test "debugger: uno que no se puede arrancar o que termina sin decir nada deja paso al siguiente, y si no queda ninguno se dice por qué" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("gives way")?, PROBE)?
+        let missing = t.join("no-such-debugger")?
+        // Ninguno es un depurador: el primero no está, el segundo se queja y termina.
+        let d = session_with(parent(path) ?? "", [Adapter { speaks: .Gdb, program: missing.clone() }, not_one(.Gdb, "echo cannot do it >&2; exit 3")], [], 0)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        // Lo que se dice es por qué no se pudo usar el primero.
+        assert last_word(got).starts_with("failed The debugger could not be started (${missing}): ") && d.phase == .Idle
+        // Con uno de verdad detrás, ese es el que se usa, y de los otros no se dice nada.
+        let real = on_hand(.Gdb)
+        real.append_move(on_hand(.Lldb))
+        if real.is_empty() { return }
+        let tried: Vec<Adapter> = [Adapter { speaks: .Gdb, program: missing.clone() }, not_one(.Lldb, "echo cannot do it >&2; exit 3")]
+        tried.append_move(move real)
+        let e = session_with(parent(path) ?? "", move tried, [Stops { path: path.clone(), lines: [47] }], 0)?
+        defer Debugger.stop(move e)
+        got.clear()
+        let _ = pump(mut e, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+        assert in_words(got).contains("stopped breakpoint at main.blood:47 in probe.main") && !in_words(got).contains("failed")
+        e.halt(std.sys.Clock.now())
+        let _ = pump(mut e, 20000, mut got) { g => is_done(g) }
+    }
+}
+
+test "debugger: a uno que no contesta nunca se le termina, y se dice" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("silent")?, PROBE)?
+        let note = t.join("its-number")?
+        // Dice su número, para que esta prueba lo conozca por él, y luego nada, todo el tiempo que se le deje.
+        let d = session_with(parent(path) ?? "", [not_one(.Gdb, "echo $$$$ > '${note}'; exec sleep 600")], [], 400)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        assert last_word(got) == "failed The debugger does not answer (/bin/sh)."
+        let pid = std.sys.Fs.read_text(note)?.trim().clone()
+        wait_until(5000) { is_over(pid) }
+        assert std.num.parse_u64(pid)? > 1 && is_over(pid) && d.phase == .Idle && d.wake() is .None
+    }
+}
+
+test "debugger: un programa que no compila no se depura, y se enseña lo que el compilador dice de él" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("broken")?, "namespace probe\n\npub fn main() {\n    let n: u64 = \"not a number\"\n}\n")?
+        let plan = plan_for(path)?
+        let real = on_hand(.Gdb)
+        real.append_move(on_hand(.Lldb))
+        let d = session_with(parent(path) ?? "", move real, [], 0)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        let words = in_words(got)
+        assert last_word(got) == "failed The program could not be built, so there is nothing to debug."
+        // Las propias palabras del compilador, con la línea, y no se llegó a pedir ningún depurador.
+        assert words.contains("say ") && words.contains("main.blood:4") && !words.contains("running\n")
+        assert d.phase == .Idle && d.pid() == 0 && stamp(plan.dir) is .None && d.wake() is .None
+    }
+}
+
+test "debugger: si se termina mientras compila, no se arranca nada y no queda nada" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("early")?, PROBE)?
+        let plan = plan_for(path)?
+        let real = on_hand(.Gdb)
+        real.append_move(on_hand(.Lldb))
+        let d = session_with(parent(path) ?? "", move real, [Stops { path: path.clone(), lines: [47] }], 0)?
+        defer Debugger.stop(move d)
+        assert d.phase == .Building
+        let got: Vec<Report> = []
+        // Un turno, para que el compilador esté en marcha, y entonces la ventana lo termina.
+        got.append_move(d.poll(std.sys.Clock.now()))
+        let building = if std.os.windows() { 1 } else { started_here(plan.program) }
+        d.halt(std.sys.Clock.now())
+        let _ = pump(mut d, 30000, mut got) { g => is_done(g) }
+        assert last_word(got) == "ended -" && !in_words(got).contains("running\n") && !in_words(got).contains("stopped")
+        assert d.phase == .Idle && d.pid() == 0 && stamp(plan.dir) is .None && d.wake() is .None
+        // El compilador estaba en marcha, y ya no lo está.
+        if !std.os.windows() {
+            wait_until(5000) { started_here(plan.program) == 0 }
+            assert building == 1 && started_here(plan.program) == 0
+        }
+    }
+}
+
+test "debugger: una sesión que se tira con el programa en marcha se lleva el programa y el depurador" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        for speaks in [Speaks.Gdb, Speaks.Lldb] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let path = project(t.join("slow")?, SLOW)?
+            let plan = plan_for(path)?
+            let .Some(d) = session(speaks, parent(path) ?? "", [], false)? else { continue }
+            let got: Vec<Report> = []
+            let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
+            let pid = d.pid()
+            let debugger = own_debugger(pid)
+            let running = d.phase == .Running && pid > 1 && debugger > 1 && lives("${pid}") && lives("${debugger}")
+            // Como cuando se cierra la ventana con una sesión abierta: no hay ni un turno más.
+            Debugger.stop(move d)
+            assert running
+            wait_until(5000) { is_over("${pid}") && is_over("${debugger}") }
+            assert is_over("${pid}") && is_over("${debugger}") && stamp(plan.dir) is .None
+        }
     }
 }
