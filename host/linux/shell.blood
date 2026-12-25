@@ -1,0 +1,545 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A window on X11: its state, what the server says turned into `ui`'s events, and its frames
+/// drawn by `host.Canvas` and put on the window.
+///
+/// The state of a window lives in a box of `std.hot`, and the window's handle is that box's. Every
+/// function below is handed the state for the length of the call and nothing keeps it in between.
+namespace host.linux
+
+const TICK_NS: u64 = 8333333
+
+/// What is known of the keyboard: xkbcommon's state, and the last release, to tell a repeat.
+@derive(Copy)
+pub struct Keys {
+    ctx: u64
+    map: u64
+    state: u64
+    rel_key: u8
+    rel_time: u32
+    has_rel: bool
+}
+
+pub struct Shell {
+    conn: u64
+    win: u32
+    gc: u32
+    root: u32
+    depth: u8
+    screen_w: u32
+    screen_h: u32
+    wm_protocols: u32
+    wm_delete: u32
+    w_pt: u32
+    h_pt: u32
+    scale: f32
+    min_w: f32
+    min_h: f32
+    visible: bool
+    focused: bool
+    dead: bool
+    animating: bool
+    repaint: bool
+    next_tick: u64
+    title: str
+    keys: Keys
+    inbox: host.Queue
+    text: Text
+    canvas: host.Canvas
+    runs: Vec<host.Run>
+    glyphs: Vec<host.Glyph>
+    atlas_epoch: u64
+    clipboard: Vec<u8>
+    /// The memory shared with the X server that frames go through: its segment there, its address
+    /// here and how many pixels it holds. No segment when the server has none to offer.
+    shm_seg: u32
+    shm_at: u64
+    shm_w: u64
+    shm_h: u64
+    shm_off: bool
+    /// Frames drawn and what they took, for `FLEAM_FRAMES`.
+    frames: u64
+    shape_ns: u64
+    paint_ns: u64
+    show_ns: u64
+    tiles: u64
+    /// Triangles, strokes, images and icons that frames carried and this host does not draw.
+    undrawn: u64
+}
+
+/// What the box holds: the state behind one pointer, so that lending it moves three words, and
+/// `linear`, so that nothing can copy a window by accident.
+pub linear struct Slot { shell: Vec<Shell> }
+
+pub const KEY: std.hot.BoxKey<Slot> = std.hot.box_key<Slot>()
+
+pub fn now_ns() -> u64 needs { C } {
+    let ts = Timespec { sec: 0, nsec: 0 }
+    let _ = C.clock_gettime(1, mut ts)
+    ts.sec.to_u64() * 1000000000 + ts.nsec.to_u64()
+}
+
+fn atom(conn: u64, name: [u8]) -> u32 needs { Xcb, C, std.Unsafe } {
+    let reply = Xcb.intern_atom_reply(conn, Xcb.intern_atom(conn, 0u8, name.len.to_u16(), name), 0)
+    if reply == 0 { return 0u32 }
+    let a = u32_at(reply, 8)
+    C.free(reply)
+    a
+}
+
+fn is_text(bytes: [u8]) -> bool {
+    try {
+        let _ = std.text.from_utf8_slice(bytes)?
+        true
+    } catch { std.Malformed { .. } => false }
+}
+
+/// A title as the window takes it: up to 255 bytes, up to its first zero, and whole letters only.
+fn clean_title(title: [u8]) -> str {
+    let n = std.num.min<u64>(title.len, 255)
+    for i in 0..n { if title[i] == 0u8 { n = i; break } }
+    while n > 0 && !is_text(title[0..n]) { n -= 1 }
+    std.text.from_utf8_slice(title[0..n]) catch { std.Malformed { .. } => "" }
+}
+
+fn put_title(s: Shell) needs { Xcb, C, std.Unsafe } {
+    let bytes = std.bytes.of_str(s.title)
+    let _ = Xcb.change_property(s.conn, 0u8, s.win, 39u32, 31u32, 8u8, bytes.len().to_u32(), bytes.view_of())
+    let net = atom(s.conn, b"_NET_WM_NAME")
+    let utf8 = atom(s.conn, b"UTF8_STRING")
+    if net != 0u32 && utf8 != 0u32 { let _ = Xcb.change_property(s.conn, 0u8, s.win, net, utf8, 8u8, bytes.len().to_u32(), bytes.view_of()) }
+}
+
+/// Opens the window. Nothing when there is no X server to open it on, or no text to draw with.
+pub fn open(w: u64, h: u64, title: [u8], kind: u64) -> Option<Shell> needs { Xcb, Xkb, Ft, Hb, Fc, C, std.Unsafe } {
+    let screen_n = 0i32
+    let conn = Xcb.connect(.None, mut screen_n)
+    if conn == 0 { return .None }
+    if Xcb.has_error(conn) != 0 {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let it = Xcb.roots(Xcb.get_setup(conn))
+    let screen = it.data
+    if screen == 0 {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let root = u32_at(screen, 0)
+    let black = u32_at(screen, 12)
+    let visual = u32_at(screen, 32)
+    let depth = u8_at(screen, 38)
+    let w_pt = if w == 0 { 800u32 } else { std.num.min<u64>(w, 16384).to_u32() }
+    let h_pt = if h == 0 { 600u32 } else { std.num.min<u64>(h, 16384).to_u32() }
+    let win = Xcb.generate_id(conn)
+    // Exposure, structure, properties, keys, focus, buttons and motion.
+    let events: u32 = 32768 | 131072 | 4194304 | 1 | 2 | 2097152 | 4 | 8 | 64
+    let _ = Xcb.create_window(conn, 0u8, win, root, 0i16, 0i16, w_pt.to_u16(), h_pt.to_u16(), 0u16, 1u16, visual, 2u32 | 2048u32, [black, events])
+    let gc = Xcb.generate_id(conn)
+    let _ = Xcb.create_gc(conn, gc, win, 0u32, [])
+    let wm_protocols = atom(conn, b"WM_PROTOCOLS")
+    let wm_delete = atom(conn, b"WM_DELETE_WINDOW")
+    if wm_protocols != 0u32 && wm_delete != 0u32 { let _ = Xcb.change_property_atoms(conn, 0u8, win, wm_protocols, 4u32, 32u8, 1u32, [wm_delete]) }
+    let ctx = Xkb.context_new(0)
+    let map = if ctx != 0 { Xkb.keymap_from_names(ctx, 0, 0) } else { 0 }
+    let state = if map != 0 { Xkb.state_new(map) } else { 0 }
+    let .Some(text) = Text.open(1.0) else {
+        Xcb.disconnect(conn)
+        return .None
+    }
+    let hidden = (kind & 128) != 0
+    let s = Shell {
+        conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), wm_protocols, wm_delete
+        w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
+        title: clean_title(title), keys: Keys { ctx, map, state, rel_key: 0u8, rel_time: 0u32, has_rel: false }
+        inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
+        runs: [], glyphs: [], atlas_epoch: 0, clipboard: [], shm_seg: 0u32, shm_at: 0, shm_w: 0, shm_h: 0, shm_off: false, frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
+    }
+    put_title(s)
+    if s.visible { let _ = Xcb.map_window(conn, win) }
+    let _ = Xcb.flush(conn)
+    .Some(move s)
+}
+
+/// Writes a number in decimal at `at` and returns where it ends.
+fn put_number(mut line: [u8; 200], at: u64, n: u64) -> u64 {
+    let digits: [u8; 20] = [0u8; 20]
+    let k: u64 = 0
+    let v = n
+    loop {
+        digits[k] = 48u8 + (v % 10).to_u8()
+        k += 1
+        v = v / 10
+        if v == 0 { break }
+    }
+    let end = at
+    while k > 0 && end < 199 {
+        k -= 1
+        line[end] = digits[k]
+        end += 1
+    }
+    end
+}
+
+fn put_text(mut line: [u8; 200], at: u64, text: [u8]) -> u64 {
+    let end = at
+    for b in text { if end < 199 { line[end] = b; end += 1 } }
+    end
+}
+
+/// With `FLEAM_FRAMES` set, says what the frames cost. `ui` closes a window from a function that
+/// may not allocate, so the line is put together in place.
+fn report(s: Shell) needs { C } {
+    if C.getenv(c"FLEAM_FRAMES") is .None || s.frames == 0 { return }
+    let line: [u8; 200] = [0u8; 200]
+    let n = put_text(mut line, 0, b"host: ")
+    n = put_number(mut line, n, s.frames)
+    n = put_text(mut line, n, b" frames; each took ")
+    n = put_number(mut line, n, s.shape_ns / s.frames / 1000)
+    n = put_text(mut line, n, b" us to shape, ")
+    n = put_number(mut line, n, s.paint_ns / s.frames / 1000)
+    n = put_text(mut line, n, b" us to draw and ")
+    n = put_number(mut line, n, s.show_ns / s.frames / 1000)
+    n = put_text(mut line, n, b" us to show, over ")
+    n = put_number(mut line, n, s.tiles / s.frames)
+    n = put_text(mut line, n, b" tiles of ")
+    n = put_number(mut line, n, s.canvas.cols * s.canvas.rows)
+    n = put_text(mut line, n, b"; not drawn: ")
+    n = put_number(mut line, n, s.undrawn + s.canvas.skipped)
+    n = put_text(mut line, n, b"\n")
+    let _ = C.write(2, line, n)
+}
+
+pub fn close(move s: Shell) needs { Xcb, Shm, Xkb, Ft, Hb, C } {
+    report(s)
+    shm_drop(mut s)
+    let Shell { conn, win, keys, text, .. } = move s
+    Text.close(move text)
+    if keys.state != 0 { Xkb.state_unref(keys.state) }
+    if keys.map != 0 { Xkb.keymap_unref(keys.map) }
+    if keys.ctx != 0 { Xkb.context_unref(keys.ctx) }
+    let _ = Xcb.destroy_window(conn, win)
+    let _ = Xcb.flush(conn)
+    Xcb.disconnect(conn)
+}
+
+fn set_size(mut s: Shell, w: u32, h: u32) needs { C } {
+    if w < 1u32 || h < 1u32 { return }
+    let w1 = std.num.min<u32>(w, 16384u32)
+    let h1 = std.num.min<u32>(h, 16384u32)
+    if w1 == s.w_pt && h1 == s.h_pt { return }
+    s.w_pt = w1
+    s.h_pt = h1
+    let _ = s.inbox.push(host.event(host.EV_RESIZE, 0u32, (w1 * 16u32).to_i32(), (h1 * 16u32).to_i32(), now_ns()))
+}
+
+/// The modifiers held during a pointer event: Shift 1, Control 4, Mod1 (Alt) 8, Mod4 (Super) 64.
+fn point_mods(state: u16) -> u32 {
+    (if (state & 4u16) != 0u16 { host.MOD_CMD } else { 0u32 }) | (if (state & 1u16) != 0u16 { host.MOD_SHIFT } else { 0u32 })
+        | (if (state & 8u16) != 0u16 { host.MOD_ALT } else { 0u32 }) | (if (state & 64u16) != 0u16 { host.MOD_CTRL } else { 0u32 })
+}
+
+fn fp16(v: f32) -> i32 {
+    if !std.f32.is_finite(v) { return 0 }
+    std.f32.round(std.f32.clamp(v * 16.0, -160000000.0, 160000000.0)).to_i32()
+}
+
+/// The code `ui` knows a named key by: the Mac's.
+fn named_key(sym: u32) -> i32 {
+    if sym == 0xff09u32 || sym == 0xfe20u32 { return 9 }
+    if sym == 0xff0du32 || sym == 0xff8du32 { return 13 }
+    if sym == 0xff1bu32 { return 27 }
+    if sym == 0xff08u32 { return 127 }
+    if sym == 0x20u32 { return 32 }
+    if sym == 0xff52u32 { return 0xF700 }
+    if sym == 0xff54u32 { return 0xF701 }
+    if sym == 0xff51u32 { return 0xF702 }
+    if sym == 0xff53u32 { return 0xF703 }
+    if sym >= 0xffbeu32 && sym <= 0xffc9u32 { return 0xF704 + (sym - 0xffbeu32).to_i32() }
+    if sym == 0xffffu32 || sym == 0xff9fu32 { return 0xF728 }
+    if sym == 0xff50u32 || sym == 0xff95u32 { return 0xF729 }
+    if sym == 0xff57u32 || sym == 0xff9cu32 { return 0xF72B }
+    if sym == 0xff55u32 || sym == 0xff9au32 { return 0xF72C }
+    if sym == 0xff56u32 || sym == 0xff9bu32 { return 0xF72D }
+    0
+}
+
+fn key_mods(state: u64) -> u32 needs { Xkb } {
+    let m = 0u32
+    if Xkb.mod_active(state, c"Control", 8) > 0 { m = m | host.MOD_CMD }
+    if Xkb.mod_active(state, c"Shift", 8) > 0 { m = m | host.MOD_SHIFT }
+    if Xkb.mod_active(state, c"Mod1", 8) > 0 { m = m | host.MOD_ALT }
+    if Xkb.mod_active(state, c"Mod4", 8) > 0 { m = m | host.MOD_CTRL }
+    m
+}
+
+/// One pressed key as the event the Mac host would send for it.
+fn key_down(mut s: Shell, key: u32, repeat: bool) needs { Xkb, C } {
+    if s.keys.state == 0 { return }
+    let sym = Xkb.one_sym(s.keys.state, key)
+    let text = Xkb.utf32(s.keys.state, key)
+    let mods = key_mods(s.keys.state)
+    let ev_mods = if repeat { mods | host.MOD_REPEAT } else { mods }
+    let ts = now_ns()
+    let named = named_key(sym)
+    let primary = (mods & host.MOD_CMD) != 0u32
+    // The chords the window owns, as the Mac's menu bar owns Quit and Enter Full Screen.
+    if primary && (mods & host.MOD_CTRL) == 0u32 && (sym == 113u32 || sym == 81u32) {
+        let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, ts))
+    } else if named != 0 {
+        let _ = s.inbox.push(host.event(host.EV_KEY, ev_mods, named, 0, ts))
+    } else if (mods & (host.MOD_CMD | host.MOD_CTRL)) != 0u32 {
+        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
+        let ch = Xkb.sym_to_utf32(sym)
+        if ch >= 65u32 && ch <= 90u32 { ch += 32u32 }
+        if ch >= 32u32 && ch < 0xF700u32 { let _ = s.inbox.push(host.event(host.EV_KEY, ev_mods, ch.to_i32(), 0, ts)) }
+    } else if text >= 32u32 && text != 127u32 && (text < 0xD800u32 || text > 0xDFFFu32) && (text < 0xF700u32 || text > 0xF8FFu32) && text <= 0x10FFFFu32 {
+        let _ = s.inbox.push(host.event(host.EV_TEXT, ev_mods, 0, text.to_i32(), ts))
+    }
+}
+
+/// Takes what the server has sent and queues it as `ui`'s events.
+fn pump(mut s: Shell) needs { Xcb, Xkb, C, std.Unsafe } {
+    let exposed = false
+    loop {
+        let ev = Xcb.poll_for_event(s.conn)
+        if ev == 0 { break }
+        let raw = u8_at(ev, 0)
+        let kind = raw & 0x7Fu8
+        if kind == 33u8 {
+            if s.wm_delete != 0u32 && u32_at(ev, 8) == s.wm_protocols && u32_at(ev, 12) == s.wm_delete {
+                let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+            }
+        } else if kind == 22u8 {
+            let es = s.scale
+            let nw = std.f32.round(u16_at(ev, 20).to_f32() / es)
+            let nh = std.f32.round(u16_at(ev, 22).to_f32() / es)
+            if nw >= 1.0 && nh >= 1.0 { set_size(mut s, nw.to_u32(), nh.to_u32()) }
+        } else if kind == 2u8 {
+            let detail = u8_at(ev, 1)
+            let time = u32_at(ev, 4)
+            let state = u16_at(ev, 28)
+            let repeat = s.keys.has_rel && s.keys.rel_key == detail && s.keys.rel_time == time
+            s.keys.has_rel = false
+            if s.keys.state != 0 {
+                let _ = Xkb.update_mask(s.keys.state, (state & 0xFFu16).to_u32(), 0u32, 0u32, 0u32, 0u32, ((state >> 13) & 3u16).to_u32())
+                key_down(mut s, detail.to_u32(), repeat)
+            }
+        } else if kind == 3u8 {
+            s.keys.rel_key = u8_at(ev, 1)
+            s.keys.rel_time = u32_at(ev, 4)
+            s.keys.has_rel = true
+        } else if kind == 9u8 || kind == 10u8 {
+            s.keys.has_rel = false
+            // A keyboard grab (a menu, a drag of the window manager's) or the pointer's own focus moves no focus.
+            if u8_at(ev, 8) == 0u8 && u8_at(ev, 1) != 5u8 {
+                let on = kind == 9u8
+                if s.focused != on {
+                    s.focused = on
+                    let _ = s.inbox.push(host.event(if on { host.EV_FOCUS } else { host.EV_BLUR }, 0u32, 0, 0, now_ns()))
+                }
+            }
+        } else if kind == 6u8 {
+            let _ = s.inbox.push(host.event(host.EV_MOVE, point_mods(u16_at(ev, 28)), fp16(i16_at(ev, 24).to_f32() / s.scale), fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+        } else if kind == 4u8 || kind == 5u8 {
+            let button = u8_at(ev, 1)
+            if button == 1u8 {
+                let _ = s.inbox.push(host.event(if kind == 4u8 { host.EV_DOWN } else { host.EV_UP }, point_mods(u16_at(ev, 28)), fp16(i16_at(ev, 24).to_f32() / s.scale), fp16(i16_at(ev, 26).to_f32() / s.scale), now_ns()))
+            } else if kind == 4u8 && (button == 4u8 || button == 5u8) {
+                let _ = s.inbox.push(host.event(host.EV_SCROLL, 0u32, 0, (if button == 4u8 { 24 } else { -24 }) * 16, now_ns()))
+            }
+        } else if kind == 12u8 {
+            if u32_at(ev, 4) == s.win && u16_at(ev, 16) == 0u16 { exposed = true }
+        } else if kind == 19u8 {
+            if u32_at(ev, 8) == s.win { exposed = true }
+        }
+        C.free(ev)
+    }
+    if exposed && s.visible && !s.dead { s.repaint = true }
+}
+
+fn ms_until(when: u64, now: u64) -> i32 {
+    if when <= now { return 0 }
+    std.num.min<u64>((when - now + 999999) / 1000000, 2000).to_i32()
+}
+
+/// Waits up to `wait_ms` for something to tell, and tells it.
+pub fn poll(mut s: Shell, wait_ms: u64, mut out: [ui.engine.HostEvent]) -> u64 needs { Xcb, Xkb, C, std.Unsafe } {
+    if !s.dead {
+        pump(mut s)
+        if Xcb.has_error(s.conn) != 0 { die(mut s) }
+    }
+    let now = now_ns()
+    let repaint = s.repaint && !s.dead && s.visible
+    if s.animating && s.next_tick == 0 { s.next_tick = now }
+    if s.inbox.is_empty() && !repaint {
+        let timeout = std.num.min<u64>(wait_ms, 2000).to_i32()
+        if s.animating { timeout = std.num.min<i32>(timeout, ms_until(s.next_tick, now)) }
+        if s.dead {
+            let none: [PollFd; 0] = []
+            let _ = C.poll(mut none, timeout)
+        } else {
+            let _ = Xcb.flush(s.conn)
+            let fds: [PollFd; 1] = [PollFd { fd: Xcb.get_fd(s.conn), events: 1i16, revents: 0i16 }]
+            if C.poll(mut fds, timeout) > 0 && (fds[0].revents & 0x38i16) != 0i16 { die(mut s) }
+        }
+    }
+    if !s.dead {
+        pump(mut s)
+        if Xcb.has_error(s.conn) != 0 { die(mut s) }
+    }
+    now = now_ns()
+    if s.animating && now >= s.next_tick {
+        let _ = s.inbox.push(host.event(host.EV_TICK, 0u32, 0, 0, now))
+        s.next_tick = now + TICK_NS
+    }
+    let n = s.inbox.drain(mut out)
+    // The window was uncovered: what it shows is asked for again, as a resize to its own size.
+    if s.repaint && s.inbox.is_empty() {
+        if s.dead || !s.visible { s.repaint = false } else {
+            let had = false
+            for i in 0..n { if out[i].kind == host.EV_RESIZE { had = true } }
+            if had { s.repaint = false } else if n < out.len {
+                out[n] = host.event(host.EV_RESIZE, 0u32, (s.w_pt * 16u32).to_i32(), (s.h_pt * 16u32).to_i32(), now)
+                s.repaint = false
+                s.canvas.forget()
+                return n + 1
+            }
+        }
+    }
+    n
+}
+
+/// The server has gone: `ui` is told to quit, once, and the dead connection is never read again.
+fn die(mut s: Shell) needs { C } {
+    if s.dead { return }
+    s.dead = true
+    let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
+}
+
+/// Draws a frame and shows what changed of it. Returns the microseconds it took, never 0 when shown.
+pub fn present(mut s: Shell, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text: [u8], clips: [ui.engine.ClipRect], flags: u64, sidebar_w: f32) -> u64 needs { Xcb, Shm, Ft, Hb, Mem, C, std.Unsafe } {
+    if s.dead { return 0 }
+    if (flags & 8) != 0 { return 0 }
+    let active = (flags & 1) != 0
+    if !s.visible {
+        if !active { s.animating = false }
+        return 0
+    }
+    if active && !s.animating { s.next_tick = now_ns() + TICK_NS }
+    s.animating = active
+    let t0 = now_ns()
+    // A new size is taken here and not when it is learnt: that happens inside calls that may not allocate.
+    s.canvas.resize(std.f32.round(s.w_pt.to_f32() * s.scale).to_u64(), std.f32.round(s.h_pt.to_f32() * s.scale).to_u64(), s.scale)
+    s.text.begin_frame()
+    s.runs.clear()
+    s.glyphs.clear()
+    s.text.shape_runs(runs, text, clips, mut s.runs, mut s.glyphs)
+    if s.text.atlas.epoch != s.atlas_epoch {
+        s.atlas_epoch = s.text.atlas.epoch
+        s.canvas.forget()
+    }
+    let ts = now_ns()
+    let d = s.canvas.paint(quads, clips, s.runs.view_of(), s.glyphs.view_of(), s.text.atlas.px.view_of(), sidebar_w)
+    // What a frame asked for and was not drawn is added up for the whole life of the window.
+    s.undrawn += s.canvas.skipped
+    s.canvas.skipped = 0
+    let t1 = now_ns()
+    if !d.is_empty() {
+        if !shm_show(mut s, d) { put_rows(s, d) }
+        let _ = Xcb.flush(s.conn)
+    }
+    let t2 = now_ns()
+    s.frames += 1
+    s.shape_ns += ts - t0
+    s.paint_ns += t1 - ts
+    s.show_ns += t2 - t1
+    s.tiles += d.tiles
+    std.num.max<u64>((t2 - t0) / 1000, 1)
+}
+
+/// Sends the changed rows through the socket, whole, as many at a time as one request holds.
+fn put_rows(s: Shell, d: host.Damage) needs { Xcb } {
+    let w = s.canvas.w
+    let room = (Xcb.max_request(s.conn).to_u64() * 4).saturating_sub(64)
+    let step = std.num.max<u64>(room / (w * 4), 1)
+    let y = d.y0
+    while y < d.y1 {
+        let n = std.num.min<u64>(step, d.y1 - y)
+        let rows = s.canvas.px.view_of()[y * w..(y + n) * w]
+        let _ = Xcb.put_image(s.conn, 2u8, s.win, s.gc, w.to_u16(), n.to_u16(), 0i16, y.to_i16(), 0u8, s.depth, (n * w * 4).to_u32(), rows)
+        y += n
+    }
+}
+
+fn shm_drop(mut s: Shell) needs { Xcb, Shm, C } {
+    if s.shm_at == 0 { return }
+    let _ = Shm.detach(s.conn, s.shm_seg)
+    let _ = C.shmdt(s.shm_at)
+    s.shm_at = 0
+    s.shm_w = 0
+    s.shm_h = 0
+}
+
+/// Shows the changed rectangle through shared memory. False when the server offers none: the
+/// socket is used then.
+fn shm_show(mut s: Shell, d: host.Damage) -> bool needs { Xcb, Shm, Mem, C, std.Unsafe } {
+    if s.shm_off { return false }
+    let w = s.canvas.w
+    let h = s.canvas.h
+    if s.shm_at == 0 || s.shm_w != w || s.shm_h != h {
+        shm_drop(mut s)
+        let reply = Shm.query_reply(s.conn, Shm.query(s.conn), 0)
+        if reply == 0 { s.shm_off = true; return false }
+        C.free(reply)
+        // A segment only this program and the server know, gone when both have let go of it.
+        let id = C.shmget(0, w * h * 4, 896)
+        if id < 0 { s.shm_off = true; return false }
+        let at = C.shmat(id, 0, 0)
+        if at == std.u64.MAX || at == 0 {
+            let _ = C.shmctl(id, 0, 0)
+            s.shm_off = true
+            return false
+        }
+        let seg = Xcb.generate_id(s.conn)
+        let refused = Xcb.request_check(s.conn, Shm.attach(s.conn, seg, id.to_u32(), 0u8))
+        let _ = C.shmctl(id, 0, 0)
+        if refused != 0 {
+            C.free(refused)
+            let _ = C.shmdt(at)
+            s.shm_off = true
+            return false
+        }
+        s.shm_seg = seg
+        s.shm_at = at
+        s.shm_w = w
+        s.shm_h = h
+    }
+    let dw = d.x1 - d.x0
+    for y in d.y0..d.y1 {
+        let row = s.canvas.px.view_of()[y * w + d.x0..y * w + d.x1]
+        let _ = Mem.give(s.shm_at + (y * w + d.x0) * 4, row, dw * 4)
+    }
+    let _ = Shm.put_image(s.conn, s.win, s.gc, w.to_u16(), h.to_u16(), d.x0.to_u16(), d.y0.to_u16(), dw.to_u16(), (d.y1 - d.y0).to_u16(), d.x0.to_i16(), d.y0.to_i16(), s.depth, 2u8, 0u8, s.shm_seg, 0u32)
+    true
+}
+
+pub fn set_title(mut s: Shell, title: [u8]) needs { Xcb, C, std.Unsafe } {
+    s.title = clean_title(title)
+    put_title(s)
+    let _ = Xcb.flush(s.conn)
+}
+
+pub fn set_visible(mut s: Shell, visible: bool) -> u64 needs { Xcb } {
+    if s.dead || s.visible == visible { return 0 }
+    s.visible = visible
+    let _ = if visible { Xcb.map_window(s.conn, s.win) } else { Xcb.unmap_window(s.conn, s.win) }
+    let _ = Xcb.flush(s.conn)
+    1
+}
+
+/// The screen the window is on: here, the whole X screen.
+pub fn display(s: Shell) -> ui.DisplayMetrics {
+    let all = std.simd.f32x4.from_array([0.0, 0.0, s.screen_w.to_f32() / s.scale, s.screen_h.to_f32() / s.scale])
+    ui.DisplayMetrics { frame: all, visible: all, safe_insets: std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.0]), aux_top_left_w: 0.0, aux_top_right_w: 0.0, scale: s.scale, flags: ui.DISPLAY_TOP_LEFT_ORIGIN | ui.DISPLAY_IS_PRIMARY }
+}
