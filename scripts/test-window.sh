@@ -25,19 +25,10 @@ if [ "$(uname)" = Darwin ]; then
     run() { sys 'key code 96'; }
     left() { sys 'key code 123'; }
     definition() { sys 'key code 111'; }
-    mouse=$(mktemp -d)/mouse
-    clang -x c - -framework ApplicationServices -o "$mouse" <<'C'
-#include <ApplicationServices/ApplicationServices.h>
-#include <unistd.h>
-int main(int n, char **v) {
-    CGPoint at = CGPointMake(atof(v[1]), atof(v[2]));
-    CGEventType steps[] = { kCGEventMouseMoved, kCGEventLeftMouseDown, kCGEventLeftMouseUp };
-    for (int i = 0; i < 3; i++) {
-        CGEventPost(kCGHIDEventTap, CGEventCreateMouseEvent(NULL, steps[i], at, kCGMouseButtonLeft));
-        usleep(150000);
-    }
-}
-C
+    # The pointer is moved by a program of Blood's, built here.
+    hand=$(mktemp -d)/hand
+    cp -R "$(dirname "$0")/hand" "$hand"
+    (cd "$hand" && blood build hand.main -o click)
     # A click at a point of the window, counted from its top left corner, or from the opposite side if negative.
     click() {
         local x=$1 y=$2 left top wide high
@@ -46,7 +37,7 @@ C
         [ -n "$high" ] || fail "there is no window to click on"
         [ "$x" -ge 0 ] || x=$((wide + x))
         [ "$y" -ge 0 ] || y=$((high + y))
-        "$mouse" $((left + x)) $((top + y)); sleep 0.4
+        "$hand/click" $((left + x)) $((top + y)) || fail "the pointer could not be moved"; sleep 0.4
     }
     save_with_mouse() { click 160 51; }
     clipboard() { pbpaste; }

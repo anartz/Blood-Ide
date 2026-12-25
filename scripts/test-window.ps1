@@ -4,18 +4,12 @@
 param([string]$Ide, [string]$Photos, [switch]$WithCompiler)
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
-Add-Type @'
-using System; using System.Runtime.InteropServices;
-public static class W {
-  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr h);
-  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
-  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, int d, UIntPtr e);
-  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
-  [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
-  public struct R { public int L, T, Ri, B; }
-}
-'@
-[void][W]::SetProcessDPIAware()
+# The pointer is moved by a program of Blood's, built here.
+$hand = Join-Path ([IO.Path]::GetTempPath()) 'hand'
+Remove-Item -Recurse -Force $hand -ErrorAction SilentlyContinue
+Copy-Item -Recurse "$PSScriptRoot\hand" $hand
+Push-Location $hand; blood build hand.main -o click.exe; $built = $LASTEXITCODE; Pop-Location
+if ($built -ne 0) { throw 'the program that moves the pointer could not be built' }
 New-Item -ItemType Directory -Force $Photos | Out-Null
 $Photos = (Resolve-Path $Photos).Path
 function Photo($name) {
@@ -35,12 +29,10 @@ function Keys($k) { Alive; [System.Windows.Forms.SendKeys]::SendWait($k); Start-
 # Without its type, a number below zero arrives as text.
 function Click([int]$x, [int]$y) {
     Alive
-    $r = New-Object W+R; [void][W]::GetWindowRect($p.MainWindowHandle, [ref]$r)
     # Below zero, from the right and the bottom: the size of the window depends on the screen.
-    $x += if ($x -lt 0) { $r.Ri } else { $r.L }
-    $y += if ($y -lt 0) { $r.B } else { $r.T }
-    [void][W]::SetCursorPos($x, $y); Start-Sleep -Milliseconds 100
-    [W]::mouse_event(2, 0, 0, 0, [UIntPtr]::Zero); [W]::mouse_event(4, 0, 0, 0, [UIntPtr]::Zero); Start-Sleep -Milliseconds 400
+    & "$hand\click.exe" $p.MainWindowHandle.ToInt64() $x $y
+    if ($LASTEXITCODE -ne 0) { throw "the pointer could not be moved to $x, $y" }
+    Start-Sleep -Milliseconds 400
 }
 
 $proj = Join-Path ([IO.Path]::GetTempPath()) 'example año'
@@ -53,7 +45,7 @@ try {
     foreach ($i in 1..40) { Start-Sleep -Milliseconds 250; $p.Refresh(); if ($p.HasExited -or $p.MainWindowHandle -ne 0) { break } }
     if ($p.HasExited) { throw "the IDE closed by itself with code $($p.ExitCode): $(Get-Content -Raw "$Photos\errors.txt")" }
     if ($p.MainWindowHandle -eq 0) { Photo 'no-window'; throw 'the window did not appear' }
-    [void][W]::SetForegroundWindow($p.MainWindowHandle); Start-Sleep 2
+    & "$hand\click.exe" $p.MainWindowHandle.ToInt64(); Start-Sleep 2
     Photo '1-open'
     Click 600 300
     Keys '^{END}'
