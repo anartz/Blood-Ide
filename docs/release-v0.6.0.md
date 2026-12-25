@@ -30,6 +30,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - The debugger does not show the variable of a `for`, nor what is inside an `Option` or a tuple: Blood does not describe them to debuggers yet.
 - On Windows, a list of your own structures only says how many it has. Lists of numbers and of texts open.
 - On Mac, the debugger cannot tell apart two types with the same name. It says so.
+- LLDB reads your own `~/.lldbinit`, as it always does. Files of that kind that a project brings are not run.
 - On Windows and Linux it is built for PCs from 2011 onwards, but it has not been tested on a real computer that old.
 - It does not run on Windows 7 or 8, nor on macOS on a 2011 Mac. That Mac can use it with Linux.
 
@@ -65,5 +66,6 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital,
 - El depurador no enseña la variable de un `for`, ni lo que hay dentro de un `Option` o de una tupla: Blood aún no se lo describe a los depuradores.
 - En Windows, una lista de estructuras tuyas solo dice cuántas tiene. Las de números y textos sí se abren.
 - En Mac, el depurador no distingue dos tipos con el mismo nombre. Lo dice.
+- LLDB lee tu propio `~/.lldbinit`, como siempre hace. Los archivos de ese tipo que traiga un proyecto no se ejecutan.
 - En Windows y Linux está compilado para PC de 2011 en adelante, pero no se ha probado en un equipo real de esa época.
 - No funciona en Windows 7 ni 8, ni en macOS en un Mac de 2011. En ese Mac sí puede usarse con Linux.
