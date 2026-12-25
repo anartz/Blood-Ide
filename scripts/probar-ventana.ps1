@@ -94,21 +94,36 @@ try {
         Start-Sleep 8; $dicho = Dicho; Foto '6-parado'
         if (-not (Depurado)) { throw "el programa no esperó en el punto de parada: $dicho" }
         if (-not $dicho.Contains('--symbols') -or $dicho.Contains('El total es')) { throw "el programa no se paró en el punto de parada: $dicho" }
-        Teclas '{F10}'; Start-Sleep 3; $dicho = Dicho; Foto '7-paso'
+        Teclas '{F10}'
+        foreach ($i in 1..20) { Start-Sleep 1; $dicho = Dicho; if ($dicho.Contains('El total es 42')) { break } }
+        Foto '7-paso'
         if (-not $dicho.Contains('El total es 42')) { throw "el paso no ejecutó la línea: $dicho" }
         if (-not (Depurado)) { throw 'el programa no esperó después del paso' }
         Teclas '{F5}'
         foreach ($i in 1..30) { Start-Sleep 1; if (-not (Depurado) -and -not (EnMarcha)) { break } }
         if ((Depurado) -or (EnMarcha)) { Foto 'sin-terminar'; throw "queda algo del depurador después de terminar el programa: $((EnMarcha).CommandLine)" }
         Foto '8-terminado'
+        # Un programa que lee: le llega lo que se escribe debajo de la salida. El archivo se escribe desde fuera.
+        Copy-Item -Force "$PSScriptRoot\lector.blood" $main; Start-Sleep 2
+        Teclas '{F6}'
+        foreach ($i in 1..180) { Start-Sleep 1; Viva; if (Depurado) { break } }
+        if (-not (Depurado)) { Foto 'sin-depurar'; throw "F6 no arrancó el programa que lee: $(Dicho)" }
+        Start-Sleep 3; Clic 300 -50; Teclas 'Ana{ENTER}'
+        foreach ($i in 1..30) { Start-Sleep 1; $dicho = Dicho; if ($dicho.Contains('Ana')) { break } }
+        # Puede haberse parado en el punto de parada que había.
+        Start-Sleep 1; if (Depurado) { Teclas '{F5}' }
+        foreach ($i in 1..30) { Start-Sleep 1; if (-not (Depurado) -and -not (EnMarcha)) { break } }
+        $dicho = Dicho; Foto '9-leido'
+        if (-not $dicho.Contains('Hola, Ana!')) { throw "lo escrito no llegó al programa: $dicho" }
+        if ((Depurado) -or (EnMarcha)) { throw "el programa que lee no terminó: $dicho" }
         # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
         if (-not (Servidores $p.Id)) { Foto 'sin-servidor'; throw 'no está el servidor de lenguaje' }
         Clic 600 300
-        Teclas '^f'; Teclas 'suma{(}Punto {{} x: 40'; Teclas '{ESC}'; Teclas '{LEFT}{F12}'; Start-Sleep 6; Foto '9-definicion'
+        Teclas '^f'; Teclas 'suma{(}Punto {{} x: 40'; Teclas '{ESC}'; Teclas '{LEFT}{F12}'; Start-Sleep 6; Foto '10-definicion'
         Teclas 'mi_'; Teclas '^s'; Start-Sleep 1
         if (-not ([IO.File]::ReadAllText($main).Contains('pub fn mi_suma(p'))) { Foto 'sin-definicion'; throw 'F12 no fue a la definición' }
     }
-    Foto '10-final'
+    Foto '11-final'
     Viva
     if (-not $p.CloseMainWindow()) { throw 'no había ventana que cerrar' }
     if (-not $p.WaitForExit(5000)) { throw 'la ventana no se cerró' }

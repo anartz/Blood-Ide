@@ -6,10 +6,19 @@
 /// Un depurador tiene su manera de pasar lo que escribe un programa, como texto: `gdb` deja de pasarlo en
 /// el primer byte que no es UTF-8, y el programa se cuelga cuando se llena la tubería de detrás. En una
 /// terminal los bytes llegan tal cual, una línea se ve antes de acabarse, y el programa puede leer.
-/// Linux y Mac las tienen; en otros sistemas no hay, y solo queda la manera del depurador.
+/// Linux y Mac las tienen. Windows no tiene ninguna que dar así, y ahí el depurador abriría una
+/// consola encima del editor y le daría a leer al programa la propia conversación del editor con él:
+/// en su lugar se le dan dos archivos donde escribir (`Outputs`), y una tubería del editor de donde
+/// leer, o un archivo vacío si no se puede tener la tubería.
 namespace ide
 
-/// Lo que tiene el sistema para esto, y para terminar un programa con los que arrancó.
+/// Cómo se le dice a Windows quién puede abrir algo: un tamaño, dónde está la regla, y si lo recibe
+/// también lo que arranque el editor.
+@repr(C) @derive(Copy)
+struct WinSecurity { size: u32, rule: u64, inherit: i32 }
+
+/// Lo que tiene el sistema para eso, y para terminar un programa con los que él arrancó. Las funciones
+/// a las que también llama la biblioteca de Blood se declaran aquí con la misma forma que ella les da.
 pub extern service UnixSys {
     @target(os = "linux", os = "macos")
     fn grant(fd: i32) -> i32 = "grantpt"
@@ -19,6 +28,20 @@ pub extern service UnixSys {
     fn name(fd: i32, mut out: [u8]) -> i32 = "ptsname_r"
     @target(os = "linux", os = "macos")
     fn signal(pid: i32, sig: i32) -> i32 = "kill"
+    @target(os = "windows")
+    fn rule(@ptr text: [u8], revision: u32, mut out: u64, size: std.ffi.Ptr<u8>) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorA"
+    @target(os = "windows")
+    fn release(at: u64) -> u64 = "LocalFree"
+    @target(os = "windows")
+    fn pipe(@ptr name: [u8], open: u32, mode: u32, most: u32, out_room: u32, in_room: u32, wait: u32, how: WinSecurity) -> std.ffi.Ptr<u8> = "CreateNamedPipeA"
+    @target(os = "windows")
+    fn put(pipe: std.ffi.Ptr<u8>, @ptr bytes: [u8], count: u32, mut wrote: u32, over: std.ffi.Ptr<u8>) -> i32 = "WriteFile"
+    @target(os = "windows")
+    fn listen(pipe: u64, over: std.ffi.Ptr<u8>) -> i32 = "ConnectNamedPipe"
+    @target(os = "windows")
+    fn last() -> u32 = "GetLastError"
+    @target(os = "windows")
+    fn shut(handle: u64) -> i32 = "CloseHandle"
 }
 
 /// Abrir una terminal no debe convertirla en la que manda en el editor.
@@ -102,6 +125,140 @@ pub fn Terminal.close(move t: Terminal) needs { std.os.Libc } {
     let Terminal { ours, theirs, .. } = move t
     std.os.close_quiet(move theirs)
     std.os.close_quiet(move ours)
+}
+
+/// Donde no hay terminal que dar: un archivo para lo que escribe el programa y otro para aquello
+/// de lo que se queja, leídos aquí según crecen. Un depurador abre cada uno como un archivo nuevo suyo,
+/// así que no pueden ser uno solo; y un archivo, a diferencia de una tubería, siempre se puede abrir así.
+pub struct Outputs {
+    priv out: Option<std.os.Fd> = .None
+    priv err: Option<std.os.Fd> = .None
+    priv out_at: u64 = 0
+    priv err_at: u64 = 0
+    /// El extremo del editor de la tubería de la que lee el programa, en Windows, mientras la haya.
+    priv pipe: Option<std.ffi.Ptr<u8>> = .None
+    /// Lo que se le dice al depurador para cada uno. Sin tubería, lo que lee el programa es un archivo sin
+    /// nada dentro: un nombre que el sistema se reserva para eso sería una cosa más que podría salir mal.
+    input: str
+    output: str
+    errors: str
+    /// Hay dónde escribir lo que se escribe para el programa.
+    typing: bool = false
+}
+
+/// Una tubería de la que lee el programa, que nadie más que su dueño puede abrir, y su nombre; o nada
+/// si Windows no quiere hacerla. Nunca espera: lo que no cabe no se escribe.
+fn win_pipe() -> Option<(std.ffi.Ptr<u8>, str)> needs { UnixSys } {
+    if !(std.os.target() is .Windows) { return .None }
+    // Solo su dueño, que es quien ejecuta el editor.
+    let text = std.bytes.of_str("D:P(A;;GA;;;OW)")
+    text.push(0u8)
+    let rule: u64 = 0
+    if UnixSys.rule(text, 1u32, mut rule, std.ffi.Ptr.null<u8>()) == 0i32 || rule == 0 { return .None }
+    let made: Option<(std.ffi.Ptr<u8>, str)> = .None
+    for turn in 0..4u64 {
+        let name = "\\\\.\\pipe\\fleam-${std.perf.thread_id()}-${std.perf.now_ns()}-${turn}"
+        let named = std.bytes.of_str(name)
+        named.push(0u8)
+        // Solo se escribe desde aquí, es la primera y la única con su nombre, de bytes, sin
+        // esperar, y no se puede llegar a ella desde otro equipo.
+        let pipe = UnixSys.pipe(named, 0x00080002u32, 0x00000009u32, 1u32, 65536u32, 0u32, 0u32, WinSecurity { size: 24u32, rule, inherit: 0i32 })
+        if !pipe.is_null() && pipe.raw() != std.u64.MAX {
+            made = .Some((pipe, move name))
+            break
+        }
+    }
+    let _ = UnixSys.release(rule)
+    made
+}
+
+/// Tres archivos vacíos en `dir`, o nada si no se pueden crear o no se le pueden nombrar a un depurador.
+/// En Windows lo que lee el programa es una tubería en lugar del primero, cuando se puede tener una.
+pub fn Outputs.open(dir: str) -> Option<Outputs> needs { std.sys.Fs, UnixSys } {
+    let (input, output, errors) = (std.path.join(dir, "fleam-in"), std.path.join(dir, "fleam-out"), std.path.join(dir, "fleam-err"))
+    if !plain_for_lldb(input) || !plain_for_lldb(output) || !plain_for_lldb(errors) { return .None }
+    // Vaciados, y cerrados hasta que esté el programa: así el depurador los abre sin estorbo.
+    for path in [input.clone(), output.clone(), errors.clone()] {
+        let made = try std.sys.Fs.open(path, .Truncate)
+        match move made {
+            .Ok(fd) => std.sys.Fs.close(move fd) ?? ()
+            .Err(_) => return .None
+        }
+    }
+    if win_pipe() is .Some((pipe, name)) { return .Some(Outputs { pipe: .Some(pipe), input: move name, output: move output, errors: move errors, typing: true }) }
+    .Some(Outputs { input: move input, output: move output, errors: move errors })
+}
+
+/// Si alguien ha abierto la tubería para leer de ella. Lo hace el depurador por el programa al
+/// arrancarlo; si no lo ha hecho, lo que lee el programa no lo decide el editor.
+pub fn Outputs.taken(f: Outputs) -> bool needs { UnixSys } {
+    if !(std.os.target() is .Windows) { return false }
+    let .Some(pipe) = f.pipe else { return false }
+    // Una tubería que no espera contesta enseguida: que no, y por qué. Que hay alguien es una de
+    // las razones (535), y que lo hubo y se ha ido es otra (232).
+    if UnixSys.listen(pipe.raw(), std.ffi.Ptr.null<u8>()) != 0i32 { return true }
+    let why = UnixSys.last()
+    why == 535u32 || why == 232u32
+}
+
+/// Le da al programa algo que leer. Devuelve cuánto se ha tomado: el resto queda para luego,
+/// si el programa no está leyendo o nadie tiene todavía la tubería.
+pub fn Outputs.write(f: Outputs, bytes: [u8]) -> u64 needs { UnixSys } {
+    if !(std.os.target() is .Windows) || bytes.is_empty() { return 0 }
+    let .Some(pipe) = f.pipe else { return 0 }
+    let wrote: u32 = 0
+    let ok = UnixSys.put(pipe, bytes, std.num.min<u64>(bytes.len(), 65536).to_u32(), mut wrote, std.ffi.Ptr.null<u8>())
+    if ok == 0i32 { 0 } else { std.num.min<u64>(wrote.to_u64(), bytes.len()) }
+}
+
+/// El programa no tiene nada más que leer: encuentra el final.
+pub fn Outputs.finish(mut f: Outputs) needs { UnixSys } {
+    f.typing = false
+    let .Some(pipe) = std.mem.take(mut f.pipe) else { return }
+    if std.os.target() is .Windows { let _ = UnixSys.shut(pipe.raw()) }
+}
+
+/// Añade a `into` lo que hay en un archivo desde `at`, `most` bytes como mucho, y mueve `at`.
+fn grown(path: str, mut fd: Option<std.os.Fd>, mut at: u64, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Fs } {
+    if most == 0 { return 0 }
+    let held = std.mem.take(mut fd)
+    let file = match move held {
+        .Some(f) => f
+        .None => {
+            let opened = try std.sys.Fs.open(path, .Read)
+            match move opened {
+                .Ok(f) => f
+                .Err(_) => return 0
+            }
+        }
+    }
+    let n = std.sys.Fs.read_at(file, at, most, mut into) ?? 0
+    at = at.saturating_add(n)
+    if std.mem.replace(mut fd, .Some(move file)) is .Some(old) { std.sys.Fs.close(move old) ?? () }
+    n
+}
+
+/// Añade a `into` lo que ha escrito el programa desde la última vez, `most` bytes como mucho, sin
+/// esperar a que haya más. Devuelve cuánto era.
+pub fn Outputs.read(mut f: Outputs, mut into: std.bytes.Bytes, most: u64) -> u64 needs { std.sys.Fs } {
+    let n = grown(f.output, mut f.out, mut f.out_at, mut into, most)
+    n + grown(f.errors, mut f.err, mut f.err_at, mut into, most - std.num.min<u64>(n, most))
+}
+
+/// Cuánto les ha escrito el programa hasta ahora, leído o no. Nada impide a un programa llenar un
+/// archivo, como lo haría una terminal, así que quien lee tiene que vigilar cuánto crecen.
+pub fn Outputs.weight(f: Outputs) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    if f.out is .Some(fd) { all = all.saturating_add(std.sys.Fs.size(fd) ?? 0) }
+    if f.err is .Some(fd) { all = all.saturating_add(std.sys.Fs.size(fd) ?? 0) }
+    all
+}
+
+pub fn Outputs.close(move f: Outputs) needs { std.sys.Fs, UnixSys } {
+    f.finish()
+    let Outputs { out, err, .. } = move f
+    if move out is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
+    if move err is .Some(fd) { std.sys.Fs.close(move fd) ?? () }
 }
 
 /// Termina de golpe un programa, con lo que haya arrancado y siga en su grupo: un depurador le da un

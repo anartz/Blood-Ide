@@ -76,6 +76,9 @@ pub enum Report {
     Failed { why: Trouble }
 }
 
+/// Dónde lee, escribe y se queja un programa, cuando el editor le da un sitio para cada cosa.
+pub struct Ends { input: str, output: str, errors: str }
+
 /// Qué ejecutar y cómo.
 pub struct Launch {
     program: str
@@ -85,6 +88,11 @@ pub struct Launch {
     env: Vec<str> = []
     /// La terminal en la que lee y escribe, si tiene una del editor.
     tty: Option<str> = .None
+    /// O un sitio para cada una de las tres, donde no hay terminal que dar.
+    ends: Option<Ends> = .None
+    /// El depurador no debe darle al programa una consola propia: en Windows abriría una
+    /// ventana encima del editor.
+    bare: bool = false
     /// La carpeta donde está el código, como la llama el editor y como la escribió el compilador en el
     /// programa: la segunda no lleva enlaces.
     ours: str = ""
@@ -389,16 +397,35 @@ fn Talk.ask(mut t: Talk, command: str, errand: Errand) {
 }
 
 /// Lo que se le dice a `lldb` antes de arrancar el programa: dónde lee y escribe, que enseñe los bytes
-/// como números, y que no toque lo que traigan la carpeta del programa o sus símbolos.
-fn lldb_setup(tty: Option<str>) -> Vec<str> {
+/// bytes como números, que no toque lo que traigan la carpeta del programa o sus símbolos, y que
+/// termine el programa en vez de soltarlo si se pierde el depurador.
+fn lldb_setup(launch: Launch) -> Vec<str> {
     let out: Vec<str> = [
         "settings set target.load-script-from-symbol-file false",
         "settings set target.load-cwd-lldbinit false",
+        "settings set target.detach-on-error false",
         "type format add --format unsigned 'unsigned char'",
         "type format add --format decimal 'signed char'",
     ]
-    if tty is .Some(path) { for way in ["input", "output", "error"] { out.push("settings set target.${way}-path ${path}") } }
+    // El resto de cada línea es la ruta, tal cual.
+    if launch.tty is .Some(path) {
+        for way in ["input", "output", "error"] { out.push("settings set target.${way}-path ${path}") }
+    } else if launch.ends is .Some(e) {
+        out.push("settings set target.input-path ${e.input}")
+        out.push("settings set target.output-path ${e.output}")
+        out.push("settings set target.error-path ${e.errors}")
+    }
     out
+}
+
+/// Si una ruta se le puede dar a `lldb` como el resto de una línea: toma la línea como viene,
+/// salvo los espacios y las comillas de los extremos.
+pub fn plain_for_lldb(path: str) -> bool {
+    if path.is_empty() || path.len() > 1024 { return false }
+    for b in std.bytes.of_str(path) { if b < 32u8 || b == 127u8 { return false } }
+    let (first, last) = (std.bytes.of_str(path)[0], std.bytes.of_str(path)[path.len() - 1])
+    let edges: Vec<u8> = [' ', '"', '\'']
+    !edges.contains(first) && !edges.contains(last)
 }
 
 /// Una conversación con nadie: lo que hay antes de que haya un depurador.
@@ -462,8 +489,10 @@ fn Talk.send_launch(mut t: Talk) {
         t.body.push_str(",")
         key_texts(mut t.body, "env", t.launch.env)
         t.body.push_str(",")
-        key_texts(mut t.body, "initCommands", lldb_setup(t.launch.tty))
+        key_texts(mut t.body, "initCommands", lldb_setup(t.launch))
         t.body.push_str(",\"stopOnEntry\":false")
+        // Sin ella `lldb` le da al programa una consola propia, aunque no tenga nada que hacer en ella.
+        if t.launch.bare { t.body.push_str(",\"disableSTDIO\":true") }
     }
     t.body.push_str("}")
     t.ask("launch", .Launch)
@@ -1178,7 +1207,7 @@ fn Talk.happened(mut t: Talk, m: Packet) {
     } else if m.event == "output" {
         let .Some(o) = (try std.json.decode<TheirOutput>(m.body)).ok() else { return }
         // Con una terminal propia el programa escribe ahí, y aquí solo habla el depurador.
-        let theirs = t.launch.tty is .None && (o.category == "stdout" || o.category == "stderr")
+        let theirs = t.launch.tty is .None && t.launch.ends is .None && (o.category == "stdout" || o.category == "stderr")
         if theirs { t.reports.push(.Output { bytes: std.bytes.of_str(o.output), program: true }) } else { t.remember(o.output) }
     } else if m.event == "process" {
         if (try std.json.decode<TheirProcess>(m.body)).ok() is .Some(p) { t.pid = p.pid }

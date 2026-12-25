@@ -156,27 +156,44 @@ if [ "${3:-}" = con-compilador ]; then
     depurado() { pgrep -f 'fleam/debug/.*/demo-main$|Fleam/debug/.*/demo-main$' || true; }
     for _ in $(seq 180); do sleep 1; sigue; [ -z "$(depurado)" ] || break; done
     [ -n "$(depurado)" ] || falla "F6 no arrancó el programa con el depurador; la salida dice: $(clic -35 -234; portapapeles)"
-    sleep 8; clic -35 -234; foto 6-parado
+    # El sistema dice cuándo lo tiene parado el depurador; en un equipo ocupado puede tardar.
+    for _ in $(seq 60); do case "$(ps -o stat= -p "$(depurado | sed -n 1p)" || true)" in *[tT]*) break ;; esac; sleep 0.5; done
+    sleep 3; clic -35 -234; foto 6-parado
     dicho=$(portapapeles)
     [ -n "$(depurado)" ] || falla "el programa no esperó en el punto de parada; la salida dice: $dicho"
     [[ "$dicho" == *'--symbols'* && "$dicho" != *"El total es"* ]] || falla "el programa no se paró en el punto de parada; la salida dice: $dicho"
-    paso; sleep 3; clic -35 -234; foto 7-paso
-    dicho=$(portapapeles)
+    paso
+    for _ in $(seq 20); do sleep 1; clic -35 -234; dicho=$(portapapeles); [[ "$dicho" != *"El total es 42"* ]] || break; done
+    foto 7-paso
     [[ "$dicho" == *"El total es 42"* ]] || falla "el paso no ejecutó la línea; la salida dice: $dicho"
     [ -n "$(depurado)" ] || falla "el programa no esperó después del paso"
     ejecutar
     for _ in $(seq 30); do sleep 1; [ -n "$(depurado)$(en_marcha)" ] || break; done
     [ -z "$(depurado)$(en_marcha)" ] || falla "queda algo del depurador después de terminar el programa: $(ps -o pid,args -p "$(echo $(depurado) $(en_marcha) | tr ' ' ,)")"
     foto 8-terminado
+    # Un programa que lee: le llega lo que se escribe debajo de la salida. El archivo se escribe desde fuera.
+    cp "$(dirname "$0")/lector.blood" "$main"; sleep 2
+    depurar
+    for _ in $(seq 180); do sleep 1; sigue; [ -z "$(depurado)" ] || break; done
+    [ -n "$(depurado)" ] || falla "F6 no arrancó el programa que lee; la salida dice: $(clic -35 -234; portapapeles)"
+    sleep 3; clic 300 -43; escribe "Ana"; intro
+    for _ in $(seq 30); do sleep 1; clic -35 -234; dicho=$(portapapeles); [[ "$dicho" != *"Ana"* ]] || break; done
+    # Puede haberse parado en el punto de parada que había.
+    sleep 1; [ -z "$(depurado)" ] || ejecutar
+    for _ in $(seq 30); do sleep 1; [ -n "$(depurado)$(en_marcha)" ] || break; done
+    clic -35 -234; dicho=$(portapapeles); foto 9-leido
+    [[ "$dicho" == *"Hola, Ana!"* ]] || falla "lo escrito no llegó al programa; la salida dice: $dicho"
+    [ -z "$(depurado)$(en_marcha)" ] || falla "el programa que lee no terminó; la salida dice: $dicho"
+    clic 600 300
     # De donde se usa una función a donde se define, que lo sabe el servidor de lenguaje.
     servidor=$(servidores)
     [ -n "$servidor" ] || falla "no está el servidor de lenguaje"
-    orden f; escribe "suma(Punto { x: 40"; escape; izquierda; definicion; sleep 6; foto 9-definicion
+    orden f; escribe "suma(Punto { x: 40"; escape; izquierda; definicion; sleep 6; foto 10-definicion
     escribe "mi_"; orden s; sleep 1
     grep -q "pub fn mi_suma(p" "$main" || falla "F12 no fue a la definición"
     sleep 1
 fi
-foto 10-final
+foto 11-final
 orden q
 for _ in $(seq 20); do kill -0 $pid 2>/dev/null || break; sleep 0.25; done
 ! kill -0 $pid 2>/dev/null || falla "la ventana no se cerró"

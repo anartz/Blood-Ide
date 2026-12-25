@@ -24,6 +24,9 @@ const MOST_OUTPUT: u64 = 262144
 const RELABEL_UNITS: u64 = 256
 /// Lo que se escribe para el programa y aún no ha leído: no se guarda más que esto.
 const MOST_TYPED: u64 = 65536
+/// Cuánto puede escribir un programa en los archivos que se le dan en lugar de una terminal antes de
+/// terminarlo: nada más le impide llenar el disco.
+const MOST_WRITTEN: u64 = 1073741824
 
 /// Un depurador que se puede ejecutar, y con qué se arranca. `env` se pone por encima del entorno del
 /// propio editor, como `CLAVE=VALOR`.
@@ -200,6 +203,10 @@ pub struct Plan {
     env: Vec<str> = []
     /// Los depuradores que probar, en orden.
     adapters: Vec<Adapter> = []
+    /// Al programa se le dan archivos donde escribir, no una terminal: Windows no tiene ninguna que dar. Y
+    /// cuánto puede escribir en ellos antes de terminarlo.
+    files: bool = false
+    most_written: u64 = MOST_WRITTEN
 }
 
 /// Lo que hace falta para depurar el paquete en el que está `path`.
@@ -229,7 +236,7 @@ pub fn plan_for(path: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Tro
     let mark = hex(std.hash.fnv1a(cwd))
     let dir = join(base, "${plain_name(short(cwd))}-${mark[2..mark.len()]}")
     let name = "${plain_name(entry.replace(".", "-"))}${if std.os.windows() { ".exe" } else { "" }}"
-    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir }
+    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir, files: std.os.windows() }
 }
 
 /// El entorno del editor para una herramienta que trabaja en la carpeta del proyecto: no debe buscar
@@ -306,6 +313,7 @@ pub struct Debugger {
     /// La información de depuración del programa está como la necesita este depurador.
     priv labelled: bool = false
     priv tty: Option<Terminal> = .None
+    priv outputs: Option<Outputs> = .None
     /// La bandeja compartida con quien atiende las tuberías del depurador: `porter`, aquí, salvo que lo
     /// haga un hilo propio (`minded`).
     priv line: Line
@@ -329,6 +337,11 @@ pub struct Debugger {
     priv reports: Vec<Report> = []
     /// Lo que se escribió para el programa y aún no ha leído.
     priv typed: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Donde lee de una tubería: el último byte escrito, si ya se ha escrito el final de todo, y si
+    /// se ha mirado la tubería para ver que el depurador se la dio al programa.
+    priv key: u8 = 0
+    priv shut: bool = false
+    priv seen: bool = false
     priv piece: std.bytes.Bytes = std.bytes.Bytes.new()
     /// Cuándo volver sin que nadie llame.
     priv next: Option<u64> = .None
@@ -361,11 +374,44 @@ pub fn Debugger.open(mut d: Debugger, ref: u64) {
     if d.live { d.talk.open(ref) } else { d.reports.push(.Vars { of: ref, vars: [], more: false }) }
 }
 
+/// Lo que se escribe para un programa que lee de una tubería, como se lo daría una consola de
+/// Windows: cada línea termina como las termina Windows, y el byte que dice que no hay más (4, que
+/// es el que manda Ctrl+D) no se pasa. `last` es el byte anterior a estos. Devuelve si estaba ese
+/// byte: nada de lo que venga después cuenta.
+pub fn as_console(bytes: [u8], mut out: std.bytes.Bytes, mut last: u8) -> bool {
+    for b in bytes {
+        if b == 4u8 { return true }
+        if b == '\n' && last != '\r' { out.push_byte('\r') }
+        out.push_byte(b)
+        last = b
+    }
+    false
+}
+
+/// Si se le puede dar algo que leer al programa: tiene una terminal del editor, o una tubería
+/// que no se ha cerrado.
+pub fn Debugger.typing(d: Debugger) -> bool {
+    if !d.live { return false }
+    if d.tty is .Some(_) { return true }
+    if d.outputs is .Some(f) { f.typing && !d.shut } else { false }
+}
+
 /// Le da al programa algo que leer, como si se tecleara. Falso si no hay manera: no está corriendo, o
-/// no tiene una terminal del editor.
+/// no está en marcha, no tiene ningún sitio del editor de donde leer, o ya se le ha dicho que no hay más.
+///
+/// Una terminal enseña lo que se escribe en ella y sabe qué termina una línea y qué las termina todas.
+/// Donde el programa lee de una tubería, eso se hace aquí.
 pub fn Debugger.type(mut d: Debugger, bytes: [u8]) -> bool {
-    if !d.live || d.tty is .None || d.typed.len() + bytes.len() > MOST_TYPED { return false }
-    d.typed.push_bytes(bytes)
+    if !d.live || d.typed.len() + bytes.len().saturating_mul(2) > MOST_TYPED { return false }
+    if d.tty is .Some(_) {
+        d.typed.push_bytes(bytes)
+        return true
+    }
+    let piped = if d.outputs is .Some(f) { f.typing } else { false }
+    if !piped || d.shut { return false }
+    let from = d.typed.len()
+    d.shut = as_console(bytes, mut d.typed, mut d.key)
+    if d.typed.len() > from { d.reports.push(.Output { bytes: d.typed.view_range(from, d.typed.len()).to_vec(), program: true }) }
     true
 }
 
@@ -381,8 +427,11 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.last = .None
     d.labelled = false
     d.typed.clear()
+    d.key = 0
+    d.shut = false
     d.phase = .Ending
     d.until = now
+    d.next = .Some(now)
     if d.plan.adapters.is_empty() { d.fail(no_adapter()); return }
     std.sys.Fs.make_dir_all(d.plan.dir) catch {
         std.sys.IoError { kind, .. } => {
@@ -427,6 +476,10 @@ fn Debugger.hold_relabel(mut d: Debugger, move r: Relabel) needs { std.os.Libc }
 
 fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
     if std.mem.replace(mut d.tty, .Some(move t)) is .Some(old) { Terminal.close(move old) }
+}
+
+fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { std.sys.Fs, UnixSys } {
+    if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
 }
 
 /// Toma lo que ha escrito un proceso, para enseñarlo: una parte cada vez. Devuelve si había algo.
@@ -551,8 +604,29 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     let (speaks, program) = (a.speaks, a.program.clone())
     let args = a.args.clone()
     let over = a.env.clone()
-    if d.tty is .None { if Terminal.open(ROWS, COLS) is .Some(t) { d.hold_tty(move t) } }
-    let tty: Option<str> = if d.tty is .Some(t) { .Some(t.path.clone()) } else { .None }
+    // Dónde lee y escribe el programa: una terminal del editor, o archivos donde no la hay.
+    let apart = d.plan.files && speaks is .Lldb
+    if apart {
+        if d.outputs is .None {
+            d.seen = false
+            if Outputs.open(d.plan.dir) is .Some(f) { d.hold_outputs(move f) }
+        }
+        if d.outputs is .None {
+            // Sin ellos el depurador le daría al programa una consola encima del editor, y la propia
+            // conversación del editor con el depurador para leer.
+            d.last = .Some(.Failed { why: Trouble {
+                en: "The files the program writes to while it is debugged could not be made in ${d.plan.dir}."
+                es: "No se han podido crear en ${d.plan.dir} los archivos en los que el programa escribe mientras se depura."
+            } })
+            d.phase = .Ending
+            d.until = now
+            return
+        }
+    } else if d.tty is .None {
+        if Terminal.open(ROWS, COLS) is .Some(t) { d.hold_tty(move t) }
+    }
+    let tty: Option<str> = if !apart && d.tty is .Some(t) { .Some(t.path.clone()) } else { .None }
+    let ends: Option<Ends> = if apart && d.outputs is .Some(f) { .Some(Ends { input: f.input.clone(), output: f.output.clone(), errors: f.errors.clone() }) } else { .None }
     if speaks is .Gdb {
         if tty is .Some(path) { args.push("-tty=${path}") }
         if !std.os.windows() && !utf8_locale() { over.push("LC_ALL=C.UTF-8") }
@@ -569,7 +643,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
         }
     }
     let launch = Launch {
-        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty,
+        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty, bare: ends is .Some(_), ends: move ends,
         ours: d.plan.cwd.clone(), theirs: real_path(d.plan.cwd), wide: !std.os.windows(),
     }
     d.talk = Talk.new(speaks, move launch, d.lang)
@@ -580,6 +654,8 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     d.asked = 0
     d.note = ""
     d.phase = .Starting
+    // El saludo sale en la próxima vuelta: sin pedirla, nadie lo diría hasta que se tocara una tecla.
+    d.next = .Some(now)
 }
 
 /// Deja un proceso que atender, o ninguno, en lugar del que había, que se termina.
@@ -589,15 +665,46 @@ fn Debugger.put(mut d: Debugger, move c: Option<std.sys.IoChild>) needs { std.sy
 }
 
 /// Lo que ha escrito el programa en su terminal, y lo que se escribió para él.
-fn Debugger.terminal(mut d: Debugger) -> bool needs { std.os.Libc } {
-    let .Some(t) = std.mem.take(mut d.tty) else { return false }
-    if !d.typed.is_empty() {
-        let n = t.write(d.typed.view_of())
-        d.typed.consume(std.num.min<u64>(n, d.typed.len()))
-    }
+fn Debugger.terminal(mut d: Debugger) -> bool needs { std.sys.Fs, std.os.Libc, UnixSys } {
     d.piece.clear()
-    let n = t.read(mut d.piece, MOST_OUTPUT)
-    d.hold_tty(move t)
+    if std.mem.take(mut d.tty) is .Some(t) {
+        if !d.typed.is_empty() {
+            let n = t.write(d.typed.view_of())
+            d.typed.consume(std.num.min<u64>(n, d.typed.len()))
+        }
+        let _ = t.read(mut d.piece, MOST_OUTPUT)
+        d.hold_tty(move t)
+    } else if std.mem.take(mut d.outputs) is .Some(f) {
+        // No antes de que el depurador los haya abierto para el programa.
+        let there = !(d.talk.status is .Starting) || !d.live
+        if there { let _ = f.read(mut d.piece, MOST_OUTPUT) }
+        // El depurador abre la tubería para el programa al arrancarlo. Si no la tiene nadie, el programa
+        // lee de donde lee el depurador, que es lo que le dice el editor.
+        let unread = f.typing && there && d.live && !d.seen && !f.taken()
+        if f.typing && there { d.seen = true }
+        if f.typing && d.seen && !unread {
+            if !d.typed.is_empty() {
+                let n = f.write(d.typed.view_of())
+                d.typed.consume(std.num.min<u64>(n, d.typed.len()))
+            }
+            if d.shut && d.typed.is_empty() { f.finish() }
+        }
+        let flood = d.live && d.last is .None && f.weight() > d.plan.most_written
+        d.hold_outputs(move f)
+        if unread && d.last is .None {
+            d.fail(Trouble {
+                en: "The program was ended: the debugger did not give it the editor's pipe to read from, and it could have read what the editor says to the debugger."
+                es: "Se ha terminado el programa: el depurador no le ha dado para leer la tubería del editor, y podría haber leído lo que el editor le dice al depurador."
+            })
+        }
+        if flood {
+            d.fail(Trouble {
+                en: "The program was ended: it had written more than a gigabyte, and here what it writes while it is debugged is kept in files."
+                es: "Se ha terminado el programa: había escrito más de un gigabyte, y aquí lo que escribe mientras se depura se guarda en archivos."
+            })
+        }
+    }
+    let n = d.piece.len()
     if n > 0 { d.reports.push(.Output { bytes: d.piece.view_of().to_vec(), program: true }) }
     n > 0
 }
@@ -613,6 +720,8 @@ fn Debugger.wind_up(mut d: Debugger, now: u64) {
 /// La sesión con un depurador: lo que va hacia él y lo que viene de él, sin esperar a ninguna de las dos cosas.
 fn Debugger.debugging(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     let wrote = d.terminal()
+    // El programa ha escrito más de lo que se puede guardar.
+    if d.last is .Some(_) && !(d.phase is .Ending) { d.wind_up(now) }
     let n = d.line.give(d.talk.pending(HELD), true)
     d.talk.wrote(n)
     if !d.minded { let _ = d.porter.carry(d.line) } else if n > 0 { d.line.ring() }
@@ -730,6 +839,7 @@ fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
         return
     }
     if std.mem.take(mut d.tty) is .Some(t) { Terminal.close(move t) }
+    if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     d.clear()
     d.talk = Talk.idle()
     d.typed.clear()
@@ -777,11 +887,15 @@ pub fn Debugger.poll(mut d: Debugger, now: u64) -> Vec<Report> needs { std.sys.F
 /// Termina lo que haya, ahora, y lo devuelve todo: para cuando se cierra el editor.
 pub fn Debugger.stop(move d: Debugger) needs { std.sys.Fs, std.sys.Process, std.os.Libc, UnixSys } {
     if d.live && !d.line.gone() && d.talk.pid != 0 { end_group(d.talk.pid) }
+    // Lo que está abierto en la carpeta se cierra antes de que la carpeta desaparezca.
+    if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
+    if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
     d.clear()
-    let Debugger { line, porter, minded, build, tool, relabel, tty, .. } = move d
+    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, .. } = move d
     if move build is .Some(c) { std.sys.IoChild.abort(move c) }
     if move tool is .Some(c) { std.sys.IoChild.abort(move c) }
     if move relabel is .Some(r) { Relabel.close(move r) }
+    if move outputs is .Some(f) { Outputs.close(move f) }
     if move tty is .Some(t) { Terminal.close(move t) }
     if line.swap(.None) is .Some(old) { std.sys.IoChild.abort(move old) }
     if minded { line.quit() }
@@ -855,6 +969,8 @@ pub struct Watch {
     trouble: Option<Trouble> = .None
     /// El número que le da el sistema al programa mientras corre. Cero cuando no hay ninguno.
     pid: u64 = 0
+    /// Se le puede dar algo que leer al programa: véase `Debugger.typing`.
+    typing: bool = false
     /// Cuántas veces se ha parado o ha seguido el programa, en total.
     turns: u64 = 0
     /// Cuándo tiene que volver el bucle para escuchar al depurador.
@@ -1003,6 +1119,7 @@ pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, 
     if bug.phase != app.watch.phase { news = true }
     app.watch.phase = bug.phase
     app.watch.pid = bug.pid()
+    app.watch.typing = bug.typing()
     app.watch.wake = bug.wake()
     news
 }
