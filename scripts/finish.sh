@@ -45,7 +45,7 @@ case "$target" in
             -Wl,-STACK:8388608 -Wl,-OPT:REF -Wl,-OPT:SAFEICF -Wl,-DEBUG:NONE)
         libs=(kernel32 synchronization bcrypt ws2_32 legacy_stdio_definitions msvcrt ucrt vcruntime)
         if [ "$kind" = window ]; then
-            libs+=(d3d12 dxgi dwrite dcomp dwmapi imm32 ole32 oleaut32 dxguid user32 gdi32 uuid shell32 advapi32)
+            libs+=(dwrite dwmapi imm32 ole32 oleaut32 user32 gdi32 shell32 advapi32)
             link+=(-Wl,-SUBSYSTEM:WINDOWS -Wl,-ENTRY:mainCRTStartup)
         fi
         # The name and author belong to the IDE: the Blood compiler, which has no window, does not get them.
