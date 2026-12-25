@@ -9,17 +9,6 @@ namespace host.linux
 
 const TICK_NS: u64 = 8333333
 
-/// What is known of the keyboard: xkbcommon's state, and the last release, to tell a repeat.
-@derive(Copy)
-pub struct Keys {
-    ctx: u64
-    map: u64
-    state: u64
-    rel_key: u8
-    rel_time: u32
-    has_rel: bool
-}
-
 pub struct Shell {
     conn: u64
     win: u32
@@ -133,9 +122,6 @@ fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> n
     let _ = Xcb.create_gc(conn, gc, win, 0u32, [])
     let atoms = atoms(conn)
     if atoms[WM_PROTOCOLS] != 0u32 && atoms[WM_DELETE_WINDOW] != 0u32 { let _ = Xcb.change_property_atoms(conn, 0u8, win, atoms[WM_PROTOCOLS], ATOM_ATOM, 32u8, 1u32, [atoms[WM_DELETE_WINDOW]]) }
-    let ctx = Xkb.context_new(0)
-    let map = if ctx != 0 { Xkb.keymap_from_names(ctx, 0, 0) } else { 0 }
-    let state = if map != 0 { Xkb.state_new(map) } else { 0 }
     let .Some(text) = Text.open(1.0) else {
         Xcb.disconnect(conn)
         return .None
@@ -143,7 +129,7 @@ fn open_on_x(w_pt: u32, h_pt: u32, title: [u8], hidden: bool) -> Option<Shell> n
     let s = Shell {
         conn, win, gc, root, depth, screen_w: u16_at(screen, 20).to_u32(), screen_h: u16_at(screen, 22).to_u32(), atoms
         w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, visible: !hidden, focused: false, dead: false, animating: false, repaint: false, next_tick: 0
-        title: clean_title(title), keys: Keys { ctx, map, state, rel_key: 0u8, rel_time: 0u32, has_rel: false }
+        title: clean_title(title), keys: Keys.open(conn, root)
         inbox: host.Queue.new(), text: move text, canvas: host.Canvas.new(w_pt.to_u64(), h_pt.to_u64(), 1.0)
         runs: [], glyphs: [], atlas_epoch: 0, clip: Clip.new(), randr: extension(conn, b"RANDR") is .Some(_), shared: Shared.new(extension(conn, b"MIT-SHM")), owed: NONE, way: Way.none()
         frames: 0, shape_ns: 0, paint_ns: 0, show_ns: 0, tiles: 0, undrawn: 0
@@ -211,9 +197,7 @@ pub fn close(move s: Shell) needs { Wl, Xcb, Shm, Xkb, Ft, Hb, C, std.Unsafe } {
     s.way.close()
     let Shell { conn, win, keys, text, .. } = move s
     Text.close(move text)
-    if keys.state != 0 { Xkb.state_unref(keys.state) }
-    if keys.map != 0 { Xkb.keymap_unref(keys.map) }
-    if keys.ctx != 0 { Xkb.context_unref(keys.ctx) }
+    Keys.close(move keys)
     if conn == 0 { return }
     let _ = Xcb.destroy_window(conn, win)
     let _ = Xcb.flush(conn)
@@ -241,60 +225,6 @@ fn fp16(v: f32) -> i32 {
     std.f32.round(std.f32.clamp(v * 16.0, -160000000.0, 160000000.0)).to_i32()
 }
 
-/// The code `ui` knows a named key by: the Mac's.
-fn named_key(sym: u32) -> i32 {
-    if sym == 0xff09u32 || sym == 0xfe20u32 { return 9 }
-    if sym == 0xff0du32 || sym == 0xff8du32 { return 13 }
-    if sym == 0xff1bu32 { return 27 }
-    if sym == 0xff08u32 { return 127 }
-    if sym == 0x20u32 { return 32 }
-    if sym == 0xff52u32 { return 0xF700 }
-    if sym == 0xff54u32 { return 0xF701 }
-    if sym == 0xff51u32 { return 0xF702 }
-    if sym == 0xff53u32 { return 0xF703 }
-    if sym >= 0xffbeu32 && sym <= 0xffc9u32 { return 0xF704 + (sym - 0xffbeu32).to_i32() }
-    if sym == 0xffffu32 || sym == 0xff9fu32 { return 0xF728 }
-    if sym == 0xff50u32 || sym == 0xff95u32 { return 0xF729 }
-    if sym == 0xff57u32 || sym == 0xff9cu32 { return 0xF72B }
-    if sym == 0xff55u32 || sym == 0xff9au32 { return 0xF72C }
-    if sym == 0xff56u32 || sym == 0xff9bu32 { return 0xF72D }
-    0
-}
-
-fn key_mods(state: u64) -> u32 needs { Xkb } {
-    let m = 0u32
-    if Xkb.mod_active(state, c"Control", 8) > 0 { m = m | host.MOD_CMD }
-    if Xkb.mod_active(state, c"Shift", 8) > 0 { m = m | host.MOD_SHIFT }
-    if Xkb.mod_active(state, c"Mod1", 8) > 0 { m = m | host.MOD_ALT }
-    if Xkb.mod_active(state, c"Mod4", 8) > 0 { m = m | host.MOD_CTRL }
-    m
-}
-
-/// One pressed key as the event the Mac host would send for it.
-fn key_down(mut s: Shell, key: u32, repeat: bool) needs { Xkb, C } {
-    if s.keys.state == 0 { return }
-    let sym = Xkb.one_sym(s.keys.state, key)
-    let text = Xkb.utf32(s.keys.state, key)
-    let mods = key_mods(s.keys.state)
-    let ev_mods = if repeat { mods | host.MOD_REPEAT } else { mods }
-    let ts = now_ns()
-    let named = named_key(sym)
-    let primary = (mods & host.MOD_CMD) != 0u32
-    // The chords the window owns, as the Mac's menu bar owns Quit and Enter Full Screen.
-    if primary && (mods & host.MOD_CTRL) == 0u32 && (sym == 113u32 || sym == 81u32) {
-        let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, ts))
-    } else if named != 0 {
-        let _ = s.inbox.push(host.event(host.EV_KEY, ev_mods, named, 0, ts))
-    } else if (mods & (host.MOD_CMD | host.MOD_CTRL)) != 0u32 {
-        // Ctrl or Super chords name the key as pressed, lowercase, so Ctrl+K is 'k' with or without Shift.
-        let ch = Xkb.sym_to_utf32(sym)
-        if ch >= 65u32 && ch <= 90u32 { ch += 32u32 }
-        if ch >= 32u32 && ch < 0xF700u32 { let _ = s.inbox.push(host.event(host.EV_KEY, ev_mods, ch.to_i32(), 0, ts)) }
-    } else if text >= 32u32 && text != 127u32 && (text < 0xD800u32 || text > 0xDFFFu32) && (text < 0xF700u32 || text > 0xF8FFu32) && text <= 0x10FFFFu32 {
-        let _ = s.inbox.push(host.event(host.EV_TEXT, ev_mods, 0, text.to_i32(), ts))
-    }
-}
-
 /// Takes what the server has sent, queues it as `ui`'s events, and shows what is owed. An answer
 /// that showing had to wait for may bring events along with it, that no wait would tell of.
 fn pump(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
@@ -309,6 +239,7 @@ fn take_events(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
         if ev == 0 { break }
         let raw = u8_at(ev, 0)
         let kind = raw & 0x7Fu8
+        s.keys.heed(ev, kind)
         if kind == 33u8 {
             if s.atoms[WM_DELETE_WINDOW] != 0u32 && u32_at(ev, 8) == s.atoms[WM_PROTOCOLS] && u32_at(ev, 12) == s.atoms[WM_DELETE_WINDOW] {
                 let _ = s.inbox.push(host.event(host.EV_QUIT, 0u32, 0, 0, now_ns()))
@@ -319,23 +250,15 @@ fn take_events(mut s: Shell) needs { Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
             let nh = std.f32.round(u16_at(ev, 22).to_f32() / es)
             if nw >= 1.0 && nh >= 1.0 { set_size(mut s, nw.to_u32(), nh.to_u32()) }
         } else if kind == 2u8 {
-            let detail = u8_at(ev, 1)
-            let time = u32_at(ev, 4)
-            let state = u16_at(ev, 28)
-            let repeat = s.keys.has_rel && s.keys.rel_key == detail && s.keys.rel_time == time
-            s.keys.has_rel = false
-            if s.keys.state != 0 {
-                let _ = Xkb.update_mask(s.keys.state, (state & 0xFFu16).to_u32(), 0u32, 0u32, 0u32, 0u32, ((state >> 13) & 3u16).to_u32())
-                key_down(mut s, detail.to_u32(), repeat)
-            }
+            let repeat = s.keys.pressed(ev)
+            key_down(mut s, u8_at(ev, 1).to_u32(), repeat)
         } else if kind == 3u8 {
-            s.keys.rel_key = u8_at(ev, 1)
-            s.keys.rel_time = u32_at(ev, 4)
-            s.keys.has_rel = true
+            s.keys.released(ev)
         } else if kind == 9u8 || kind == 10u8 {
             s.keys.has_rel = false
             // A keyboard grab (a menu, a drag of the window manager's) or the pointer's own focus moves no focus.
             if u8_at(ev, 8) == 0u8 && u8_at(ev, 1) != 5u8 {
+                s.keys.unfocus()
                 let on = kind == 9u8
                 if s.focused != on {
                     s.focused = on
@@ -379,10 +302,15 @@ fn catch_up(mut s: Shell) needs { Wl, Xcb, Shm, Xkb, Mem, C, std.Unsafe } {
     if s.on_wayland() {
         way_pump(mut s)
         way_repeat(mut s)
-        return
+    } else {
+        pump(mut s)
+        if Xcb.has_error(s.conn) != 0 { die(mut s) }
     }
-    pump(mut s)
-    if Xcb.has_error(s.conn) != 0 { die(mut s) }
+    // The keyboard only notes the chord for full screen: the window is what goes there.
+    if s.keys.full {
+        s.keys.full = false
+        if !s.dead { let _ = toggle_fullscreen(mut s) }
+    }
 }
 
 fn ms_until(when: u64, now: u64) -> i32 {
