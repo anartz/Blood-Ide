@@ -21,18 +21,23 @@ SUDO=
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
+# Without restarting the services of the system, which some versions of Ubuntu do after installing: the
+# network's among them, in the middle of what is being downloaded here.
+get() { $SUDO env NEEDRESTART_SUSPEND=1 apt-get install -y -qq "$@"; }
+
 say "System packages"
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq git curl ca-certificates unzip clang lld \
+get git curl ca-certificates unzip clang lld \
   libvulkan-dev mesa-vulkan-drivers libwayland-dev wayland-protocols \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev 'libxcb-*-dev' libx11-xcb-dev \
   libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu fonts-jetbrains-mono
 
-# The graphics library uses `#embed`, which clang understands from version 19.
+# The window library needs clang 19 or later.
 cc=clang
-if ! printf '#embed "/dev/null"\n' | clang -std=c23 -fsyntax-only -x c - 2>/dev/null; then
+version=$(clang -dumpversion)
+if [ "${version%%.*}" -lt 19 ]; then
   cc=clang-19
-  $SUDO apt-get install -y -qq clang-19 lld-19
+  get clang-19 lld-19
 fi
 
 if [ -f /usr/local/lib/libwgpu_native.so ] && [ -f /usr/local/include/webgpu/webgpu.h ]; then
