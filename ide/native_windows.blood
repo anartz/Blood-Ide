@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que el IDE le pide a Windows y la biblioteca de Blood no ofrece.
+namespace ide
+
+@repr(C) @derive(Copy)
+struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+
+pub extern service WindowsSys {
+    fn has_feature(feature: u32) -> i32 = "IsProcessorFeaturePresent"
+    fn ui_language() -> u16 = "GetUserDefaultUILanguage"
+    fn active_window() -> u64 = "GetActiveWindow"
+    fn message_box(owner: u64, @ptr text: [u16], @ptr title: [u16], kind: u32) -> i32 = "MessageBoxW"
+    fn com_start(reserved: u64, how: u32) -> i32 = "CoInitializeEx"
+    fn com_end() = "CoUninitialize"
+    fn com_free(at: u64) = "CoTaskMemFree"
+    fn com_new(class: Guid, outer: u64, place: u32, kind: Guid, mut out: u64) -> i32 = "CoCreateInstance"
+    @indirect fn release(method: u64, this: u64) -> u32
+    @indirect fn give(method: u64, this: u64, value: u64) -> i32
+    @indirect fn give_text(method: u64, this: u64, @ptr text: [u16]) -> i32
+    @indirect fn take_u32(method: u64, this: u64, mut out: u32) -> i32
+    @indirect fn take_at(method: u64, this: u64, mut out: u64) -> i32
+    @indirect fn take_as(method: u64, this: u64, how: u32, mut out: u64) -> i32
+}
+
+// El lugar de cada método en las tablas de IFileOpenDialog e IShellItem.
+const RELEASE: u64 = 2
+const SHOW: u64 = 3
+const SET_OPTIONS: u64 = 9
+const GET_OPTIONS: u64 = 10
+const SET_TITLE: u64 = 17
+const GET_RESULT: u64 = 20
+const GET_NAME: u64 = 5
+
+/// El texto como lo quiere Windows, con su cero al final.
+fn wide(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0u16)
+    out
+}
+
+/// El código de un método de un objeto: lo primero que hay en él es la dirección de la tabla de sus métodos.
+fn method(this: u64, place: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(this).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(place)
+}
+
+/// Si el procesador tiene AVX2. Los que lo tienen traen también el resto de lo que Blood da por hecho.
+fn windows_avx2() -> bool needs { WindowsSys } { if std.os.target() is .Windows { WindowsSys.has_feature(40u32) != 0i32 } else { false } }
+
+/// El idioma de Windows, o nada si no es ninguno de los que importan aquí.
+fn windows_language() -> str needs { WindowsSys } {
+    if std.os.target() is .Windows {
+        // El resto del número es el país.
+        match WindowsSys.ui_language().to_u32() & 0x3ffu32 {
+            0x0au32 => "es"
+            0x03u32 => "ca"
+            0x2du32 => "eu"
+            0x56u32 => "gl"
+            _ => ""
+        }
+    } else { "" }
+}
+
+fn windows_alert(text: str) needs { WindowsSys } {
+    if std.os.target() is .Windows { let _ = WindowsSys.message_box(0u64, wide(text), wide("Fleam Code Editor"), 0x10u32) }
+}
+
+/// La ventana de Windows para elegir una carpeta.
+fn windows_folder(title: str) -> Option<str> needs { WindowsSys, std.Unsafe } {
+    if std.os.target() is .Windows {
+        // Un solo hilo para sus ventanas, y sin el antiguo OLE1.
+        let started = WindowsSys.com_start(0u64, 6u32)
+        defer if started >= 0i32 { WindowsSys.com_end() }
+        let class = Guid { a: 0xdc1c5a9cu32, b: 0xe88au16, c: 0x4ddeu16, d: [0xa5u8, 0xa1u8, 0x60u8, 0xf8u8, 0x2au8, 0x20u8, 0xaeu8, 0xf7u8] }
+        let kind = Guid { a: 0xd57c7288u32, b: 0xd4adu16, c: 0x4768u16, d: [0xbeu8, 0x02u8, 0x9du8, 0x96u8, 0x95u8, 0x32u8, 0xd9u8, 0x60u8] }
+        let dialog = 0u64
+        if WindowsSys.com_new(class, 0u64, 1u32, kind, mut dialog) < 0i32 || dialog == 0u64 { return .None }
+        defer { let _ = WindowsSys.release(method(dialog, RELEASE), dialog) }
+        let options = 0u32
+        let _ = WindowsSys.take_u32(method(dialog, GET_OPTIONS), dialog, mut options)
+        // Carpetas, solo de verdad, que existan.
+        let _ = WindowsSys.give(method(dialog, SET_OPTIONS), dialog, (options | 0x860u32).to_u64())
+        let _ = WindowsSys.give_text(method(dialog, SET_TITLE), dialog, wide(title))
+        if WindowsSys.give(method(dialog, SHOW), dialog, WindowsSys.active_window()) < 0i32 { return .None }
+        let item = 0u64
+        if WindowsSys.take_at(method(dialog, GET_RESULT), dialog, mut item) < 0i32 || item == 0u64 { return .None }
+        defer { let _ = WindowsSys.release(method(item, RELEASE), item) }
+        let path = 0u64
+        if WindowsSys.take_as(method(item, GET_NAME), item, 0x80058000u32, mut path) < 0i32 || path == 0u64 { return .None }
+        defer WindowsSys.com_free(path)
+        let units: Vec<u16> = []
+        let from = std.ffi.Ptr.from_raw<u16>(path)
+        loop {
+            let unit = from.read_at(units.len())
+            if unit == 0u16 { break }
+            units.push(unit)
+        }
+        .Some(std.utf16.utf16_to_utf8_lossy(units))
+    } else { .None }
+}

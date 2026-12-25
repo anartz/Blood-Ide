@@ -124,6 +124,7 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
 ## Desarrollo
 
 ```sh
+scripts/biblioteca.sh
 blood check ide
 blood test ide
 blood lint ide
@@ -150,12 +151,13 @@ El código del IDE está en `ide/`:
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
-| `native.blood`, `native/` | Lo que cada sistema hace a su manera |
+| `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
 
 Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
 
 | Guion | Qué hace |
 |---|---|
+| `biblioteca.sh` | Trae los paquetes de Blood que usa el IDE |
 | `generar.sh` | En Linux, genera el código del IDE para Windows y Mac |
 | `terminar.sh` | En Windows o Mac, lo convierte en programa |
 | `compilador.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
@@ -166,7 +168,8 @@ GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al public
 versión en GitHub, `publicar.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
 en `licencias/`.
 
-`pkg/` contiene copias de paquetes de Blood 0.0.19 (licencia MIT, `pkg/LICENSE`), con estos arreglos:
+El IDE está escrito en Blood. La ventana la dibuja con la biblioteca del propio Blood, `ui`, que no está
+en este repositorio: `scripts/biblioteca.sh` la trae de Blood 0.0.19 a `pkg/` y le aplica estos arreglos:
 
 - `patches/dead-keys.patch`: escribir tildes en Linux. Incluido en Blood desde la 0.0.21.
 - `patches/old-cpu.patch`: dibujar la ventana en Linux con procesadores de 2011.
@@ -195,4 +198,5 @@ distribuyes, con cambios o sin ellos:
 - comparte tu versión con esta misma licencia y con su código;
 - indica que la has modificado, si es el caso.
 
-`pkg/` y `patches/` son de Blood y siguen con su licencia MIT.
+Los paquetes de Blood que trae `scripts/biblioteca.sh`, y `patches/`, siguen con la licencia MIT de Blood
+(`licencias/blood`).

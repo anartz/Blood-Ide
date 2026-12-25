@@ -42,5 +42,4 @@ fi
 cp "$here/../LICENSE" "$here/../NOTICE" "$dir/"
 # El IDE lleva dentro partes de Blood, y en Linux va además con wgpu-native.
 cp -R "$here/../licencias" "$dir/licencias"
-cp "$here/../pkg/LICENSE" "$dir/licencias/blood/LICENSE"
 [ "$system" = linux ] || rm -r "$dir/licencias/wgpu-native"

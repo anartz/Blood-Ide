@@ -23,7 +23,7 @@ trap 'rm -rf "$tmp"' EXIT
 
 say "Paquetes del sistema"
 $SUDO apt-get update -qq
-$SUDO apt-get install -y -qq curl ca-certificates unzip clang lld \
+$SUDO apt-get install -y -qq git curl ca-certificates unzip clang lld \
   libvulkan-dev mesa-vulkan-drivers libwayland-dev wayland-protocols \
   libxkbcommon-dev libxkbcommon-x11-dev libxcb1-dev 'libxcb-*-dev' libx11-xcb-dev \
   libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu fonts-jetbrains-mono
@@ -58,5 +58,7 @@ else
   sh "$tmp/install.sh" --version "$BLOOD_VERSION"
   say "Añade Blood a tu PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
 fi
+
+"$(dirname "$0")/biblioteca.sh"
 
 say "Listo. Compila el IDE con:  BLOOD_CC=$cc blood build ide.main -o fleam"
