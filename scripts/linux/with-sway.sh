@@ -10,6 +10,7 @@ cat > "$dir/config" <<'END'
 output HEADLESS-1 resolution 1280x800 position 0,0
 default_border none
 default_floating_border none
+for_window [title="^alone$"] floating enable
 xwayland disable
 END
 export XDG_RUNTIME_DIR=$dir WLR_BACKENDS=headless WLR_RENDERER=pixman WLR_LIBINPUT_NO_DEVICES=1
