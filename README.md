@@ -9,7 +9,7 @@ For Linux, Windows and Mac, in English and Spanish.
 
 Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used for bloodletting.
 
-![Fleam with its own code open and its tests passing](docs/screenshot.png)
+![Fleam with its own code open: the list of files, each with its icon, and what can go after a dot](docs/screenshot.png)
 
 ## Where it works
 

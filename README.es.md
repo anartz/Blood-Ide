@@ -9,7 +9,7 @@ de la ventana. Para Linux, Windows y Mac, en español y en inglés.
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
 
-![Fleam con su propio código abierto y sus pruebas superadas](docs/captura.png)
+![Fleam con su propio código abierto: la lista de archivos, cada uno con su icono, y lo que puede ir tras un punto](docs/captura.png)
 
 ## En qué equipos funciona
 
@@ -100,6 +100,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
   ni ejecuta los programas del proyecto. Si el proyecto tiene código que escribe código (`@deriver`),
   se calcula dentro del compilador, que lo para si tarda demasiado y no le deja llegar a archivos ni a
   programas.
+- En la lista de archivos, una gota roja es código Blood, una verde son sus pruebas, y una caja, lo que
+  describe el paquete. Estos iconos los dibuja el propio Fleam, en Blood.
 - Los botones sobre la lista de archivos crean un archivo o una carpeta junto a lo que está resaltado, y
   renombran o borran lo que está resaltado. Nunca se pisa algo que ya existe. Borrar pregunta antes y no
   pasa por la papelera.
