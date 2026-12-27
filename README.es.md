@@ -38,6 +38,10 @@ Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple S
 instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
 macOS avisan la primera vez que se abren.
 
+El compilador de Blood está además por separado, para quien escriba en Blood en un equipo sin descarga
+oficial: los Mac con Intel y los PC de antes de 2013 o así, cuyo procesador no tiene AVX2. Son los
+archivos que empiezan por `Blood-`. No es una versión oficial: su `LEEME.txt` dice en qué cambia.
+
 ## Compilarlo en Linux
 
 ```sh
@@ -154,12 +158,11 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Blood aún no se lo describe a los depuradores.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
-- Cambiar el tamaño de la letra.
 
 ## Desarrollo
 
 ```sh
-scripts/library.sh
+bin/forge library
 blood check ide
 blood test ide
 blood lint ide
@@ -197,23 +200,30 @@ El código del IDE está en `ide/`:
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
 
-Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
+Lo que construye Fleam también está escrito en Blood: es el programa de `forge/`, que `scripts/setup.sh`
+deja en `bin/forge`. Blood genera desde Linux el código para los otros sistemas y allí basta con clang
+para terminarlo:
 
-| Guion | Qué hace |
+| Orden | Qué hace |
 |---|---|
-| `library.sh` | Trae los paquetes de Blood que usa el IDE |
-| `generate.sh` | En Linux, genera el código del IDE para Windows y Mac |
-| `finish.sh` | En Windows o Mac, lo convierte en programa |
-| `compiler.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
-| `package.sh` | Junta el IDE y el compilador |
-| `test-window.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge library` | Trae los paquetes de Blood que usa el IDE |
+| `forge generate` | En Linux, genera el código del IDE para Windows y Mac |
+| `forge finish` | En Windows o Mac, lo convierte en programa |
+| `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
+| `forge package` | Junta el IDE y el compilador |
+| `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
+
+En el lenguaje de cada sistema queda solo lo que se ejecuta antes de que haya un Blood allí:
+`scripts/setup.sh`, `scripts/first.sh`, que construye `forge` a partir de su código generado, y lo que
+llevan los paquetes para preparar un equipo.
 
 GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al publicar una
 versión en GitHub, `publish.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
 en `licenses/`.
 
 El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio Blood, `ui`, que no está en
-este repositorio: `scripts/library.sh` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
+este repositorio: `forge library` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
 y habla con el sistema es `host/`, también en Blood, para Linux, Windows y Mac. La de la biblioteca, en
 C y Objective-C, se deja fuera, y `patches/ui-package.blood` es su lista de piezas sin ella.
 
@@ -238,5 +248,5 @@ distribuyes, con cambios o sin ellos:
 - comparte tu versión con esta misma licencia y con su código;
 - indica que la has modificado, si es el caso.
 
-Los paquetes de Blood que trae `scripts/library.sh`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
+Los paquetes de Blood que trae `forge library`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
 (`licenses/blood`).

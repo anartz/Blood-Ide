@@ -1,0 +1,95 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Turning into a program, on Windows or a Mac, the code that `generate` leaves. Only clang is needed.
+namespace forge
+
+/// What a folder of generated code says of itself.
+struct Manifest {
+    target: str = ""
+    flags: Vec<str> = []
+    /// The files of LLVM's code.
+    units: Vec<str> = []
+    /// Those that come from another language, if there is any, each with its options.
+    others: Vec<Other> = []
+}
+
+struct Other { file: str, flags: Vec<str> }
+
+fn parse_manifest(text: str) -> Manifest {
+    let m = Manifest {}
+    let flags: Vec<str> = []
+    for line in text.lines() {
+        let line = line.trim()
+        let first = line.split_whitespace()
+        if line.starts_with("target: ") { m.target = line[8..line.len()].clone() }
+            else if line.starts_with("cflags: ") { m.flags = line[8..line.len()].split_whitespace() }
+            else if line.starts_with("native-cflags: ") { flags = line[15..line.len()].split_whitespace() }
+            else if line.starts_with("native-src: ") && first.len() > 1 { m.others.push(Other { file: first[1].clone(), flags: flags.clone() }) }
+            else if first.len() == 3 && first[0].ends_with(".ll") { m.units.push(first[0].clone()) }
+    }
+    m
+}
+
+/// The options to link for Windows. `runtime` is clang's support library: without AVX, the 16-bit
+/// floating point maths is done there.
+fn windows_link(target: str, out: str, window: bool, runtime: str) -> Vec<str> {
+    let a: Vec<str> = ["--target=${target}", "-fms-runtime-lib=dll", "-fuse-ld=lld", "-Wl,-Brepro", "-Wl,-NODEFAULTLIB:libcmt"]
+    for x in ["-Wl,-STACK:8388608", "-Wl,-OPT:REF", "-Wl,-OPT:SAFEICF", "-Wl,-DEBUG:NONE"] { a.push(x.clone()) }
+    if window { for x in ["-Wl,-SUBSYSTEM:WINDOWS", "-Wl,-ENTRY:mainCRTStartup"] { a.push(x.clone()) } }
+    for x in [".obj/app.res", "-o", out.clone(), "@objects.rsp"] { a.push(x.clone()) }
+    for x in ["kernel32", "synchronization", "bcrypt", "ws2_32", "legacy_stdio_definitions", "msvcrt", "ucrt", "vcruntime"] { a.push("-l${x}") }
+    if window { for x in ["dwrite", "dwmapi", "imm32", "ole32", "oleaut32", "user32", "gdi32", "shell32", "advapi32"] { a.push("-l${x}") } }
+    a.push(runtime.clone())
+    a
+}
+
+/// The options to link for a Mac.
+fn mac_link(flags: Vec<str>, out: str, window: bool) -> Vec<str> {
+    let a: Vec<str> = []
+    // The target with its oldest version of the system, which is among the options to compile.
+    for f in flags { if f.starts_with("--target=") { a = [f.clone()] } }
+    for x in ["-Wl,-dead_strip", "-o", out.clone(), "@objects.rsp", "-lm"] { a.push(x.clone()) }
+    if window { for x in ["AppKit", "QuartzCore", "CoreText", "CoreGraphics", "CoreFoundation", "IOSurface"] { a.push("-framework"); a.push(x.clone()) } }
+    a
+}
+
+/// Builds the program `out` with the code in `from`. `window` says that it is the IDE, and not a program
+/// of the console, as Blood's compiler and this one are.
+fn finish(root: str, from: str, out: str, window: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let dir = whole(from)?
+    let to = whole(out)?
+    let cc = std.sys.Env.var_non_empty("CC") ?? "clang"
+    let m = parse_manifest(read(join(dir, "MANIFEST.txt"))?)
+    let (windows, mac) = (m.target.contains("windows"), m.target.contains("apple"))
+    if !windows && !mac { fail Trouble { text: "it cannot be linked for `${m.target}`" } }
+    remove(join(dir, ".obj"))?
+    let _ = folder(join(dir, ".obj"))?
+
+    let calls: Vec<Call> = []
+    for u in m.units {
+        let args: Vec<str> = ["-c"]
+        for f in m.flags { args.push(f.clone()) }
+        for x in [u.clone(), "-o", ".obj/${u}.o"] { args.push(x.clone()) }
+        calls.push(Call { program: cc.clone(), args: move args, dir: dir.clone() })
+    }
+    for i in 0..m.others.len() {
+        let args: Vec<str> = ["-c"]
+        for f in m.others[i].flags { args.push(f.clone()) }
+        for x in [m.others[i].file.clone(), "-o", ".obj/native-${i + 1}.o"] { args.push(x.clone()) }
+        calls.push(Call { program: cc.clone(), args: move args, dir: dir.clone() })
+    }
+    run_all(calls)?
+    let list = ""
+    for name in names(join(dir, ".obj"))? { list.push("\".obj/${name}\"\n") }
+    write(join(dir, "objects.rsp"), list)?
+
+    let args: Vec<str> = []
+    if windows {
+        // The name and author belong to the IDE: the other programs do not get them.
+        run(Call { program: "llvm-rc", args: ["-FO", "${dir}/.obj/app.res", if window { "fleam.rc" } else { "manifest.rc" }], dir: join(root, "scripts/windows") })?
+        let runtime = answer(Call { program: cc.clone(), args: ["--target=${m.target}", "-rtlib=compiler-rt", "-print-libgcc-file-name"], dir: dir.clone() })?
+        args = windows_link(m.target, to, window, runtime)
+    } else { args = mac_link(m.flags, to, window) }
+    run(Call { program: move cc, args: move args, dir: move dir })?
+    say("Done: ${to}")
+}

@@ -21,6 +21,6 @@ rem The debugger of LLVM does not start without the Python it was built with, an
 for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { '3.' + $Matches[1] } }"') do winget install --exact --id Python.Python.%%v --scope user
 winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 echo.
-echo Done. You can now open fleam.exe
-echo Terminado. Ya puedes abrir fleam.exe
+echo Done.
+echo Terminado.
 pause

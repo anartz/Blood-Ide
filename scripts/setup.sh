@@ -47,6 +47,13 @@ else
   say "Add Blood to your PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
 fi
 
-"$(dirname "$0")/library.sh"
+# From here on, the program of this repository that builds everything, written in Blood.
+say "forge"
+PATH="$HOME/.blood/bin:$PATH"
+export PATH BLOOD_CC=$cc
+cd "$(dirname "$0")/.."
+mkdir -p bin
+(cd forge && blood build forge.main -o ../bin/forge)
+bin/forge library
 
 say "Done. Build the IDE with:  BLOOD_CC=$cc blood build ide.main -o fleam"
