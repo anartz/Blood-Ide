@@ -76,6 +76,12 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Shift+F5 | Stop whatever is running |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
+| Ctrl+/ | Comment the lines, or take the comment away. Where `/` is typed with Shift, Ctrl+Shift+7 or Ctrl+Ç |
+| Alt+↑, Alt+↓ | Move the lines up or down |
+| Shift+Alt+↑, Shift+Alt+↓ | Copy the lines |
+| Ctrl+Shift+K | Delete the lines |
+| Ctrl+Enter, Ctrl+Shift+Enter | A new line under this one, or over it |
+| Ctrl+M | Go to the bracket that goes with the one at the cursor |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
 | Alt+← | Come back (Ctrl+- on a Mac) |
@@ -83,7 +89,7 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Tab | Accept the suggestion |
 | Ctrl+Q | Quit |
 
-On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
+On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and Ctrl+-. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.
@@ -148,6 +154,7 @@ The IDE's code is in `ide/`:
 | File | Contents |
 |---|---|
 | `buffer.blood` | Text, cursor, selection, undo |
+| `edits.blood` | Whole lines, comments and pairs of brackets |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |
 | `paths.blood` | Paths with each system's rules |

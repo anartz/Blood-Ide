@@ -31,6 +31,9 @@ pub struct Doc {
     menu: Option<Menu> = .None
     /// The version of the text that the marks of the server are about.
     judged: Option<u64> = .None
+    /// The bracket at the cursor and the one that goes with it, and what the text and the cursor were then.
+    pair: Option<(Pos, Pos)> = .None
+    paired: Option<(u64, Pos, Pos)> = .None
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
@@ -106,13 +109,25 @@ pub fn Doc.line_under(d: Doc, y: f32) -> Option<u64> {
 
 /// What the keyboard can ask for inside the editor.
 @derive(Copy, Eq)
-pub enum Cmd { Go { to: Move, extend: bool }, Back { word: bool }, Delete { word: bool }, Enter, Tab, Untab, Space, All, Copy, Cut, Paste, Undo, Redo, Complete, Escape }
+pub enum Cmd {
+    Go { to: Move, extend: bool }, Back { word: bool }, Delete { word: bool }, Enter, Tab, Untab, Space, All, Copy, Cut, Paste, Undo, Redo, Complete, Escape
+    /// With whole lines: move them, copy them, delete them, comment them, or open a new one.
+    Carry { down: bool }, Double { down: bool }, Drop, Comment, Open { above: bool }
+    /// To the other bracket of the pair.
+    Cross
+}
 
 /// The command of a key. On Windows and Linux the Ctrl key arrives as `cmd`, like ⌘ on a Mac.
 pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos()) -> Option<Cmd> {
     // Ctrl+Space asks for suggestions, also on a Mac, where ⌘ and the space bar belong to the system.
     if key is .Space && (mods.cmd || mods.ctrl) && !mods.opt { return .Some(.Complete) }
     if key is .Escape { return .Some(.Escape) }
+    // And Ctrl+M crosses to the other bracket: ⌘M belongs to the window.
+    if key is .Char { ch: 109u32 } && !mods.shift && !mods.opt && mods.cmd == !mac && mods.ctrl == mac { return .Some(.Cross) }
+    if key is .Up | .Down && mods.opt && !mods.cmd && !mods.ctrl {
+        let down = key is .Down
+        return .Some(if mods.shift { .Double { down } } else { .Carry { down } })
+    }
     if mac && (mods.opt || mods.cmd) && !mods.ctrl {
         if mac_command(key, mods) is .Some(cmd) { return .Some(cmd) }
     }
@@ -130,7 +145,7 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
         .PageDown => { if ctrl { return .None }; .PageDown(page) }
         .Backspace => return .Some(.Back { word: ctrl })
         .Delete => return .Some(.Delete { word: ctrl })
-        .Enter => return if ctrl { .None } else { .Some(.Enter) }
+        .Enter => return .Some(if ctrl { .Open { above: extend } } else { .Enter })
         .Space => return .Some(.Space)
         .Tab => return if ctrl { .None } else { .Some(if extend { .Untab } else { .Tab }) }
         .Char { ch } => {
@@ -142,13 +157,19 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
                 118u32 => .Some(.Paste)
                 121u32 => .Some(.Redo)
                 122u32 => .Some(if extend { .Redo } else { .Undo })
-                _ => .None
+                107u32 => if extend { .Some(.Drop) } else { .None }
+                _ => if types_slash(ch, extend) { .Some(.Comment) } else { .None }
             }
         }
         _ => return .None
     }
     .Some(.Go { to, extend })
 }
+
+/// Whether a key is the one to comment with: the one that types `/`, by itself or with Shift. A
+/// Spanish or German keyboard has it on the 7 and a French one on the colon, and there the key can come
+/// by what it types alone. On a Spanish keyboard the ç does too: it is where others have a `/` or near.
+fn types_slash(ch: u32, shift: bool) -> bool { ch == 47u32 || (shift && (ch == 55u32 || ch == 58u32)) || ch == 0xE7u32 || ch == 0xC7u32 }
 
 /// What is different on a Mac: ⌥ moves by words and ⌘ goes to the ends.
 fn mac_command(key: ui.KeyIn, mods: ui.Mods) -> Option<Cmd> {
@@ -182,6 +203,12 @@ pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) -> bool needs { ui.WindowHost } 
         .Enter => d.buf.newline()
         .Tab => d.buf.indent()
         .Untab => d.buf.dedent()
+        .Carry { down } => d.buf.carry(down)
+        .Double { down } => d.buf.double(down)
+        .Drop => d.buf.drop_lines()
+        .Open { above } => d.buf.open_line(above)
+        .Comment => { if comment_sign(extension(d.path)) is .Some(sign) { d.buf.comment(sign) } }
+        .Cross => d.cross()
         .Space => d.buf.type_text(" ")
         .All => d.buf.select_all()
         .Complete | .Escape => ()
@@ -357,6 +384,14 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                         at: ui.Rect.new(PAD + a.to_f32() * cell - d.left, at.line.to_f32() * LINE - d.top + 1.0, (z - a).to_f32() * cell, LINE - 2.0)
                         fill: rgb(0x5a4a1cu32), radius: 2.0
                     })
+                }
+            }
+            // The bracket at the cursor and the one that goes with it.
+            if d.pair is .Some((one, other)) {
+                for at in [one, other] {
+                    if at.line < first || at.line >= end { continue }
+                    let left = PAD + visual(d.buf.lines[at.line], at.col).to_f32() * cell - d.left
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left - 0.5, at.line.to_f32() * LINE - d.top + 2.5, cell + 1.0, LINE - 3.0), fill: rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: rgb(0x6b6b78u32) })
                 }
             }
             if from != to {

@@ -1,0 +1,241 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the keyboard does with whole lines: move them, copy them, delete them, comment them and open
+/// new ones. And which bracket goes with which.
+namespace ide
+
+/// How far a bracket looks for its pair, in lines.
+const MOST_APART: u64 = 20000
+
+/// Moves the selected lines over the one above them or under the one below, and the selection with them.
+pub fn Buffer.carry(mut b: Buffer, down: bool) {
+    let (first, last) = b.reach()
+    if if down { last + 1 == b.lines.len() } else { first == 0 } { return }
+    let t = if down { Turn { top: first, mid: last + 1, end: last + 2 } } else { Turn { top: first - 1, mid: first, end: last + 1 } }
+    let (caret, anchor) = (b.caret, b.anchor)
+    let out: Vec<str> = []
+    for i in t.mid..t.end { out.push(b.lines[i].clone()) }
+    for i in t.top..t.mid { out.push(b.lines[i].clone()) }
+    change(mut b, Pos { line: t.top }, Pos { line: t.end - 1, col: b.lines[t.end - 1].len() }, std.text.join(out, "\n"), .Single, .Some(t))
+    b.settle(b.beside(caret, down), b.beside(anchor, down))
+}
+
+/// The same place one line down or up. Past the last line, the end of the text.
+fn Buffer.beside(b: Buffer, p: Pos, down: bool) -> Pos {
+    let line = if down { p.line + 1 } else { p.line - 1 }
+    if line < b.lines.len() { Pos { line, ..p } } else { Pos { line: line - 1, col: b.lines[line - 1].len() } }
+}
+
+/// Copies the selected lines right after them. The cursor goes on in the copy, or stays in the first.
+pub fn Buffer.double(mut b: Buffer, down: bool) {
+    let (first, last) = b.reach()
+    let (caret, anchor) = (b.caret, b.anchor)
+    let end = Pos { line: last, col: b.lines[last].len() }
+    b.edit(end, end, "\n${b.slice(Pos { line: first }, end)}", .Single)
+    let n = if down { last - first + 1 } else { 0 }
+    b.settle(Pos { line: caret.line + n, ..caret }, Pos { line: anchor.line + n, ..anchor })
+}
+
+/// Deletes the selected lines whole. The cursor stays at the same height and, if it can, in the same column.
+pub fn Buffer.drop_lines(mut b: Buffer) {
+    let (first, last) = b.reach()
+    let goal = visual(b.lines[b.caret.line], b.caret.col)
+    let end = Pos { line: last, col: b.lines[last].len() }
+    // The last line goes with the ending of the one before it.
+    let (from, to) = if last + 1 < b.lines.len() { (Pos { line: first }, Pos { line: last + 1 }) }
+        else if first > 0 { (Pos { line: first - 1, col: b.lines[first - 1].len() }, end) }
+        else { (Pos {}, end) }
+    if from == to { return }
+    b.edit(from, to, "", .Single)
+    let line = std.num.min<u64>(first, b.lines.len() - 1)
+    let at = Pos { line, col: col_at(b.lines[line], goal) }
+    b.settle(at, at)
+}
+
+/// A new line under the one of the cursor, or over it, without splitting it.
+pub fn Buffer.open_line(mut b: Buffer, above: bool) {
+    let line = b.caret.line
+    let text = b.lines[line]
+    let indent = text[0..indent_of(text)].clone()
+    if above {
+        let at = Pos { line, col: indent.len() }
+        b.edit(Pos { line }, Pos { line }, "${indent}\n", .Single)
+        b.settle(at, at)
+        return
+    }
+    let deeper = !text.is_empty() && is_open(text.byte(text.len() - 1))
+    let end = Pos { line, col: text.len() }
+    b.edit(end, end, "\n${indent}${if deeper { std.text.repeat(" ", TAB) } else { "" }}", .Single)
+}
+
+/// What starts a comment that goes to the end of the line, in the files with that extension.
+pub fn comment_sign(extension: str) -> Option<str> {
+    match syntax.lang_from_name(extension) {
+        .Blood | .Rust | .WebScript | .C => .Some("//")
+        .Python | .Shell => .Some("#")
+        .Sql => .Some("--")
+        .Json | .Diff => .None
+        .Plain => {
+            for e in ["go", "java", "kt", "cs", "zig", "dart", "scala", "swift"] { if e == extension { return .Some("//") } }
+            for e in ["toml", "yml", "yaml", "rb", "pl", "r", "cmake", "mk", "conf"] { if e == extension { return .Some("#") } }
+            if extension == "lua" { .Some("--") } else { .None }
+        }
+    }
+}
+
+/// Whether a line is commented, starting to look at `at`. A `///` tells what something is: it is not
+/// code that was put aside.
+fn is_commented(line: str, at: u64, sign: str) -> bool {
+    let rest = line[at..line.len()]
+    rest.starts_with(sign) && !(sign == "//" && rest.starts_with("///"))
+}
+
+/// Comments the selected lines or, if they all are, takes the signs away. Blank ones are left alone.
+pub fn Buffer.comment(mut b: Buffer, sign: str) {
+    let (first, last) = b.reach()
+    let at = std.u64.MAX
+    let all = true
+    for i in first..last + 1 {
+        let line = b.lines[i]
+        let n = indent_of(line)
+        if n == line.len() { continue }
+        at = std.num.min<u64>(at, n)
+        if !is_commented(line, n, sign) { all = false }
+    }
+    if at == std.u64.MAX {
+        // Only blanks: on one line, a comment is about to be written.
+        let end = Pos { line: last, col: b.lines[last].len() }
+        if first == last { b.edit(end, end, "${sign} ", .Single) }
+        return
+    }
+    let (caret, anchor) = (b.caret, b.anchor)
+    let alone = caret == anchor
+    let out = ""
+    for i in first..last + 1 {
+        let line = b.lines[i]
+        let n = indent_of(line)
+        if i > first { out.push("\n") }
+        if n == line.len() { out.push(line); continue }
+        let from = if all { n } else { at }
+        let cut: u64 = if !all { 0 } else if n + sign.len() < line.len() && line.byte(n + sign.len()) == ' ' { sign.len() + 1 } else { sign.len() }
+        let add: u64 = if all { 0 } else { sign.len() + 1 }
+        let head: str = line[0..from]
+        let tail: str = line[from + cut..line.len()]
+        out.push(head)
+        if !all { out.push(sign); out.push(" ") }
+        out.push(tail)
+        if caret.line == i { caret.col = nudged(caret.col, from, add, cut, alone) }
+        if anchor.line == i { anchor.col = nudged(anchor.col, from, add, cut, alone) }
+    }
+    b.edit(Pos { line: first }, Pos { line: last, col: b.lines[last].len() }, out, .Single)
+    b.settle(caret, anchor)
+}
+
+/// Where a column ends up when at `from` some bytes come in and others go away. What starts right
+/// there goes with the text, except the end of a selection.
+fn nudged(col: u64, from: u64, add: u64, cut: u64, alone: bool) -> u64 {
+    if col < from || (col == from && !alone) { return col }
+    if col >= from + cut { col + add - cut } else { from }
+}
+
+/// The bracket that goes with one.
+fn partner(c: u8) -> u8 {
+    match c {
+        '(' => ')'
+        ')' => '('
+        '[' => ']'
+        ']' => '['
+        '{' => '}'
+        _ => '{'
+    }
+}
+
+/// Adds to `out` where a line has either of two brackets, leaving aside texts and comments.
+fn brackets(mut lexer: syntax.Lexer, line: str, i: u64, a: u8, z: u8, mut spans: Vec<syntax.Span>, mut out: Vec<Pos>) {
+    spans.clear()
+    syntax.lex_line(mut lexer, line, mut spans)
+    for s in spans {
+        if s.tone is .StringLit | .Comment { continue }
+        for k in s.start..s.end { if line.byte(k) == a || line.byte(k) == z { out.push(Pos { line: i, col: k }) } }
+    }
+}
+
+/// The bracket next to the cursor and the one that goes with it. Between two, the one the cursor is
+/// outside of: the one just closed, or the one about to open. Those in texts and comments do not count.
+pub fn Doc.find_pair(d: Doc) -> Option<(Pos, Pos)> {
+    if d.buf.has_selection() { return .None }
+    let p = d.buf.caret
+    let line = d.buf.lines[p.line]
+    let before = if p.col > 0 { line.byte(p.col - 1) } else { 0u8 }
+    let after = if p.col < line.len() { line.byte(p.col) } else { 0u8 }
+    for (c, right, near) in [(before, false, is_close(before)), (after, true, is_open(after)), (before, false, is_open(before)), (after, true, is_close(after))] {
+        if !near { continue }
+        let at = Pos { line: p.line, col: if right { p.col } else { p.col - 1 } }
+        let other = if is_open(c) { d.closer(at, c) } else { d.opener(at, c) }
+        if other is .Some(to) { return .Some((at, to)) }
+    }
+    .None
+}
+
+/// Where the bracket that opens at `from` closes.
+fn Doc.closer(d: Doc, from: Pos, open: u8) -> Option<Pos> {
+    let mark = std.num.min<u64>(from.line / STRIDE, d.marks.len() - 1)
+    if from.line - mark * STRIDE > MOST_APART { return .None }
+    let lexer = d.marks[mark].lexer
+    let spans: Vec<syntax.Span> = []
+    let spots: Vec<Pos> = []
+    let depth: u64 = 0
+    for i in mark * STRIDE..std.num.min<u64>(from.line + MOST_APART, d.buf.lines.len()) {
+        let line = d.buf.lines[i]
+        spots.clear()
+        brackets(mut lexer, line, i, open, partner(open), mut spans, mut spots)
+        if i < from.line { continue }
+        for s in spots {
+            if depth == 0 { if s == from { depth = 1 }; continue }
+            if line.byte(s.col) == open { depth += 1; continue }
+            depth -= 1
+            if depth == 0 { return .Some(s) }
+        }
+        // It was in a text or in a comment.
+        if depth == 0 { return .None }
+    }
+    .None
+}
+
+/// Where the bracket that closes at `from` opens. The file is read by stretches, from there upwards.
+fn Doc.opener(d: Doc, from: Pos, close: u8) -> Option<Pos> {
+    let mark = std.num.min<u64>(from.line / STRIDE, d.marks.len() - 1)
+    let end = from.line + 1
+    let spans: Vec<syntax.Span> = []
+    let depth: u64 = 0
+    while from.line - mark * STRIDE <= MOST_APART {
+        let lexer = d.marks[mark].lexer
+        let spots: Vec<Pos> = []
+        for i in mark * STRIDE..end { brackets(mut lexer, d.buf.lines[i], i, partner(close), close, mut spans, mut spots) }
+        for k in 0..spots.len() {
+            let s = spots[spots.len() - 1 - k]
+            if depth == 0 { if s == from { depth = 1 }; continue }
+            if d.buf.lines[s.line].byte(s.col) == close { depth += 1; continue }
+            depth -= 1
+            if depth == 0 { return .Some(s) }
+        }
+        if depth == 0 || mark == 0 { return .None }
+        end = mark * STRIDE
+        mark -= 1
+    }
+    .None
+}
+
+/// Works out the pair of brackets to show, if the cursor or the text are not where they were.
+pub fn Doc.match_up(mut d: Doc) {
+    let now = (d.buf.rev, d.buf.caret, d.buf.anchor)
+    if d.paired == .Some(now) { return }
+    d.paired = .Some(now)
+    d.pair = d.find_pair()
+}
+
+/// Takes the cursor to the other bracket of the pair, to the same side of it.
+pub fn Doc.cross(mut d: Doc) {
+    let .Some((at, to)) = d.find_pair() else { return }
+    d.buf.place(Pos { line: to.line, col: if at.col == d.buf.caret.col { to.col } else { to.col + 1 } }, false)
+}

@@ -1,0 +1,327 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+namespace ide
+
+/// A text with the cursor where the `^` is and the other end of the selection where the `~` is.
+fn penned(text: str) -> Buffer {
+    let b = Buffer.new(text.replace("^", "").replace("~", ""))
+    let spots: [Option<Pos>; 2] = [.None; 2]
+    for (i, sign, other) in [(0u64, "^", "~"), (1u64, "~", "^")] {
+        let bare = Buffer.new(text.replace(other, ""))
+        for l in 0..bare.lines.len() {
+            let at = std.text.find_from(bare.lines[l], sign, 0) catch { NotFound {} => continue }
+            spots[i] = .Some(Pos { line: l, col: at })
+        }
+    }
+    let caret = spots[0] ?? Pos {}
+    b.place(spots[1] ?? caret, false)
+    b.place(caret, true)
+    b
+}
+
+/// The other way round.
+fn spelled(b: Buffer) -> str {
+    let out = ""
+    for l in 0..b.lines.len() {
+        if l > 0 { out.push("\n") }
+        let line = b.lines[l]
+        for c in 0..line.len() + 1 {
+            if b.anchor == at(l, c) && b.anchor != b.caret { out.push("~") }
+            if b.caret == at(l, c) { out.push("^") }
+            if c < line.len() && line.floor_char_boundary(c) == c { let one: str = line[c..ui.doc.boundary(line, c + 1, .After)]; out.push(one) }
+        }
+    }
+    out
+}
+
+test "the texts of these tests say what they show" {
+    for text in ["a^b", "~a\nñ^o", "^\n~", "x\n  ^y"] { assert spelled(penned(text)) == text }
+}
+
+test "lines move with their selection, and stop at the ends" {
+    for (from, down, to) in [
+        ("a^b\nc\nd", true, "c\na^b\nd"),
+        ("a\nc^\nd", false, "c^\na\nd"),
+        ("a\n~b\nc^\nd", true, "a\nd\n~b\nc^"),
+        ("a\n^b\nc~\nd", false, "^b\nc~\na\nd"),
+        // A line selected whole ends at the start of the next, which does not move.
+        ("~a\n^b\nc", true, "b\n~a\n^c"),
+        ("~a\n^b", true, "b\n~a^"),
+        ("a\n~b\n^c", false, "~b\n^a\nc"),
+        ("a\nb^", true, "a\nb^"),
+        ("^a\nb", false, "^a\nb"),
+        ("^a", true, "^a"),
+        ("a\n^", false, "^\na"),
+    ] {
+        let b = penned(from)
+        b.carry(down)
+        assert spelled(b) == to
+        if from == to { assert !b.dirty(); continue }
+        assert b.undo() && spelled(b) == from && !b.dirty()
+        assert b.redo() && spelled(b) == to
+    }
+}
+
+test "a line that moves takes its breakpoint and its mark, also when it is undone" {
+    let b = penned("a\n^b\nc\nd")
+    for line in [0u64, 1, 2] { b.toggle_stop(line) }
+    b.flags.push(Flag { line: 1, text: "bad b" })
+    b.flags.push(Flag { line: 3, text: "bad d" })
+    b.toggle_stop(2)
+    b.carry(true)
+    assert b.stops == [0, 2] && b.flags.len() == 2
+    assert b.flags[b.flag_at(2) ?? 9].text == "bad b" && b.flags[b.flag_at(3) ?? 9].text == "bad d"
+    b.carry(true)
+    assert b.lines == ["a", "c", "d", "b"] && b.stops == [0, 3]
+    assert b.flags[b.flag_at(3) ?? 9].text == "bad b" && b.flags[b.flag_at(2) ?? 9].text == "bad d"
+    assert b.undo() && b.undo()
+    assert b.lines == ["a", "b", "c", "d"] && b.stops == [0, 1]
+    assert b.flags[b.flag_at(1) ?? 9].text == "bad b" && b.flags[b.flag_at(3) ?? 9].text == "bad d"
+    assert b.redo() && b.stops == [0, 2]
+    // Two lines over one that also has its own.
+    let b = penned("a\n~b\nc^")
+    b.toggle_stop(0)
+    b.toggle_stop(2)
+    b.carry(false)
+    assert b.lines == ["b", "c", "a"] && b.stops == [1, 2]
+}
+
+test "lines are copied under themselves, and the cursor goes on in the copy or stays" {
+    for (from, down, to) in [
+        ("a^b\nc", true, "ab\na^b\nc"),
+        ("a^b\nc", false, "a^b\nab\nc"),
+        ("~a\nb^\nc", true, "a\nb\n~a\nb^\nc"),
+        ("~a\n^b", true, "a\n~a\n^b"),
+        ("ñ^", true, "ñ\nñ^"),
+        ("^", true, "\n^"),
+    ] {
+        let b = penned(from)
+        b.double(down)
+        assert spelled(b) == to
+        assert b.undo() && spelled(b) == from && b.redo() && spelled(b) == to
+    }
+    // The breakpoint is of the first: the copy has none.
+    let b = penned("a\n^b\nc")
+    b.toggle_stop(1)
+    b.toggle_stop(2)
+    b.double(true)
+    assert b.stops == [1, 3]
+}
+
+test "lines are deleted whole, with their ending or with the one before" {
+    for (from, to) in [
+        ("a\nb^b\nccc", "a\nc^cc"),
+        ("a\nbb^", "a^"),
+        ("a^", "^"),
+        ("~a\nb^\nc", "c^"),
+        ("~a\n^b", "^b"),
+        ("ab\n\tx^\n\tyz", "ab\n\ty^z"),
+        ("a\n^", "^a"),
+    ] {
+        let b = penned(from)
+        b.drop_lines()
+        assert spelled(b) == to
+        assert b.undo() && spelled(b) == from && b.redo() && spelled(b) == to
+    }
+    let b = penned("^")
+    b.drop_lines()
+    assert !b.dirty() && !b.undo()
+    // Their breakpoints go with them.
+    let b = penned("a\n^b\nc")
+    b.toggle_stop(1)
+    b.toggle_stop(2)
+    b.drop_lines()
+    assert b.stops == [1] && b.lines == ["a", "c"]
+}
+
+test "a new line opens under or over the one of the cursor without splitting it" {
+    for (from, above, to) in [
+        ("  a^b\nc", false, "  ab\n  ^\nc"),
+        ("  a^b\nc", true, "  ^\n  ab\nc"),
+        ("fn a^() {\n}", false, "fn a() {\n    ^\n}"),
+        ("^", false, "\n^"),
+        ("^", true, "^\n"),
+    ] {
+        let b = penned(from)
+        b.open_line(above)
+        assert spelled(b) == to
+        assert b.undo() && spelled(b) == from && b.redo() && spelled(b) == to
+    }
+    // Opened over a line with a breakpoint, that goes down with its line.
+    let b = penned("a\n^b")
+    b.toggle_stop(1)
+    b.open_line(true)
+    assert b.stops == [2]
+}
+
+test "comments go in where the least indented line starts, and come out as they went in" {
+    for (from, to) in [
+        ("a^b", "// a^b"),
+        ("    ^ab", "    // ^ab"),
+        ("  ^  ab", "  ^  // ab"),
+        ("~    if a {\n        b\n\n    }^", "~    // if a {\n    //     b\n\n    // }^"),
+        ("~ab\n^c", "~// ab\n^c"),
+        ("  ^", "  // ^"),
+        // What tells about something is not code put aside: it is commented like the rest.
+        ("/// ^a", "// /// ^a"),
+        ("~// a\nb^", "~// // a\n// b^"),
+        ("~\n\n^", "~\n\n^"),
+    ] {
+        let b = penned(from)
+        b.comment("//")
+        assert spelled(b) == to
+        if from != to { assert b.undo() && spelled(b) == from && b.redo() && spelled(b) == to }
+        // Once more and it is as it was.
+        b.comment("//")
+        assert b.text() == penned(from).text()
+    }
+    for (from, to) in [("//a^b", "a^b"), ("// ^", "^"), ("  /^/ ab", "  ^ab"), ("  // ab^", "  ab^"), ("~//a\n  // b^", "~a\n  b^"), ("// //^ a", "//^ a")] {
+        let b = penned(from)
+        b.comment("//")
+        assert spelled(b) == to
+    }
+    let b = penned("  a^")
+    b.comment("#")
+    assert spelled(b) == "  # a^"
+}
+
+test "each kind of file has its own sign for a comment, or none" {
+    assert comment_sign("blood") == .Some("//") && comment_sign("rs") == .Some("//") && comment_sign("swift") == .Some("//")
+    assert comment_sign("py") == .Some("#") && comment_sign("sh") == .Some("#") && comment_sign("toml") == .Some("#")
+    assert comment_sign("sql") == .Some("--") && comment_sign("lua") == .Some("--")
+    assert comment_sign("json") is .None && comment_sign("md") is .None && comment_sign("txt") is .None && comment_sign("") is .None
+}
+
+test "whatever is done with whole lines and what they have, undone, leaves the breakpoints as they were" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let text = ""
+        for i in 0..t.pick(7) + 1 {
+            if i > 0 { text.push("\n") }
+            text.push(["a", "  b", "", "\tñ {", "// c", "    ", "/// d", "  //e"][t.pick(8)])
+        }
+        let b = Buffer.new(text)
+        for l in 0..b.lines.len() { if t.pick(3) == 0 { b.toggle_stop(l) } }
+        let fine = true
+        for _ in 0..t.pick(8) {
+            b.place(Pos { line: t.pick(9), col: t.pick(7) }, false)
+            b.place(Pos { line: t.pick(9), col: t.pick(7) }, t.pick(2) == 0)
+            let (before, stops, rev) = (spelled(b), b.stops.clone(), b.rev)
+            let followed: Vec<str> = []
+            for l in b.stops { followed.push(b.lines[l].clone()) }
+            let moved = false
+            match t.pick(12) {
+                0 => { b.carry(true); moved = true }
+                1 => { b.carry(false); moved = true }
+                2 => b.double(t.pick(2) == 0)
+                3 => b.drop_lines()
+                4 => b.open_line(t.pick(2) == 0)
+                5 => b.newline()
+                6 => b.backspace(t.pick(2) == 0)
+                7 => b.delete(t.pick(2) == 0)
+                8 => b.insert(["x", "", "x\ny", "\n\n", "  x\n"][t.pick(5)])
+                9 => if t.pick(2) == 0 { b.indent() } else { b.dedent() }
+                10 => b.type_text(["k", " ", "}"][t.pick(3)])
+                _ => b.comment("//")
+            }
+            // Each breakpoint is still on the same code, wherever it has gone.
+            if moved {
+                let now: Vec<str> = []
+                for l in b.stops { now.push(b.lines[l].clone()) }
+                now.sort()
+                followed.sort()
+                fine = fine && now == followed
+            }
+            for k in 1..b.stops.len() { fine = fine && b.stops[k - 1] < b.stops[k] }
+            let (after, kept) = (spelled(b), b.stops.clone())
+            if b.rev == rev { fine = fine && after == before; continue }
+            fine = fine && b.undo() && spelled(b) == before && b.stops == stops
+            fine = fine && b.redo() && spelled(b) == after && b.stops == kept
+        }
+        fine
+    }
+}
+
+/// The pair of brackets of a text at its `^`, as the column of each in the whole text.
+fn pair_in(text: str) -> Option<(u64, u64)> {
+    let d = Doc.new("/x/a.blood", "", .None)
+    d.buf = penned(text)
+    d.prime()
+    let .Some((a, z)) = d.find_pair() else { return .None }
+    let head = d.buf.slice(Pos {}, a).len()
+    .Some((head, d.buf.slice(Pos {}, z).len()))
+}
+
+test "the bracket at the cursor finds the one that goes with it" {
+    assert pair_in("^(a)") == .Some((0, 2)) && pair_in("(a)^") == .Some((2, 0))
+    assert pair_in("(^a)") == .Some((0, 2)) && pair_in("(a^)") == .Some((2, 0))
+    assert pair_in("f(a, [b(c)])^") == .Some((11, 1)) && pair_in("f(a, ^[b(c)])") == .Some((5, 10))
+    assert pair_in("fn a() ^{\n    if b { c }\n}") == .Some((7, 24)) && pair_in("fn a() {\n    if b { c }\n}^") == .Some((24, 7))
+    // Between two, the one that was just closed, or the one about to open.
+    assert pair_in("f(g())^)") == .Some((5, 3)) == false && pair_in("f(g()^)") == .Some((4, 3))
+    assert pair_in("a[0]^(1)") == .Some((3, 1)) && pair_in("(^(a))") == .Some((1, 3))
+    // Alone, away from the cursor, or with something selected, there is nothing to show.
+    for text in ["^(a", "a)^", "(a^b)", "~(^a)", "", "^", "^(]", "a^"] { assert pair_in(text) is .None }
+}
+
+test "the brackets of texts and comments are not code" {
+    assert pair_in("^(\")\")") == .Some((0, 4)) && pair_in("(\"(\")^") == .Some((4, 0))
+    assert pair_in("^{ // }\n}") == .Some((0, 7)) && pair_in("{ // {\n}^") == .Some((7, 0))
+    assert pair_in("\"^(\" )") is .None && pair_in("// ^(a)") is .None
+    // One in a text does not hide the one of the code at its other side.
+    assert pair_in("a(\")\"^)") == .Some((5, 1))
+}
+
+test "crossing goes to the same side of the other bracket, and back" {
+    for (from, to) in [("^(a)", "(a^)"), ("(a)^", "(^a)"), ("(^a)", "(a)^"), ("(a^)", "^(a)"), ("a^b", "a^b")] {
+        let d = Doc.new("/x/a.blood", "", .None)
+        d.buf = penned(from)
+        d.cross()
+        assert spelled(d.buf) == to
+        d.cross()
+        assert spelled(d.buf) == from
+    }
+}
+
+test "in a long text the pair is the one that reading it whole gives, whatever is in view" (seed: u64) {
+    verify.property(seed: seed, trials: 40) { mut t =>
+        let text = ""
+        for i in 0..t.pick(400) + 1 {
+            if i > 0 { text.push("\n") }
+            text.push(["fn a() {", "}", "f([1, (2)])", "\"({\" // )", "// {", "\"\"\"", "", "(", ")", "} else {", "ñ[0]", "let x = {"][t.pick(12)])
+        }
+        let d = Doc.new("/x/a.blood", text, .None)
+        // The whole text read once, from the start.
+        let lexer = syntax.start("blood")
+        let spans: Vec<syntax.Span> = []
+        let all: Vec<(Pos, u8)> = []
+        for l in 0..d.buf.lines.len() {
+            let line = d.buf.lines[l]
+            spans.clear()
+            syntax.lex_line(mut lexer, line, mut spans)
+            for s in spans {
+                if s.tone is .StringLit | .Comment { continue }
+                for k in s.start..s.end { let c = line.byte(k); if is_open(c) || is_close(c) { all.push((at(l, k), c)) } }
+            }
+        }
+        let fine = true
+        for _ in 0..30 {
+            if all.is_empty() { break }
+            let k = t.pick(all.len())
+            let (p, c) = all[k]
+            let mate: Option<Pos> = .None
+            let depth: i64 = 0
+            let i = k.to_i64()
+            while i >= 0 && i < all.len().to_i64() && mate is .None {
+                let (q, e) = all[i.to_u64()]
+                if e == c { depth += 1 } else if e == partner(c) { depth -= 1 }
+                if depth == 0 { mate = .Some(q) }
+                i += if is_open(c) { 1 } else { -1 }
+            }
+            d.top = t.pick(400).to_f32() * LINE
+            d.prime()
+            let got = if is_open(c) { d.closer(p, c) } else { d.opener(p, c) }
+            fine = fine && got == mate
+        }
+        fine
+    }
+}

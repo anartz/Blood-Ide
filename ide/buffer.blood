@@ -25,7 +25,27 @@ struct Change {
     caret: Pos
     anchor: Pos
     group: Group
+    /// Two groups of lines that changed places.
+    turn: Option<Turn> = .None
+    /// Where the cursor and the other end of the selection were left, if not at the end of the text.
+    then: Option<(Pos, Pos)> = .None
+    /// What undoing it does not do for the breakpoints by itself.
+    debt: Debt = Debt {}
 }
+
+/// After an edit and its undoing, the breakpoints that have to be put again, for they are lost on the
+/// way, and those to take away, for they end up on a line that had none.
+struct Debt { lost: Vec<u64> = [], extra: Vec<u64> = [] }
+
+/// The lines `top..mid` and `mid..end`, which change places.
+@derive(Copy)
+struct Turn { top: u64, mid: u64, end: u64 }
+
+/// The line where one of them ends up.
+fn Turn.place(t: Turn, line: u64) -> u64 { if line < t.mid { line + (t.end - t.mid) } else { line - (t.mid - t.top) } }
+
+/// What puts them back.
+fn Turn.back(t: Turn) -> Turn { Turn { mid: t.top + (t.end - t.mid), ..t } }
 
 /// A mark on a line: an error, or a piece of advice. Without a column it is about the whole line.
 pub struct Flag {
@@ -116,6 +136,13 @@ pub fn Buffer.selection(b: Buffer) -> (Pos, Pos) {
     if b.caret.before(b.anchor) { (b.caret, b.anchor) } else { (b.anchor, b.caret) }
 }
 
+/// The first and the last of the lines the selection is on. One that ends at the start of a line does
+/// not include that line.
+fn Buffer.reach(b: Buffer) -> (u64, u64) {
+    let (from, to) = b.selection()
+    (from.line, if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line })
+}
+
 pub fn Buffer.slice(b: Buffer, from: Pos, to: Pos) -> str {
     if from.line == to.line { return b.lines[from.line][from.col..to.col].clone() }
     let first = b.lines[from.line]
@@ -200,8 +227,9 @@ fn end_of(at: Pos, text: str) -> Pos {
     Pos { line, col: if one { at.col + text.len() } else { text.len() - start } }
 }
 
-/// Replaces `from..to` with `text` without touching the history.
-fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) {
+/// Replaces `from..to` with `text` without touching the history. Gives what the breakpoints will need when
+/// it is undone.
+fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Debt {
     let head = b.lines[from.line][0..from.col].clone()
     let last = b.lines[to.line]
     let tail = last[to.col..last.len()].clone()
@@ -234,9 +262,17 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) {
     b.rev += 1
     b.touched = std.num.min<u64>(b.touched, from.line)
     b.goal = .None
-    if b.flags.is_empty() && b.stops.is_empty() { return }
-    let grown = end_of(from, text).line - from.line
-    move_stops(mut b.stops, Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest })
+    if b.flags.is_empty() && b.stops.is_empty() { return Debt {} }
+    let end = end_of(from, text)
+    let grown = end.line - from.line
+    let gap = Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest }
+    let before = b.stops.clone()
+    move_stops(mut b.stops, gap)
+    let back = b.stops.clone()
+    move_stops(mut back, Gap { to: end, grown: to.line - from.line, ..gap })
+    let debt = Debt {}
+    for l in before { if !back.contains(l) { debt.lost.push(l) } }
+    for l in back { if !before.contains(l) { debt.extra.push(l) } }
     let kept: Vec<Flag> = []
     let old = std.mem.take(mut b.flags)
     for f in move old {
@@ -244,6 +280,23 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) {
         kept.push(move f)
     }
     b.flags = move kept
+    debt
+}
+
+/// Replaces `from..to` with `text`. In lines that only change places, the breakpoints and the marks
+/// go with them.
+fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> Debt {
+    let .Some(t) = turn else { return splice(mut b, from, to, text) }
+    let carried: Vec<Flag> = []
+    let old = std.mem.take(mut b.flags)
+    for f in move old {
+        if f.line >= t.top && f.line < t.end { f.line = t.place(f.line); carried.push(move f) } else { b.flags.push(move f) }
+    }
+    let _ = splice(mut b, from, to, text)
+    b.flags.append_move(move carried)
+    for i in 0..b.stops.len() { if b.stops[i] >= t.top && b.stops[i] < t.end { b.stops[i] = t.place(b.stops[i]) } }
+    b.stops.sort()
+    Debt {}
 }
 
 /// What changes in the lines when `from..to` becomes a text of `grown` lines more than its first:
@@ -275,12 +328,14 @@ pub fn Buffer.toggle_stop(mut b: Buffer, line: u64) {
 }
 
 /// An edit with history: replaces `from..to` with `text` and leaves the cursor at the end.
-pub fn Buffer.edit(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group) {
+pub fn Buffer.edit(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group) { change(mut b, from, to, text, group, .None) }
+
+fn change(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group, turn: Option<Turn>) {
     if from == to && text.is_empty() { return }
     let removed = b.slice(from, to)
     let caret = b.caret
     let anchor = b.anchor
-    splice(mut b, from, to, text)
+    let debt = rewrite(mut b, from, to, text, turn)
     let end = end_of(from, text)
     b.caret = end
     b.anchor = end
@@ -300,17 +355,30 @@ pub fn Buffer.edit(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group) {
             joined.push(b.undo[n - 1].removed)
             b.undo[n - 1].removed = move joined
             b.undo[n - 1].at = from
+            b.undo[n - 1].debt.lost.append_move(move debt.lost)
+            b.undo[n - 1].debt.extra.append_move(move debt.extra)
             b.undo[n - 1].id = id
             return
         }
     }
     b.sealed = group is .Single
-    b.undo.push(Change { id, at: from, removed: move removed, inserted: text.clone(), caret, anchor, group })
+    b.undo.push(Change { id, at: from, removed: move removed, inserted: text.clone(), caret, anchor, group, turn, debt: move debt })
+}
+
+/// Leaves the cursor and the selection somewhere after an edit, also when it is done again.
+fn Buffer.settle(mut b: Buffer, caret: Pos, anchor: Pos) {
+    b.caret = caret
+    b.anchor = anchor
+    let n = b.undo.len()
+    if n > 0 { b.undo[n - 1].then = .Some((caret, anchor)) }
 }
 
 pub fn Buffer.undo(mut b: Buffer) -> bool {
     let c = b.undo.pop() catch { NotFound {} => return false }
-    splice(mut b, c.at, end_of(c.at, c.inserted), c.removed)
+    let _ = rewrite(mut b, c.at, end_of(c.at, c.inserted), c.removed, if c.turn is .Some(t) { .Some(t.back()) } else { .None })
+    b.stops.retain { l => !c.debt.extra.contains(l) }
+    for l in c.debt.lost { if !b.stops.contains(l) { b.stops.push(l) } }
+    b.stops.sort()
     b.caret = c.caret
     b.anchor = c.anchor
     b.sealed = true
@@ -320,9 +388,11 @@ pub fn Buffer.undo(mut b: Buffer) -> bool {
 
 pub fn Buffer.redo(mut b: Buffer) -> bool {
     let c = b.redo.pop() catch { NotFound {} => return false }
-    splice(mut b, c.at, end_of(c.at, c.removed), c.inserted)
-    b.caret = end_of(c.at, c.inserted)
-    b.anchor = b.caret
+    let _ = rewrite(mut b, c.at, end_of(c.at, c.removed), c.inserted, c.turn)
+    let end = end_of(c.at, c.inserted)
+    let (caret, anchor) = c.then ?? (end, end)
+    b.caret = caret
+    b.anchor = anchor
     b.sealed = true
     b.undo.push(move c)
     true
@@ -371,8 +441,8 @@ pub fn Buffer.newline(mut b: Buffer) {
     let rest = if opens && closes { "\n${indent}" } else { "" }
     b.edit(from, to, "${text}${rest}", .Single)
     if !rest.is_empty() {
-        b.caret = end_of(from, text)
-        b.anchor = b.caret
+        let at = end_of(from, text)
+        b.settle(at, at)
     }
 }
 
@@ -394,16 +464,14 @@ pub fn Buffer.dedent(mut b: Buffer) { shift_lines(mut b, false) }
 
 /// Indents or unindents the selected lines in a single step.
 fn shift_lines(mut b: Buffer, right: bool) {
-    let (from, to) = b.selection()
-    // A selection that ends at the start of a line does not include that line.
-    let last = if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line }
+    let (first, last) = b.reach()
     let caret = b.caret
     let anchor = b.anchor
     let out = ""
-    for i in from.line..last + 1 {
+    for i in first..last + 1 {
         let line = b.lines[i]
         let old = line.len()
-        if i > from.line { out.push("\n") }
+        if i > first { out.push("\n") }
         let cut: u64 = 0
         if right {
             if old > 0 { out.push(std.text.repeat(" ", TAB)) }
@@ -418,12 +486,11 @@ fn shift_lines(mut b: Buffer, right: bool) {
         if caret.line == i { caret.col = shifted(caret.col, add, cut) }
         if anchor.line == i { anchor.col = shifted(anchor.col, add, cut) }
     }
-    let start = Pos { line: from.line }
+    let start = Pos { line: first }
     let end = Pos { line: last, col: b.lines[last].len() }
     if b.slice(start, end) == out { return }
     b.edit(start, end, out, .Single)
-    b.caret = caret
-    b.anchor = anchor
+    b.settle(caret, anchor)
 }
 
 fn shifted(col: u64, add: u64, cut: u64) -> u64 {
