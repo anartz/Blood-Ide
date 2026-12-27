@@ -1,0 +1,549 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Going somewhere by writing it: to a file by its name, to a line by its number, or to what is
+/// declared in the file or in the folder by what it is called.
+namespace ide
+
+/// The rows of the list that are shown at once, and the most that are kept.
+pub const JUMP_ROWS: u64 = 12
+const MOST_GOALS: u64 = 200
+/// How many files of a folder are known by name.
+const MOST_PATHS: u64 = 20000
+
+/// What is looked for. The first character of what is written says so: nothing for a file, `:` for a
+/// line, `@` for something of this file and `#` for something of the folder.
+@derive(Copy, Eq)
+pub enum Quest { File, Line, Here, Folder }
+
+/// A place to go. `owner` is what it belongs to, when it is something declared.
+pub struct Goal { name: str, note: str = "", path: str, owner: str = "", at: Option<Pos> = .None }
+
+/// How the document in view was before going through the list.
+struct Origin { path: str, caret: Pos, anchor: Pos, top: f32, left: f32 }
+
+pub struct Jump {
+    field: ui.TextField = ui.TextField {}
+    /// The files of the folder, as they are called from it.
+    paths: Vec<str> = []
+    /// The folders that have not been listed yet, the next one last.
+    todo: Vec<str> = []
+    /// What the document in view declares, once it has been asked for.
+    here: Option<Vec<Entry>> = .None
+    /// What the documents that are open declare, saved or not, once it has been asked for.
+    opened: Option<Vec<Source>> = .None
+    goals: Vec<Goal> = []
+    pick: u64 = 0
+    /// Whoever chooses has gone down the list: what is picked is theirs, and not just the first.
+    chosen: bool = false
+    /// The first row in view.
+    top: u64 = 0
+    origin: Option<Origin> = .None
+    /// Where the list has left the cursor of that document.
+    last: Pos = Pos {}
+}
+
+/// What is written, without the sign that says what is looked for.
+fn quest_of(text: str) -> (Quest, str) {
+    if text.is_empty() { return (.File, "") }
+    let c = text.byte(0)
+    let q: Quest = if c == ':' { .Line } else if c == '@' { .Here } else if c == '#' { .Folder } else { .File }
+    let from: u64 = if q is .File { 0 } else { 1 }
+    (q, text[from..text.len()].clone())
+}
+
+// ---- How well a name goes with what is written ----
+
+/// A letter in lowercase, and a folder of Windows' like all the others.
+fn plain(c: u8) -> u8 { if c == '\\' { '/' } else { fold(c) } }
+
+/// What is written, to compare it: without spaces and in lowercase.
+fn sought(text: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { if text.byte(i) > 32u8 { out.push(plain(text.byte(i))) } }
+    out
+}
+
+/// A word of a name starts at `i`: after a sign, or with a capital after a small letter.
+fn starts_word(name: str, i: u64) -> bool {
+    if i == 0 { return true }
+    let (a, b) = (name.byte(i - 1), name.byte(i))
+    let small = a >= 'a' && a <= 'z'
+    (a < 128u8 && !std.text.is_ascii_alnum(a)) || (small && std.text.is_ascii_upper(b))
+}
+
+/// How well a name goes with what is written, and the more the better: the whole name, how it starts,
+/// how one of its words starts, a part of it or, at least, its letters in that order.
+fn fit(name: str, what: Vec<u8>) -> Option<u64> {
+    let (n, m) = (name.len(), what.len())
+    if m == 0 { return .Some(0) }
+    if m > n { return .None }
+    let best: u64 = 0
+    for i in 0..n - m + 1 {
+        if plain(name.byte(i)) != what[0] { continue }
+        let k: u64 = 1
+        while k < m && plain(name.byte(i + k)) == what[k] { k += 1 }
+        if k < m { continue }
+        let worth: u64 = if i == 0 && m == n { 1000 } else if i == 0 { 900 } else if starts_word(name, i) { 800 } else { 700 }
+        best = std.num.max<u64>(best, worth)
+    }
+    if best > 0 { return .Some(best) }
+    // The first place where all the letters have gone by, and from there back, the closest together.
+    let end: u64 = 0
+    let k: u64 = 0
+    while end < n && k < m {
+        if plain(name.byte(end)) == what[k] { k += 1 }
+        end += 1
+    }
+    if k < m { return .None }
+    let i = end
+    let words: u64 = 0
+    while k > 0 {
+        i -= 1
+        if plain(name.byte(i)) == what[k - 1] {
+            k -= 1
+            if starts_word(name, i) { words += 1 }
+        }
+    }
+    .Some(300 + std.num.min<u64>(words, 10) * 20 - std.num.min<u64>(end - i - m, 250))
+}
+
+/// The same for a path. What is written goes with the name of the file before than with its folders,
+/// unless it has a folder in it.
+fn fit_path(path: str, what: Vec<u8>) -> Option<u64> {
+    let from = path.len()
+    while from > 0 && plain(path.byte(from - 1)) != '/' { from -= 1 }
+    if !what.contains('/') && fit(path[from..path.len()], what) is .Some(n) { return .Some(1000 + n) }
+    fit(path, what)
+}
+
+/// The place of a name in the list, as a number: the lower, the sooner. How well it goes, then how short
+/// it is, and then the order it came in, which is what its last 32 bits say.
+fn rank(worth: u64, len: u64, i: u64) -> u64 { ((16383 - std.num.min<u64>(worth, 16383)) << 48) | (std.num.min<u64>(len, 65535) << 32) | i }
+
+fn ranked(rank: u64) -> u64 { rank & 0xFFFFFFFF }
+
+// ---- The files of the folder ----
+
+pub fn Jump.done(j: Jump) -> bool { j.todo.is_empty() }
+
+/// Lists one more folder.
+fn Jump.list(mut j: Jump, root: str) needs { std.sys.Fs } {
+    let dir = j.todo.pop() catch { NotFound {} => return }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return }
+    let inner: Vec<str> = []
+    for e in entries {
+        if e.hidden || e.name.starts_with(".") { continue }
+        if e.kind is .Dir { inner.push(join(dir, e.name)) }
+        if e.kind is .File && j.paths.len() < MOST_PATHS { j.paths.push(relative(root, join(dir, e.name))) }
+    }
+    if j.paths.len() == MOST_PATHS { j.todo.clear(); return }
+    for k in 0..inner.len() { j.todo.push(inner[inner.len() - 1 - k].clone()) }
+}
+
+// ---- What there is to go to ----
+
+/// The byte where the character number `n` of a line starts, as the bar at the bottom counts them.
+fn byte_of(line: str, n: u64) -> u64 {
+    let at: u64 = 0
+    for _ in 1..std.num.max<u64>(n, 1) {
+        if at == line.len() { break }
+        at += 1
+        while at < line.len() && (line.byte(at) & 0xC0u8) == 0x80u8 { at += 1 }
+    }
+    at
+}
+
+/// The line that is asked for, and the character in it after another `:`. One past the end is the last.
+fn line_goal(text: str, d: Doc, l: Lang) -> Option<Goal> {
+    let parts = text.replace(",", ":").split(":")
+    let n: Vec<u64> = []
+    for p in parts {
+        if p.trim().is_empty() { break }
+        n.push(count_in(p.trim())?)
+    }
+    if n.is_empty() { return .None }
+    let count = d.buf.lines.len()
+    let line = std.num.clamp<u64>(n[0], 1, count) - 1
+    let found = d.buf.lines[line]
+    .Some(Goal {
+        name: "${l.say("Line", "Línea")} ${line + 1}", note: l.say("of ${count}", "de ${count}"), path: d.path.clone()
+        at: .Some(Pos { line, col: if n.len() > 1 { byte_of(found, n[1]) } else { indent_of(found) } })
+    })
+}
+
+/// How something declared is called in the list: with the type it belongs to, but not its namespace.
+fn called(e: Entry) -> str { if e.member { "${e.owner[last_part(e.owner)..e.owner.len()]}.${e.name}" } else { e.name.clone() } }
+
+/// Where the name of something is in the line that declares it.
+fn name_in(line: str, name: str) -> u64 {
+    let at: u64 = 0
+    while at + name.len() <= line.len() {
+        if same_at(line, at, name) && (at == 0 || !is_word(line.byte(at - 1))) && (at + name.len() == line.len() || !is_word(line.byte(at + name.len()))) { return at }
+        at += 1
+    }
+    0
+}
+
+/// What is declared in the document in view that goes with what is written, in the order of the file
+/// while nothing is.
+fn here_goals(names: Vec<Entry>, d: Doc, what: Vec<u8>) -> Vec<Goal> {
+    let order: Vec<u64> = []
+    for i in 0..names.len() {
+        if names[i].part { continue }
+        let name = called(names[i])
+        if fit(name, what) is .Some(n) { order.push(rank(n, if what.is_empty() { 0 } else { name.len() }, i)) }
+    }
+    order.sort()
+    order.truncate(MOST_GOALS)
+    let out: Vec<Goal> = []
+    for r in order {
+        let e = names[ranked(r)]
+        let line = std.num.min<u64>(e.line, d.buf.lines.len() - 1)
+        out.push(Goal { name: called(e), note: e.note.clone(), path: d.path.clone(), owner: e.owner.clone(), at: .Some(Pos { line, col: name_in(d.buf.lines[line], e.name) }) })
+    }
+    out
+}
+
+fn any_at(files: Vec<Source>, path: str) -> bool {
+    for f in files { if f.path == path { return true } }
+    false
+}
+
+/// What is declared in the folder that goes with what is written. What is open counts as it is there,
+/// and not as it was last saved.
+fn folder_goals(files: Vec<Source>, opened: Vec<Source>, root: str, what: Vec<u8>) -> Vec<Goal> {
+    if what.is_empty() { return [] }
+    let order: Vec<u64> = []
+    let all: Vec<(u64, u64)> = []
+    let own = opened.len()
+    for k in 0..own + files.len() {
+        let f = if k < own { opened[k] } else { files[k - own] }
+        if k >= own && any_at(opened, f.path) { continue }
+        for i in 0..f.entries.len() {
+            let e = f.entries[i]
+            if e.part { continue }
+            let name = called(e)
+            // A name goes on its own too, and not only with that of its type.
+            let alone: u64 = if e.member { fit(e.name, what) ?? 0 } else { 0 }
+            let n = std.num.max<u64>(fit(name, what) ?? 0, alone)
+            if n == 0 { continue }
+            order.push(rank(n, name.len(), all.len()))
+            all.push((k, i))
+        }
+    }
+    order.sort()
+    order.truncate(MOST_GOALS)
+    let out: Vec<Goal> = []
+    for r in order {
+        let (k, i) = all[ranked(r)]
+        let f = if k < own { opened[k] } else { files[k - own] }
+        let e = f.entries[i]
+        out.push(Goal { name: called(e), note: "${relative(root, f.path)}:${e.line + 1}", path: f.path.clone(), owner: e.owner.clone(), at: .Some(Pos { line: e.line }) })
+    }
+    out
+}
+
+/// How long the name of a file is and, among those that are as long, how long its path.
+fn length(path: str) -> u64 { std.num.min<u64>(short(path).len(), 255) * 256 + std.num.min<u64>(path.len(), 255) }
+
+/// The files that go with what is written. Those that are open go before, all else being equal, except
+/// the one in view: nobody wants to go where they are.
+fn file_goals(j: Jump, app: App, what: Vec<u8>) -> Vec<Goal> {
+    let root = app.tree.root
+    let opened: Vec<str> = []
+    for i in 0..app.docs.len() { if i != app.active { opened.push(relative(root, app.docs[i].path)) } }
+    let order: Vec<u64> = []
+    let names: Vec<str> = []
+    // Those that are open and are not of the folder, or have not been listed yet.
+    for name in opened { if !j.paths.contains(name) { names.push(name.clone()) } }
+    let outside = names.len()
+    for i in 0..outside + j.paths.len() {
+        let name = if i < outside { names[i] } else { j.paths[i - outside] }
+        let .Some(n) = fit_path(name, what) else { continue }
+        order.push(rank(n * 4 + if i < outside || opened.contains(name) { 1 } else { 0 }, if what.is_empty() { 0 } else { length(name) }, i))
+    }
+    order.sort()
+    order.truncate(MOST_GOALS)
+    let out: Vec<Goal> = []
+    for r in order {
+        let i = ranked(r)
+        let name = if i < outside { names[i] } else { j.paths[i - outside] }
+        let dir = parent(name) ?? ""
+        out.push(Goal { name: short(name), note: if dir == "." { "" } else { move dir }, path: normalize(join(root, name)) })
+    }
+    out
+}
+
+// ---- In the window ----
+
+/// Opens the list, with the sign of what is looked for already written.
+fn open_jump(mut app: App, sign: str, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let j = Jump { todo: [app.tree.root.clone()] }
+    if app.docs.len() > 0 {
+        let d = app.docs[app.active]
+        j.origin = .Some(origin_of(d))
+        j.last = d.buf.caret
+    }
+    j.field.set(sign)
+    j.field.select(sign.len(), sign.len())
+    j.list_some(app.tree.root)
+    app.jump = .Some(move j)
+    cmds.focus(jump_field())
+    find_goals(mut app)
+}
+
+fn jump_field() -> ui.Id { ui.key("root").child("jump").child("center").child("middle").child("panel").child("field") }
+
+/// Lists folders for as long as the window can wait.
+fn Jump.list_some(mut j: Jump, root: str) needs { ui.WindowHost, std.sys.Fs } {
+    let begun = ui.WindowHost.now_ns()
+    while !j.done() && ui.WindowHost.now_ns() - begun < SEARCH_NS { j.list(root) }
+}
+
+/// Lists some more folders, and looks among what there is. The list grows by itself while whoever
+/// chooses may be going down it: what they have picked is still picked, and in the same place.
+fn list_paths(mut app: App) needs { ui.WindowHost, std.sys.Fs } {
+    let .Some(j) = std.mem.take(mut app.jump) else { return }
+    j.list_some(app.tree.root)
+    let files = quest_of(j.field.value).0 is .File
+    let on: Option<str> = if j.chosen && j.pick < j.goals.len() { .Some(j.goals[j.pick].path.clone()) } else { .None }
+    let (pick, top) = (j.pick, j.top)
+    app.jump = .Some(move j)
+    if !files { return }
+    find_goals(mut app)
+    let .Some(k) = std.mem.take(mut app.jump) else { return }
+    if on is .Some(path) { if place_of(k.goals, path) is .Some(i) { k.pick = i; k.chosen = true } }
+    k.top = (top + k.pick).saturating_sub(pick)
+    app.jump = .Some(move k)
+}
+
+/// Where a file is in the list.
+fn place_of(goals: Vec<Goal>, path: str) -> Option<u64> {
+    for i in 0..goals.len() { if goals[i].path == path { return .Some(i) } }
+    .None
+}
+
+/// Works out the list for what is written.
+fn find_goals(mut app: App) {
+    let .Some(j) = std.mem.take(mut app.jump) else { return }
+    let (quest, text) = quest_of(j.field.value)
+    let what = sought(text)
+    // The document it was opened from, whatever is in view now: the debugger waits for nobody.
+    let d: Option<u64> = if j.origin is .Some(o) { find_doc(app, o.path) } else { .None }
+    if quest is .Here && j.here is .None && d is .Some(i) {
+        let names: Vec<Entry> = []
+        if extension(app.docs[i].path) == "blood" { scan(app.docs[i].buf.text(), mut names) }
+        j.here = .Some(move names)
+    }
+    if quest is .Folder && j.opened is .None {
+        let own: Vec<Source> = []
+        for o in app.docs {
+            if extension(o.path) != "blood" { continue }
+            let names: Vec<Entry> = []
+            scan(o.buf.text(), mut names)
+            own.push(Source { path: o.path.clone(), entries: move names })
+        }
+        j.opened = .Some(move own)
+    }
+    let goals: Vec<Goal> = match quest {
+        .File => file_goals(j, app, what)
+        .Line => if d is .Some(i) && line_goal(text, app.docs[i], app.lang) is .Some(g) { [g] } else { [] }
+        .Here => if d is .Some(i) && j.here is .Some(names) { here_goals(names, app.docs[i], what) } else { [] }
+        .Folder => if j.opened is .Some(own) { folder_goals(app.index.files, own, app.tree.root, what) } else { [] }
+    }
+    j.goals = move goals
+    j.pick = 0
+    j.chosen = false
+    j.top = 0
+    app.jump = .Some(move j)
+}
+
+fn origin_of(d: Doc) -> Origin { Origin { path: d.path.clone(), caret: d.buf.caret, anchor: d.buf.anchor, top: d.top, left: d.left } }
+
+/// Leaves the document as it was when the list was opened. If something else has moved its cursor
+/// meanwhile, as the debugger does when the program stops, that is how it has to be left from then on.
+fn Jump.put_back(mut j: Jump, mut app: App) {
+    let .Some(o) = j.origin else { return }
+    let .Some(i) = find_doc(app, o.path) else { return }
+    if app.docs[i].buf.caret != j.last {
+        j.origin = .Some(origin_of(app.docs[i]))
+    } else {
+        app.docs[i].buf.place(o.anchor, false)
+        app.docs[i].buf.place(o.caret, true)
+        app.docs[i].top = o.top
+        app.docs[i].left = o.left
+    }
+    j.last = app.docs[i].buf.caret
+}
+
+/// How much of the code the list covers, from the top.
+fn Jump.covers(j: Jump) -> f32 { std.num.min<u64>(j.goals.len(), JUMP_ROWS).to_f32() * JUMP_ROW + if j.goals.len() == MOST_GOALS { 56.0 } else { 36.0 } }
+
+/// Shows the place that is picked, if it is in the document the list was opened from: a line, or
+/// something it declares. With nothing written, only once whoever chooses has gone down the list.
+fn preview(mut app: App, area: Area) {
+    let .Some(j) = std.mem.take(mut app.jump) else { return }
+    let (quest, text) = quest_of(j.field.value)
+    j.put_back(mut app)
+    if quest is .Line | .Here && (j.chosen || !text.trim().is_empty()) && j.pick < j.goals.len() {
+        let g = j.goals[j.pick]
+        if find_doc(app, g.path) is .Some(i) && g.at is .Some(at) {
+            app.docs[i].buf.place(at, false)
+            app.docs[i].show(area)
+            // Below the list, if there is room for it there.
+            let hidden = j.covers()
+            if hidden + area.line * 2.0 <= area.h { app.docs[i].top = std.f32.clamp(at.line.to_f32() - hidden / area.line, 0.0, app.docs[i].top) }
+            j.last = app.docs[i].buf.caret
+        }
+    }
+    app.jump = .Some(move j)
+}
+
+/// Closes the list without going anywhere.
+fn close_jump(mut app: App) {
+    let .Some(j) = std.mem.take(mut app.jump) else { return }
+    j.put_back(mut app)
+}
+
+/// Moves up or down the list, which goes round.
+fn Jump.step(mut j: Jump, by: i64) {
+    let n = j.goals.len().to_i64()
+    if n == 0 { return }
+    j.chosen = true
+    // A whole page stops at the ends.
+    let to = j.pick.to_i64() + by
+    if by == 1 || by == -1 { to = (to + n) % n }
+    j.pick = std.num.clamp<i64>(to, 0, n - 1).to_u64()
+    if j.pick < j.top { j.top = j.pick }
+    if j.pick >= j.top + JUMP_ROWS { j.top = j.pick + 1 - JUMP_ROWS }
+}
+
+/// Goes to what is picked, and remembers where it left from.
+fn finish_jump(mut app: App, area: Area, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let .Some(j) = std.mem.take(mut app.jump) else { return }
+    if j.pick >= j.goals.len() { app.jump = .Some(move j); return }
+    j.put_back(mut app)
+    let g = j.goals[j.pick]
+    app.notice = ""
+    if g.at is .Some(at) {
+        if !go_to(mut app, Bookmark { path: g.path.clone(), at }, area, false) { return }
+        // What the list knows may be older than the text: the name is looked for in it.
+        if quest_of(j.field.value).0 is .Folder | .Here {
+            let d = app.docs[app.active]
+            let names: Vec<Entry> = []
+            scan(d.buf.text(), mut names)
+            if closest(names, g, at.line) is .Some(line) {
+                let col = name_in(d.buf.lines[line], g.name[last_part(g.name)..g.name.len()])
+                app.docs[app.active].buf.place(Pos { line, col }, false)
+                app.docs[app.active].show(area)
+            }
+        }
+    } else {
+        if !open_file(mut app, g.path) { app.picked = g.path.clone(); return }
+        app.picked = app.docs[app.active].path.clone()
+    }
+    focus_editor(mut app, mut cmds)
+    let .Some(o) = j.origin else { return }
+    let d = app.docs[app.active]
+    if d.path != o.path || d.buf.caret != o.caret { app.leave_mark(Bookmark { path: o.path.clone(), at: o.caret }) }
+}
+
+/// The line where what the list says is declared now, the closest to where it was.
+fn closest(names: Vec<Entry>, g: Goal, line: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for e in names {
+        if e.part || e.owner != g.owner || called(e) != g.name { continue }
+        let far = std.num.max<u64>(e.line, line) - std.num.min<u64>(e.line, line)
+        if best is .Some(b) { if std.num.max<u64>(b, line) - std.num.min<u64>(b, line) <= far { continue } }
+        best = .Some(e.line)
+    }
+    best
+}
+
+/// How wide the list is, and how tall each of its rows.
+const JUMP_W: f32 = 640.0
+const JUMP_ROW: f32 = 26.0
+
+/// What to say when there is nothing in the list.
+fn nothing_there(app: App, j: Jump) -> str {
+    let l = app.lang
+    let (quest, text) = quest_of(j.field.value)
+    if quest is .Line | .Here && app.docs.is_empty() { return l.say("No file is open.", "No hay ningún archivo abierto.") }
+    let blank = text.trim().is_empty()
+    match quest {
+        .File => if j.done() { l.say("No file is called like that.", "Ningún archivo se llama así.") } else { l.say("Looking…", "Buscando…") }
+        .Line => if blank { l.say("Write the number of a line. After another `:`, that of a character.", "Escribe el número de una línea. Tras otros `:`, el de un carácter.") } else { l.say("That is not a number.", "Eso no es un número.") }
+        .Here => if !(j.here is .Some(names) && !names.is_empty()) { l.say("Nothing is declared in this file.", "En este archivo no se declara nada.") } else { l.say("Nothing here is called like that.", "Aquí nada se llama así.") }
+        .Folder => if blank { l.say("Write the name of a function, a type or a constant of the folder.", "Escribe el nombre de una función, un tipo o una constante de la carpeta.") } else { l.say("Nothing in the folder is called like that.", "En la carpeta nada se llama así.") }
+    }
+}
+
+/// The list, over the code.
+fn draw_jump(app: App, mut v: ui.View<Msg>, area: Area) {
+    let .Some(j) = app.jump else { return }
+    let l = app.lang
+    let wide = std.f32.min(JUMP_W, v.width() - 60.0)
+    v.stack("jump", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.3)) }) }) { mut v =>
+        v.rect("backdrop", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { bg: .Some(ui.Color.clear()) }) })
+        v.on_click(.JumpClose)
+        v.decorative()
+        v.col("center", ui.Box.fill()) { mut v =>
+            v.spacer("top", .Fixed { pt: TITLE + BAR + 8.0 }, .Fixed { pt: TITLE + BAR + 8.0 })
+            v.row("middle", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                v.spacer("left", .Fill, .Fixed { pt: 0.0 })
+                let look = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(rgb(0x1f1f23u32)), border_w: 1.0, border: .Some(rgb(0x3f3f46u32)), radius: 8.0, pad: ui.Insets.all(8.0) })
+                v.col("panel", ui.Box { w: .Fixed { pt: wide }, h: .Hug, gap: 6.0, style: look }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, .JumpClose)
+                    let st = input_style(mut v, v.scope_id().child("field"), j.field.value.is_empty())
+                    v.text_field("field", l.say("A file. Or  :line   @here   #folder", "Un archivo. O  :línea   @aquí   #carpeta"), j.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .JumpEdit { change: move change, area } }
+                    v.on_key(.Enter, ui.Mods {}, .JumpGo { row: .None, area })
+                    let page = JUMP_ROWS.to_i64() - 1
+                    for (key, by) in [(ui.KeyIn.Up, -1i64), (ui.KeyIn.Down, 1i64), (ui.KeyIn.PageUp, -page), (ui.KeyIn.PageDown, page)] { v.on_key(key, ui.Mods {}, .JumpStep { by, area }) }
+                    if j.goals.is_empty() { v.text_box("none", nothing_there(app, j), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })) }
+                        else { draw_goals(mut v, j, wide - 18.0, area, l) }
+                }
+                v.spacer("right", .Fill, .Fixed { pt: 0.0 })
+            }
+        }
+    }
+}
+
+/// The rows of the list that are in view: what each is called and, at the other side, where it is.
+fn draw_goals(mut v: ui.View<Msg>, j: Jump, w: f32, area: Area, l: Lang) {
+    let count = j.goals.len()
+    let rows = std.num.min<u64>(count, JUMP_ROWS)
+    let top = std.num.min<u64>(j.top, count - rows)
+    v.stack("goals", ui.Box { w: .Fill, h: .Fixed { pt: rows.to_f32() * JUMP_ROW } }) { mut v =>
+        v.col("names", ui.Box { w: .Fill }) { mut v =>
+            for i in top..top + rows {
+                let g = j.goals[i]
+                let on = i == j.pick
+                let st = v.style(ui.Style {
+                    pad: ui.Insets.xy(8.0, 4.0), radius: 4.0, bg: .Some(if on { rgb(0x2f4870u32) } else { ui.Color.clear() }), hover_bg: .Some(rgb(if on { 0x365280u32 } else { 0x2b2b31u32 }))
+                    color: .Some(rgb(0xe4e4e7u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR), text_align: .Some(.Left)
+                })
+                v.button_box("${i}", cut_to(g.name, 60), .Fill, .Fixed { pt: JUMP_ROW }, st, .JumpGo { row: .Some(i), area })
+                v.describe(0u8, g.note)
+            }
+        }
+        v.col("notes", ui.Box { w: .Fill }) { mut v =>
+            v.decorative()
+            let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+            for i in top..top + rows {
+                let g = j.goals[i]
+                // What the name leaves, with some air between the two.
+                let room = (w / 6.6).to_u64().saturating_sub(std.num.min<u64>(std.text.char_count(g.name), 60) + 6)
+                v.row_ix(i, ui.Box { w: .Fill, h: .Fixed { pt: JUMP_ROW }, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    v.space()
+                    v.text("note", cut_to(g.note, room), quiet)
+                }
+            }
+        }
+    }
+    v.on_input { move e => match move e.kind {
+        .Wheel { dy, .. } => .Send(.JumpScroll(if dy > 0.0 { std.num.min<u64>(top + 3, count - rows) } else { top.saturating_sub(3) }))
+        _ => .Pass
+    } }
+    if count == MOST_GOALS { v.text("more", l.say("The first ${count}. Write more to find the rest.", "Los primeros ${count}. Escribe más para encontrar el resto."), label_style(mut v, 0x77777fu32, 11.0)) }
+}

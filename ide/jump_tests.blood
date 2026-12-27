@@ -1,0 +1,284 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of going to a file, a line or something declared by writing it.
+namespace ide
+
+/// The names that go with what is written, the best first.
+fn chosen(names: Vec<str>, text: str) -> Vec<str> {
+    let order: Vec<u64> = []
+    for i in 0..names.len() { if fit_path(names[i], sought(text)) is .Some(n) { order.push(rank(n, length(names[i]), i)) } }
+    order.sort()
+    let out: Vec<str> = []
+    for r in order { out.push(names[ranked(r)].clone()) }
+    out
+}
+
+test "jump: the best names come first" {
+    let names: Vec<str> = ["ide/app.blood", "ide/app_tests.blood", "ide/map.blood", "docs/app/readme.md", "host/linux/show.blood", "APP", "ide/watching.blood"]
+    assert chosen(names, "app") == ["APP", "ide/app.blood", "ide/app_tests.blood", "docs/app/readme.md"]
+    assert chosen(names, "APP.B") == ["ide/app.blood", "ide/app_tests.blood"]
+    // Letters in order, and the start of a word before anywhere.
+    assert chosen(names, "apt") == ["ide/app_tests.blood"]
+    assert chosen(["a/xtests.blood", "a/x_tests.blood"], "tests") == ["a/x_tests.blood", "a/xtests.blood"]
+    // With a folder in it, it goes with the whole path; and a folder of Windows' is like any other.
+    assert chosen(names, "linux/show") == ["host/linux/show.blood"] && chosen(names, "linux\\show") == ["host/linux/show.blood"]
+    assert chosen(["host\\linux\\show.blood"], "linux/show") == ["host\\linux\\show.blood"] && chosen(["host\\linux\\show.blood"], "show") == ["host\\linux\\show.blood"]
+    // Spaces are only to see better, and nothing written goes with everything.
+    assert chosen(names, " host show ") == ["host/linux/show.blood"] && chosen(names, " ").len() == names.len()
+    assert chosen(names, "zzz").is_empty() && chosen(names, "appappappappappappappapp").is_empty()
+    assert chosen(["señal.blood", "senal.blood"], "ñal") == ["señal.blood"]
+}
+
+test "jump: a name goes with what is written when it has its letters in that order, and only then" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let letters = ["a", "b", "A", "_", ".", "/", "ñ", "1"]
+        let (name, what) = ("", "")
+        for _ in 0..t.pick(12) { name.push(letters[t.pick(8)]) }
+        for _ in 0..t.pick(5) { what.push(letters[t.pick(8)]) }
+        let w = sought(what)
+        let k: u64 = 0
+        for i in 0..name.len() { if k < w.len() && plain(name.byte(i)) == w[k] { k += 1 } }
+        let n = fit(name, w)
+        let fine = n is .Some(_) == (k == w.len()) && fit_path(name, w) is .Some(_) == (k == w.len())
+        // All of it together is always better than in pieces, and nothing gives more than a whole name.
+        if n is .Some(worth) {
+            let whole = w.is_empty() || std.text.ascii_lower_str(name).contains(std.text.ascii_lower_str(what))
+            fine = fine && worth <= 1000 && (w.is_empty() || (worth >= 700) == whole)
+        }
+        fine
+    }
+}
+
+fn line_at(d: Doc, text: str) -> Option<Pos> { if line_goal(text, d, .En) is .Some(g) { g.at } else { .None } }
+
+test "jump: a line by its number, and the character the bar at the bottom would say" {
+    let d = Doc.new("/a.blood", "one\n    two\nñandú €x\n", .None)
+    assert line_at(d, "1") == .Some(Pos {}) && line_at(d, " 2 ") == .Some(Pos { line: 1, col: 4 })
+    assert line_at(d, "0") == .Some(Pos {}) && line_at(d, "99") == .Some(Pos { line: 3 }) && line_at(d, "2:1") == .Some(Pos { line: 1 })
+    assert line_at(d, "3:2") == .Some(Pos { line: 2, col: 2 }) && line_at(d, "3,2") == line_at(d, "3:2") && line_at(d, "3:99") == .Some(Pos { line: 2, col: 12 }) && line_at(d, "3:") == .Some(Pos { line: 2 }) && line_at(d, "3:0") == .Some(Pos { line: 2 })
+    assert line_at(d, "") is .None && line_at(d, "x") is .None && line_at(d, "3:x") is .None && line_at(d, "-1") is .None && line_at(d, "99999999999999999999999") is .None
+    let line = d.buf.lines[2]
+    for col in 0..line.len() + 1 {
+        if d.buf.clamp(Pos { line: 2, col }).col != col { continue }
+        assert byte_of(line, std.text.char_count(line[0..col]) + 1) == col
+    }
+}
+
+const DECLARED: str = "namespace shop\n\n/// A fn that is not one.\npub struct Cart {\n    items: Vec<str>\n    total: u64\n}\n\npub fn Cart.add(mut c: Cart, what: str) { c.items.push(what.clone()) }\n\nconst MOST: u64 = 9\nenum Way { In, Out }\npub fn add(a: u64, b: u64) -> u64 { a + b }\n"
+
+/// What there is to go to in a file, each with its line and its byte.
+fn declares(names: Vec<Entry>, d: Doc, what: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for g in here_goals(names, d, sought(what)) {
+        let at = g.at ?? Pos {}
+        out.push("${g.name} ${at.line + 1}:${at.col}")
+    }
+    out
+}
+
+test "jump: what a file declares, each on its line" {
+    let d = Doc.new("/shop.blood", DECLARED, .None)
+    let names: Vec<Entry> = []
+    scan(DECLARED, mut names)
+    // With nothing written, in the order of the file; a field or a variant is not one of them.
+    assert declares(names, d, "") == ["Cart 4:11", "Cart.add 9:12", "MOST 11:6", "Way 12:5", "add 13:7"]
+    assert declares(names, d, "add") == ["add 13:7", "Cart.add 9:12"] && declares(names, d, "cart") == ["Cart 4:11", "Cart.add 9:12"] && declares(names, d, "items").is_empty()
+    let parts: u64 = 0
+    for e in names { if e.part { parts += 1; assert e.line == 3 || e.line == 11 } }
+    assert parts == 4
+    let files: Vec<Source> = [Source { path: "/p/shop.blood", entries: move names }]
+    let found = folder_goals(files, [], "/p", sought("add"))
+    assert found.len() == 2 && found[0].name == "add" && found[0].note == "shop.blood:13" && found[1].name == "Cart.add"
+    assert folder_goals(files, [], "/p", sought("")).is_empty()
+}
+
+/// Leaves this written in the list, as if it were typed over what there was.
+fn writes(mut app: App, text: str) needs { ui.WindowHost, std.sys.Fs } {
+    let n = if app.jump is .Some(j) { j.field.value.len() } else { 0 }
+    let _ = send(mut app, .JumpEdit { change: ui.FieldChange { operation: .Type, selection: ui.FieldSelection { anchor: 0, caret: n }, text: text.clone() }, area: AREA })
+    assert app.jump is .Some(j) && j.field.value == text
+}
+
+fn goal_names(app: App) -> Vec<str> {
+    let out: Vec<str> = []
+    if app.jump is .Some(j) { for g in j.goals { out.push(g.name.clone()) } }
+    out
+}
+
+test "jump: it opens a file, comes back, and leaves everything as it was if nothing is chosen" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all(join(root, "src/deep"))?
+        std.sys.Fs.make_dir_all(join(root, ".hidden"))?
+        let text = ""
+        for i in 0..200 { text.push("fn line${i}() {}\n") }
+        for name in ["a.blood", "src/b.blood", "src/deep/shop.blood", ".hidden/no.blood"] { std.sys.write_text(join(root, name), if name.contains("shop") { DECLARED.clone() } else { text.clone() })? }
+        let app = App { tree: Tree { root: root.clone() } }
+        // With no file open it lists the folder.
+        let _ = send(mut app, .Jump(""))
+        while app.jump is .Some(j) && !j.done() { let _ = send(mut app, .JumpTick) }
+        assert goal_names(app) == ["a.blood", "b.blood", "shop.blood"] && drawn(app) > 0
+        let _ = send(mut app, .JumpGo { row: .Some(0), area: AREA })
+        assert app.jump is .None && app.docs.len() == 1 && app.docs[0].path == join(root, "a.blood") && app.trail.is_empty()
+
+        // Meanwhile the editor does nothing, and the list goes away with nothing changed.
+        app.docs[0].buf.place(Pos { line: 100, col: 3 }, false)
+        app.docs[0].buf.place(Pos { line: 101, col: 5 }, true)
+        app.docs[0].top = 95.0
+        app.docs[0].left = 2.0
+        for wanted in [":7", "@line150", "#Cart", "", "shop", "zzz", "@", ":"] {
+            let _ = send(mut app, .Jump(""))
+            let _ = send(mut app, .Type { text: "x", area: AREA })
+            writes(mut app, wanted)
+            if wanted == ":7" { assert app.docs[0].buf.caret == Pos { line: 6 } && app.docs[0].shows(6, AREA) }
+            if wanted == "@line150" { assert app.docs[0].buf.caret == Pos { line: 150, col: 3 } }
+            for by in [1i64, 1, -1, 11, -11] { let _ = send(mut app, .JumpStep { by, area: AREA }) }
+            assert drawn(app) > 0
+            // Down, down, up, a page down and a page up.
+            if wanted == "@" { assert app.docs[0].buf.caret == Pos { line: 1, col: 3 } }
+            writes(mut app, "b")
+            assert app.docs[0].buf.caret == Pos { line: 101, col: 5 }
+            let _ = send(mut app, .JumpClose)
+            let d = app.docs[0]
+            assert app.jump is .None && d.buf.caret == Pos { line: 101, col: 5 } && d.buf.anchor == Pos { line: 100, col: 3 } && d.top == 95.0 && d.left == 2.0
+            assert !d.buf.dirty() && app.trail.is_empty() && app.docs.len() == 1
+        }
+
+        // Nothing to go to leaves the list open; what is chosen is opened, and there is a way back.
+        let _ = send(mut app, .Jump(""))
+        writes(mut app, "zzz")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.jump is .Some(_)
+        writes(mut app, "shp")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.jump is .None && app.active == 1 && app.docs[1].name == "shop.blood" && app.trail.len() == 1
+        let _ = send(mut app, .GoBack { area: AREA })
+        assert app.active == 0 && app.docs[0].buf.caret == Pos { line: 101, col: 5 } && app.trail.is_empty()
+        // With nothing written, the other file that is open is the first.
+        let _ = send(mut app, .Jump(""))
+        assert goal_names(app) == ["shop.blood", "a.blood", "b.blood"]
+        let _ = send(mut app, .JumpClose)
+        let _ = send(mut app, .Jump(":"))
+        writes(mut app, ":120")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.docs[0].buf.caret == Pos { line: 119 } && app.docs[0].shows(119, AREA) && app.trail.len() == 1
+    }
+}
+
+test "jump: something of the folder is found where it is now, and not where it was" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("shop.blood")?
+        std.sys.write_text(path, DECLARED)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.index.put(path, DECLARED)
+        for (above, line) in [(0u64, 8u64), (3, 11)] {
+            // Another program writes three lines at the top: the list does not know yet.
+            std.sys.write_text(path, "${std.text.repeat("\n", above)}${DECLARED}")?
+            app.docs.clear()
+            let _ = send(mut app, .Jump("#"))
+            assert goal_names(app).is_empty()
+            writes(mut app, "#cart.add")
+            assert goal_names(app) == ["Cart.add"]
+            let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+            assert app.docs.len() == 1 && app.docs[0].buf.caret == Pos { line, col: 12 }
+        }
+        // What has been written and not saved counts too, and what has been deleted does not.
+        app.docs[0].buf.select_all()
+        app.docs[0].buf.insert("fn unsaved() {}\n")
+        let _ = send(mut app, .Jump("#"))
+        writes(mut app, "#cart")
+        assert goal_names(app).is_empty()
+        writes(mut app, "#uns")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.docs[0].buf.caret == Pos { line: 0, col: 3 } && app.docs[0].buf.dirty()
+        // It is no longer in the file: at least it is the file, about there.
+        std.sys.write_text(path, "a\nb\n")?
+        app.docs.clear()
+        let _ = send(mut app, .Jump("#"))
+        writes(mut app, "#cart.add")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.docs[0].buf.caret == Pos { line: 2 }
+        // And the file is gone.
+        std.sys.Fs.remove(path)?
+        app.docs.clear()
+        app.active = 0
+        let _ = send(mut app, .Jump("#"))
+        writes(mut app, "#cart.add")
+        let _ = send(mut app, .JumpGo { row: .None, area: AREA })
+        assert app.docs.is_empty() && !app.notice.is_empty() && app.jump is .None
+    }
+}
+
+test "jump: what is picked is still picked when the list grows" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        std.sys.Fs.make_dir_all(join(root, "in"))?
+        for name in ["pear.txt", "in/pea.txt"] { std.sys.write_text(join(root, name), "")? }
+        let app = App { tree: Tree { root: root.clone() } }
+        for (steps, wanted) in [(0u64, "pea.txt"), (1, "pear.txt")] {
+            // Only the first folder has been listed.
+            app.jump = .Some(Jump { todo: [join(root, "in")], paths: ["pear.txt", "pearl.txt"] })
+            writes(mut app, "pea")
+            assert goal_names(app) == ["pear.txt", "pearl.txt"]
+            // Down and up again is choosing too.
+            for by in [1i64, -1] { if steps > 0 { let _ = send(mut app, .JumpStep { by, area: AREA }) } }
+            while app.jump is .Some(j) && !j.done() { let _ = send(mut app, .JumpTick) }
+            assert goal_names(app) == ["pea.txt", "pear.txt", "pearl.txt"]
+            assert app.jump is .Some(j) && j.goals[j.pick].name == wanted
+            let _ = send(mut app, .JumpClose)
+        }
+    }
+}
+
+test "jump: the debugger may move on meanwhile, and what it shows is not undone" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere-at-all" }, docs: [Doc.new("/a.blood", std.text.repeat("fn a() {}\n", 50), .None), Doc.new("/b.blood", "fn b() {}\n", .None)] }
+        // To another document: the lines are still those of the one the list was opened from.
+        let _ = send(mut app, .Jump(":"))
+        app.active = 1
+        writes(mut app, ":40")
+        assert app.docs[0].buf.caret.line == 39 && app.docs[1].buf.caret == Pos {}
+        writes(mut app, "@")
+        assert goal_names(app).len() == 50
+        let _ = send(mut app, .JumpClose)
+        assert app.docs[0].buf.caret == Pos {} && app.active == 1
+        // To another line of the same one.
+        app.active = 0
+        let _ = send(mut app, .Jump(":"))
+        writes(mut app, ":40")
+        app.docs[0].buf.place(Pos { line: 20 }, false)
+        writes(mut app, ":30")
+        assert app.docs[0].buf.caret.line == 29
+        let _ = send(mut app, .JumpClose)
+        assert app.docs[0].buf.caret == Pos { line: 20 }
+        // And closing the window leaves the cursor where it was too.
+        let _ = send(mut app, .Jump(":"))
+        writes(mut app, ":40")
+        assert send(mut app, .Quit) && app.docs[0].buf.caret == Pos { line: 20 }
+    }
+}
+
+test "jump: the line that is shown is not under the list, if the window has room" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/nowhere-at-all" }, docs: [Doc.new("/a.blood", std.text.repeat("fn a() {}\n", 300), .None)] }
+        for (tall, clear) in [(700.0f32, true), (300.0, false)] {
+            let area = Area { w: 800.0, h: tall }
+            for from in [0u64, 90, 299] {
+                app.docs[0].jump(from, 0)
+                let _ = send(mut app, .Jump("@"))
+                for _ in 0..100 { let _ = send(mut app, .JumpStep { by: 1, area }) }
+                let d = app.docs[0]
+                assert d.buf.caret.line == 100 && d.shows(100, area)
+                let y = (100.0 - d.top) * area.line
+                assert app.jump is .Some(j) && (y + 0.5 >= j.covers()) == clear
+                let _ = send(mut app, .JumpClose)
+            }
+        }
+    }
+}

@@ -85,6 +85,15 @@ pub enum Msg {
     NameEdit(ui.FieldChange)
     NameDone
     NameCancel
+    /// Opens the list to go somewhere, with a sign that says what is looked for.
+    Jump(str)
+    JumpEdit { change: ui.FieldChange, area: Area }
+    JumpStep { by: i64, area: Area }
+    JumpScroll(u64)
+    /// Goes to a row of the list, or to the one that is picked.
+    JumpGo { row: Option<u64>, area: Area }
+    JumpClose
+    JumpTick
     Doom
     Erase(bool)
     FindOpen { swap: bool }
@@ -155,6 +164,8 @@ pub struct App {
     card: Option<Card> = .None
     /// Where the jumps to definitions started.
     trail: Vec<Bookmark> = []
+    /// The list to go to a file, a line or something declared, when it is open.
+    jump: Option<Jump> = .None
     /// The breakpoints of the files that have no tab.
     stops: Vec<Stops> = []
     /// The language server, as far as the window knows.
@@ -176,7 +187,7 @@ pub struct App {
 pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
 /// A question is waiting for its answer.
-fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) }
+fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) }
 
 /// The focus event does not arrive if the editor has just appeared, so asking for focus counts as having it.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
@@ -424,9 +435,14 @@ pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
     }
     let area = app.asked
     if !go_to(mut app, Bookmark { path: path.clone(), at }, area, true) { return true }
-    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return true }
-    app.trail.push(Bookmark { path: p.path.clone(), at: p.at })
+    app.leave_mark(Bookmark { path: p.path.clone(), at: p.at })
     true
+}
+
+/// Remembers a place, to come back to it.
+fn App.leave_mark(mut app: App, move mark: Bookmark) {
+    if app.trail.len() >= MOST_TRAIL { let _ = app.trail.remove(0) catch { NotFound {} => return } }
+    app.trail.push(move mark)
 }
 
 /// Goes to a place in a file. `theirs` says that it is as the server counts it.
@@ -740,14 +756,14 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // After clicking a button you keep typing where you were.
-    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
+    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Erase(_) | .FindClose
     // Looking at what the program has is not doing something else.
     let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_))
     // The suggestions only stay while the writing goes on. The mouse going by does not end it.
@@ -927,6 +943,30 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .NameDone => finish_name(mut app, mut cmds)
         .NameCancel => { app.naming = .None }
+        .Jump(sign) => open_jump(mut app, sign, mut cmds)
+        .JumpEdit { change, area } => {
+            let .Some(j) = std.mem.take(mut app.jump) else { return }
+            let before = j.field.value.clone()
+            let _ = j.field.apply_change(change)
+            let same = j.field.value == before
+            app.jump = .Some(move j)
+            if same { return }
+            find_goals(mut app)
+            preview(mut app, area)
+        }
+        .JumpStep { by, area } => {
+            let .Some(j) = std.mem.take(mut app.jump) else { return }
+            j.step(by)
+            app.jump = .Some(move j)
+            preview(mut app, area)
+        }
+        .JumpScroll(top) => { if std.mem.take(mut app.jump) is .Some(j) { j.top = top; app.jump = .Some(move j) } }
+        .JumpGo { row, area } => {
+            if row is .Some(i) { if std.mem.take(mut app.jump) is .Some(j) { j.pick = i; app.jump = .Some(move j) } }
+            finish_jump(mut app, area, mut cmds)
+        }
+        .JumpClose => close_jump(mut app)
+        .JumpTick => list_paths(mut app)
         .Doom => {
             app.notice = ""
             ask_erase(mut app)
@@ -994,6 +1034,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Quit => {
             app.naming = .None
             app.doomed = .None
+            close_jump(mut app)
             if any_dirty(app) { app.ask = .Quit } else { cmds.quit() }
         }
         .Reply(answer) => {
@@ -1047,6 +1088,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             if PICKER { v.key(.Char { ch: 111u32 }, ctrl, .PickFolder) }
             v.key(.Char { ch: 110u32 }, ctrl, .Name(.File))
             v.key(.F { n: 2u8 }, ui.Mods {}, .Name(.Rename))
+            jump_keys(mut v)
             v.key(.Char { ch: 102u32 }, ctrl, .FindOpen { swap: false })
             v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FindIn { everywhere: true })
             // On a Mac ⌘H hides the window.
@@ -1054,7 +1096,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 else { v.key(.Char { ch: 104u32 }, ctrl, .FindOpen { swap: true }) }
             v.key(.F { n: 3u8 }, ui.Mods {}, .FindStep { down: true, area })
             v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
-            v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
+            if std.os.macos() { v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area }) }
             v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
             zoom_keys(mut v, area)
             v.key(.F { n: 1u8 }, ui.Mods {}, .Explain { area })
@@ -1094,6 +1136,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         }
         draw_ask(app, mut v)
         if app.naming is .Some(n) { draw_naming(mut v, n, app.tree.root, app.lang) }
+        draw_jump(app, mut v, area)
         if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
         draw_tip(app, mut v, cell)
     }
@@ -1108,6 +1151,15 @@ fn zoom_keys(mut v: ui.View<Msg>, area: Area) {
         v.key(.Char { ch: 45u32 }, mods, .Zoom { by: -1.0, area })
         v.key(.Char { ch: 48u32 }, mods, .ZoomBack { area })
     }
+}
+
+/// The keys to go somewhere. On a Mac ⌘G is for finding the next one, and there it is ⌘L.
+fn jump_keys(mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Char { ch: 112u32 }, ctrl, .Jump(""))
+    v.key(.Char { ch: if std.os.macos() { 108u32 } else { 103u32 } }, ctrl, .Jump(":"))
+    v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true, shift: true }, .Jump("@"))
+    v.key(.Char { ch: 116u32 }, ctrl, .Jump("#"))
 }
 
 /// Another size of letter for the code. What was at the top of the view stays there, unless the text

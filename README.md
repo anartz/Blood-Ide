@@ -73,6 +73,10 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+H | Find and replace (⌥⌘F on a Mac) |
 | Ctrl+Shift+F | Find in the whole folder |
 | F3, Shift+F3 | Next match, previous match |
+| Ctrl+P | Go to a file of the folder by writing part of its name |
+| Ctrl+G | Go to a line, or to a line and a character: `120` or `120:9` (⌘L on a Mac) |
+| Ctrl+Shift+O | Go to a function, a type or a constant of this file |
+| Ctrl+T | The same, of the whole folder |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
 | F5 | Run (`blood run`), or go on when the debugger has it stopped |
@@ -95,6 +99,8 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
 | Ctrl+Q | Quit |
+
+The four that go somewhere open the same list: `:`, `@` or `#` as the first character change what it looks for. It needs neither the compiler nor code without errors.
 
 On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of Alt+←. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
@@ -162,6 +168,7 @@ The IDE's code is in `ide/`:
 |---|---|
 | `buffer.blood` | Text, cursor, selection, undo |
 | `edits.blood` | Whole lines, comments and pairs of brackets |
+| `jump.blood` | Going to a file, a line or a name by writing it |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |
 | `memory.blood` | What is remembered from one day to the next |

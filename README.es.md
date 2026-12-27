@@ -74,6 +74,10 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
 | Ctrl+Mayús+F | Buscar en toda la carpeta |
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
+| Ctrl+P | Ir a un archivo de la carpeta escribiendo parte de su nombre |
+| Ctrl+G | Ir a una línea, o a una línea y un carácter: `120` o `120:9` (⌘L en un Mac) |
+| Ctrl+Mayús+O | Ir a una función, un tipo o una constante de este archivo |
+| Ctrl+T | Lo mismo, de toda la carpeta |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
@@ -96,6 +100,8 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
 | Ctrl+Q | Salir |
+
+Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca. No le hace falta ni el compilador ni que el código esté sin errores.
 
 En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Alt+←. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
@@ -165,6 +171,7 @@ El código del IDE está en `ide/`:
 |---|---|
 | `buffer.blood` | Texto, cursor, selección, deshacer |
 | `edits.blood` | Líneas enteras, comentarios y parejas de llaves |
+| `jump.blood` | Ir a un archivo, una línea o un nombre escribiéndolo |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
 | `memory.blood` | Lo que se recuerda de un día para otro |
