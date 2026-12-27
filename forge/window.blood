@@ -1,0 +1,381 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Opens the IDE, uses it as a person would and checks the result. On Linux it needs xdotool, xclip and
+/// ImageMagick, and a screen (`xvfb-run`); or, on Wayland, wtype, grim and wl-clipboard, and a session of
+/// sway's (`forge sway`).
+namespace forge
+
+/// The example that is open, and its only file.
+struct Example { dir: str, main: str }
+
+/// What has to be so: otherwise the test ends there, with a photo of the screen.
+fn check(so: bool, otherwise: str) fails { Trouble } { if !so { fail Trouble { text: otherwise.clone() } } }
+
+fn holds(path: str, text: str) -> bool needs { std.sys.Fs } fails { Trouble } { exists(path) && read(path)?.contains(text) }
+
+/// With the separator of the system, as whoever opens a file gives it.
+fn native(path: str) -> str { if std.os.windows() { path.replace("/", "\\") } else { path.clone() } }
+
+fn window(root: str, program: str, photos: str, compiler: bool) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let to = folder(photos)?
+    let ide = whole(program)?
+    if std.os.target() is .Windows { let _ = Win.real_points() }
+    on_a_file(root, ide, to, compiler)?
+    if !std.os.linux() { on_a_folder(root, ide, to)? }
+    say("window: ok")
+}
+
+/// Starts the program and waits for its window.
+fn begin(c: Call, photos: str) -> Hands needs { Win, Mac, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let errors = join(photos, "errors.txt")
+    write(errors, "")?
+    let child = start(c, errors, false)?
+    Hands { desk: desk(), id: std.sys.IoChild.pid(child).to_u64(), child: move child, photos: photos.clone(), errors: move errors }
+}
+
+/// Ends the program if it is still there. If the test did not go well, says why, with what the IDE wrote and
+/// a photo of the screen.
+fn finish_with(move h: Hands, move how: std.Result<(), Trouble>) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let seen: std.Result<(), Trouble> = if how is .Err(_) { try h.shoot("failure") } else { .Ok(()) }
+    let Hands { child, errors, id, .. } = move h
+    // On a Mac, what was started may be whoever opened the program.
+    let opened = std.sys.IoChild.pid(child).to_u64() != id
+    std.sys.IoChild.abort(move child)
+    if opened && running().any({ r => r.id == id }) { std.sys.Process.kill(id, 9i32) catch { e => fail Trouble { text: "${e}" } } }
+    match move how {
+        .Ok(_) => {}
+        .Err(why) => {
+            let blind = if seen is .Err(e) { "\n(there is no photo: ${e.text})" } else { "" }
+            fail Trouble { text: "${why.text}\n${read(errors)?}${blind}" }
+        }
+    }
+}
+
+fn on_a_file(root: str, ide: str, photos: str, compiler: bool) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    // With a space and a letter that is not in English, as anybody may have.
+    let tmp = folder(join(std.sys.temp_dir(), "forge-window-${std.sys.Process.pid()}"))?
+    let dir = join(tmp, "example año")
+    copy_tree(join(root, "scripts/example"), dir)?
+    let x = Example { dir: dir.clone(), main: join(dir, "main.blood") }
+    let h = begin(Call { program: ide.clone(), args: [native(x.main)], vars: [("FLEAM_QUIET", "1")] }, photos)?
+    let how = try all_of_it(mut h, x, root, compiler)
+    finish_with(move h, move how)?
+    remove(tmp)?
+}
+
+fn all_of_it(mut h: Hands, x: Example, root: str, compiler: bool) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    for _ in 0..60 {
+        nap(500)
+        h.there()?
+        if !h.titles().is_empty() { break }
+    }
+    check(!h.titles().is_empty(), "the window did not appear")?
+    nap(4000)
+    typing(mut h, x)?
+    files(mut h, x)?
+    let server: Vec<Running> = []
+    if compiler {
+        running_it(mut h)?
+        debugging(mut h)?
+        reading(mut h, x, root)?
+        server = to_definition(mut h, x)?
+    }
+    h.photo("11-final")?
+    if h.desk is .Windows { win_close(win_window(h.id)) } else { h.press(.Quit)? }
+    let end = std.sys.IoChild.wait_within(mut h.child, 5000000000) catch { e => fail Trouble { text: "${e}" } }
+    let .Some(code) = end else { fail Trouble { text: "the window did not close" } }
+    check(ended_well(code), "it did not end well: ${code}")?
+    nap(1000)
+    for r in running() { check(!server.any({ s => s.id == r.id && r.is_server() }), "the language server is still there after closing")? }
+}
+
+// ---- Editing ----
+
+/// What a file has to lose, or have again.
+enum Until { Gone(str), Back(str) }
+
+fn Until.done(u: Until, path: str) -> bool needs { std.sys.Fs } fails { Trouble } { match u { .Gone(text) => !holds(path, text)?, .Back(text) => holds(path, text)? } }
+
+/// Undoes and saves until a file is as it has to be: what is typed may be undone in several steps.
+fn undo_until(mut h: Hands, path: str, what: Until, with_mouse: bool) -> bool needs { Win, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    for _ in 0..8 {
+        if what.done(path)? { return true }
+        h.press(.Undo)?
+        if with_mouse {
+            // The button that saves, which each system has in its place.
+            let (across, down) = match h.desk { .Windows => (200i64, 54i64), .Mac => (160i64, 51i64), _ => (66i64, 23i64) }
+            h.click(across, down)?
+        } else { h.press(.Save)? }
+        nap(1000)
+    }
+    what.done(path)?
+}
+
+fn save(mut h: Hands) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.press(.Save)?
+    nap(1000)
+}
+
+fn typing(mut h: Hands, x: Example) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.photo("1-open")?
+    h.front()?
+    h.click(600, 300)?
+    h.press(.End)?
+    h.write("// hello from here: ñandú")?
+    h.press(.Enter)?
+    h.photo("2-typed")?
+    save(mut h)?
+    check(holds(x.main, "// hello from here: ñandú")?, "what was typed did not reach the file")?
+    check(undo_until(mut h, x.main, .Gone("hello from"), true)?, "undo or the Save button did not work")?
+}
+
+fn files(mut h: Hands, x: Example) needs { Win, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    // A new file, through the dialog that asks for its name; then what is found in it gets written over.
+    let extra = join(x.dir, "extra.blood")
+    h.press(.New)?
+    h.write("extra.blood")?
+    h.press(.Enter)?
+    nap(500)
+    h.write("// new file")?
+    save(mut h)?
+    check(holds(extra, "// new file")?, "the new file was not created or written")?
+    h.press(.Find)?
+    h.write("new")?
+    h.photo("3-find")?
+    h.press(.Escape)?
+    h.write("old")?
+    save(mut h)?
+    check(holds(extra, "// old file")?, "find did not select the text")?
+    // Closing its tab leaves the window, with the other file in front: what is typed now goes there.
+    h.press(.CloseFile)?
+    nap(1000)
+    h.write("//closed")?
+    save(mut h)?
+    check(holds(x.main, "//closed")?, "closing a tab did not leave the other file in front")?
+    remove(extra)?
+    check(undo_until(mut h, x.main, .Gone("//closed"), false)?, "undo did not take away what was typed after closing a tab")?
+    if h.desk is .Mac {
+        // The panel to open another folder gives the keyboard back to the window when it goes.
+        h.press(.Open)?
+        for _ in 0..20 {
+            nap(500)
+            if h.titles().len() > 1 { break }
+        }
+        check(h.titles().len() > 1, "the panel to open another folder did not appear")?
+        h.press(.Escape)?
+        nap(1000)
+        h.write("//back")?
+        save(mut h)?
+        check(holds(x.main, "//back")?, "the window did not get the keyboard back after the folder panel")?
+        check(undo_until(mut h, x.main, .Gone("//back"), false)?, "undo did not take away what was typed after the folder panel")?
+    }
+    // What is found in the whole folder opens where it is, selected.
+    h.press(.FindAll)?
+    h.write("The total")?
+    nap(1000)
+    h.press(.Enter)?
+    h.photo("4-everywhere")?
+    h.press(.Escape)?
+    h.write("My total")?
+    save(mut h)?
+    check(holds(x.main, "\"My total is")?, "the search in the folder did not select the text")?
+    check(undo_until(mut h, x.main, .Back("\"The total is"), false)?, "undo did not bring the text back")?
+}
+
+// ---- Running and debugging ----
+
+/// What the output says, which its Copy button hands over: it is on the right of the bar over the output,
+/// at a fixed height from the bottom of the window.
+fn output(mut h: Hands) -> str needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let (across, down) = if h.desk is .Windows { (-42i64, -241i64) } else { (-35i64, -234i64) }
+    h.click(across, down)?
+    h.clipboard()
+}
+
+/// Waits up to so many seconds for the output to say something, and gives what it says.
+fn output_with(mut h: Hands, text: str, seconds: u64) -> str needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let said = ""
+    for _ in 0..seconds {
+        nap(1000)
+        said = output(mut h)?
+        if said.contains(text) { break }
+    }
+    said
+}
+
+fn debugged() -> Vec<Running> needs { Win, std.sys.Process, std.sys.Env } {
+    let out: Vec<Running> = []
+    for r in running() { if r.is_debugged() && !r.state.starts_with("Z") { out.push(r.clone()) } }
+    out
+}
+
+/// Waits for the program that is debugged to start.
+fn debugged_soon(mut h: Hands, what: str) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    for _ in 0..180 {
+        nap(1000)
+        h.there()?
+        if !debugged().is_empty() { return }
+    }
+    fail Trouble { text: "F6 did not start ${what}; the output says: ${output(mut h)?}" }
+}
+
+/// What the IDE has running that is not its server, and what it debugs, once it has had time to end.
+fn left(h: Hands) -> Vec<Running> needs { Win, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    let out: Vec<Running> = []
+    for _ in 0..30 {
+        nap(1000)
+        out = children(running(), h.id, false)
+        for r in debugged() { out.push(r.clone()) }
+        if out.is_empty() { break }
+    }
+    out
+}
+
+fn named(all: Vec<Running>) -> str {
+    let out = ""
+    for r in all { out.push("\n  ${r.id} ${r.state} ${r.args}") }
+    out
+}
+
+fn running_it(mut h: Hands) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.press(.F5)?
+    let said = ""
+    for _ in 0..120 {
+        nap(1000)
+        let busy = !children(running(), h.id, false).is_empty()
+        said = output(mut h)?
+        // Once the compiler has started and gone, what the output says is all there will be.
+        if said.contains("The total is 42") || (said.contains("$$ blood") && !busy) { break }
+    }
+    check(said.contains("The total is 42"), "F5 did not run the example; the output says: ${said}")?
+    let rest = left(h)
+    check(rest.is_empty(), "something is still running after F5:${named(rest)}")?
+}
+
+/// The program under the debugger: stopped where it is about to write, then a step, then to its end.
+fn debugging(mut h: Hands) needs { Win, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.click(600, 300)?
+    h.press(.Find)?
+    h.write("write_out(")?
+    h.press(.Escape)?
+    h.press(.F9)?
+    h.photo("5-breakpoint")?
+    h.press(.F6)?
+    debugged_soon(mut h, "the program under the debugger")?
+    // The system says when the debugger has it stopped, which on a busy machine may take a while. Windows does not.
+    for _ in 0..60 {
+        if h.desk is .Windows || debugged().any({ r => r.state.starts_with("T") || r.state.starts_with("t") }) { break }
+        nap(500)
+    }
+    nap(if h.desk is .Windows { 8000 } else { 3000 })
+    let said = output(mut h)?
+    h.photo("6-stopped")?
+    check(!debugged().is_empty(), "the program did not wait at the breakpoint; the output says: ${said}")?
+    check(said.contains("--symbols") && !said.contains("The total is"), "the program did not stop at the breakpoint; the output says: ${said}")?
+    h.press(.F10)?
+    said = output_with(mut h, "The total is 42", 20)?
+    h.photo("7-stepped")?
+    check(said.contains("The total is 42"), "the step did not run the line; the output says: ${said}")?
+    check(!debugged().is_empty(), "the program did not wait after the step")?
+    h.press(.F5)?
+    let rest = left(h)
+    check(rest.is_empty(), "something of the debugger is still there after the program ended:${named(rest)}")?
+    h.photo("8-ended")?
+}
+
+/// A program that reads: what is typed under the output reaches it.
+fn reading(mut h: Hands, x: Example, root: str) needs { Win, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    // The file is written from outside.
+    copy_file(join(root, "scripts/reader.blood"), x.main)?
+    nap(2000)
+    h.press(.F6)?
+    debugged_soon(mut h, "the program that reads")?
+    // Once it asks there is somebody to type for: before that, there is nowhere to type.
+    let said = output_with(mut h, "Your name?", 60)?
+    check(said.contains("Your name?"), "the program that reads did not ask; the output says: ${said}")?
+    h.click(300, if h.desk is .Windows { -50 } else { -43 })?
+    h.write("Ana")?
+    h.press(.Enter)?
+    let _ = output_with(mut h, "Ana", 30)?
+    // It may have stopped at the breakpoint that was there.
+    nap(1000)
+    if !debugged().is_empty() { h.press(.F5)? }
+    let rest = left(h)
+    said = output(mut h)?
+    h.photo("9-read")?
+    check(said.contains("Hello, Ana!"), "what was typed did not reach the program; the output says: ${said}")?
+    check(rest.is_empty(), "the program that reads did not end; the output says: ${said}${named(rest)}")?
+}
+
+/// From where a function is used to where it is defined, which the language server knows. Gives the server.
+fn to_definition(mut h: Hands, x: Example) -> Vec<Running> needs { Win, Mac, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let server = children(running(), h.id, true)
+    check(!server.is_empty(), "the language server is not there")?
+    h.click(600, 300)?
+    h.press(.Find)?
+    h.write("sum(Point { x: 40")?
+    h.press(.Escape)?
+    h.press(.Left)?
+    h.press(.F12)?
+    nap(6000)
+    h.photo("10-definition")?
+    h.write("my_")?
+    save(mut h)?
+    check(holds(x.main, "pub fn my_sum(p")?, "F12 did not go to the definition")?
+    nap(1000)
+    server
+}
+
+// ---- With a double click ----
+
+/// Then there is no folder, and the IDE asks for it.
+fn on_a_folder(root: str, ide: str, photos: str) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let other = join(if std.os.windows() { std.sys.Env.var("PUBLIC") ?? "C:/Users/Public" } else { "/tmp/forge-${std.sys.Process.pid()}" }, "project")
+    remove(other)?
+    copy_tree(join(root, "scripts/example"), other)?
+    // On a Mac it is an application, and `open` is the double click: it stays for as long as the application.
+    let app = ide.split("/Contents/")[0].clone()
+    let c = if std.os.macos() { Call { program: "open", args: ["-W", app] } }
+        else { Call { program: ide.clone(), args: [], dir: ide[0..ide.len() - last(ide.replace("\\", "/")).len()].clone(), vars: [("FLEAM_QUIET", "1")] } }
+    let h = begin(c, photos)?
+    let how = try choosing(mut h, ide, other)
+    finish_with(move h, move how)?
+    remove(other)?
+}
+
+fn choosing(mut h: Hands, ide: str, other: str) needs { Win, Mac, std.Unsafe, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let opener = h.id
+    for _ in 0..60 {
+        nap(500)
+        h.there()?
+        if h.desk is .Mac { for r in running() { if r.args == ide { h.id = r.id } } }
+        if (h.desk is .Windows || h.id != opener) && !h.titles().is_empty() { break }
+    }
+    check(!h.titles().is_empty(), "it does not start with a double click")?
+    nap(4000)
+    h.photo("11-choose")?
+    // On a slow machine the panel may miss some keys: it is tried again while the folder does not open.
+    for _ in 0..3 {
+        if h.desk is .Mac {
+            h.front()?
+            h.write("/")?
+            nap(1000)
+            h.press(.Everything)?
+        }
+        h.write(native(other))?
+        nap(1000)
+        h.press(.Enter)?
+        nap(if h.desk is .Windows { 2000 } else { 1000 })
+        h.press(.Enter)?
+        for _ in 0..20 {
+            nap(500)
+            if h.titles().any({ t => t.starts_with("project") }) { break }
+        }
+        if h.titles().any({ t => t.starts_with("project") }) { break }
+    }
+    h.photo("12-chosen")?
+    check(h.titles().any({ t => t.starts_with("project") }), "it did not open the chosen folder: ${std.text.join(h.titles(), ", ")}")?
+    if h.desk is .Windows { win_close(win_window(h.id)) } else { h.press(.Quit)? }
+    let end = std.sys.IoChild.wait_within(mut h.child, 5000000000) catch { e => fail Trouble { text: "${e}" } }
+    check(end is .Some(_), "the second window did not close")?
+}

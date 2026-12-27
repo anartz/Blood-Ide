@@ -1,0 +1,156 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The Mac's hands: its keys, its pointer and the windows of a program, which it gives to those who help
+/// people that do not see the screen.
+namespace forge
+
+/// `CGPoint` and `CGSize`.
+@repr(C) @derive(Copy)
+struct MacPair { x: f64 = 0.0, y: f64 = 0.0 }
+
+extern service Mac {
+    @target(os = "macos") fn mouse(source: u64, kind: u32, move at: MacPair, button: u32) -> u64 = "CGEventCreateMouseEvent"
+    @target(os = "macos") fn key(source: u64, code: u16, down: bool) -> u64 = "CGEventCreateKeyboardEvent"
+    @target(os = "macos") fn letters(event: u64, n: u64, @ptr units: [u16]) = "CGEventKeyboardSetUnicodeString"
+    @target(os = "macos") fn flags(event: u64, held: u64) = "CGEventSetFlags"
+    @target(os = "macos") fn post(tap: u32, event: u64) = "CGEventPost"
+    @target(os = "macos") fn release(thing: u64) = "CFRelease"
+    @target(os = "macos") fn text(alloc: u64, @ptr bytes: [u8], n: i64, encoding: u32, external: bool) -> u64 = "CFStringCreateWithBytes"
+    @target(os = "macos") fn text_into(text: u64, @ptr mut out: [u8], room: i64, encoding: u32) -> bool = "CFStringGetCString"
+    @target(os = "macos") fn count(array: u64) -> i64 = "CFArrayGetCount"
+    @target(os = "macos") fn item(array: u64, i: i64) -> u64 = "CFArrayGetValueAtIndex"
+    @target(os = "macos") fn program(process: i32) -> u64 = "AXUIElementCreateApplication"
+    @target(os = "macos") fn ask(thing: u64, what: u64, mut out: u64) -> i32 = "AXUIElementCopyAttributeValue"
+    @target(os = "macos") fn tell(thing: u64, what: u64, value: u64) -> i32 = "AXUIElementSetAttributeValue"
+    @target(os = "macos") fn pair(value: u64, kind: u32, mut out: MacPair) -> bool = "AXValueGetValue"
+    @target(os = "macos") @c_symbol("kCFBooleanTrue") fn yes() -> std.ffi.Ptr<u64>
+}
+
+const UTF8: u32 = 0x08000100u32
+const HOLD_SHIFT: u64 = 0x20000
+const HOLD_COMMAND: u64 = 0x100000
+
+struct MacWindow { title: str, at: MacPair, size: MacPair }
+
+/// What something says of itself, which is then this program's to release; 0 if it does not say it.
+fn mac_ask(thing: u64, what: str) -> u64 needs { Mac } {
+    if std.os.target() is .MacOs {
+        let name = Mac.text(0, std.bytes.of_str(what).view_of(), what.len().to_i64(), UTF8, false)
+        let out: u64 = 0
+        let error = Mac.ask(thing, name, mut out)
+        Mac.release(name)
+        if error == 0i32 { return out }
+    }
+    0
+}
+
+fn mac_text(text: u64) -> str needs { Mac } {
+    if std.os.target() is .MacOs {
+        let room = zeros(1024)
+        if Mac.text_into(text, mut room, 1024, UTF8) {
+            let n: u64 = 0
+            while n < 1024 && room[n] != 0u8 { n += 1 }
+            return std.text.from_utf8_lossy(room[0..n])
+        }
+    }
+    ""
+}
+
+fn mac_pair(thing: u64, what: str, kind: u32) -> MacPair needs { Mac } {
+    let out = MacPair {}
+    if std.os.target() is .MacOs {
+        let value = mac_ask(thing, what)
+        if value != 0 {
+            let _ = Mac.pair(value, kind, mut out)
+            Mac.release(value)
+        }
+    }
+    out
+}
+
+/// The windows of a process, the one in front first.
+fn mac_windows(process: u64) -> Vec<MacWindow> needs { Mac } {
+    let out: Vec<MacWindow> = []
+    if std.os.target() is .MacOs {
+        let program = Mac.program(process.to_i32())
+        let list = mac_ask(program, "AXWindows")
+        if list != 0 {
+            for i in 0i64..Mac.count(list) {
+                // It goes with the list.
+                let w = Mac.item(list, i)
+                let name = mac_ask(w, "AXTitle")
+                let title = if name == 0 { "" } else { mac_text(name) }
+                if name != 0 { Mac.release(name) }
+                out.push(MacWindow { title: move title, at: mac_pair(w, "AXPosition", 1u32), size: mac_pair(w, "AXSize", 2u32) })
+            }
+            Mac.release(list)
+        }
+        Mac.release(program)
+    }
+    out
+}
+
+fn mac_front(process: u64) -> bool needs { Mac, std.Unsafe } {
+    if std.os.target() is .MacOs {
+        let program = Mac.program(process.to_i32())
+        let name = Mac.text(0, std.bytes.of_str("AXFrontmost").view_of(), 11, UTF8, false)
+        let error = Mac.tell(program, name, Mac.yes().read())
+        Mac.release(name)
+        Mac.release(program)
+        return error == 0i32
+    }
+    false
+}
+
+fn mac_post(event: u64) -> bool needs { Mac, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        if event == 0 { return false }
+        Mac.post(0u32, event)
+        Mac.release(event)
+        nap(20)
+        return true
+    }
+    false
+}
+
+fn mac_key(code: u16, held: u64) -> bool needs { Mac, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        for down in [true, false] {
+            let e = Mac.key(0, code, down)
+            if e != 0 { Mac.flags(e, held) }
+            if !mac_post(e) { return false }
+        }
+        return true
+    }
+    false
+}
+
+/// Letter by letter, whatever the keyboard is.
+fn mac_type(text: str) -> bool needs { Mac, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        for u in std.utf16.utf8_to_utf16(text) {
+            for down in [true, false] {
+                let e = Mac.key(0, 0u16, down)
+                if e != 0 {
+                    Mac.flags(e, 0)
+                    Mac.letters(e, 1, [u])
+                }
+                if !mac_post(e) { return false }
+            }
+        }
+        return true
+    }
+    false
+}
+
+fn mac_click(x: f64, y: f64) -> bool needs { Mac, std.sys.Clock } {
+    if std.os.target() is .MacOs {
+        // Moved, left button down, left button up.
+        for kind in [5u32, 1u32, 2u32] {
+            if !mac_post(Mac.mouse(0, kind, MacPair { x, y }, 0u32)) { return false }
+            nap(130)
+        }
+        return true
+    }
+    false
+}
