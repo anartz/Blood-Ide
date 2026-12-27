@@ -57,6 +57,12 @@ needs a processor from 2013 or later; for an older one, use the ready-made packa
 The window follows the system language: Spanish, also when it is in Catalan, Basque or Galician, and
 English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` or `es`.
 
+Fleam remembers the size of the letter and, for each folder, the files that were open and where you
+were in them. Started on its own, from a menu or with a double click, it opens the last folder. All of
+it is in one text file: `~/.local/state/fleam/memory.txt` on Linux,
+`~/Library/Application Support/Fleam/memory.txt` on a Mac and `%LOCALAPPDATA%\Fleam\memory.txt` on
+Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not to use it.
+
 | Key | What it does |
 |---|---|
 | Ctrl+S | Save |
@@ -158,6 +164,7 @@ The IDE's code is in `ide/`:
 | `edits.blood` | Whole lines, comments and pairs of brackets |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |
+| `memory.blood` | What is remembered from one day to the next |
 | `paths.blood` | Paths with each system's rules |
 | `console.blood` | Output text and links to errors |
 | `colors.blood` | What each piece of code is, for its colour |

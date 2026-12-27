@@ -58,6 +58,12 @@ lleva el suyo.
 La ventana sale en el idioma del sistema: español, también si está en catalán, euskera o gallego, e
 inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el valor `es` o `en`.
 
+Fleam recuerda el tamaño de la letra y, de cada carpeta, los archivos que tenías abiertos y por dónde
+ibas en ellos. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
+Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
+`~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
+Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
+
 | Tecla | Qué hace |
 |---|---|
 | Ctrl+S | Guardar |
@@ -161,6 +167,7 @@ El código del IDE está en `ide/`:
 | `edits.blood` | Líneas enteras, comentarios y parejas de llaves |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
+| `memory.blood` | Lo que se recuerda de un día para otro |
 | `paths.blood` | Rutas con las reglas de cada sistema |
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `colors.blood` | Qué es cada trozo de código, para darle su color |
