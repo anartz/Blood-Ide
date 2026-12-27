@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Pruebas de lo que se recuerda de un día para otro.
+namespace ide
+
+/// Una ruta completa en este sistema.
+fn rooted(path: str) -> str { if std.os.windows() { "C:\\${path}" } else { "/${path}" } }
+
+test "memoria: lo que se escribe se lee igual" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let m = Memory { letter: SMALL + t.pick(25).to_f32() }
+        let names = ["a", "with spaces in it", "ñandú €", "tab 1 2 3", "folder", " ", "x.blood", "active 1 1 1 /"]
+        for i in 0..t.pick(4) {
+            let f = Past { root: rooted("${i}${names[t.pick(8)]}") }
+            for k in 0..t.pick(5) { f.tabs.push(Tab { path: rooted("${k}${names[t.pick(8)]}"), line: t.pick(9), col: t.pick(9), top: t.pick(9) }) }
+            if f.tabs.len() > 0 { f.active = t.pick(f.tabs.len()) }
+            m.folders.push(move f)
+        }
+        let back = Memory.read(m.text())
+        back.letter == m.letter && back.folders == m.folders && back.text() == m.text()
+    }
+}
+
+test "memoria: un archivo que no está bien da lo que se pueda usar de él, y nada más" {
+    let (a, b, c) = (rooted("a"), rooted("a/b.blood"), rooted("c"))
+    assert Memory.read("").folders.is_empty() && Memory.read("fleam 2\nfolder ${a}\n").folders.is_empty()
+    assert Memory.read("folder ${a}\n").folders.is_empty()
+    let m = Memory.read("fleam 1\nletter 900\ntab 1 1 1 ${b}\nnonsense\nother thing\nfolder not/whole\nfolder ${a}\ntab 0 1 1 ${b}\ntab 1 1 0 ${b}\ntab 1 1 ${b}\ntab 1 -1 1 ${b}\ntab 1 1 1 b.blood\ntab 1 1 1 \ntab 99999999999999999999999 1 1 ${b}\n\nactive 3 4 2 ${b}\nfolder ${c}")
+    assert m.letter == BIG && m.folders.len() == 2 && m.folders[1] == Past { root: c }
+    assert m.folders[0] == Past { root: a, tabs: [Tab { path: b, line: 2, col: 4, top: 1 }] }
+    assert Memory.read("fleam 1\nletter x\n").letter == USUAL && Memory.read("fleam 1\nletter 2").letter == SMALL
+    // Más de las que se recuerdan.
+    let long = "fleam 1\n"
+    for i in 0..MOST_FOLDERS + 5 {
+        long.push("folder ${rooted("f${i}")}\n")
+        for k in 0..MOST_TABS + 5 { long.push("tab 1 0 1 ${rooted("f${i}/${k}")}\n") }
+    }
+    let cut = Memory.read(long)
+    assert cut.folders.len() == MOST_FOLDERS && cut.folders[MOST_FOLDERS - 1].tabs.len() == MOST_TABS
+}
+
+test "memoria: se puede leer cualquier texto" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let words = ["fleam 1", "folder", "tab", "active", "letter", " ", "\n", "\r", "/", "/a", "1", "0", "-", "ñ", "18446744073709551615", "C:\\x"]
+        let text = if t.pick(4) == 0 { "" } else { "fleam 1\n" }
+        for _ in 0..t.pick(30) { text.push(words[t.pick(16)]) }
+        let m = Memory.read(text)
+        let fine = m.letter >= SMALL && m.letter <= BIG
+        for f in m.folders {
+            fine = fine && keepable(f.root) && (f.tabs.is_empty() || f.active < f.tabs.len())
+            for p in f.tabs { fine = fine && keepable(p.path) }
+        }
+        fine && Memory.read(m.text()).folders == m.folders
+    }
+}
+
+test "memoria: una carpeta recupera sus archivos, cada uno por donde estaba, y solo los suyos" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (one, two, file) = (t.join("one")?, t.join("two")?, t.join("kept/deep/memory.txt")?)
+        for dir in [one.clone(), two.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        let text = ""
+        for i in 0..100 { text.push("line ${i}\n") }
+        for name in ["a.blood", "b.blood", "c.txt", "gone.txt"] { std.sys.write_text(join(one, name), text)? }
+        std.sys.write_text(join(two, "other.txt"), text)?
+        let app = App { tree: Tree { root: one.clone() }, letter: 17.0, settled: true }
+        for path in [join(one, "a.blood"), join(two, "other.txt"), join(one, "gone.txt"), join(one, "b.blood"), join(one, "c.txt")] { assert open_file(mut app, path) }
+        app.docs[3].buf.place(Pos { line: 60, col: 3 }, false)
+        app.docs[3].top = 50.5
+        app.docs[4].buf.place(Pos { line: 90, col: 5 }, false)
+        app.docs[4].top = 80.0
+        app.active = 3
+        assert remember(app, file)
+        let m = recall(file)
+        assert m.letter == 17.0 && m.folders.len() == 1 && m.folders[0].tabs.len() == 4 && m.folders[0].active == 2
+
+        // Otro día: falta uno y otro es más corto.
+        std.sys.Fs.remove(join(one, "gone.txt"))?
+        std.sys.write_text(join(one, "c.txt"), "ñ")?
+        let next = App { tree: Tree { root: one.clone() } }
+        assert bring_back(mut next, m) == .Some(join(one, "b.blood")) && next.notice.is_empty()
+        assert next.docs.len() == 3 && next.active == 1 && next.docs[1].path == join(one, "b.blood")
+        assert next.docs[1].buf.caret == Pos { line: 60, col: 3 } && next.docs[1].top == 51.0 && next.docs[1].marks.len() == 1
+        assert next.docs[2].buf.caret.line == 0 && next.docs[2].top == 0.0 && drawn(next) > 0
+        // Lo que ya estaba abierto se queda como está.
+        next.docs[1].buf.place(Pos { line: 7 }, false)
+        next.active = 0
+        assert bring_back(mut next, m) is .None && next.docs.len() == 3 && next.active == 0 && next.docs[1].buf.caret.line == 7
+        // Una carpeta que nunca se ha abierto.
+        let new = App { tree: Tree { root: two.clone() } }
+        assert bring_back(mut new, m) is .None && new.docs.is_empty()
+    }
+}
+
+test "memoria: la última carpeta es la primera, hay un límite, y un archivo suelto no cuenta como una" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let file = t.join("memory.txt")?
+        for i in 0..MOST_FOLDERS + 3 { assert remember(App { tree: Tree { root: rooted("f${i}") }, settled: true }, file) }
+        assert remember(App { tree: Tree { root: rooted("f20") }, settled: true }, file)
+        let m = recall(file)
+        assert m.folders.len() == MOST_FOLDERS && m.folders[0].root == rooted("f20") && m.folders[1].root == rooted("f32") && m.folders[MOST_FOLDERS - 1].root == rooted("f3")
+        assert remember(App { tree: Tree { root: rooted("alone") }, letter: 20.0 }, file)
+        let after = recall(file)
+        assert after.letter == 20.0 && after.folders == m.folders
+        // Una ruta que estropearía el archivo se deja fuera.
+        assert remember(App { tree: Tree { root: rooted("two\nlines") }, settled: true }, file)
+        assert recall(file).folders == m.folders
+        // Un archivo demasiado largo no se lee, y una carpeta tampoco.
+        std.sys.write_text(file, "fleam 1\nfolder ${rooted("a")}\n${std.text.repeat("x", MOST_MEMORY)}")?
+        assert recall(file).folders.is_empty() && recall(t.path()).folders.is_empty() && recall(t.join("none")?).folders.is_empty()
+    }
+}
+
+test "memoria: se apunta un poco después de que cambien las pestañas, y al final" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (dir, file) = (t.join("p")?, t.join("memory.txt")?)
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.write_text(join(dir, "a.txt"), "a")?
+        let app = App { tree: Tree { root: dir.clone() }, settled: true }
+        let k = Keeper { file: .Some(file.clone()), seen: app.outline() }
+        k.look(app, 5)
+        assert !taken(file)
+        assert open_file(mut app, join(dir, "a.txt"))
+        k.look(app, 10)
+        k.look(app, 10 + SETTLE_NS - 1)
+        assert !taken(file)
+        k.look(app, 10 + SETTLE_NS)
+        assert recall(file).folders[0].tabs.len() == 1 && k.due is .None
+        // Otra carpeta: esta se apunta, y la otra recupera lo suyo.
+        app.docs[0].buf.place(Pos { col: 1 }, false)
+        let other = t.join("q")?
+        std.sys.Fs.make_dir_all(other)?
+        std.sys.write_text(join(other, "b.txt"), "b")?
+        assert remember(App { tree: Tree { root: other.clone() }, docs: [Doc.new(join(other, "b.txt"), "b", .None)], settled: true }, file)
+        k.move_to(mut app, other)
+        assert app.tree.root == other && app.first == .Some(join(other, "b.txt")) && app.docs.len() == 2 && app.active == 1 && app.settled
+        let m = recall(file)
+        assert m.folders[0].root == dir && m.folders[0].tabs[0].col == 1
+        // Sin dónde escribir, no se escribe nada.
+        std.sys.Fs.remove(file)?
+        let none = Keeper { file: .None, seen: app.outline() }
+        none.keep(app)
+        none.move_to(mut app, dir)
+        assert !taken(file) && app.tree.root == dir && app.first is .None
+    }
+}

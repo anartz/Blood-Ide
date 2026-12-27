@@ -63,11 +63,14 @@ pub enum Msg {
     Follow { x: f32, y: f32, area: Area }
     GoBack { area: Area }
     /// Pone o quita un punto de parada: a esa altura del margen, o en la línea del cursor.
-    Breakpoint { y: Option<f32> }
+    Breakpoint { down: Option<f32> }
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
     Scroll { dx: f32, dy: f32, area: Area }
+    /// Una letra más grande para el código, o más pequeña, de tantos puntos. Y la de siempre.
+    Zoom { by: f32, area: Area }
+    ZoomBack { area: Area }
     Do { cmd: Cmd, area: Area }
     Type { text: str, area: Area }
     Typing(bool)
@@ -82,6 +85,15 @@ pub enum Msg {
     NameEdit(ui.FieldChange)
     NameDone
     NameCancel
+    /// Abre la lista para ir a algún sitio, con un signo que dice qué se busca.
+    Jump(str)
+    JumpEdit { change: ui.FieldChange, area: Area }
+    JumpStep { by: i64, area: Area }
+    JumpScroll(u64)
+    /// Va a una fila de la lista, o a la que está elegida.
+    JumpGo { row: Option<u64>, area: Area }
+    JumpClose
+    JumpTick
     Doom
     Erase(bool)
     FindOpen { swap: bool }
@@ -121,6 +133,8 @@ pub struct App {
     stop: bool = false
     /// El archivo que se pidió al arrancar: se abre con la ventana ya en marcha, para que reciba el teclado.
     first: Option<str> = .None
+    /// Lo que se abrió fue la carpeta, y no un archivo suelto de ella: se recuerda.
+    settled: bool = false
     /// Hay que mostrar el panel para elegir carpeta; lo hace el bucle principal.
     picking: bool = false
     typing: bool = false
@@ -150,6 +164,8 @@ pub struct App {
     card: Option<Card> = .None
     /// Dónde empezaron los saltos a las definiciones.
     trail: Vec<Bookmark> = []
+    /// La lista para ir a un archivo, una línea o algo declarado, cuando está abierta.
+    jump: Option<Jump> = .None
     /// Los puntos de parada de los archivos que no tienen pestaña.
     stops: Vec<Stops> = []
     /// El servidor de lenguaje, hasta donde sabe la ventana.
@@ -159,6 +175,9 @@ pub struct App {
     seeking: Option<Query> = .None
     /// El tamaño del texto cuando se preguntó.
     asked: Area = Area {}
+    /// El tamaño de la letra del código, y la parte de un punto que ha girado la rueda desde que cambió.
+    letter: f32 = USUAL
+    turned: f32 = 0.0
     /// El depurador, hasta donde sabe la ventana.
     watch: Watch = Watch {}
     sight: Sight = Sight {}
@@ -168,7 +187,7 @@ pub struct App {
 pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
 /// Hay una pregunta esperando respuesta.
-fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) }
+fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) }
 
 /// El aviso de foco no llega si el editor acaba de aparecer, así que se da por hecho al pedirlo.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
@@ -183,6 +202,7 @@ fn name_field() -> ui.Id { ui.key("root").child("name").child("center").child("m
 /// Cambia la carpeta de la izquierda. Los archivos abiertos siguen abiertos.
 pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
     app.tree = Tree { root: path.clone() }
+    app.settled = true
     app.picked = ""
     app.search = .None
     app.show_hits = false
@@ -415,9 +435,14 @@ pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
     }
     let area = app.asked
     if !go_to(mut app, Bookmark { path: path.clone(), at }, area, true) { return true }
-    if app.trail.len() >= MOST_TRAIL { app.trail.remove(0) ?? return true }
-    app.trail.push(Bookmark { path: p.path.clone(), at: p.at })
+    app.leave_mark(Bookmark { path: p.path.clone(), at: p.at })
     true
+}
+
+/// Recuerda un sitio, para volver a él.
+fn App.leave_mark(mut app: App, move mark: Bookmark) {
+    if app.trail.len() >= MOST_TRAIL { let _ = app.trail.remove(0) catch { NotFound {} => return } }
+    app.trail.push(move mark)
 }
 
 /// Va a un sitio de un archivo. `theirs` dice que está contado como lo cuenta el servidor.
@@ -432,7 +457,6 @@ fn go_to(mut app: App, to: Bookmark, area: Area, theirs: bool) -> bool needs { s
     app.docs[i].buf.place(app.docs[i].buf.clamp(at), false)
     app.docs[i].show(area)
     if before != i { app.find.stale = true }
-    app.docs[i].prime()
     look_again(mut app)
     true
 }
@@ -513,7 +537,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     // Es otro texto: lo que se dijo del anterior no puede pasar por ser de este.
     d.buf.rev = app.docs[i].buf.rev + 1
     d.buf.place(app.docs[i].buf.caret, false)
-    d.top = std.f32.min(app.docs[i].top, d.buf.lines.len().to_f32() * LINE - LINE)
+    d.top = std.f32.min(app.docs[i].top, (d.buf.lines.len() - 1).to_f32())
     d.left = app.docs[i].left
     put_stops(mut d.buf, app.docs[i].buf.stops)
     d.prime()
@@ -545,8 +569,14 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
     app.insight.reread = true
 }
 
-/// Hace que lo resaltado en el archivo abierto sea lo que se busca en él tal como está ahora.
-fn look_again(mut app: App) { if app.docs.len() > 0 { app.find.update(app.docs[app.active]) } }
+/// Deja el archivo que está a la vista como se tiene que ver: sus colores, los corchetes del cursor y lo que
+/// se está buscando en él. Lo que cambie el texto, el cursor o el archivo a la vista acaba aquí.
+fn look_again(mut app: App) {
+    if app.docs.is_empty() { return }
+    app.docs[app.active].prime()
+    app.docs[app.active].match_up()
+    app.find.update(app.docs[app.active])
+}
 
 /// Con qué trabajan los botones de la lista de archivos: lo último elegido, o el archivo abierto.
 fn target(app: App) -> str {
@@ -621,6 +651,8 @@ fn follow_rename(mut app: App, from: str, to: str) {
         app.docs[i].name = short(next)
         app.docs[i].marks = [Painter.new(extension(next))]
         app.docs[i].buf.touched = 0
+        // Los corchetes se vuelven a buscar, en el lenguaje nuevo.
+        app.docs[i].paired = .None
         app.docs[i].path = move next
     }
     for i in 0..app.faults.len() { if moved(app.faults[i].path, from, to) is .Some(next) { app.faults[i].path = move next } }
@@ -731,14 +763,14 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Tampoco cambia nada de lo que hay detrás.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
-    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .Erase(_) | .FindClose
+    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Erase(_) | .FindClose
     // Mirar lo que tiene el programa no es ponerse con otra cosa.
     let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_))
     // Las sugerencias solo siguen mientras se escribe. Que pase el ratón no lo interrumpe.
@@ -822,11 +854,11 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             start(mut app, action)
         }
         .Stop => { app.stop = app.running }
-        .Breakpoint { y } => {
+        .Breakpoint { down } => {
             // Solo el código de un programa de Blood puede pararse.
             if !open || extension(app.docs[now].path) != "blood" { return }
             let line = app.docs[now].buf.caret.line
-            if y is .Some(at) {
+            if down is .Some(at) {
                 app.typing = true
                 let .Some(under) = app.docs[now].line_under(at) else { return }
                 line = under
@@ -850,6 +882,13 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .Release => { app.dragging = false }
         .Scroll { dx, dy, area } => { if open { app.docs[now].scroll(dx, dy, area) } }
+        .Zoom { by, area } => {
+            app.turned = if app.turned * by < 0.0 { by } else { app.turned + by }
+            let whole = std.f32.trunc(app.turned)
+            app.turned -= whole
+            app.resize_letter(app.letter + whole, area)
+        }
+        .ZoomBack { area } => { app.turned = 0.0; app.resize_letter(USUAL, area) }
         .Do { cmd, area } => {
             if !open { return }
             let listed = app.docs[now].menu is .Some(_)
@@ -857,6 +896,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 let done = app.docs[now].run(cmd, app.host)
                 if cmd is .Copy | .Cut { app.copied(done) }
                 if cmd is .Escape { app.find.open = false }
+                if cmd is .Comment {
+                    app.notice = if comment_sign(extension(app.docs[now].path)) is .None { app.lang.say("Files of this kind have no comments that Fleam knows of.", "Fleam no conoce comentarios para este tipo de archivo.") } else { "" }
+                }
                 let erased = cmd is .Back { word } && !word
                 if cmd is .Complete { offer(mut app, true) } else if listed && erased { offer(mut app, false) }
             }
@@ -865,7 +907,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Type { text, area } => {
             if !open { return }
             app.notice = ""
-            app.docs[now].buf.type_text(text)
+            app.docs[now].type_text(text)
             app.docs[now].reveal(area)
             offer(mut app, false)
         }
@@ -908,6 +950,30 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .NameDone => finish_name(mut app, mut cmds)
         .NameCancel => { app.naming = .None }
+        .Jump(sign) => open_jump(mut app, sign, mut cmds)
+        .JumpEdit { change, area } => {
+            let .Some(j) = std.mem.take(mut app.jump) else { return }
+            let before = j.field.value.clone()
+            let _ = j.field.apply_change(change)
+            let same = j.field.value == before
+            app.jump = .Some(move j)
+            if same { return }
+            find_goals(mut app)
+            preview(mut app, area)
+        }
+        .JumpStep { by, area } => {
+            let .Some(j) = std.mem.take(mut app.jump) else { return }
+            j.step(by)
+            app.jump = .Some(move j)
+            preview(mut app, area)
+        }
+        .JumpScroll(top) => { if std.mem.take(mut app.jump) is .Some(j) { j.top = top; app.jump = .Some(move j) } }
+        .JumpGo { row, area } => {
+            if row is .Some(i) { if std.mem.take(mut app.jump) is .Some(j) { j.pick = i; app.jump = .Some(move j) } }
+            finish_jump(mut app, area, mut cmds)
+        }
+        .JumpClose => close_jump(mut app)
+        .JumpTick => list_paths(mut app)
         .Doom => {
             app.notice = ""
             ask_erase(mut app)
@@ -975,6 +1041,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Quit => {
             app.naming = .None
             app.doomed = .None
+            close_jump(mut app)
             if any_dirty(app) { app.ask = .Quit } else { cmds.quit() }
         }
         .Reply(answer) => {
@@ -1003,18 +1070,21 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     if resume && app.docs.len() > 0 && !app.busy() { focus_editor(mut app, mut cmds) }
     // Otro documento a la vista, aunque tenga la misma ruta, tiene otros resultados.
     if app.active != now || app.docs.len() != had { app.find.stale = true }
-    if app.docs.len() > 0 { app.docs[app.active].prime() }
     look_again(mut app)
 }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let cell = v.measure_text("0000000000", code_font()) / 10.0
+    let cell = v.measure_text("0000000000", code_font(USUAL)) / 10.0
     let w = v.width()
     let open = app.docs.len() > 0
     let finding = app.find.open && (open || app.find.everywhere)
     let edit_h = app.code_height(v.height())
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
-    let area = Area { w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), cell) } else { 0.0 }), h: edit_h, cell }
+    let letter = if app.letter == USUAL { cell } else { v.measure_text("0000000000", code_font(app.letter)) / 10.0 }
+    let area = Area {
+        w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), letter) } else { 0.0 })
+        h: edit_h, cell: letter, line: line_of(app.letter), size: app.letter
+    }
     let ctrl = ui.Mods { cmd: true }
     v.stack("root", ui.Box.fill()) { mut v =>
         let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
@@ -1024,6 +1094,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             if PICKER { v.key(.Char { ch: 111u32 }, ctrl, .PickFolder) }
             v.key(.Char { ch: 110u32 }, ctrl, .Name(.File))
             v.key(.F { n: 2u8 }, ui.Mods {}, .Name(.Rename))
+            jump_keys(mut v)
             v.key(.Char { ch: 102u32 }, ctrl, .FindOpen { swap: false })
             v.key(.Char { ch: 102u32 }, ui.Mods { cmd: true, shift: true }, .FindIn { everywhere: true })
             // En un Mac ⌘H oculta la ventana.
@@ -1031,8 +1102,9 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 else { v.key(.Char { ch: 104u32 }, ctrl, .FindOpen { swap: true }) }
             v.key(.F { n: 3u8 }, ui.Mods {}, .FindStep { down: true, area })
             v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
-            v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
+            if std.os.macos() { v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area }) }
             v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
+            zoom_keys(mut v, area)
             v.key(.F { n: 1u8 }, ui.Mods {}, .Explain { area })
             v.key(.F { n: 12u8 }, ui.Mods {}, .Define { area })
             // En un Mac ⌥← se mueve por palabras.
@@ -1054,7 +1126,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     ui.kit.divider_h(mut v, "d3", .Dark)
                     if finding { draw_find(app, mut v, area) }
                     if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, edit_h, cell, Mode {
+                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, area, Mode {
                             typing: app.typing && app.focused
                             dragging: app.dragging
                             blocked: app.busy()
@@ -1070,9 +1142,37 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         }
         draw_ask(app, mut v)
         if app.naming is .Some(n) { draw_naming(mut v, n, app.tree.root, app.lang) }
+        draw_jump(app, mut v, area)
         if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
         draw_tip(app, mut v, cell)
     }
+}
+
+/// Las teclas del tamaño de la letra. El más puede necesitar Mayús, o estar en la tecla del `=`; el cero
+/// de un teclado francés está sobre la `à`.
+fn zoom_keys(mut v: ui.View<Msg>, area: Area) {
+    for shift in [false, true] {
+        let mods = ui.Mods { cmd: true, shift }
+        for ch in [43u32, 61u32] { v.key(.Char { ch }, mods, .Zoom { by: 1.0, area }) }
+        v.key(.Char { ch: 45u32 }, mods, .Zoom { by: -1.0, area })
+        v.key(.Char { ch: 48u32 }, mods, .ZoomBack { area })
+    }
+}
+
+/// Las teclas para ir a algún sitio. En un Mac ⌘G es para buscar el siguiente, y allí es ⌘L.
+fn jump_keys(mut v: ui.View<Msg>) {
+    let ctrl = ui.Mods { cmd: true }
+    v.key(.Char { ch: 112u32 }, ctrl, .Jump(""))
+    v.key(.Char { ch: if std.os.macos() { 108u32 } else { 103u32 } }, ctrl, .Jump(":"))
+    v.key(.Char { ch: 111u32 }, ui.Mods { cmd: true, shift: true }, .Jump("@"))
+    v.key(.Char { ch: 116u32 }, ctrl, .Jump("#"))
+}
+
+/// Otro tamaño de letra para el código. Lo que estaba arriba de la vista se queda ahí, salvo que el texto
+/// termine ahora antes.
+fn App.resize_letter(mut app: App, size: f32, area: Area) {
+    app.letter = std.f32.clamp(size, SMALL, BIG)
+    for d in mut app.docs { d.scroll(0.0, 0.0, Area { line: line_of(app.letter), ..area }) }
 }
 
 /// El alto del código en una ventana de ese alto. La barra de buscar se lleva una parte.
@@ -1470,6 +1570,7 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
             v.text("path", relative(app.tree.root, d.path), quiet)
             v.text("pos", "${app.lang.say("Ln", "Lín.")} ${d.buf.caret.line + 1}, col. ${col}", quiet)
             if d.buf.dirty() { v.text("dirty", app.lang.say("Unsaved", "Sin guardar"), quiet) }
+            if app.letter != USUAL { v.text("letter", "${app.lang.say("Letter", "Letra")} ${app.letter.to_u64()}", quiet) }
         }
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }

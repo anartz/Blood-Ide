@@ -1,0 +1,133 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Corchetes y comillas que se cierran solos al abrirlos.
+namespace ide
+
+/// Lo que se cerró solo y sobre lo que aún no se ha escrito: su línea, dónde se abre, y cuánto queda de la
+/// línea desde donde se cierra hasta el final. Lo que se escriba entre los dos no cambia ninguna de las dos cosas.
+@derive(Copy)
+struct Shut { line: u64, open: u64, tail: u64 }
+
+/// Con qué se cierra un corchete o una comilla, si es que es eso.
+fn closing(c: u8) -> Option<u8> { if is_open(c) { .Some(partner(c)) } else if c == '"' { .Some(c) } else { .None } }
+
+/// Antes de un cambio de un sitio a otro, hecho o deshecho: deja solo aquellos dentro de los que cae.
+fn Buffer.let_go(mut b: Buffer, from: Pos, to: Pos, text: str) {
+    if b.shut.is_empty() { return }
+    let within = from.line == to.line && !text.contains("\n")
+    let old = b.lines[from.line].len()
+    b.shut.retain { h => within && h.line == from.line && from.col > h.open && to.col + h.tail <= old }
+}
+
+/// Abre y cierra a la vez, y deja el cursor en medio.
+fn Buffer.enclose(mut b: Buffer, open: u8, close: u8) {
+    let p = b.caret
+    b.edit(p, p, "${sign(open)}${sign(close)}", .Single)
+    let within = Pos { line: p.line, col: p.col + 1 }
+    b.settle(within, within)
+    b.shut.push(Shut { line: p.line, open: p.col, tail: b.lines[p.line].len() - within.col })
+}
+
+fn sign(c: u8) -> str { std.text.from_utf8_lossy([c]) }
+
+/// Mete la selección entre los dos, y la deja seleccionada.
+fn Buffer.surround(mut b: Buffer, open: u8, close: u8) {
+    let (from, to) = b.selection()
+    let backwards = b.caret == from
+    b.edit(from, to, "${sign(open)}${b.slice(from, to)}${sign(close)}", .Single)
+    let first = Pos { line: from.line, col: from.col + 1 }
+    let last = Pos { line: to.line, col: if to.line == from.line { to.col + 1 } else { to.col } }
+    if backwards { b.settle(first, last) } else { b.settle(last, first) }
+}
+
+/// Escribir lo que se cerró solo únicamente pasa por encima. Falso si no es eso lo que hay en el cursor.
+fn Buffer.go_past(mut b: Buffer, c: u8) -> bool {
+    let p = b.caret
+    let line = b.lines[p.line]
+    if p.col >= line.len() || line.byte(p.col) != c || (c == '"' && is_escaped(line, p.col)) { return false }
+    for i in 0..b.shut.len() {
+        let h = b.shut[i]
+        if h.line == p.line && p.col + h.tail == line.len() {
+            // Y con él, los de dentro.
+            b.shut.truncate(i)
+            b.place(Pos { line: p.line, col: p.col + 1 }, false)
+            b.sealed = true
+            return true
+        }
+    }
+    false
+}
+
+/// El cursor está en medio de algo que se cerró solo y no tiene nada dentro.
+fn Buffer.in_empty(b: Buffer) -> bool {
+    let p = b.caret
+    b.shut.any({ h => h.line == p.line && h.open + 1 == p.col && p.col + h.tail == b.lines[p.line].len() })
+}
+
+/// Un número impar de `\` justo antes.
+fn is_escaped(line: str, col: u64) -> bool {
+    let n: u64 = 0
+    while n < col && line.byte(col - 1 - n) == '\\' { n += 1 }
+    n % 2 == 1
+}
+
+/// Lo que se escriba ahí es parte de un texto o de un comentario.
+fn Doc.in_words(d: Doc, p: Pos) -> bool {
+    let line = d.buf.lines[p.line]
+    let mark = std.num.min<u64>(p.line / STRIDE, d.marks.len() - 1)
+    let lexer = d.marks[mark].lexer
+    if lexer.language is .Plain || p.line - mark * STRIDE > MOST_APART {
+        let quotes: u64 = 0
+        for i in 0..p.col { if line.byte(i) == '"' { quotes += 1 } }
+        return quotes % 2 == 1
+    }
+    let spans: Vec<syntax.Span> = []
+    for i in mark * STRIDE..p.line {
+        spans.clear()
+        syntax.lex_line(mut lexer, d.buf.lines[i], mut spans)
+    }
+    spans.clear()
+    // Una letra cualquiera ahí dice de qué sería parte.
+    syntax.lex_line(mut lexer, "${line[0..p.col]}x", mut spans)
+    spans.any({ s => s.end > p.col && s.tone is .StringLit | .Comment })
+}
+
+/// Si lo que se va a abrir en el cursor hay que cerrarlo también: solo cuando justo detrás no hay nada
+/// para lo que pudiera ser.
+fn Doc.closes(d: Doc, c: u8) -> bool {
+    let p = d.buf.caret
+    let line = d.buf.lines[p.line]
+    let before = if p.col > 0 { line.byte(p.col - 1) } else { ' ' }
+    if before == '\\' || before == '\'' { return false }
+    if p.col < line.len() {
+        let after = line.byte(p.col)
+        // Un `${` dentro de un texto se cierra antes de su final.
+        let free = after == ' ' || after == '\t' || is_close(after) || after == ',' || after == ';' || after == ':' || after == '.' || (after == '"' && c == '{' && before == '$')
+        if !free { return false }
+        // Uno que cierra y no tiene quien lo abra: es este.
+        if is_open(c) && after == partner(c) && count(line, after) > count(line, c) { return false }
+    }
+    if c != '"' { return true }
+    !is_word(before) && before != '"' && !d.in_words(p)
+}
+
+fn count(line: str, c: u8) -> u64 {
+    let n: u64 = 0
+    for i in 0..line.len() { if line.byte(i) == c { n += 1 } }
+    n
+}
+
+/// Escribe lo que llega del teclado.
+pub fn Doc.type_text(mut d: Doc, text: str) {
+    if text.len() == 1 {
+        let c = text.byte(0)
+        if !d.buf.has_selection() && d.buf.go_past(c) { return }
+        if closing(c) is .Some(z) {
+            if d.buf.has_selection() { d.buf.surround(c, z); return }
+            // Los colores hasta aquí dicen qué es un texto.
+            d.prime()
+            if d.closes(c) { d.buf.enclose(c, z); return }
+        }
+    }
+    d.buf.type_text(text)
+}

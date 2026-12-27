@@ -1,0 +1,197 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que se recuerda de un día para otro: el tamaño de la letra y, de cada carpeta, qué archivos estaban
+/// abiertos y dónde estaba el cursor. Es un archivo de texto en una carpeta del usuario.
+namespace ide
+
+/// Con qué empieza el archivo. Otra versión de él no se lee.
+const MEMORY_HEAD: str = "fleam 1"
+/// Cuántas carpetas se recuerdan, y cuántas pestañas de cada una.
+const MOST_FOLDERS: u64 = 30
+const MOST_TABS: u64 = 40
+/// Un archivo más largo que esto no lo ha escrito Fleam.
+const MOST_MEMORY: u64 = 1000000
+
+/// La última carpeta que se abrió es la primera.
+pub struct Memory { letter: f32 = USUAL, folders: Vec<Past> = [] }
+
+/// Una carpeta como se dejó. `active` es la pestaña que se veía.
+@derive(Eq)
+pub struct Past { root: str, tabs: Vec<Tab> = [], active: u64 = 0 }
+
+/// Un archivo abierto: dónde estaba el cursor, y la primera línea que se veía entera.
+@derive(Eq)
+pub struct Tab { path: str, line: u64, col: u64, top: u64 }
+
+/// Dónde se guarda, si hay dónde.
+pub fn memory_file() -> Option<str> needs { std.sys.Env } {
+    // `FLEAM_MEMORY=0` ni lo lee ni lo escribe.
+    if std.sys.Env.var("FLEAM_MEMORY") == .Some("0") { return .None }
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA")?
+        return if is_abs(base) { .Some(join(join(base, "Fleam"), "memory.txt")) } else { .None }
+    }
+    let home = std.sys.home_dir()?
+    if !is_abs(home) { return .None }
+    if std.os.macos() { return .Some("${home}/Library/Application Support/Fleam/memory.txt") }
+    let base = std.sys.Env.var("XDG_STATE_HOME") ?? ""
+    .Some(if is_abs(base) { "${base}/fleam/memory.txt" } else { "${home}/.local/state/fleam/memory.txt" })
+}
+
+/// Una ruta que cabe en una línea del archivo.
+fn keepable(path: str) -> bool { is_abs(path) && !path.contains("\n") && !path.contains("\r") }
+
+pub fn Memory.text(m: Memory) -> str {
+    let out = "${MEMORY_HEAD}\nletter ${m.letter.to_u64()}\n"
+    for f in m.folders {
+        out.push("folder ${f.root}\n")
+        for i in 0..f.tabs.len() {
+            let t = f.tabs[i]
+            out.push("${if i == f.active { "active" } else { "tab" }} ${t.line + 1} ${t.col} ${t.top + 1} ${t.path}\n")
+        }
+    }
+    out
+}
+
+/// Lee lo que escribió `text`. Lo que no entiende es como si no estuviera.
+pub fn Memory.read(text: str) -> Memory {
+    let m = Memory {}
+    let first = true
+    for line in text.lines() {
+        if first {
+            first = false
+            if line != MEMORY_HEAD { return m }
+            continue
+        }
+        let at = line.find(" ") catch { std.NotFound { .. } => continue }
+        let (word, rest) = (line[0..at].clone(), line[at + 1..line.len()].clone())
+        if word == "letter" {
+            if count_in(rest) is .Some(n) { m.letter = std.f32.clamp(n.to_f32(), SMALL, BIG) }
+        } else if word == "folder" {
+            if m.folders.len() == MOST_FOLDERS { break }
+            if keepable(rest) { m.folders.push(Past { root: move rest }) }
+        } else if (word == "tab" || word == "active") && m.folders.len() > 0 {
+            let .Some(t) = read_tab(rest) else { continue }
+            let k = m.folders.len() - 1
+            if m.folders[k].tabs.len() == MOST_TABS { continue }
+            if word == "active" { m.folders[k].active = m.folders[k].tabs.len() }
+            m.folders[k].tabs.push(move t)
+        }
+    }
+    m
+}
+
+/// Una pestaña: tres números y una ruta, que puede llevar espacios.
+fn read_tab(text: str) -> Option<Tab> {
+    let n: [u64; 3] = [0; 3]
+    let at: u64 = 0
+    for i in 0..3u64 {
+        let end = at
+        while end < text.len() && text.byte(end) != ' ' { end += 1 }
+        if end == text.len() { return .None }
+        n[i] = count_in(text[at..end])?
+        at = end + 1
+    }
+    let path = text[at..text.len()].clone()
+    if n[0] == 0 || n[2] == 0 || !keepable(path) { return .None }
+    .Some(Tab { path: move path, line: n[0] - 1, col: n[1], top: n[2] - 1 })
+}
+
+/// Cómo está ahora la carpeta. Solo cuentan los archivos que están en ella: los de otra, abiertos desde
+/// antes, se recuerdan con la suya.
+fn App.past(app: App) -> Past {
+    let p = Past { root: app.tree.root.clone() }
+    for i in 0..app.docs.len() {
+        let d = app.docs[i]
+        if !within(d.path, app.tree.root) || !keepable(d.path) || p.tabs.len() == MOST_TABS { continue }
+        if i == app.active { p.active = p.tabs.len() }
+        p.tabs.push(Tab { path: d.path.clone(), line: d.buf.caret.line, col: d.buf.caret.col, top: std.f32.ceil(d.top).to_u64() })
+    }
+    p
+}
+
+/// Lo que dice el archivo, o nada si no se puede leer.
+pub fn recall(file: str) -> Memory needs { std.sys.Fs } {
+    if stamp(file) is .Some(s) { if s.len > MOST_MEMORY { return Memory {} } }
+    Memory.read(load(file) catch { Trouble { .. } => return Memory {} })
+}
+
+/// Apunta cómo está todo, y dice si ha podido. Antes se vuelve a leer el archivo: puede haber escrito en él
+/// otra ventana. Quien abre un archivo suelto no ha abierto su carpeta: solo se guarda el tamaño de la
+/// letra.
+pub fn remember(app: App, file: str) -> bool needs { std.sys.Fs } {
+    let m = recall(file)
+    m.letter = app.letter
+    if app.settled && keepable(app.tree.root) {
+        let others = std.mem.take(mut m.folders)
+        m.folders.push(app.past())
+        for f in move others { if f.root != app.tree.root { m.folders.push(move f) } }
+        m.folders.truncate(MOST_FOLDERS)
+    }
+    if parent(file) is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false } }
+    try { store(file, m.text())? } catch { Trouble { .. } => return false }
+    true
+}
+
+/// Vuelve a abrir los archivos que tenía abiertos la carpeta, los que sigan ahí, cada uno por donde se dejó.
+/// Devuelve el que se veía.
+pub fn bring_back(mut app: App, m: Memory) -> Option<str> needs { std.sys.Fs } {
+    let shown: Option<str> = .None
+    for f in m.folders {
+        if f.root != app.tree.root { continue }
+        for i in 0..f.tabs.len() {
+            let t = f.tabs[i]
+            if find_doc(app, t.path) is .Some(_) || stamp(t.path) is .None || !open_file(mut app, t.path) { continue }
+            let d = app.active
+            app.docs[d].buf.place(Pos { line: t.line, col: t.col }, false)
+            app.docs[d].top = std.num.min<u64>(t.top, app.docs[d].buf.lines.len() - 1).to_f32()
+            if i == f.active { shown = .Some(app.docs[d].path.clone()) }
+        }
+    }
+    // Lo que había sobre el texto, o destacaba en él, era de otro.
+    app.find.stale = true
+    forget_card(mut app)
+    // Uno que ya no se puede leer no merece un aviso: ahora no lo ha pedido nadie.
+    app.notice = ""
+    if shown is .Some(path) { if find_doc(app, path) is .Some(i) { app.active = i } }
+    look_again(mut app)
+    shown
+}
+
+/// Lo que tiene que cambiar para que merezca apuntarse antes del final.
+@derive(Eq)
+struct Outline { root: str, tabs: u64, active: u64 }
+
+fn App.outline(app: App) -> Outline { Outline { root: app.tree.root.clone(), tabs: app.docs.len(), active: app.active } }
+
+/// Cuánto tienen que seguir igual las pestañas antes de eso, en nanosegundos: abrir varias es un solo cambio.
+const SETTLE_NS: u64 = 2000000000
+
+/// Quien lo apunta: cuando la ventana se cierra y, por si no llega a hacerlo, un poco después de que se abra
+/// o se cierre una pestaña.
+pub struct Keeper { file: Option<str>, seen: Outline, due: Option<u64> = .None }
+
+pub fn Keeper.new(app: App) -> Keeper needs { std.sys.Env } { Keeper { file: memory_file(), seen: app.outline() } }
+
+/// Mira cómo está todo. El bucle principal la llama sin parar.
+pub fn Keeper.look(mut k: Keeper, app: App, now: u64) needs { std.sys.Fs } {
+    let is = app.outline()
+    if is != k.seen {
+        k.seen = move is
+        k.due = .Some(now + SETTLE_NS)
+    }
+    if k.due is .Some(at) { if now >= at { k.keep(app) } }
+}
+
+pub fn Keeper.keep(mut k: Keeper, app: App) needs { std.sys.Fs } {
+    k.due = .None
+    // No poder no es motivo para molestar: la próxima vez empieza de cero.
+    if k.file is .Some(file) { let _ = remember(app, file) }
+}
+
+/// Cambia a otra carpeta: la que había se apunta como está, y la otra recupera sus archivos.
+pub fn Keeper.move_to(mut k: Keeper, mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
+    k.keep(app)
+    open_folder(mut app, path)
+    app.first = if k.file is .Some(file) { bring_back(mut app, recall(file)) } else { .None }
+}

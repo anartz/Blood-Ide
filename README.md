@@ -38,6 +38,10 @@ Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple S
 instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
 macOS avisan la primera vez que se abren.
 
+El compilador de Blood está además por separado, para quien escriba en Blood en un equipo sin descarga
+oficial: los Mac con Intel y los PC de antes de 2013 o así, cuyo procesador no tiene AVX2. Son los
+archivos que empiezan por `Blood-`. No es una versión oficial: su `LEEME.txt` dice en qué cambia.
+
 ## Compilarlo en Linux
 
 ```sh
@@ -58,6 +62,12 @@ lleva el suyo.
 La ventana sale en el idioma del sistema: español, también si está en catalán, euskera o gallego, e
 inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el valor `es` o `en`.
 
+Fleam recuerda el tamaño de la letra y, de cada carpeta, los archivos que tenías abiertos y por dónde
+ibas en ellos. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
+Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
+`~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
+Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
+
 | Tecla | Qué hace |
 |---|---|
 | Ctrl+S | Guardar |
@@ -68,6 +78,10 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
 | Ctrl+Mayús+F | Buscar en toda la carpeta |
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
+| Ctrl+P | Ir a un archivo de la carpeta escribiendo parte de su nombre |
+| Ctrl+G | Ir a una línea, o a una línea y un carácter: `120` o `120:9` (⌘L en un Mac) |
+| Ctrl+Mayús+O | Ir a una función, un tipo o una constante de este archivo |
+| Ctrl+T | Lo mismo, de toda la carpeta |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
@@ -77,6 +91,13 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Mayús+F5 | Detener lo que esté en marcha |
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
+| Ctrl+/ | Comentar las líneas, o quitar el comentario. Si `/` se escribe con Mayús, Ctrl+Mayús+7 o Ctrl+Ç |
+| Alt+↑, Alt+↓ | Mover las líneas arriba o abajo |
+| Mayús+Alt+↑, Mayús+Alt+↓ | Copiar las líneas |
+| Ctrl+Mayús+K | Borrar las líneas |
+| Ctrl+Intro, Ctrl+Mayús+Intro | Una línea nueva debajo de esta, o encima |
+| Ctrl+M | Ir a la llave o el paréntesis que hace pareja con el del cursor |
+| Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
 | Alt+← | Volver (Ctrl+- en un Mac) |
@@ -84,7 +105,9 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Tab | Aceptar la sugerencia |
 | Ctrl+Q | Salir |
 
-En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
+Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca. No le hace falta ni el compilador ni que el código esté sin errores.
+
+En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Alt+←. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
@@ -118,6 +141,9 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
   ratón sobre una para leerla entera. Debajo de la salida puedes escribirle al programa.
+- Los corchetes y las comillas se cierran solos al abrirlos, salvo que haya algo pegado detrás. Escribir
+  el que cierra pasa por encima, borrar quita los dos si no hay nada dentro, y con texto seleccionado
+  lo rodean.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
@@ -135,12 +161,11 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio y Ctrl+-. En Windows y Ma
   Blood aún no se lo describe a los depuradores.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
-- Cambiar el tamaño de la letra.
 
 ## Desarrollo
 
 ```sh
-scripts/biblioteca.sh
+bin/forge library
 blood check ide
 blood test ide
 blood lint ide
@@ -151,8 +176,12 @@ El código del IDE está en `ide/`:
 | Archivo | Contenido |
 |---|---|
 | `buffer.blood` | Texto, cursor, selección, deshacer |
+| `edits.blood` | Líneas enteras, comentarios y parejas de llaves |
+| `pairs.blood` | Corchetes y comillas que se cierran solos |
+| `jump.blood` | Ir a un archivo, una línea o un nombre escribiéndolo |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
+| `memory.blood` | Lo que se recuerda de un día para otro |
 | `paths.blood` | Rutas con las reglas de cada sistema |
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `colors.blood` | Qué es cada trozo de código, para darle su color |
@@ -175,23 +204,30 @@ El código del IDE está en `ide/`:
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
 
-Blood genera desde Linux el código para los otros sistemas y allí basta con clang para terminarlo:
+Lo que construye Fleam también está escrito en Blood: es el programa de `forge/`, que `scripts/setup.sh`
+deja en `bin/forge`. Blood genera desde Linux el código para los otros sistemas y allí basta con clang
+para terminarlo:
 
-| Guion | Qué hace |
+| Orden | Qué hace |
 |---|---|
-| `biblioteca.sh` | Trae los paquetes de Blood que usa el IDE |
-| `generar.sh` | En Linux, genera el código del IDE para Windows y Mac |
-| `terminar.sh` | En Windows o Mac, lo convierte en programa |
-| `compilador.sh` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
-| `empaquetar.sh` | Junta el IDE y el compilador |
-| `probar-ventana.sh`, `.ps1` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge library` | Trae los paquetes de Blood que usa el IDE |
+| `forge generate` | En Linux, genera el código del IDE para Windows y Mac |
+| `forge finish` | En Windows o Mac, lo convierte en programa |
+| `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
+| `forge package` | Junta el IDE y el compilador |
+| `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
+
+En el lenguaje de cada sistema queda solo lo que se ejecuta antes de que haya un Blood allí:
+`scripts/setup.sh`, `scripts/primero.sh`, que construye `forge` a partir de su código generado, y lo que
+llevan los paquetes para preparar un equipo.
 
 GitHub hace todo esto con cada cambio (`.github/workflows/build.yml`). Al publicar una
 versión en GitHub, `publicar.yml` le añade esos paquetes. Las licencias de lo que llevan dentro están
 en `licencias/`.
 
 El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio Blood, `ui`, que no está en
-este repositorio: `scripts/biblioteca.sh` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
+este repositorio: `forge library` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
 y habla con el sistema es `host/`, también en Blood, para Linux, Windows y Mac. La de la biblioteca, en
 C y Objective-C, se deja fuera, y `patches/ui-package.blood` es su lista de piezas sin ella.
 
@@ -216,5 +252,5 @@ distribuyes, con cambios o sin ellos:
 - comparte tu versión con esta misma licencia y con su código;
 - indica que la has modificado, si es el caso.
 
-Los paquetes de Blood que trae `scripts/biblioteca.sh`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
+Los paquetes de Blood que trae `forge library`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
 (`licencias/blood`).

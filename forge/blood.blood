@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que viene del propio Blood: sus paquetes, que usa el IDE, y su compilador, construido para los
+/// equipos que no tienen descarga oficial. Ese funciona desde 2011 en adelante.
+namespace forge
+
+const REPOSITORY: str = "https://github.com/anomalyco/blood.git"
+
+/// Una versión de Blood, y cómo empieza el nombre de su commit.
+struct Version { name: str, commit: str }
+
+fn compiler_version() -> Version { Version { name: "v0.0.22", commit: "0d07ddc" } }
+fn packages_version() -> Version { Version { name: "v0.0.19", commit: "2d107f1" } }
+
+/// Trae el código de una versión de Blood, y se asegura de que sigue siendo el mismo.
+fn bring(v: Version, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    remove(to)?
+    run(Call { program: "git", args: ["-c", "advice.detachedHead=false", "-c", "core.autocrlf=false", "clone", "-q", "--depth", "1", "--branch", v.name.clone(), REPOSITORY.clone(), to.clone()] })?
+    let head = answer(Call { program: "git", args: ["-C", to.clone(), "rev-parse", "HEAD"] })?
+    if !head.starts_with(v.commit) { fail Trouble { text: "la versión ${v.name} de Blood ha cambiado" } }
+}
+
+/// Trae a `pkg/` los paquetes de Blood que usa el IDE, entre ellos su biblioteca de ventanas. No hace
+/// nada si ya están ahí.
+/// La biblioteca de ventanas trae una parte para cada sistema. Las de `ours`, con los nombres de ella, están
+/// escritas en este repositorio, en `host/`: para ellas no se trae la de Blood, y la lista de lo que forma
+/// la biblioteca es la de `patches/ui-package.blood`, que ya no las nombra.
+fn library(root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let v = packages_version()
+    let ours: Vec<str> = ["linux", "win", "mac"]
+    let list = join(root, "patches/ui-package.blood")
+    let pkg = join(root, "pkg")
+    let mark = "${v.name} ${std.text.join(ours, " ")}\n${read(list)?}"
+    if exists(join(pkg, ".version")) { if read(join(pkg, ".version"))? == mark { return } }
+    say("==> Los paquetes de Blood, ${v.name}")
+    let tmp = folder(join(root, ".forge"))?
+    let source = join(tmp, "blood")
+    bring(v, source)?
+    let ui = join(source, "pkg/ui")
+    copy_file(list, join(ui, "package.blood"))?
+    for name in names(ui)? { if ours.any({ o => name == o || name.starts_with("${o}_") }) { remove(join(ui, name))? } }
+    remove(pkg)?
+    let _ = folder(pkg)?
+    for p in ["abi", "syntax", "ui", "verify"] { std.sys.Fs.rename(join(source, "pkg/${p}"), join(pkg, p)) catch { e => fail Trouble { text: "${e}" } } }
+    // Lo último, para que solo esté cuando está lo demás.
+    write(join(pkg, ".version"), mark)?
+    remove(tmp)?
+}
+
+/// Las licencias y la documentación que trae el compilador oficial, que tiene que estar instalado.
+fn copy_extras(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    copy_tree(join(from, "share"), join(to, "share"))?
+    for name in ["LICENSE", "THIRD-PARTY-NOTICES.md", "UNICODE-LICENSE.txt"] { copy_into(join(from, name), to)? }
+}
+
+fn official() -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let path = which("blood")?
+    path[0..path.len() - last(path).len() - 1].clone()
+}
+
+/// El compilador para Linux, construido en Linux.
+fn compiler_here(out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let to = folder(out)?
+    let source = "${to}.source"
+    bring(compiler_version(), source)?
+    let blood = join(to, "blood")
+    run(Call { program: "blood", args: ["--no-color", "build", "blood.drive.main", "-o", blood.clone()], dir: source.clone(), vars: [("BLOOD_CPU", "generic")] })?
+    store(blood, source, to)?
+    copy_extras(official()?, to)?
+    remove(source)?
+    run(Call { program: move blood, args: ["--version"] })?
+}
+
+/// La biblioteca de Blood, compilada de antemano por el compilador que se acaba de construir.
+fn store(blood: str, source: str, to: str) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    // El macOS más antiguo solo importa en un Mac.
+    let vars: Vec<(str, str)> = if std.os.macos() { System.MacIntel.vars() } else { [("BLOOD_CPU", "generic")] }
+    run(Call { program: blood.clone(), args: ["build", "--std-store", join(to, "std-store")], dir: source.clone(), vars: move vars })?
+}
+
+/// El código del compilador para Windows o un Mac con Intel, en Linux.
+fn compiler_generate(root: str, s: System, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let patch = match s { .Windows => "windows-debug", .MacIntel => "mac-intel", _ => fail Trouble { text: "el compilador para ${s.name()} no se hace así" } }
+    let to = folder(out)?
+    let source = join(to, "source")
+    bring(compiler_version(), source)?
+    run(Call { program: "git", args: ["apply", "${root}/patches/${patch}.patch"], dir: source.clone() })?
+    generate_one(source, "blood.drive.main", s, join(to, "ir"))?
+    copy_extras(official()?, to)?
+    for name in [".git", ".blood"] { remove(join(source, name))? }
+}
+
+/// El compilador, en su sistema, a partir de ese código.
+fn compiler_finish(root: str, from: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let (dir, to) = (whole(from)?, folder(out)?)
+    let blood = join(to, if std.os.windows() { "blood.exe" } else { "blood" })
+    finish(root, join(dir, "ir"), blood, false)?
+    copy_extras(dir, to)?
+    store(blood, join(dir, "source"), to)?
+    run(Call { program: move blood, args: ["--version"] })?
+}

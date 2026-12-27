@@ -1,0 +1,99 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Genera en Linux el código de un programa para otro sistema, que `finish` convierte allí en programa.
+namespace forge
+
+/// Genera en `to` el código de un programa para un sistema. `dir` es el espacio de trabajo en el que está.
+fn generate_one(dir: str, entry: str, s: System, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    run(Call { program: "blood", args: ["--no-color", "build", entry.clone(), "--emit", "ir", "--target", s.target(), "-o", to.clone()], dir: dir.clone(), vars: s.vars() })?
+    if s is .MacIntel { mend_folder(to)? }
+}
+
+/// El IDE para los tres sistemas y, para cada uno, este mismo programa: tiene que estar antes que Blood
+/// para terminar lo demás.
+fn generate(root: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
+    let to = folder(out)?
+    let _ = folder(join(to, "forge"))?
+    for s in [System.Windows, System.MacArm64, System.MacIntel] {
+        generate_one(root, "ide.main", s, join(to, s.name()))?
+        generate_one(join(root, "forge"), "forge.main", s, join(to, "forge/${s.name()}"))?
+    }
+}
+
+// ---- Los Mac con Intel ----
+
+/// Lo que se ha corregido en el código para los Mac con Intel.
+@derive(Copy, Eq)
+struct Mended { stats: u64 = 0, names: u64 = 0 }
+
+const UNKNOWN: str = " = external hidden constant i8"
+
+/// Corrige el código generado para los Mac con Intel:
+/// - `stat` y sus parientes rellenan ahí todavía la estructura antigua; la que espera Blood es la de los
+///   símbolos que terminan en `$INODE64`.
+/// - LLVM no sabe calcular ahí la distancia a datos de otro archivo. Los nombres de funciones que usan los
+///   mensajes de error se declaran como definiciones débiles: el enlazador se queda con la de verdad.
+/// `patches/mac-intel.patch` hace lo mismo dentro del compilador de Blood.
+fn mend(text: str, mut m: Mended) -> str {
+    let out = str.with_capacity(text.len() + text.len() / 64)
+    let at: u64 = 0
+    while at < text.len() {
+        let end = std.text.find_byte_in(text, at, text.len(), 10u8)
+        let next = std.num.min<u64>(end + 1, text.len())
+        // Las líneas que empiezan por `@` son datos: el propio compilador lleva estos nombres en sus textos.
+        if text.byte(at) == '@' {
+            if is_name(text[at..end]) {
+                m.names += 1
+                out.push(text[at..end - UNKNOWN.len()])
+                out.push(" = linkonce hidden constant i8 0")
+                out.push(text[end..next])
+            } else { out.push(text[at..next]) }
+        } else { mend_calls(text[at..next], mut out, mut m) }
+        at = next
+    }
+    out
+}
+
+/// `@.fn_`, un número en base 16 y que es el de otro archivo.
+fn is_name(line: str) -> bool {
+    if !line.starts_with("@.fn_") || !line.ends_with(UNKNOWN) || line.len() <= 5 + UNKNOWN.len() { return false }
+    for i in 5..line.len() - UNKNOWN.len() {
+        let c = line.byte(i)
+        if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) { return false }
+    }
+    true
+}
+
+fn mend_calls(line: str, mut out: str, mut m: Mended) {
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < line.len() {
+        at = std.text.find_byte_in(line, at, line.len(), 64u8)
+        if at >= line.len() { break }
+        at += 1
+        for name in ["stat(", "fstat(", "lstat(", "fstatat("] {
+            if line[at..line.len()].starts_with(name) {
+                at += name.len() - 1
+                out.push(line[from..at])
+                out.push("$$INODE64")
+                from = at
+                m.stats += 1
+                break
+            }
+        }
+    }
+    out.push(line[from..line.len()])
+}
+
+fn mend_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let m = Mended {}
+    for name in names(dir)? {
+        if !name.ends_with(".ll") { continue }
+        let path = join(dir, name)
+        let (was, text) = (m, read(path)?)
+        let fixed = mend(text, mut m)
+        if m != was { write(path, fixed)? }
+    }
+    say("mac-intel: ${m.stats} llamadas a stat y ${m.names} nombres")
+    if m.stats == 0 || m.names == 0 { fail Trouble { text: "mac-intel: no había nada que corregir; ¿ha cambiado el código generado?" } }
+}

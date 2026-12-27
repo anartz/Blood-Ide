@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Quien prueba el IDE en lugar de una persona: escribe, pulsa, mira y copia, en cada sistema con lo que
+/// hay para hacerlo.
+namespace forge
+
+@derive(Copy, Eq)
+pub enum Desk { X11, Wayland, Windows, Mac }
+
+/// Un programa con ventana. `child` es lo que se lanzó, e `id`, el proceso que tiene la ventana.
+/// `errors` es el archivo con lo que escribe.
+struct Hands { desk: Desk, child: std.sys.IoChild, id: u64, photos: str, errors: str }
+
+@derive(Copy, Eq)
+enum Key { Enter, Escape, Left, F5, F6, F9, F10, F12, Everything, Find, FindAll, New, Open, Save, Undo, CloseFile, End, Quit }
+
+fn nap(ms: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// Lo que responde un programa, o nada si falla o tarda más de 5 segundos.
+fn heard(c: Call) -> Option<str> needs { std.sys.Process, std.sys.Env } {
+    let cmd = command(c, false)
+    cmd.timeout_ns = 5000000000
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if ended_well(o.status) { .Some(o.stdout.clone()) } else { .None }
+}
+
+fn desk() -> Desk needs { std.sys.Env } {
+    if std.os.windows() { .Windows } else if std.os.macos() { .Mac } else if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "") != "" { .Wayland } else { .X11 }
+}
+
+/// Ejecuta lo que hace algo en la pantalla: sin ello no hay prueba.
+/// Algunos leen el texto que se les da en el idioma de la sesión.
+fn act(program: str, args: Vec<str>) needs { std.sys.Process, std.sys.Env } fails { Trouble } { let _ = answer(Call { program: program.clone(), args: args.clone(), vars: [("LC_ALL", "C.UTF-8")] })? }
+
+/// Antes de cada tecla, pulsación y foto: un IDE que ya no está no puede pasar por uno que no hizo nada.
+fn Hands.there(mut h: Hands) fails { Trouble } {
+    let ended = std.sys.IoChild.try_wait(mut h.child) catch { e => fail Trouble { text: "${e}" } }
+    if ended is .Some(how) { fail Trouble { text: "el IDE se cerró solo: ${how}" } }
+}
+
+// ---- Mirar ----
+
+/// La foto de la pantalla entera, haya lo que haya en ella.
+fn Hands.shoot(h: Hands, name: str) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    let to = join(h.photos, name)
+    match h.desk {
+        .X11 => act("import", ["-window", "root", "${to}.png"])?
+        .Wayland => act("grim", ["${to}.png"])?
+        .Mac => act("screencapture", ["-x", "${to}.png"])?
+        .Windows => {
+            let picture = win_photo()
+            if picture.is_empty() { fail Trouble { text: "no se pudo ver la pantalla" } }
+            std.sys.Fs.write(join(h.photos, "${name}.bmp"), picture) catch { e => fail Trouble { text: "${e}" } }
+        }
+    }
+}
+
+fn Hands.photo(mut h: Hands, name: str) needs { Win, std.sys.Fs, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.there()?
+    h.shoot(name)?
+}
+
+/// La ventana de X11, por su título.
+fn x_window() -> str needs { std.sys.Process, std.sys.Env } {
+    let all = heard(Call { program: "xdotool", args: ["search", "--onlyvisible", "--name", "Fleam"] }) ?? ""
+    for line in all.lines() { return line.trim().clone() }
+    ""
+}
+
+/// Los títulos de sus ventanas. En Linux, solo si hay alguna.
+fn Hands.titles(h: Hands) -> Vec<str> needs { Win, Mac, std.sys.Process, std.sys.Env } {
+    let out: Vec<str> = []
+    match h.desk {
+        .X11 => if x_window() != "" { out.push("Fleam") }
+        .Wayland => if (heard(Call { program: "swaymsg", args: ["-t", "get_tree"] }) ?? "").contains("Fleam Code Editor") { out.push("Fleam") }
+        .Mac => for w in mac_windows(h.id) { out.push(w.title.clone()) }
+        .Windows => {
+            let w = win_window(h.id)
+            if w != 0 { out.push(win_title(w)) }
+        }
+    }
+    out
+}
+
+fn Hands.front(mut h: Hands) needs { Win, Mac, std.Unsafe, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.there()?
+    let done = match h.desk {
+        .X11 => {
+            act("xdotool", ["windowfocus", x_window()])?
+            true
+        }
+        .Wayland => true
+        .Mac => mac_front(h.id)
+        .Windows => win_front(win_window(h.id))
+    }
+    if !done { fail Trouble { text: "la ventana no se puso delante" } }
+    nap(400)
+}
+
+// ---- Escribir ----
+
+/// Cómo va cada tecla: con cuáles pulsadas, y su nombre para Linux, su número para Windows y para el Mac. El
+/// Mac tiene Command donde los otros tienen Ctrl.
+struct Stroke { held: bool = false, shift: bool = false, name: str, vk: u16, mac: u16 }
+
+fn stroke(k: Key, mac: bool) -> Stroke {
+    match k {
+        .Enter => Stroke { name: "Return", vk: 0x0Du16, mac: 36u16 }
+        .Escape => Stroke { name: "Escape", vk: 0x1Bu16, mac: 53u16 }
+        .Left => Stroke { name: "Left", vk: 0x25u16, mac: 123u16 }
+        // Al final del archivo; el Mac lo hace con la flecha abajo.
+        .End => Stroke { held: true, name: "End", vk: 0x23u16, mac: 125u16 }
+        .F5 => Stroke { name: "F5", vk: 0x74u16, mac: 96u16 }
+        .F6 => Stroke { name: "F6", vk: 0x75u16, mac: 97u16 }
+        .F9 => Stroke { name: "F9", vk: 0x78u16, mac: 101u16 }
+        // El Mac se queda con F10, y ahí es ⌘'.
+        .F10 => Stroke { held: mac, name: "F10", vk: 0x79u16, mac: 39u16 }
+        .F12 => Stroke { name: "F12", vk: 0x7Bu16, mac: 111u16 }
+        .Everything => Stroke { held: true, name: "a", vk: 0x41u16, mac: 0u16 }
+        .Find => Stroke { held: true, name: "f", vk: 0x46u16, mac: 3u16 }
+        .FindAll => Stroke { held: true, shift: true, name: "f", vk: 0x46u16, mac: 3u16 }
+        .New => Stroke { held: true, name: "n", vk: 0x4Eu16, mac: 45u16 }
+        .Open => Stroke { held: true, name: "o", vk: 0x4Fu16, mac: 31u16 }
+        .Save => Stroke { held: true, name: "s", vk: 0x53u16, mac: 1u16 }
+        .Undo => Stroke { held: true, name: "z", vk: 0x5Au16, mac: 6u16 }
+        .CloseFile => Stroke { held: true, name: "w", vk: 0x57u16, mac: 13u16 }
+        .Quit => Stroke { held: true, name: "q", vk: 0x51u16, mac: 12u16 }
+    }
+}
+
+fn Hands.press(mut h: Hands, k: Key) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.there()?
+    let s = stroke(k, h.desk is .Mac)
+    match h.desk {
+        .X11 => act("xdotool", ["key", "${if s.held { "ctrl+" } else { "" }}${if s.shift { "shift+" } else { "" }}${s.name}"])?
+        .Wayland => {
+            let args: Vec<str> = []
+            for (on, name) in [(s.held, "ctrl"), (s.shift, "shift")] { if on { args.push("-M"); args.push(name.clone()) } }
+            args.push("-k")
+            args.push(s.name.clone())
+            for (on, name) in [(s.held, "ctrl"), (s.shift, "shift")] { if on { args.push("-m"); args.push(name.clone()) } }
+            act("wtype", args)?
+        }
+        .Mac => if !mac_key(s.mac, (if s.held { HOLD_COMMAND } else { 0 }) | (if s.shift { HOLD_SHIFT } else { 0 })) { fail Trouble { text: "no se pudo pulsar la tecla" } }
+        .Windows => {
+            let held: Vec<u16> = []
+            if s.held { held.push(0x11u16) }
+            if s.shift { held.push(0x10u16) }
+            win_key(s.vk, held)
+        }
+    }
+    nap(400)
+}
+
+fn Hands.write(mut h: Hands, text: str) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.there()?
+    match h.desk {
+        .X11 => act("xdotool", ["type", "--delay", "25", text.clone()])?
+        .Wayland => act("wtype", ["-d", "25", text.clone()])?
+        .Mac => if !mac_type(text) { fail Trouble { text: "no se pudo escribir el texto" } }
+        .Windows => win_type(text)
+    }
+    nap(400)
+}
+
+// ---- Puntero y portapapeles ----
+
+/// Una pulsación en un punto de la ventana, contado desde su esquina de arriba a la izquierda, o desde el lado contrario si es negativo.
+fn Hands.click(mut h: Hands, x: i64, y: i64) needs { Win, Mac, std.sys.Clock, std.sys.Process, std.sys.Env } fails { Trouble } {
+    h.there()?
+    match h.desk {
+        .X11 => {
+            let id = x_window()
+            let (wide, high) = shell_size(answer(Call { program: "xdotool", args: ["getwindowgeometry", "--shell", id.clone()] })?)
+            act("xdotool", ["mousemove", "--window", id.clone(), "${from_side(x, wide)}", "${from_side(y, high)}", "click", "1"])?
+        }
+        // La ventana llena la única pantalla que hay, de 1280 por 800.
+        .Wayland => act("swaymsg", ["seat - cursor set ${from_side(x, 1280)} ${from_side(y, 800)}, seat - cursor press button1, seat - cursor release button1"])?
+        .Mac => {
+            let all = mac_windows(h.id)
+            if all.is_empty() { fail Trouble { text: "no hay ventana en la que pulsar" } }
+            let w = all[0]
+            if !mac_click(w.at.x + from_side(x, w.size.x.to_i64()).to_f64(), w.at.y + from_side(y, w.size.y.to_i64()).to_f64()) { fail Trouble { text: "no se pudo mover el puntero" } }
+        }
+        .Windows => if !win_click(win_window(h.id), x, y) { fail Trouble { text: "no se pudo mover el puntero a ${x}, ${y}" } }
+    }
+    nap(400)
+}
+
+fn from_side(at: i64, size: i64) -> i64 { if at < 0 { size + at } else { at } }
+
+/// El tamaño en lo que dice `xdotool` de una ventana, como variables de la consola.
+fn shell_size(text: str) -> (i64, i64) {
+    let (wide, high) = (0i64, 0i64)
+    for line in text.lines() {
+        if line.starts_with("WIDTH=") { wide = number(line[6..line.len()].trim()).to_i64() }
+        if line.starts_with("HEIGHT=") { high = number(line[7..line.len()].trim()).to_i64() }
+    }
+    (wide, high)
+}
+
+fn Hands.clipboard(h: Hands) -> str needs { Win, std.sys.Clock, std.sys.Process, std.sys.Env } {
+    match h.desk {
+        .X11 => heard(Call { program: "xclip", args: ["-o", "-selection", "clipboard"] }) ?? ""
+        .Wayland => heard(Call { program: "wl-paste", args: ["-n"] }) ?? ""
+        .Mac => heard(Call { program: "pbpaste", args: [] }) ?? ""
+        .Windows => win_clipboard()
+    }
+}

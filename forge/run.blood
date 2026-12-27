@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Ejecutar otros programas y manejar archivos, con un motivo en palabras cuando algo falla.
+namespace forge
+
+/// Por qué no se puede seguir, en palabras.
+pub struct Trouble { text: str }
+
+pub layer Machine = { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.SystemStdio }
+
+// ---- Programas ----
+
+/// Un programa que ejecutar: la carpeta en la que trabaja, y las variables que tiene además de las de este.
+struct Call { program: str, args: Vec<str>, dir: str = "", vars: Vec<(str, str)> = [] }
+
+/// Las variables de este proceso, con otras en su lugar o añadidas. Una sin nada se quita.
+fn with_vars(own: Vec<(str, str)>, vars: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for (k, v) in own { if !vars.any({ x => same_name(x.0, k) }) { out.push("${k}=${v}") } }
+    for (k, v) in vars { if !v.is_empty() { out.push("${k}=${v}") } }
+    out
+}
+
+/// Windows no distingue mayúsculas en el nombre de una variable.
+fn same_name(a: str, b: str) -> bool { a == b || (std.os.windows() && std.text.ascii_lower_str(a) == std.text.ascii_lower_str(b)) }
+
+fn command(c: Call, shown: bool) -> std.sys.Command needs { std.sys.Env } {
+    let to: std.sys.Stream = if shown { .Inherit } else { .Capture }
+    std.sys.Command {
+        program: c.program.clone(), args: c.args.clone(), cwd: c.dir.clone(), stdout: to.clone(), stderr: move to, timeout_ns: 0
+        env: if c.vars.is_empty() { .None } else { .Some(with_vars(std.sys.Env.vars(), c.vars)) }
+    }
+}
+
+/// Cómo se llama a un programa, para decir cuál ha fallado. Los largos se cortan.
+fn spoken(c: Call) -> str {
+    let out = c.program.clone()
+    for a in c.args {
+        if out.len() + a.len() > 200 { out.push(" …"); break }
+        out.push(" ${a}")
+    }
+    out
+}
+
+fn ended_well(e: std.sys.Exit) -> bool { e is .Code { code } && code == 0 }
+
+/// Ejecuta un programa, que escribe donde lo hace este.
+fn run(c: Call) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let o = std.sys.Process.run_status(command(c, true)) catch { e => fail Trouble { text: "${c.program}: ${e.kind}" } }
+    if !ended_well(o.status) { fail Trouble { text: "${spoken(c)}: ${o.status}" } }
+}
+
+/// Ejecuta un programa y da lo que escribe, sin el final de su última línea.
+fn answer(c: Call) -> str needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let o = std.sys.Process.run_status(command(c, false)) catch { e => fail Trouble { text: "${c.program}: ${e.kind}" } }
+    if !ended_well(o.status) { fail Trouble { text: "${spoken(c)}: ${o.status}\n${o.stderr}" } }
+    o.stdout.trim_end().clone()
+}
+
+/// Cuántos programas van a la vez: tantos como procesadores, si el sistema lo dice.
+fn at_once() -> u64 needs { std.sys.Env } { std.num.clamp<u64>(std.text.parse_u64(std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "4") catch { std.Malformed { .. } => 4, std.Overflow { .. } => 4 }, 1, 16) }
+
+/// Ejecuta muchos, varios a la vez.
+fn run_all(calls: Vec<Call>) needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let all: Vec<std.sys.Command> = []
+    for c in calls { all.push(command(c, false)) }
+    let done = std.sys.run_batch(all, at_once()) catch { e => fail Trouble { text: "${if calls.is_empty() { "" } else { calls[0].program }}: ${e.kind}" } }
+    for i in 0..done.len() { if !ended_well(done[i].status) { fail Trouble { text: "${spoken(calls[i])}: ${done[i].status}\n${done[i].stderr}" } } }
+}
+
+/// Dónde está un programa, entre las carpetas del PATH.
+fn which(name: str) -> str needs { std.sys.Fs, std.sys.Env } fails { Trouble } {
+    let file = if std.os.windows() { "${name}.exe" } else { name.clone() }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(if std.os.windows() { ";" } else { ":" }) {
+        if dir.is_empty() { continue }
+        let path = join(dir, file)
+        if exists(path) { return std.sys.Fs.resolve(path) catch { e => fail Trouble { text: "${e}" } } }
+    }
+    fail Trouble { text: "${name} no está instalado, o no está en el PATH" }
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.write_out("${text}\n") catch { std.sys.IoError { .. } => return } }
+
+// ---- Archivos ----
+
+/// Con `/` en todos los sistemas: Windows la admite igual que la suya.
+fn join(dir: str, name: str) -> str { if dir.is_empty() || dir == "." { name.clone() } else if dir.ends_with("/") { "${dir}${name}" } else { "${dir}/${name}" } }
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// La ruta entera de una carpeta, creada si no está.
+fn folder(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.make_dir_all(path) catch { e => fail Trouble { text: "${e}" } }
+    whole(path)?
+}
+
+/// La ruta entera de algo, que puede no estar todavía.
+fn whole(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    let p = std.sys.Fs.resolve(path) catch { e => fail Trouble { text: "${e}" } }
+    if std.os.windows() { p.replace("\\", "/") } else { move p }
+}
+
+fn read(path: str) -> str needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => fail Trouble { text: "${path}: ${kind}" }
+        std.Malformed { .. } => fail Trouble { text: "${path}: no es texto" }
+    }
+}
+
+/// Escribe un texto. Un archivo nuevo lo puede leer todo el mundo, que no es lo que hace `Fs.write`.
+fn write(path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    try {
+        let fd = std.sys.Fs.open(path, .Truncate)?
+        std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of()) catch { e => { std.sys.Fs.close_quiet(move fd); fail e } }
+        std.sys.Fs.close(move fd)?
+    } catch { e => fail Trouble { text: "${path}: ${e.kind}" } }
+}
+
+/// Quita un archivo o una carpeta entera, si está.
+fn remove(path: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.remove_tree(path) catch { e => fail Trouble { text: "${e}" } }
+}
+
+/// Los nombres que hay en una carpeta, en orden.
+fn names(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Trouble } {
+    let all = std.sys.Fs.list(dir) catch { e => fail Trouble { text: "${e}" } }
+    let out: Vec<str> = []
+    for e in all { out.push(e.name.clone()) }
+    out.sort()
+    out
+}
+
+/// Copia un archivo en una carpeta, con sus permisos.
+fn copy_into(file: str, dir: str) needs { std.sys.Fs } fails { Trouble } { copy_file(file, join(dir, last(file)))? }
+
+fn copy_file(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    let _ = std.sys.Fs.copy_file(from, to) catch { e => fail Trouble { text: "${e}" } }
+}
+
+/// El último nombre de una ruta.
+fn last(path: str) -> str { path[(path.rfind("/") catch { std.NotFound {} => return path.clone() }) + 1..path.len()].clone() }
+
+/// Copia una carpeta con todo lo que lleva dentro. Los enlaces se copian como enlaces.
+fn copy_tree(from: str, to: str) needs { std.sys.Fs } fails { Trouble } {
+    std.sys.Fs.make_dir_all(to) catch { e => fail Trouble { text: "${e}" } }
+    let all = std.sys.Fs.list(from) catch { e => fail Trouble { text: "${e}" } }
+    for e in all {
+        let (a, b) = (join(from, e.name), join(to, e.name))
+        match e.kind {
+            .Dir => copy_tree(a, b)?
+            .Symlink => {
+                let target = std.sys.Fs.read_link(a) catch { e => fail Trouble { text: "${e}" } }
+                std.sys.Fs.symlink(target, b) catch { e => fail Trouble { text: "${e}" } }
+            }
+            _ => copy_file(a, b)?
+        }
+    }
+}

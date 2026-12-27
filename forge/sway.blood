@@ -1,0 +1,78 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Una sesión de Wayland sin pantalla en la que ejecutar una orden, como hace `xvfb-run` con un servidor X.
+/// Necesita sway, wtype, wlrctl y gdb.
+namespace forge
+
+const CONFIG: str = "output HEADLESS-1 resolution 1280x800 position 0,0
+default_border none
+default_floating_border none
+for_window [title=\"^alone$$\"] floating enable
+xwayland disable
+"
+
+/// Lanza un programa que se queda, con lo que escribe en un archivo. `apart` lo pone en un grupo propio, y
+/// entonces lo que él lance termina con él.
+fn start(c: Call, log: str, apart: bool) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env } fails { Trouble } {
+    let to = std.sys.Stream.File { path: log.clone(), append: true }
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: to.clone(), stderr: move to, own_group: apart, reset_sigpipe: true }
+    std.sys.spawn_io(command(c, false), options) catch { e => fail Trouble { text: "${c.program}: ${e.kind}" } }
+}
+
+/// El primer archivo de una carpeta cuyo nombre empieza y termina así.
+fn found(dir: str, from: str, to: str) -> Option<str> needs { std.sys.Fs } fails { Trouble } {
+    for name in names(dir)? { if name.starts_with(from) && name.ends_with(to) { return .Some(name.clone()) } }
+    .None
+}
+
+fn sway(args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let dir = "/tmp/forge-sway-${std.sys.Process.pid()}"
+    std.sys.Fs.create_dir_mode(dir, 0o700u32) catch { e => fail Trouble { text: "${e}" } }
+    let end = try in_session(dir, args)
+    remove(dir)?
+    end?
+}
+
+fn in_session(dir: str, args: Vec<str>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { Trouble } {
+    let (config, log) = (join(dir, "config"), join(dir, "log"))
+    write(config, CONFIG)?
+    // Los programas que escriben toman las letras del idioma de la sesión.
+    let vars: Vec<(str, str)> = [
+        ("XDG_RUNTIME_DIR", dir.clone()), ("WLR_BACKENDS", "headless"), ("WLR_RENDERER", "pixman"), ("WLR_LIBINPUT_NO_DEVICES", "1")
+        ("LC_ALL", "C.UTF-8"), ("DISPLAY", ""), ("WAYLAND_DISPLAY", ""), ("SWAYSOCK", "")
+    ]
+    let session = start(Call { program: "sway", args: ["-c", move config], vars: vars.clone() }, log, false)?
+    defer std.sys.IoChild.abort(move session)
+    let socket: Option<str> = .None
+    let display: Option<str> = .None
+    for _ in 0..100 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        socket = found(dir, "sway-ipc.", ".sock")?
+        for i in 0..10 { if exists("${dir}/wayland-${i}") { display = .Some("wayland-${i}") } }
+        if socket is .Some(_) && display is .Some(_) { break }
+    }
+    let .Some(s) = socket else { fail Trouble { text: "sway no arrancó:\n${read(log)?}" } }
+    let .Some(d) = display else { fail Trouble { text: "sway no arrancó:\n${read(log)?}" } }
+    vars[6].1 = move d
+    vars[7].1 = join(dir, s)
+    // Un teclado y un puntero que se quedan. Cada programa que escribe o pulsa trae el suyo y se lo lleva, y la
+    // primera tecla de un teclado recién llegado se va antes de que nadie pueda escucharla.
+    let keyboard = start(Call { program: "wtype", args: ["-s", "7200000"], vars: vars.clone() }, log, false)?
+    defer std.sys.IoChild.abort(move keyboard)
+    // Al programa de este lo sujeta el depurador cuando está a punto de terminar.
+    let held: Vec<str> = ["-q", "-batch", "-ex", "catch syscall exit_group", "-ex", "run", "-ex", "shell sleep 7200", "-ex", "kill", "--args", "wlrctl", "pointer", "move", "1", "1"]
+    let pointer = start(Call { program: "gdb", args: move held, vars: vars.clone() }, log, true)?
+    defer std.sys.IoChild.abort(move pointer)
+    let ready = false
+    for _ in 0..100 {
+        std.sys.Clock.sleep(std.time.millis(100))
+        // 1 para un puntero y 2 para un teclado.
+        let seats = answer(Call { program: "swaymsg", args: ["-r", "-t", "get_seats"], vars: vars.clone() })?
+        ready = seats.replace(" ", "").contains("\"capabilities\":3")
+        if ready { break }
+    }
+    if !ready { fail Trouble { text: "no hay teclado o no hay puntero:\n${read(log)?}" } }
+    let rest: Vec<str> = []
+    for i in 1..args.len() { rest.push(args[i].clone()) }
+    run(Call { program: args[0].clone(), args: move rest, vars: move vars })?
+}

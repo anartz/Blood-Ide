@@ -17,5 +17,5 @@ rem El depurador de LLVM no arranca sin el Python con el que se hizo, y no lo tr
 for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { '3.' + $Matches[1] } }"') do winget install --exact --id Python.Python.%%v --scope user
 winget install --exact --id Microsoft.VisualStudio.2022.BuildTools --override "--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended"
 echo.
-echo Terminado. Ya puedes abrir fleam.exe
+echo Terminado.
 pause
