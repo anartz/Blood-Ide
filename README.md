@@ -139,6 +139,9 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   fail. The column on the left then shows the functions it is in and their variables: click a function
   to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
   read all of it. Under the output you can type for the program.
+- Brackets and quotes close by themselves as you open them, unless there is something right after. Writing
+  the one that closes goes past it, erasing takes both if there is nothing inside, and with text selected
+  they go around it.
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
@@ -171,6 +174,7 @@ The IDE's code is in `ide/`:
 |---|---|
 | `buffer.blood` | Text, cursor, selection, undo |
 | `edits.blood` | Whole lines, comments and pairs of brackets |
+| `pairs.blood` | Brackets and quotes that close by themselves |
 | `jump.blood` | Going to a file, a line or a name by writing it |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |

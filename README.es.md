@@ -141,6 +141,9 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
   ratón sobre una para leerla entera. Debajo de la salida puedes escribirle al programa.
+- Los corchetes y las comillas se cierran solos al abrirlos, salvo que haya algo pegado detrás. Escribir
+  el que cierra pasa por encima, borrar quita los dos si no hay nada dentro, y con texto seleccionado
+  lo rodean.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
@@ -174,6 +177,7 @@ El código del IDE está en `ide/`:
 |---|---|
 | `buffer.blood` | Texto, cursor, selección, deshacer |
 | `edits.blood` | Líneas enteras, comentarios y parejas de llaves |
+| `pairs.blood` | Corchetes y comillas que se cierran solos |
 | `jump.blood` | Ir a un archivo, una línea o un nombre escribiéndolo |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
