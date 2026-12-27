@@ -98,6 +98,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space and Ctrl+-. On Windows and 
   `FLEAM_SERVER` set to `0` leaves it off. Opening a folder never downloads anything nor runs the
   project's programs. If the project has code that writes code (`@deriver`), it is worked out inside
   the compiler, which stops it if it takes too long and does not let it reach files or programs.
+- In the list of files, a red drop is Blood code, a green one its tests, and a box what describes the
+  package. Fleam draws these icons itself, in Blood.
 - The buttons over the list of files create a file or a folder next to what is highlighted, and rename
   or delete what is highlighted. Nothing that already exists is overwritten. Deleting asks first, and
   does not go through the trash.
