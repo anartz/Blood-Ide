@@ -82,6 +82,7 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Ctrl+Shift+K | Delete the lines |
 | Ctrl+Enter, Ctrl+Shift+Enter | A new line under this one, or over it |
 | Ctrl+M | Go to the bracket that goes with the one at the cursor |
+| Ctrl++, Ctrl+-, Ctrl+0 | A bigger letter for the code, a smaller one, and the usual one. Also Ctrl and the wheel |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
 | Alt+← | Come back (Ctrl+- on a Mac) |
@@ -89,7 +90,7 @@ English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` 
 | Tab | Accept the suggestion |
 | Ctrl+Q | Quit |
 
-On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and Ctrl+-. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
+On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of Alt+←. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.

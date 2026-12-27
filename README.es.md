@@ -83,6 +83,7 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Ctrl+Mayús+K | Borrar las líneas |
 | Ctrl+Intro, Ctrl+Mayús+Intro | Una línea nueva debajo de esta, o encima |
 | Ctrl+M | Ir a la llave o el paréntesis que hace pareja con el del cursor |
+| Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
 | Alt+← | Volver (Ctrl+- en un Mac) |
@@ -90,7 +91,7 @@ inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el
 | Tab | Aceptar la sugerencia |
 | Ctrl+Q | Salir |
 
-En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y Ctrl+-. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
+En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Alt+←. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.

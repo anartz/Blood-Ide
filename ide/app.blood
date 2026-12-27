@@ -63,11 +63,14 @@ pub enum Msg {
     Follow { x: f32, y: f32, area: Area }
     GoBack { area: Area }
     /// Puts or takes away a breakpoint: at that height of the margin, or on the line of the cursor.
-    Breakpoint { y: Option<f32> }
+    Breakpoint { down: Option<f32> }
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
     Scroll { dx: f32, dy: f32, area: Area }
+    /// A bigger letter for the code, or a smaller one, by so many points. And the usual one.
+    Zoom { by: f32, area: Area }
+    ZoomBack { area: Area }
     Do { cmd: Cmd, area: Area }
     Type { text: str, area: Area }
     Typing(bool)
@@ -159,6 +162,9 @@ pub struct App {
     seeking: Option<Query> = .None
     /// The size of the text when that was asked.
     asked: Area = Area {}
+    /// The size of the letter of the code, and the part of a point that the wheel has gone since it changed.
+    letter: f32 = USUAL
+    turned: f32 = 0.0
     /// The debugger, as far as the window knows.
     watch: Watch = Watch {}
     sight: Sight = Sight {}
@@ -513,7 +519,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     // It is another text: whatever was said about the one before must not pass for being about it.
     d.buf.rev = app.docs[i].buf.rev + 1
     d.buf.place(app.docs[i].buf.caret, false)
-    d.top = std.f32.min(app.docs[i].top, d.buf.lines.len().to_f32() * LINE - LINE)
+    d.top = std.f32.min(app.docs[i].top, (d.buf.lines.len() - 1).to_f32())
     d.left = app.docs[i].left
     put_stops(mut d.buf, app.docs[i].buf.stops)
     d.prime()
@@ -822,11 +828,11 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             start(mut app, action)
         }
         .Stop => { app.stop = app.running }
-        .Breakpoint { y } => {
+        .Breakpoint { down } => {
             // Only the code of a Blood program can stop.
             if !open || extension(app.docs[now].path) != "blood" { return }
             let line = app.docs[now].buf.caret.line
-            if y is .Some(at) {
+            if down is .Some(at) {
                 app.typing = true
                 let .Some(under) = app.docs[now].line_under(at) else { return }
                 line = under
@@ -850,6 +856,13 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .Release => { app.dragging = false }
         .Scroll { dx, dy, area } => { if open { app.docs[now].scroll(dx, dy, area) } }
+        .Zoom { by, area } => {
+            app.turned = if app.turned * by < 0.0 { by } else { app.turned + by }
+            let whole = std.f32.trunc(app.turned)
+            app.turned -= whole
+            app.resize_letter(app.letter + whole, area)
+        }
+        .ZoomBack { area } => { app.turned = 0.0; app.resize_letter(USUAL, area) }
         .Do { cmd, area } => {
             if !open { return }
             let listed = app.docs[now].menu is .Some(_)
@@ -1011,13 +1024,17 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
 }
 
 pub fn draw(app: App, mut v: ui.View<Msg>) {
-    let cell = v.measure_text("0000000000", code_font()) / 10.0
+    let cell = v.measure_text("0000000000", code_font(USUAL)) / 10.0
     let w = v.width()
     let open = app.docs.len() > 0
     let finding = app.find.open && (open || app.find.everywhere)
     let edit_h = app.code_height(v.height())
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
-    let area = Area { w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), cell) } else { 0.0 }), h: edit_h, cell }
+    let letter = if app.letter == USUAL { cell } else { v.measure_text("0000000000", code_font(app.letter)) / 10.0 }
+    let area = Area {
+        w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), letter) } else { 0.0 })
+        h: edit_h, cell: letter, line: line_of(app.letter), size: app.letter
+    }
     let ctrl = ui.Mods { cmd: true }
     v.stack("root", ui.Box.fill()) { mut v =>
         let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
@@ -1036,6 +1053,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
             v.key(.F { n: 3u8 }, ui.Mods { shift: true }, .FindStep { down: false, area })
             v.key(.Char { ch: 103u32 }, ctrl, .FindStep { down: true, area })
             v.key(.Char { ch: 103u32 }, ui.Mods { cmd: true, shift: true }, .FindStep { down: false, area })
+            zoom_keys(mut v, area)
             v.key(.F { n: 1u8 }, ui.Mods {}, .Explain { area })
             v.key(.F { n: 12u8 }, ui.Mods {}, .Define { area })
             // On a Mac ⌥← moves by words.
@@ -1057,7 +1075,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     ui.kit.divider_h(mut v, "d3", .Dark)
                     if finding { draw_find(app, mut v, area) }
                     if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, edit_h, cell, Mode {
+                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, area, Mode {
                             typing: app.typing && app.focused
                             dragging: app.dragging
                             blocked: app.busy()
@@ -1076,6 +1094,24 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
         draw_tip(app, mut v, cell)
     }
+}
+
+/// The keys for the size of the letter. The plus may need Shift, or be on the key of the `=`; the zero
+/// of a French keyboard is over the `à`.
+fn zoom_keys(mut v: ui.View<Msg>, area: Area) {
+    for shift in [false, true] {
+        let mods = ui.Mods { cmd: true, shift }
+        for ch in [43u32, 61u32] { v.key(.Char { ch }, mods, .Zoom { by: 1.0, area }) }
+        v.key(.Char { ch: 45u32 }, mods, .Zoom { by: -1.0, area })
+        v.key(.Char { ch: 48u32 }, mods, .ZoomBack { area })
+    }
+}
+
+/// Another size of letter for the code. What was at the top of the view stays there, unless the text
+/// now ends before.
+fn App.resize_letter(mut app: App, size: f32, area: Area) {
+    app.letter = std.f32.clamp(size, SMALL, BIG)
+    for d in mut app.docs { d.scroll(0.0, 0.0, Area { line: line_of(app.letter), ..area }) }
 }
 
 /// How tall the code is in a window that tall. The bar to find takes some of it.
@@ -1473,6 +1509,7 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
             v.text("path", relative(app.tree.root, d.path), quiet)
             v.text("pos", "${app.lang.say("Ln", "Lín.")} ${d.buf.caret.line + 1}, col. ${col}", quiet)
             if d.buf.dirty() { v.text("dirty", app.lang.say("Unsaved", "Sin guardar"), quiet) }
+            if app.letter != USUAL { v.text("letter", "${app.lang.say("Letter", "Letra")} ${app.letter.to_u64()}", quiet) }
         }
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
