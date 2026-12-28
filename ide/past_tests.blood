@@ -1,0 +1,134 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of what is marked in the margin since the last commit, and of putting it back.
+namespace ide
+
+/// A document whose file was something else at the last commit.
+fn since(old: str, new: str) -> Doc {
+    let d = Doc.new("/p/a.blood", new, .None)
+    d.past = Since { due: false, path: "/p/a.blood", commit: "x", lines: .Some(lines_in(old)) }
+    d
+}
+
+/// Which lines are marked, and how: new, changed, or with some that are gone.
+fn marks_of(d: Doc) -> str {
+    let out = ""
+    for i in 0..d.buf.lines.len() {
+        if d.past.at(i, d.buf.lines.len()) is .Some(k) { out.push("${i}${if d.past.hunks[k].made == 0 { "-" } else if d.past.hunks[k].lost == 0 { "+" } else { "~" }} ") }
+    }
+    out.trim_end().clone()
+}
+
+test "past: each line is marked as what has happened to it" {
+    provide { std.sys.Host } {
+        for (old, new, wanted) in [
+            ("a\nb\nc\n", "a\nb\nc\n", ""), ("a\nb\nc\n", "a\nx\nc\n", "1~"), ("a\nb\nc\n", "a\nb\nx\ny\nc\n", "2+ 3+"), ("a\nb\nc\n", "a\nc\n", "1-"), ("a\nb\nc", "a\nb", "1-")
+            ("a\r\nb\r\n", "a\nb\n", ""), ("", "a\nb", "0~ 1~"), ("a\nb", "", "0~"), ("b\n", "a\nb\n", "0+")
+        ] {
+            let d = since(old, new)
+            assert d.look_back() == !wanted.is_empty() && marks_of(d) == wanted
+            assert !d.look_back()
+        }
+        let none = Doc.new("/p/a.blood", "a\n", .None)
+        assert !none.look_back() && none.past.lines is .None && marks_of(none) == ""
+    }
+}
+
+test "past: with everything put back, in any order, it is as it was; and undoing it brings each one again" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        for _ in 0..200u64 {
+            let texts: Vec<str> = ["", ""]
+            for t in mut texts {
+                let n = rng.below(9)
+                for i in 0..n { t.push(["a", "b", "c", "", "ñ"][rng.below(5)]); if i + 1 < n || rng.below(2) == 0 { t.push("\n") } }
+            }
+            let d = since(texts[0], texts[1])
+            let _ = d.look_back()
+            let seen: Vec<str> = [d.buf.text()]
+            while !d.past.hunks.is_empty() {
+                let left = d.past.hunks.len()
+                let h = d.past.hunks[rng.below(left)]
+                put_past(mut d, h)
+                let _ = d.look_back()
+                assert d.past.hunks.len() < left
+                seen.push(d.buf.text())
+            }
+            assert d.buf.text() == texts[0]
+            for i in 1..seen.len() {
+                assert d.buf.undo() && d.buf.text() == seen[seen.len() - 1 - i]
+            }
+        }
+    }
+}
+
+test "past: from the margin, with the keys and from the card" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, docs: [since("fn a() {}\none\ntwo\nthree\nfour\nfive\n", "fn a() {}\none\nTWO\nthree\nfive\nsix\n")] }
+        assert look_back(mut app) && marks_of(app.docs[0]) == "2~ 4- 5+"
+        let area = AREA
+        // On the edge of the margin, a mark tells; where there is none, it is one more place for a breakpoint.
+        let _ = send(mut app, .PastAt { y: 2.5 * area.line, area })
+        let k = app.card ?? Card { line: 0, from: 0, to: 0 }
+        assert app.docs[0].buf.stops.is_empty() && k.line == 2 && texts(k.lines) == "l:Put back what there was at the last commit\nc:two\n"
+        let _ = send(mut app, .PastAt { y: 0.5 * area.line, area })
+        assert app.docs[0].buf.stops == [0] && app.card is .None
+        // The card covers the lines after the one it is about: a click on what it says is for it.
+        let _ = send(mut app, .PastAt { y: 2.5 * area.line, area })
+        let _ = send(mut app, .Press { x: PAD + 20.0, y: 4.5 * area.line, clicks: 1u32, extend: false, area })
+        assert app.card is .Some(_) && app.docs[0].buf.caret == Pos {} && app.docs[0].buf.lines[2] == "TWO"
+        let _ = send(mut app, .Press { x: PAD + 20.0, y: 3.5 * area.line, clicks: 1u32, extend: false, area })
+        assert app.card is .None && app.docs[0].buf.lines[2] == "two"
+        assert look_back(mut app) && marks_of(app.docs[0]) == "4- 5+"
+        let _ = send(mut app, .Do { cmd: .Undo, area })
+        assert look_back(mut app) && marks_of(app.docs[0]) == "2~ 4- 5+"
+        // From one to the next, and around.
+        app.docs[0].buf.place(Pos {}, false)
+        for line in [2u64, 4, 5, 2] {
+            let _ = send(mut app, .PastStep { down: true, area })
+            assert app.docs[0].buf.caret.line == line && app.card is .Some(_)
+        }
+        for line in [5u64, 4, 2, 5] {
+            let _ = send(mut app, .PastStep { down: false, area })
+            assert app.docs[0].buf.caret.line == line
+        }
+        // The new line goes, and what is gone comes back.
+        let _ = send(mut app, .PastBack)
+        let _ = look_back(mut app)
+        let _ = send(mut app, .PastStep { down: false, area })
+        let _ = send(mut app, .PastBack)
+        assert look_back(mut app) && app.docs[0].buf.text() == "fn a() {}\none\nTWO\nthree\nfour\nfive\n"
+        app.docs[0].buf.place(Pos {}, false)
+        let _ = send(mut app, .PastBack)
+        assert app.notice == "This line has not changed since the last commit."
+        // With nothing changed it says so.
+        app.docs[0].buf.place(Pos { line: 2, col: 0 }, false)
+        let _ = send(mut app, .PastBack)
+        let _ = look_back(mut app)
+        let _ = send(mut app, .PastStep { down: true, area })
+        assert app.docs[0].past.hunks.is_empty() && app.notice == "Nothing has changed in this file since the last commit."
+    }
+}
+
+test "past: what is committed elsewhere stops being marked when the window comes back" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = std.sys.Fs.resolve(t.path())?
+        if git(dir, ["init", "-q"]) is .None { return }
+        assert commit(dir, "a.blood", "one\ntwo\n")?
+        let app = App { tree: Tree { root: dir.clone() } }
+        assert open_file(mut app, join(dir, "a.blood")) && !look_back(mut app)
+        app.docs[0].buf.edit(Pos {}, Pos {}, "zero\n", .Single)
+        assert look_back(mut app) && marks_of(app.docs[0]) == "0+"
+        assert save_all(mut app) && !look_back(mut app)
+        assert git(dir, ["commit", "-q", "-a", "-m", "zero"]) is .Some(_)
+        for focused in [false, true] { let _ = send(mut app, .Window(focused)) }
+        assert look_back(mut app) && marks_of(app.docs[0]) == ""
+        // One that is in no commit has nothing to be compared with.
+        std.sys.write_text(join(dir, "b.blood"), "new\n")?
+        assert open_file(mut app, join(dir, "b.blood")) && !look_back(mut app)
+        let _ = send(mut app, .PastStep { down: true, area: AREA })
+        assert app.notice == "This file is not in the last commit."
+    }
+}

@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What has changed in a file since the last commit: a mark by the number of each line, what there was
+/// before, and how to put it back.
+namespace ide
+
+/// With more lines changed than this, everything between the first one and the last is one change. It is worked
+/// out again with every letter.
+const MOST_MARKED: u64 = 500
+/// How wide the place for the marks is, on the right of the margin, for whoever clicks on it.
+const MARK_REACH: f32 = 8.0
+
+/// A file as it was at the last commit, and what has changed since then.
+pub struct Since {
+    /// It has to be seen again which commit is the last one.
+    due: bool = true
+    path: str = ""
+    commit: str = ""
+    /// Its lines, if it was there.
+    lines: Option<Vec<str>> = .None
+    /// The version of the text that `hunks` is about.
+    rev: Option<u64> = .None
+    hunks: Vec<Hunk> = []
+}
+
+/// The change that a line is part of. Lines that are gone are marked on the one that comes after them, or on
+/// the last one there is.
+pub fn Since.at(p: Since, line: u64, lines: u64) -> Option<u64> {
+    for i in 0..p.hunks.len() {
+        let h = p.hunks[i]
+        let (from, to) = h.span(lines)
+        if line >= from && line < to { return .Some(i) }
+    }
+    .None
+}
+
+/// The lines that a change is marked on, of those there are now.
+fn Hunk.span(h: Hunk, lines: u64) -> (u64, u64) {
+    if h.made > 0 { return (h.now, h.now + h.made) }
+    let at = std.num.min<u64>(h.now, lines.saturating_sub(1))
+    (at, at + 1)
+}
+
+/// Finds out what has changed in the files in view. Gives whether there is something else to draw.
+pub fn look_back(mut app: App) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return false }
+    let news = false
+    for i in [app.active, if app.split is .Some(s) { s.other } else { app.active }] { if app.docs[i].look_back() { news = true } }
+    news
+}
+
+fn Doc.look_back(mut d: Doc) -> bool needs { std.sys.Fs } {
+    if d.past.due || d.past.path != d.path {
+        let (commit, lines): (str, Option<Vec<str>>) = ("", .None)
+        // The path that git knows is the real one, with no links on the way.
+        let real = (try std.sys.Fs.resolve(d.path)).ok() ?? d.path.clone()
+        let place = commits_of(real)
+        if place is .Some(c) {
+            commit = c.last() ?? ""
+            if !commit.is_empty() && commit == d.past.commit && d.past.path == d.path { d.past.due = false } else if c.text_at(commit, real) is .Some(text) { lines = .Some(lines_in(text)) }
+        }
+        if d.past.due || d.past.path != d.path { d.past = Since { due: false, path: d.path.clone(), commit: move commit, lines: move lines, hunks: std.mem.take(mut d.past.hunks) } }
+    }
+    if d.past.rev == .Some(d.buf.rev) { return false }
+    d.past.rev = .Some(d.buf.rev)
+    let hunks: Vec<Hunk> = if d.past.lines is .Some(old) { compare(old, d.buf.lines, MOST_MARKED) } else { [] }
+    if hunks == d.past.hunks { return false }
+    d.past.hunks = move hunks
+    true
+}
+
+/// Draws the mark of a line in the margin: green if it is new, blue if there was something else, and red where there
+/// were lines that are not there.
+fn draw_mark(mut v: ui.View<Msg>, h: Hunk, gutter: f32, y: f32, tall: f32, below: bool) {
+    let at = if h.made > 0 { ui.Rect.new(gutter - 3.0, y, 3.0, tall) } else { ui.Rect.new(gutter - 9.0, if below { y + tall - 1.5 } else { y - 1.5 }, 9.0, 3.0) }
+    let _ = v.paint_rect(ui.PaintRect { at, fill: rgb(if h.made == 0 { 0xf47067u32 } else if h.lost == 0 { 0x57ab5au32 } else { 0x4c8ed9u32 }) })
+}
+
+/// Shows what there was where a change is, under its last line if it is in view.
+fn show_past(mut app: App, i: u64, which: u64, line: u64, area: Area) {
+    let d = app.docs[i]
+    let h = d.past.hunks[which]
+    let l = app.lang
+    let last = h.span(d.buf.lines.len()).1 - 1
+    let eye = app.eye(area.right)
+    let at = if last.to_f32() < eye.top + area.h / area.line - 2.0 { last } else { line }
+    let card = Card { line: at, from: 0, to: d.buf.lines[at].len(), right: area.right, past: .Some(h) }
+    card.lines.push(CardLine { text: if h.lost == 0 { l.say("Take it away: it was not there at the last commit", "Quitarlo: no estaba en el último commit") } else { l.say("Put back what there was at the last commit", "Volver a poner lo que había en el último commit") }, look: .Link })
+    let cols = card_cols(area)
+    if d.past.lines is .Some(old) { for k in h.was..h.was + h.lost { card.lines.push(CardLine { text: cut_to(old[k].replace("\t", "    "), cols), look: .Code }) } }
+    app.card = .Some(move card)
+    // It stays until the pointer goes elsewhere on the text, or something is done.
+    app.over = .Some(Over { told: true, ..app.over ?? Over {} })
+}
+
+/// A click in the place of the marks. Gives whether there was one.
+fn click_past(mut app: App, line: u64, area: Area) -> bool needs { std.sys.Fs } {
+    let i = app.shown(area.right)
+    let _ = app.docs[i].look_back()
+    if app.docs[i].past.at(line, app.docs[i].buf.lines.len()) is .Some(which) {
+        show_past(mut app, i, which, line, area)
+        return true
+    }
+    false
+}
+
+/// A click on the card of a change: on its first line, it is put back.
+fn click_card(mut app: App, x: f32, y: f32, area: Area) -> bool {
+    let .Some(c) = app.card else { return false }
+    let .Some(h) = c.past else { return false }
+    if c.right != area.right { return false }
+    let i = app.shown(area.right)
+    let k = place_card(app.docs[i], c, app.eye(area.right), area)
+    let top = (k.line.to_f32() - app.eye(area.right).top) * area.line
+    if k.rows == 0 || x < k.x || x >= k.x + k.w || y < top || y >= top + k.rows.to_f32() * area.line { return false }
+    if y < top + area.line {
+        put_past(mut app.docs[i], h)
+        app.card = .None
+    }
+    true
+}
+
+/// Puts back what there was where a change is, as one step that can be undone.
+fn put_past(mut d: Doc, h: Hunk) {
+    // It is about this very text, and that commit: with others, the lines would be others.
+    if d.past.rev != .Some(d.buf.rev) || !d.past.hunks.contains(h) { return }
+    let .Some(old) = d.past.lines else { return }
+    let text = std.text.join(old[h.was..h.was + h.lost].to_vec(), "\n")
+    let n = d.buf.lines.len()
+    let end = h.now + h.made
+    let (from, to) = if h.lost > 0 && h.made > 0 { (Pos { line: h.now, col: 0 }, Pos { line: end - 1, col: d.buf.lines[end - 1].len() }) }
+        else if end < n {
+            if h.lost > 0 { text.push("\n") }
+            (Pos { line: h.now, col: 0 }, Pos { line: end, col: 0 })
+        } else if h.now > 0 {
+            // At the end there is no line after them: it is the one before that ends, or not.
+            if h.lost > 0 { text = "\n${text}" }
+            (Pos { line: h.now - 1, col: d.buf.lines[h.now - 1].len() }, Pos { line: n - 1, col: d.buf.lines[n - 1].len() })
+        } else { (Pos {}, Pos { line: n - 1, col: d.buf.lines[n - 1].len() }) }
+    d.buf.edit(from, to, text, .Single)
+    d.prime()
+}
+
+/// Goes to the next change, or to the one before, and shows what there was. After the last one comes the first.
+fn go_to_past(mut app: App, down: bool, area: Area) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return false }
+    let _ = app.docs[app.active].look_back()
+    if !app.tells_past() { return false }
+    let i = app.active
+    let n = app.docs[i].buf.lines.len()
+    let line = app.docs[i].buf.caret.line
+    let all = app.docs[i].past.hunks.clone()
+    let to = if down { 0 } else { all.len() - 1 }
+    for k in 0..all.len() {
+        let which = if down { k } else { all.len() - 1 - k }
+        let at = all[which].span(n).0
+        // From inside of one, its first line is not another one.
+        if (down && at > line) || (!down && at < line && app.docs[i].past.at(line, n) != .Some(which)) { to = which; break }
+    }
+    let at = all[to].span(n).0
+    app.docs[i].buf.place(Pos { line: at, col: indent_of(app.docs[i].buf.lines[at]) }, false)
+    let here = Area { right: app.right(), ..area }
+    app.docs[i].reveal(here)
+    app.over = .None
+    show_past(mut app, i, to, at, here)
+    true
+}
+
+/// Puts back what there was where the cursor is.
+fn put_past_here(mut app: App) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return false }
+    let _ = app.docs[app.active].look_back()
+    if !app.tells_past() { return false }
+    let i = app.active
+    let .Some(which) = app.docs[i].past.at(app.docs[i].buf.caret.line, app.docs[i].buf.lines.len()) else {
+        app.notice = app.lang.say("This line has not changed since the last commit.", "Esta línea no ha cambiado desde el último commit.")
+        return false
+    }
+    let h = app.docs[i].past.hunks[which]
+    put_past(mut app.docs[i], h)
+    true
+}
+
+/// Whether there is something changed in the file in view; if there is not, says why.
+fn App.tells_past(mut app: App) -> bool {
+    let p = app.docs[app.active].past
+    if !p.hunks.is_empty() { return true }
+    app.notice = if p.lines is .Some(_) { app.lang.say("Nothing has changed in this file since the last commit.", "En este archivo no ha cambiado nada desde el último commit.") }
+        else { app.lang.say("This file is not in the last commit.", "Este archivo no está en el último commit.") }
+    false
+}

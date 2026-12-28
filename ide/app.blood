@@ -71,6 +71,12 @@ pub enum Msg {
     GoBack { area: Area }
     /// Puts or takes away a breakpoint: at that height of the margin of a half, or on the line of the cursor.
     Breakpoint { down: Option<f32>, right: bool }
+    /// A click on the edge of the margin, where the changes since the last commit are marked.
+    PastAt { y: f32, area: Area }
+    /// Goes to the next change since the last commit, or to the one before.
+    PastStep { down: bool, area: Area }
+    /// Puts back what there was where the cursor is.
+    PastBack
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
@@ -634,6 +640,7 @@ pub fn resync(mut app: App) needs { std.sys.Fs } {
     for i in 0..app.docs.len() {
         let now = stamp(app.docs[i].path)
         if now is .Some(_) && now != app.docs[i].stamp && !app.docs[i].buf.dirty() { reload(mut app, i) }
+        app.docs[i].past.due = true
     }
     look_again(mut app)
 }
@@ -879,9 +886,9 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     // What is done on a half takes the writing to it.
     if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
         turn_half(mut app)
@@ -896,7 +903,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_)) | .Aid(.Scroll { .. })
     // The suggestions only stay while the writing goes on. The mouse going by does not end it.
     if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .Seam { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
-    if !looking && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
+    // On a card that does something, the click is for it, and not for the text that it covers.
+    let used = msg is .Press { x, y, area, .. } && click_card(mut app, x, y, area)
+    if !looking && !used && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // The answer may take a while: nobody is taken elsewhere after going on to something else.
     if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
     match move msg {
@@ -1007,6 +1016,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.docs[now].buf.toggle_stop(line)
         }
         .Press { x, y, clicks, extend, area } => {
+            if used { return look_again(mut app) }
             if !open { return }
             let p = app.docs[now].hit(x, y, area)
             app.typing = true
@@ -1174,6 +1184,18 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
         .Flaw { down, area } => { if go_to_flaw(mut app, down, area) { focus_editor(mut app, mut cmds) } }
+        .PastStep { down, area } => { if go_to_past(mut app, down, area) { focus_editor(mut app, mut cmds) } }
+        .PastBack => { if put_past_here(mut app) { focus_editor(mut app, mut cmds) } }
+        .PastAt { y, area } => {
+            if !open { return }
+            app.typing = true
+            let at = y / area.line
+            // Between two lines there may be the mark of some that are gone.
+            let near = 4.0 / area.line
+            let marked = false
+            for there in [at, at + near, at - near] { if !marked && app.docs[now].line_under(there) is .Some(line) { marked = click_past(mut app, line, area) } }
+            if !marked && extension(app.docs[now].path) == "blood" { if app.docs[now].line_under(at) is .Some(line) { app.docs[now].buf.toggle_stop(line) } }
+        }
         .FindStep { down, area } => {
             app.find.swapped = .None
             if app.find.everywhere || app.of_name() {
