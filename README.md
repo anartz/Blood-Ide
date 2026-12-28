@@ -59,9 +59,10 @@ needs a processor from 2013 or later; for an older one, use the ready-made packa
 ## Using it
 
 The window follows the system language: Spanish, also when it is in Catalan, Basque or Galician, and
-English otherwise. To choose it yourself, set the variable `FLEAM_LANG` to `en` or `es`.
+English otherwise. To choose it yourself, use the settings (Ctrl+,), or set the variable `FLEAM_LANG` to
+`en` or `es`, which goes before them.
 
-Fleam remembers the size of the letter and, for each folder, the files that were open and where you
+Fleam remembers your settings and, for each folder, the files that were open and where you
 were in them. Started on its own, from a menu or with a double click, it opens the last folder. All of
 it is in one text file: `~/.local/state/fleam/memory.txt` on Linux,
 `~/Library/Application Support/Fleam/memory.txt` on a Mac and `%LOCALAPPDATA%\Fleam\memory.txt` on
@@ -85,8 +86,10 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Shift+P | Everything that can be done, by writing part of what it is called. Each with its keys |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
+| Shift+F8, or a click on its triangle in the margin | Test only the one the cursor is in |
 | Shift+F7 | Look for what could be better (`blood lint`) |
 | F4, Shift+F4 | Go to the next error or advice, in whatever file it is, or to the one before |
+| Alt+F3, Shift+Alt+F3 | Go to the next change since the last commit, or to the one before |
 | F5 | Run (`blood run`), or go on when the debugger has it stopped |
 | F6 | Run it under the debugger, or pause it |
 | Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
@@ -109,6 +112,9 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Alt+← | Come back (Ctrl+- on a Mac) |
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
+| Ctrl+2, Ctrl+1 | Go to the half of the code on the right, splitting it if it is whole, or to the one on the left |
+| Ctrl+Shift+A | Open the assistant, or go to it |
+| Ctrl+, | Settings |
 | Ctrl+Q | Quit |
 
 The four that go somewhere open the same list: `:`, `@` or `#` as the first character change what it looks for. It needs neither the compiler nor code without errors.
@@ -162,6 +168,33 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
+- The settings (Ctrl+,) have the light and dark colours, the size of the letter, the language, and whether
+  errors and suggestions show by themselves. Fleam remembers them.
+- “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
+  two places: what you write in one shows in the other. Drag the line between them to give one more room.
+- In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
+  Click it to see what there was before and, if you want, to put it back, which Ctrl+Z undoes. Fleam reads
+  this from git's own files and never starts git, so it does not matter whether it is installed.
+- Each test has a triangle in the margin, and a click runs that one alone. It turns green or red as the test
+  comes out, also with F8, until you change the code.
+
+### With an assistant
+
+“Assistant”, or Ctrl+Shift+A, opens a column to work with an AI assistant: ask about the code, or have it
+written. Fleam has none of its own. It speaks [ACP](https://agentclientprotocol.com), the protocol that
+editors and assistants share, with the one you have installed: Gemini CLI, GitHub Copilot, OpenCode, Qwen
+Code, goose, Mistral Vibe, Cursor, Junie, Auggie, Cline, or any other that speaks it, by writing what
+starts it. Each one has its own account and its own terms, and that is between you and it.
+
+- It only starts when you press its button, never by opening a folder, and Fleam keeps no password or key.
+- **It is a program with your permissions, like any other that you run.** It can read your files, run
+  commands and send what it reads to its company. Fleam does not lock it in: it shows what it says it does,
+  and passes you its questions with the command or the file whole.
+- What it writes through Fleam stays inside the open folder, and Fleam asks you first for what could make
+  something run by itself, like hidden files. “Changes” lists all of it, and puts back one file or
+  everything. In the files that are open, Ctrl+Z works too.
+- Some assistants write to the disk on their own. That is not in “Changes”: Fleam reloads the file, and git
+  has the rest.
 
 ## What it does not do yet
 
@@ -214,10 +247,22 @@ The IDE's code is in `ide/`:
 | `berths.blood` | Where each session builds its program, and taking away what one that was cut off left |
 | `dap.blood` | The conversation with `gdb` or `lldb` |
 | `values.blood` | What a debugger says of a value, the way Blood writes it |
+| `types.blood` | What the program's symbols say of its types, to check what `lldb` makes of them |
 | `dwarf.blood` | A correction to the program's symbols, for `lldb` to show its variables |
 | `given.blood` | The arguments of the program, and what is typed for it |
 | `terminal.blood` | The terminal of the program that is debugged |
 | `watching.blood` | The debugger in the window |
+| `halves.blood` | The code in two halves |
+| `settings.blood` | The settings, and what each one changes |
+| `shades.blood` | The dark and the light colours |
+| `trials.blood` | The mark of each test, and running one alone |
+| `commits.blood` | What a file was at the last commit, read from git's own files |
+| `compare.blood` | Which lines change from one text to another |
+| `past.blood` | The marks of what has changed since the last commit |
+| `agent.blood` | The conversation with an assistant, in ACP |
+| `assistant.blood` | The program of an assistant: finding it, starting it, ending it |
+| `errands.blood` | What an assistant asks to be done with the files, and putting it back |
+| `parley.blood`, `parley_view.blood` | The assistant in the window |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
@@ -235,6 +280,7 @@ finish it:
 | `forge compiler` | The same with the Blood compiler itself, for computers with no official download |
 | `forge package` | Puts the IDE and the compiler together |
 | `forge window` | Opens the IDE, types in it and checks the result |
+| `forge aide` | A made-up assistant, for that check: it reads a file, changes it and asks leave |
 | `forge sway` | Runs a command in a Wayland session with no screen |
 
 What is still in the language of each system is what runs before there is any Blood there:
