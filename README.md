@@ -81,6 +81,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+G | Go to a line, or to a line and a character: `120` or `120:9` (⌘L on a Mac) |
 | Ctrl+Shift+O | Go to a function, a type or a constant of this file |
 | Ctrl+T | The same, of the whole folder |
+| Ctrl+Shift+P | Everything that can be done, by writing part of what it is called. Each with its keys |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
 | F5 | Run (`blood run`), or go on when the debugger has it stopped |
