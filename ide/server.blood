@@ -522,17 +522,9 @@ pub struct Server {
     blind: bool = false
     /// It has said that since it was last given something to do.
     priv complained: bool = false
-    /// The tray it shares with whoever looks after the process: `porter` here, unless a thread
-    /// of its own does (`minded`).
-    priv line: Line
-    priv porter: Porter = Porter {}
-    priv minded: bool = false
+    priv link: Link
     /// There is a process.
     priv running: bool = false
-    /// Its pipe took something the last time; how much it has taken, and how much still waits.
-    priv moving: bool = false
-    priv wrote: u64 = 0
-    priv held: u64 = 0
     /// How many times in a row it has ended badly, and when to start it again.
     priv fails: u64 = 0
     priv again: u64 = 0
@@ -557,7 +549,7 @@ fn surroundings() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), line: Line.new() } }
+pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), link: Link.new() } }
 
 pub fn Server.state(s: Server) -> State {
     if s.why is .Some(w) { return .Off(w) }
@@ -611,7 +603,7 @@ fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs 
 
 /// Ends the process at once, if there is one.
 fn Server.halt(mut s: Server) needs { std.sys.Process, std.sys.Fs } {
-    if s.running { s.put(.None) }
+    if s.running { s.link.put(.None) }
     s.running = false
     s.blind = false
     s.complained = false
@@ -637,26 +629,14 @@ fn Server.failed(mut s: Server, now: u64) needs { std.sys.Process, std.sys.Fs } 
 fn Server.carry(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs } {
     if !s.running { return false }
     // Said with it: whether something is expected of the server soon.
-    let n = s.line.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
+    let n = s.link.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
     s.client.wrote(n)
-    if !s.minded { let _ = s.porter.carry(s.line) } else if n > 0 { s.line.ring() }
-    let left = s.line.take(mut s.client.back, mut s.note)
+    let left = s.link.take(mut s.client.back, mut s.note)
     // What it says when it cannot read the project: the manifest is wrong, or a package is missing.
     if left.said && s.note.starts_with("blood lsp: discover failed") { s.complained = true }
-    s.moving = left.wrote != s.wrote
-    s.wrote = left.wrote
-    s.held = left.held
     left.alive
 }
 
-/// Leaves a process to be looked after, or none, in place of the one there was, which is ended.
-fn Server.put(mut s: Server, move c: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Fs } {
-    if s.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
-    s.wrote = 0
-    s.held = 0
-    // Where the window looks after the process itself, the one there was ends now.
-    if !s.minded { let _ = s.porter.carry(s.line) } else { s.line.ring() }
-}
 
 /// Starts the server if it has to be running, gives it what is ready for it and returns what it has said.
 pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Process, std.sys.Fs } {
@@ -674,7 +654,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
                     return []
                 }
             }
-            s.put(.Some(move c))
+            s.link.put(.Some(move c))
             s.running = true
         } else {
             s.next = .Some(s.again)
@@ -707,9 +687,9 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     } else if !alive || s.client.broken || (!s.client.free() && waited > STUCK_NS) {
         s.failed(now)
         if s.why is .None { s.next = .Some(s.again) }
-    } else if s.client.out.len() > 0 || s.held > 0 {
+    } else if s.client.out.len() > 0 || s.link.held > 0 {
         // More to send than its pipe holds: the rest follows as fast as it reads, if it is reading.
-        s.next = .Some(now + (if s.moving { 2000000 } else { 30000000 }))
+        s.next = .Some(now + (if s.link.moving { 2000000 } else { 30000000 }))
     } else if !s.client.free() {
         // An answer to a question comes at once. The end of a check takes seconds: no hurry to see it.
         s.next = .Some(now + (if waited < 300000000 { 15000000 } else { 60000000 }))
@@ -727,34 +707,20 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
 /// its own and cleans up after itself, and is given a moment to do so. A busy one would take as
 /// long as its check: it is not waited for.
 pub fn Server.stop(move s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let Server { line, porter, minded, running, client, .. } = move s
-    let Porter { child, files, .. } = move porter
-    // A server writes to none.
-    Files.close(move files)
-    if minded {
-        // The thread closes its input, sees it go and, told to leave, ends whatever is left.
-        if running && client.free() { line.close_and_wait(GOODBYE_NS) }
-        line.quit()
-    }
-    if move child is .Some(c) {
-        if client.free() {
-            c.close_stdin()
-            let _ = c.wait_within(GOODBYE_NS) ?? .None
-        }
-        std.sys.IoChild.abort(move c)
-    }
-    Line.drop(move line)
+    let Server { link, running, client, .. } = move s
+    // A server writes to no files. One in the middle of something would not end by itself.
+    Link.stop(move link, running && client.free(), GOODBYE_NS)
 }
 
 /// Runs `body` with a thread of its own looking after the server's pipes, and ends the server and
 /// the thread after it. With no thread to be had, the window looks after them itself.
 @inline
 pub fn minded(move s: Server, body: (mut Server) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let line = s.line.share()
+    let line = s.link.line.share()
     let from = std.perf.thread_id()
     let code = scope {
         let minder = fork { mind(move line.share(), from) }
-        s.minded = !line.refused()
+        s.link.minded = !line.refused()
         let code = body(mut s)
         Server.stop(move s)
         // Cancelled, even a pipe it could not get away from lets it go.

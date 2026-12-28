@@ -1,0 +1,186 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the assistant asks the editor to do with the files: to tell what one says, and to leave something in one.
+///
+/// Only the files of the open folder, wherever the links in a path lead. What is open is told as it is on
+/// screen, with what has not been saved. And nothing is written over something the assistant has not seen,
+/// so that what whoever uses the editor writes meanwhile is not lost. What it changes can be put back.
+namespace ide
+
+/// At most this much text is kept to put back what it has changed, in bytes, and this many files.
+const MOST_ALTERED: u64 = 67108864
+const MOST_CHANGED: u64 = 1000
+
+/// A file that it has changed: what there was in it before, or nothing if there was no file, and what it left.
+@derive(Eq)
+pub struct Altered { path: str, before: Option<str>, after: str }
+
+/// What it has done with the files. `seen` are those that it has been told or has written, with what tells
+/// their text from any other.
+pub struct Errands { changes: Vec<Altered> = [], priv seen: Vec<(str, u64)> = [] }
+
+/// A file of the open folder that it has given the path of: how the editor calls it, and from the folder on.
+pub struct Located { path: str, name: str }
+
+/// Something of its that is not done, and the number that goes with it in the protocol.
+pub struct Refused { why: Trouble, code: i64 = -32603 }
+
+fn cannot(en: str, es: str) -> Refused { Refused { why: Trouble { en: en.clone(), es: es.clone() } } }
+
+/// `path` is inside `dir`, both without links. On Windows and on a Mac capitals do not tell names apart.
+fn held_by(path: str, dir: str, loose: bool) -> bool {
+    if !loose { return within(path, dir) }
+    path.len() > dir.len() && path.is_char_boundary(dir.len()) && within("${dir}${path[dir.len()..path.len()]}", dir) && std.text.eq_fold(path[0..dir.len()], dir)
+}
+
+/// Where a path of its leads, if it is to a file that is, or would be, inside of the open folder. Any link on
+/// the way is followed: one that goes out of the folder is outside of it.
+pub fn place_for(path: str, root: str) -> Located needs { std.sys.Fs } fails { Refused } {
+    let out = cannot("${path} is outside of the open folder.", "${path} está fuera de la carpeta abierta.")
+    if !is_abs(path) || path.contains("\0") { fail out }
+    let loose = std.os.windows() || std.os.macos()
+    let wanted = normalize(path)
+    let base = std.sys.Fs.resolve(root) catch { std.sys.IoError { .. } => fail out }
+    // One that does not even look like one of the folder is not looked for: it could be in another computer.
+    if !held_by(wanted, root, loose) && !held_by(wanted, base, loose) { fail out }
+    let at = std.sys.Fs.resolve(wanted) catch { std.sys.IoError { .. } => fail out }
+    if !held_by(at, base, loose) { fail out }
+    let name = at[base.len()..at.len()].clone()
+    while name.starts_with("/") || (std.os.windows() && name.starts_with("\\")) { name = name[1..name.len()].clone() }
+    if name.is_empty() { fail out }
+    if std.os.windows() {
+        // `a.txt:b`, or a name that ends in a dot, is not the file that it seems to be.
+        for part in name.split("\\") { if bad_name(part, true) is .Some(_) { fail out } }
+    }
+    Located { path: normalize(join(root, name)), name: move name }
+}
+
+/// Whether a file is one of those that nobody sees and that say how others work, such as `.git/hooks`,
+/// `.env` or `.vscode`: it is asked about before it is written. So is one whose name is not what it seems.
+pub fn delicate(name: str) -> bool {
+    for part in name.replace("\\", "/").split("/") {
+        if part.starts_with(".") || part.contains("~") || plain_words(part, true) != part { return true }
+    }
+    false
+}
+
+/// What a file says now: on screen if it is open, or else on the disk. Nothing if there is no such file.
+fn now_says(app: App, path: str) -> Option<str> needs { std.sys.Fs } fails { Refused } {
+    if doc_of(app, path) is .Some(i) { return .Some(app.docs[i].buf.text()) }
+    if !taken(path) { return .None }
+    .Some(load(path) catch { t => fail Refused { why: move t } })
+}
+
+fn Errands.saw(mut e: Errands, path: str, text: str) {
+    let mark = std.hash.fnv1a(text)
+    for s in mut e.seen { if s.0 == path { s.1 = mark; return } }
+    e.seen.push((path.clone(), mark))
+}
+
+/// Tells it what a file says, from a line on and so many of them.
+pub fn read_for(mut app: App, mut e: Errands, path: str, from: u64, lines: Option<u64>) -> str needs { std.sys.Fs } fails { Refused } {
+    let p = place_for(path, app.tree.root)?
+    let .Some(text) = now_says(app, p.path)? else { fail Refused { code: -32002, ..cannot("${p.name} does not exist.", "${p.name} no existe.") } }
+    e.saw(p.path, text)
+    if from == 0 && lines is .None { return text }
+    let start: u64 = 0
+    for _ in 0..from {
+        if start >= text.len() { return "" }
+        start = std.num.min<u64>(line_end(text, start) + 1, text.len())
+    }
+    let .Some(n) = lines else { return text[start..text.len()].clone() }
+    let end = start
+    for _ in 0..n {
+        if end >= text.len() { break }
+        end = std.num.min<u64>(line_end(text, end) + 1, text.len())
+    }
+    text[start..end].clone()
+}
+
+/// Leaves a text in a file, and creates it if there is none. It is done to the open document, as one step that
+/// can be undone, and saved.
+pub fn write_for(mut app: App, mut e: Errands, path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    let p = place_for(path, app.tree.root)?
+    if is_dir(p.path) { fail cannot("${p.name} is a folder.", "${p.name} es una carpeta.") }
+    if text.len() > MAX_FILE { fail cannot("That is too long for a file (the limit is 8 MB).", "Es demasiado largo para un archivo (el límite es 8 MB).") }
+    let open = doc_of(app, p.path)
+    if open is .Some(i) {
+        let there = stamp(app.docs[i].path)
+        if there != app.docs[i].stamp {
+            // Another program has written in it. With nothing to be lost it is read again first.
+            if app.docs[i].buf.dirty() { fail cannot("${p.name} has changes that are not saved, and has changed on disk.", "${p.name} tiene cambios sin guardar, y ha cambiado en el disco.") }
+            if there is .Some(_) { reload(mut app, i) }
+        }
+    }
+    let before = now_says(app, p.path)?
+    let known: Option<u64> = .None
+    for s in e.seen { if s.0 == p.path { known = .Some(s.1) } }
+    if before is .Some(now) {
+        if known is .Some(mark) {
+            if mark != std.hash.fnv1a(now) { fail cannot("${p.name} has changed since you read it. Read it again.", "${p.name} ha cambiado desde que lo leíste. Vuelve a leerlo.") }
+        } else if open is .Some(i) { if app.docs[i].buf.dirty() { fail cannot("${p.name} has changes that are not saved. Read it first.", "${p.name} tiene cambios sin guardar. Léelo primero.") } }
+    }
+    // A file keeps its line endings, whoever writes in it.
+    let left = if before is .Some(b) && uses_crlf(b) && !text.contains("\r") { text.replace("\n", "\r\n") } else { text.clone() }
+    leave_in(mut app, p.path, left) catch { t => fail Refused { why: move t } }
+    e.saw(p.path, left)
+    e.keep(p.path, move before, left)
+}
+
+/// Leaves a text in a file, open or not.
+fn leave_in(mut app: App, path: str, text: str) needs { std.sys.Fs } fails { Trouble } {
+    let fresh = !taken(path)
+    if parent(path) is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { kind, .. } => fail not_done(short(dir), kind) } }
+    // The disk first, which is what may fail.
+    store(path, text)?
+    if doc_of(app, path) is .Some(i) {
+        app.docs[i].buf.become(text)
+        app.docs[i].buf.mark_saved()
+        app.docs[i].stamp = stamp(app.docs[i].path)
+        app.docs[i].menu = .None
+        app.docs[i].top = std.f32.min(app.docs[i].top, (app.docs[i].buf.lines.len() - 1).to_f32())
+    }
+    settled(mut app, path, .Some(text.clone()))
+    if fresh { app.tree.refresh() }
+}
+
+/// A file has changed, or is gone: what is known of it is put up to date.
+fn settled(mut app: App, path: str, text: Option<str>) {
+    if text is .Some(t) { if extension(path) == "blood" { app.index.put(path, t) } }
+    drop_faults(mut app, path)
+    app.insight.reread = true
+    app.find.stale = true
+    look_again(mut app)
+}
+
+/// Remembers a change. Of a file that it changes many times, what counts is how it was the first one.
+fn Errands.keep(mut e: Errands, path: str, move before: Option<str>, after: str) {
+    for c in mut e.changes { if c.path == path { c.after = after.clone(); return } }
+    if before is .Some(b) { if b == after { return } }
+    e.changes.push(Altered { path: path.clone(), before: move before, after: after.clone() })
+    let size: u64 = 0
+    for c in e.changes { size += c.after.len() + if c.before is .Some(b) { b.len() } else { 0 } }
+    while (size > MOST_ALTERED && e.changes.len() > 1) || e.changes.len() > MOST_CHANGED {
+        let c = e.changes.remove(0) catch { NotFound {} => break }
+        size -= c.after.len() + if c.before is .Some(b) { b.len() } else { 0 }
+    }
+}
+
+/// Puts back a file as it was before it changed it, if nobody else has since.
+pub fn put_back(mut app: App, mut e: Errands, path: str) needs { std.sys.Fs } fails { Trouble } {
+    let at = e.changes.len()
+    for i in 0..e.changes.len() { if e.changes[i].path == path { at = i } }
+    if at == e.changes.len() { return }
+    let now = now_says(app, path) catch { r => { let Refused { why, .. } = move r; fail why } }
+    if now is .Some(text) && text != e.changes[at].after {
+        fail Trouble { en: "${short(path)} has changed since the assistant wrote it: it has not been put back.", es: "${short(path)} ha cambiado desde que lo escribió el asistente: no se ha devuelto." }
+    }
+    if e.changes[at].before is .Some(before) { leave_in(mut app, path, before)? } else if now is .Some(_) {
+        erase(path)?
+        // With its tab open there is still something to look at: it is as if it had never been saved.
+        settled(mut app, path, .None)
+        app.tree.refresh()
+    }
+    let _ = e.changes.remove(at) catch { NotFound {} => return }
+    e.seen.retain { s => s.0 != path }
+}

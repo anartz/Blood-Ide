@@ -1,0 +1,319 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The program of an assistant: which ones are known, where they are in the computer, how each is
+/// started, and its process while it runs. What is said with it is in `agent.blood`.
+///
+/// None is started by itself: whoever uses the editor chooses it each time, and which program it is
+/// never comes from the folder that is open.
+namespace ide
+
+/// How long one that has been told that there is nothing more for it has to end by itself.
+const FAREWELL_NS: u64 = 3000000000
+/// How often one with nothing to do is looked at, and one that is expected to say something: soon after it
+/// has said something, and later.
+const CALM_NS: u64 = 1000000000
+const NEAR_NS: u64 = 15000000
+const FAR_NS: u64 = 60000000
+const SOON_NS: u64 = 500000000
+
+/// An assistant that Fleam knows how to start. `get` is what brings it to a computer that does not have it:
+/// what is written in a terminal, or where it tells how.
+pub struct Known { name: str, command: str, get: str }
+
+/// Those that speak the protocol by themselves. Any other is started with a line that whoever uses it writes.
+pub fn known_ones() -> Vec<Known> {
+    [
+        Known { name: "Gemini CLI", command: "gemini --acp", get: "npm install -g @google/gemini-cli" }
+        Known { name: "GitHub Copilot", command: "copilot --acp", get: "npm install -g @github/copilot" }
+        Known { name: "OpenCode", command: "opencode acp", get: "npm install -g opencode-ai" }
+        Known { name: "Qwen Code", command: "qwen --acp", get: "npm install -g @qwen-code/qwen-code" }
+        Known { name: "goose", command: "goose acp", get: "https://block.github.io/goose" }
+        Known { name: "Mistral Vibe", command: "vibe-acp", get: "https://github.com/mistralai/mistral-vibe" }
+        Known { name: "Cursor", command: "cursor-agent acp", get: "https://cursor.com/docs/cli" }
+        Known { name: "Junie", command: "junie --acp=true", get: "https://junie.jetbrains.com" }
+        Known { name: "Auggie", command: "auggie --acp", get: "npm install -g @augmentcode/auggie" }
+        Known { name: "Cline", command: "cline --acp", get: "npm install -g cline" }
+    ]
+}
+
+/// How an assistant is called: its own name if it is a known one, or else that of its program.
+pub fn helper_name(command: str) -> str {
+    for k in known_ones() { if k.command == command { return k.name.clone() } }
+    let words = arguments_in(command) ?? []
+    if words.is_empty() { command.clone() } else { short(words[0]) }
+}
+
+/// What is needed to start one: its program, whole, what it is given, and the folders where it will look
+/// for others.
+@derive(Eq)
+pub struct Start { program: str, args: Vec<str>, folders: Vec<str> }
+
+/// The number of a version, `v22.4.1`, to tell which one is newer.
+fn version_in(name: str) -> [u64; 3] {
+    let out: [u64; 3] = [0; 3]
+    let at: u64 = 0
+    for part in (if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }).split(".") {
+        if at == 3 { break }
+        out[at] = count_in(part) ?? 0
+        at += 1
+    }
+    out
+}
+
+/// The folders with the programs of each version of Node that `nvm` keeps in `dir`, the newest first.
+fn node_folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
+    let out: Vec<str> = []
+    while !names.is_empty() {
+        let best: u64 = 0
+        for i in 1..names.len() {
+            let (a, b) = (version_in(names[i]), version_in(names[best]))
+            if a[0] > b[0] || (a[0] == b[0] && (a[1] > b[1] || (a[1] == b[1] && a[2] > b[2]))) { best = i }
+        }
+        let name = names.remove(best) catch { NotFound {} => break }
+        out.push(join(join(dir, name), "bin"))
+    }
+    out
+}
+
+/// Where the programs of the assistants may be: in the PATH, and where those that install them leave them.
+/// A program opened from a menu does not always inherit the PATH of the terminal.
+pub fn helper_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = whole_folders(std.sys.Env.var("PATH") ?? "", std.os.windows())
+    let more: Vec<str> = []
+    let home = std.sys.home_dir() ?? ""
+    let homely: Vec<str> = [".local/bin", ".npm-global/bin", ".opencode/bin", ".bun/bin", ".volta/bin", ".yarn/bin", ".cargo/bin", "bin"]
+    if is_abs(home) { for dir in homely { more.push(normalize(join(home, dir))) } }
+    if std.os.windows() {
+        for (base, dir) in [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), ("ProgramFiles", "nodejs")] {
+            if std.sys.Env.var(base) is .Some(b) { if is_abs(b) { more.push(join(b, dir)) } }
+        }
+        if is_abs(home) { more.push(join(home, "scoop\\shims")) }
+    } else {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"] { more.push(dir.clone()) }
+        let nvm = std.sys.Env.var("NVM_DIR") ?? ""
+        if !is_abs(nvm) && is_abs(home) { nvm = join(home, ".nvm") }
+        if is_abs(nvm) { more.append_move(node_folders(join(nvm, "versions/node"))) }
+    }
+    for dir in more { if !out.contains(dir) && is_dir(dir) { out.push(dir.clone()) } }
+    out
+}
+
+/// There is a file at `path` that can be run.
+fn runs(path: str) -> bool needs { std.sys.Fs } {
+    let st = follow(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (std.os.windows() || (st.mode & 0o111u16) != 0u16)
+}
+
+/// What a script that `npm` or `pnpm` leaves on Windows, `gemini.cmd`, runs: a program, and what it is
+/// given. The script itself is not run, because the console it needs reads as orders some of what it is
+/// given. `dir` is its folder, and a program without one is one to be looked for. Nothing if it is not understood.
+fn behind(script: str, dir: str) -> Option<(str, Vec<str>)> {
+    // Its last line is the one that runs it, with all that it is given after it. What there may be before is to
+    // leave the console tidy.
+    let last = ""
+    let prog = ""
+    for line in script.replace("\r", "").split("\n") {
+        let t = line.trim()
+        if t.ends_with("%*") { last = t[0..t.len() - 2].trim().clone() }
+        // Which one it is when it is not next to the script.
+        if t.starts_with("SET \"_prog=") && t.ends_with("\"") && !t.contains("%") { prog = t[11..t.len() - 1].clone() }
+    }
+    for sign in [" & ", "|| "] { if last_index(last, sign) is .Some(at) { last = last[at + sign.len()..last.len()].trim().clone() } }
+    if last.starts_with("@") { last = last[1..last.len()].clone() }
+    let words = arguments_in(last)?
+    let out: Vec<str> = []
+    for word in words {
+        let inside = if word.starts_with("%dp0%\\") { 6u64 } else if word.starts_with("%~dp0\\") { 6 } else if word.starts_with("%~dp0") { 5 } else { 0 }
+        let whole = if inside > 0 { std.path.normalize_in(.Windows, "${dir}\\${word[inside..word.len()]}") } else if word == "%_prog%" { prog.clone() } else { word.clone() }
+        // Another thing that only the console knows.
+        if whole.is_empty() || whole.contains("%") { return .None }
+        out.push(move whole)
+    }
+    if out.is_empty() { return .None }
+    let program = out.remove(0) catch { NotFound {} => return .None }
+    .Some((move program, move out))
+}
+
+fn last_index(text: str, what: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.text.find(text[from..text.len()], what) catch { NotFound {} => break }
+        found = .Some(from + at)
+        from += at + 1
+    }
+    found
+}
+
+/// The program at `path` and what goes first in what it is given, if there is one there. On Windows, `path`
+/// may come without the end of its name.
+fn program_at(path: str, folders: Vec<str>) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    if !std.os.windows() { return if runs(path) { .Some((path.clone(), [])) } else { .None } }
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".exe") { return if runs(path) { .Some((path.clone(), [])) } else { .None } }
+    let script = if low.ends_with(".cmd") { path.clone() } else {
+        if runs("${path}.exe") { return .Some(("${path}.exe", [])) }
+        "${path}.cmd"
+    }
+    let dir = parent(script)?
+    let text = load(script) catch { Trouble { .. } => return .None }
+    // The one that comes with Node is like no other.
+    if std.text.eq_ignore_ascii_case(short(script), "npx.cmd") {
+        let (node, npx) = (join(dir, "node.exe"), join(dir, "node_modules\\npm\\bin\\npx-cli.js"))
+        return if runs(node) && runs(npx) { .Some((move node, [move npx])) } else { .None }
+    }
+    let (program, args) = behind(text, dir)?
+    if is_abs(program) { return if std.text.ascii_lower_str(program).ends_with(".exe") && runs(program) { .Some((move program, move args)) } else { .None } }
+    if bad_name(program) is .Some(_) { return .None }
+    let name = if std.text.ascii_lower_str(program).ends_with(".exe") { move program } else { "${program}.exe" }
+    let next = join(dir, name)
+    if runs(next) { return .Some((move next, move args)) }
+    for f in folders { if runs(join(f, name)) { return .Some((join(f, name), move args)) } }
+    .None
+}
+
+/// How to start what a line says, as it would be written in a terminal: a program of those folders, or one
+/// with its whole path, and what it is given.
+pub fn start_for(command: str, folders: Vec<str>) -> Start needs { std.sys.Fs } fails { Trouble } {
+    let .Some(words) = arguments_in(command) else { fail Trouble { en: "There is a quote that is not closed.", es: "Hay unas comillas sin cerrar." } }
+    if words.is_empty() { fail Trouble { en: "Write what starts the assistant.", es: "Escribe lo que arranca el asistente." } }
+    let name = words.remove(0) catch { NotFound {} => "" }
+    let places: Vec<str> = []
+    if name.contains("/") || (std.os.windows() && name.contains("\\")) {
+        // One given from here or from there would be another depending on the folder that is open.
+        if !is_abs(name) { fail Trouble { en: "Write only the name of the program, or its whole path.", es: "Escribe solo el nombre del programa, o su ruta entera." } }
+        places.push(normalize(name))
+    } else { for dir in folders { places.push(join(dir, name)) } }
+    for path in places {
+        let .Some((program, args)) = program_at(path, folders) else { continue }
+        for w in words { args.push(w.clone()) }
+        // What it looks for by its name, such as `node`, is first the one next to it.
+        let beside = parent(path) ?? path.clone()
+        let all: Vec<str> = [beside.clone()]
+        for dir in folders { if dir != beside { all.push(dir.clone()) } }
+        return Start { program: move program, args: move args, folders: move all }
+    }
+    fail Trouble { en: "`${name}` is not on this computer, or Fleam cannot find it.", es: "`${name}` no está en este ordenador, o Fleam no lo encuentra." }
+}
+
+/// One of the known ones, and whether it is in the computer.
+pub struct Offered { known: Known, here: bool }
+
+/// The known ones, first those that are in the computer.
+pub fn offered() -> Vec<Offered> needs { std.sys.Fs, std.sys.Env } {
+    let folders = helper_folders()
+    let (out, others): (Vec<Offered>, Vec<Offered>) = ([], [])
+    for known in move known_ones() {
+        let here = (try start_for(known.command, folders)).is_ok()
+        if here { out.push(Offered { known: move known, here }) } else { others.push(Offered { known: move known, here }) }
+    }
+    out.append_move(move others)
+    out
+}
+
+/// The process of the assistant.
+pub struct Aide {
+    priv link: Link
+    /// There is a process.
+    running: bool = false
+    /// How it ended, if that is known.
+    exit: Option<std.sys.Exit> = .None
+    /// It has been told that there is nothing more for it, and until when it is waited for.
+    priv leaving: Option<u64> = .None
+    /// When it was last heard, and when to look again.
+    priv heard: u64 = 0
+    priv next: Option<u64> = .None
+}
+
+pub fn Aide.new() -> Aide { Aide { link: Link.new() } }
+
+/// When to call `carry` again if nothing else happens before.
+pub fn Aide.wake(a: Aide) -> Option<u64> { a.next }
+
+/// Starts it in a folder, in place of the one there was.
+pub fn Aide.start(mut a: Aide, s: Start, root: str, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    a.drop()
+    let env = tool_env(["PATH=${std.text.join(s.folders, if std.os.windows() { ";" } else { ":" })}"])
+    let cmd = std.sys.Command { program: s.program.clone(), args: s.args.clone(), cwd: root.clone(), env: .Some(move env), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    a.link.put(.Some(move c))
+    a.running = true
+    a.exit = .None
+    a.heard = now
+    a.next = .Some(now)
+}
+
+/// Ends it at once, if there is one.
+fn Aide.drop(mut a: Aide) needs { std.sys.Fs, std.sys.Process } {
+    if a.running { a.link.put(.None) }
+    a.running = false
+    a.leaving = .None
+    a.next = .None
+}
+
+/// Tells it that there is nothing more for it. It has a while to end by itself.
+pub fn Aide.leave(mut a: Aide, now: u64) {
+    if !a.running || a.leaving is .Some(_) { return }
+    a.link.shut()
+    a.leaving = .Some(now + FAREWELL_NS)
+    a.next = .Some(now)
+}
+
+/// Sees to its end one that has been told that there is nothing more for it.
+fn Aide.see_off(mut a: Aide, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(until) = a.leaving else { return }
+    let lost = std.bytes.Bytes.new()
+    let note = ""
+    let left = a.link.take(mut lost, mut note)
+    if !left.alive || now >= until { a.drop(); return }
+    a.next = .Some(now + FAR_NS)
+}
+
+/// Moves what there is between it and the conversation, without waiting for anything. Returns false if it is
+/// gone: what it had said is in the conversation, to be read first.
+fn Aide.carry(mut a: Aide, mut c: Chat, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !a.running { a.next = .None; return false }
+    let n = a.link.give(c.pending(HELD), c.at_work())
+    c.wrote(n)
+    let had = c.back.len()
+    let note = ""
+    let left = a.link.take(mut c.back, mut note)
+    if c.back.len() != had { a.heard = now }
+    if !note.is_empty() { c.heard_aside(note) }
+    if !left.alive {
+        a.exit = left.exit
+        a.drop()
+        return false
+    }
+    let more = c.pending(1).len() > 0 || a.link.held > 0
+    let calm = c.mood is .Ready || c.mood is .Locked
+    let pause = if more { if a.link.moving { 2000000 } else { 30000000 } } else if calm { CALM_NS } else if now.saturating_sub(a.heard) < SOON_NS { NEAR_NS } else { FAR_NS }
+    a.next = .Some(now + pause)
+    true
+}
+
+/// Ends it, and gives back what it had.
+pub fn Aide.stop(move a: Aide) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Aide { link, running, .. } = move a
+    Link.stop(move link, running, GOODBYE_NS)
+}
+
+/// Runs `body` with a thread of its own looking after the assistant's pipes, and ends both after it.
+@inline
+pub fn aided(move a: Aide, body: (mut Aide) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let line = a.link.line.share()
+    let from = std.perf.thread_id()
+    let code = scope {
+        let minder = fork { mind(move line.share(), from) }
+        a.link.minded = !line.refused()
+        let code = body(mut a)
+        Aide.stop(move a)
+        std.tasks.Task.cancel(move minder)
+        code
+    }
+    Line.drop(move line)
+    code
+}

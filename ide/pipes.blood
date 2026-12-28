@@ -386,3 +386,74 @@ pub fn mind(move l: Line, from: u64) needs { std.sys.Process, std.sys.Fs } {
     Porter.drop(move p)
     Line.drop(move l)
 }
+
+/// The window's side of a process: the tray, and who looks after its pipes, which is `porter` here
+/// unless a thread of its own does (`minded`).
+pub struct Link {
+    line: Line
+    porter: Porter = Porter {}
+    minded: bool = false
+    /// Its pipe took something the last time; how much it has taken, and how much still waits.
+    moving: bool = false
+    wrote: u64 = 0
+    held: u64 = 0
+}
+
+pub fn Link.new() -> Link { Link { line: Line.new() } }
+
+/// Leaves a process to be looked after, or none, in place of the one there was, which is ended.
+fn Link.put(mut k: Link, move c: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Fs } {
+    if k.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
+    k.wrote = 0
+    k.held = 0
+    // Where the window looks after the process itself, the one there was ends now.
+    if !k.minded { let _ = k.porter.carry(k.line) } else { k.line.ring() }
+}
+
+/// Gives it as much of `bytes` as there is room for, and returns how much that was. `eager` says that
+/// something is expected of it soon.
+fn Link.give(k: Link, bytes: [u8], eager: bool) -> u64 {
+    let n = k.line.give(bytes, eager)
+    if k.minded && n > 0 { k.line.ring() }
+    n
+}
+
+/// Picks up what it has written and the last line of its complaints, if there is a new one.
+fn Link.take(mut k: Link, mut back: std.bytes.Bytes, mut note: str) -> Left needs { std.sys.Process, std.sys.Fs } {
+    if !k.minded { let _ = k.porter.carry(k.line) }
+    let left = k.line.take(mut back, mut note)
+    k.moving = left.wrote != k.wrote
+    k.wrote = left.wrote
+    k.held = left.held
+    left
+}
+
+/// Has its input closed once everything has been written to it, which tells it that there is nothing more.
+fn Link.shut(k: Link) {
+    k.line.with { mut t =>
+        t.shut = true
+        t.eager = true
+    }
+    if k.minded { k.line.ring() }
+}
+
+/// Ends whatever process there is, and gives back all it had. A `polite` one is told first that there
+/// is nothing more for it, and given up to `ns` to end by itself.
+pub fn Link.stop(move k: Link, polite: bool, ns: u64) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Link { line, porter, minded, .. } = move k
+    let Porter { child, files, .. } = move porter
+    Files.close(move files)
+    if minded {
+        // The thread closes its input, sees it go and, told to leave, ends whatever is left.
+        if polite { line.close_and_wait(ns) }
+        line.quit()
+    }
+    if move child is .Some(c) {
+        if polite {
+            c.close_stdin()
+            let _ = c.wait_within(ns) ?? .None
+        }
+        std.sys.IoChild.abort(move c)
+    }
+    Line.drop(move line)
+}
