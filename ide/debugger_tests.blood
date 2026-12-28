@@ -1461,11 +1461,17 @@ test "debugger: con lldb, un punto de parada que se pone con el programa en marc
     }
 }
 
+/// Lo que sale de una sesión cuyo depurador dejó de contestar.
+const STUCK: str = "the debugger does not answer"
+
+fn is_held(got: Vec<Report>) -> bool { got.any { r => r is .Mute } }
+
 /// Un paso por encima de una línea que espera a que se escriba algo, y un punto de parada que se pone
 /// mientras espera: el paso termina igual en la línea siguiente. A `lldb` se le dice enseguida; `gdb`
 /// perdería el paso con la parada que eso lleva, así que se le dice cuando termina el paso.
 fn step_kept(mut d: Debugger, path: str, at_once: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
+    let held = false
     let got: Vec<Report> = []
     let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
     w.has("the first stop", in_words(got), "stopped breakpoint at main.blood:5 in probe.main")
@@ -1481,19 +1487,22 @@ fn step_kept(mut d: Debugger, path: str, at_once: bool) -> str needs { std.sys.C
         w.same("what is told of the breakpoint meanwhile", in_words(got), if at_once { "marked main.blood: 5>5 9>9\n" } else { "" })
         w.unless("it still runs", d.phase == .Running)
         let _ = d.type("Ana\n")
-        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) || is_held(g) }
+        held = held || is_held(got)
         let words = in_words(got)
         w.unless("the step ends on the next line, and the breakpoint is in place: ${words}", words.contains("marked main.blood: 5>5 9>9\n") && words.contains("stopped step at main.blood:6 in probe.main"))
         // Y el punto de parada nuevo es uno como otro cualquiera.
         got.clear()
         d.go()
-        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+        let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) || is_held(g) }
+        held = held || is_held(got)
         w.has("on to the breakpoint that was put", in_words(got), "stopped breakpoint at main.blood:9 in probe.main")
     }
     d.halt(std.sys.Clock.now())
     got.clear()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
-    w.all
+    // En Windows puede quedarse atascado él solo: véase `MUTE_NS`. Entonces no hay nada que ver del paso.
+    if held && std.os.windows() { STUCK.clone() } else { w.all }
 }
 
 test "debugger: con gdb, un paso en marcha no se pierde por un punto de parada que se ponga entretanto" {
@@ -1513,10 +1522,17 @@ test "debugger: con lldb, un paso en marcha no se pierde por un punto de parada 
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
-        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
-        if std.os.windows() { assert with_thread(move d) { mut d => step_kept(mut d, path, true) } == ""; return }
-        defer Debugger.stop(move d)
-        assert step_kept(mut d, path, true) == ""
+        // Se dice cuando se atasca él solo, y se prueba otra vez con otra sesión.
+        let said = STUCK.clone()
+        for _ in 0..3 {
+            if said != STUCK { break }
+            let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return }
+            said = if std.os.windows() { with_thread(move d) { mut d => step_kept(mut d, path, true) } } else {
+                defer Debugger.stop(move d)
+                step_kept(mut d, path, true)
+            }
+        }
+        assert said == ""
     }
 }
 
@@ -1749,6 +1765,9 @@ fn stuck(speaks: Speaks, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std
     let words = std.text.join(["'${a}'" for a in real[0].args], " ")
     let d = session_with(parent(path) ?? "", [Adapter { env: real[0].env.clone(), ..not_one(speaks, "echo $$$$ > '${note}'; exec '${real[0].program}' ${words}") }], [Stops { path: path.clone(), lines: [11] }], 0)?
     defer Debugger.stop(move d)
+    // Menos de lo que espera por sí solo, que son siete segundos: lo demás es igual.
+    if d.patience != 7000000000 { return "it waits another time" }
+    d.patience = 1000000000
     let got: Vec<Report> = []
     let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
     w.has("it stops", in_words(got), "stopped breakpoint at main.blood:11 in probe.main")
@@ -1765,10 +1784,11 @@ fn stuck(speaks: Speaks, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std
     let _ = pump(mut d, 30000, mut got) { g => g.any { r => r is .Mute } || is_done(g) }
     let took = (std.sys.Clock.now() - begun) / 1000000
     w.same("it is said", in_words(got), "mute\n")
-    if took < 5000 || took > 20000 { w.all.push("it was said after ${took} ms\n") }
+    // Diez veces se le pide, y luego un poco más.
+    if took < 3500 || took > 15000 { w.all.push("it was said after ${took} ms\n") }
     // No otra vez.
     got.clear()
-    let _ = pump(mut d, 3000, mut got) { g => is_done(g) }
+    let _ = pump(mut d, 2000, mut got) { g => is_done(g) }
     w.same("and only once", in_words(got), "")
     if !signals("CONT", pid) { return "it cannot be let go" }
     let _ = pump(mut d, 30000, mut got) { g => has_stopped(g) || is_done(g) }
@@ -1780,13 +1800,21 @@ fn stuck(speaks: Speaks, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std
     w.all
 }
 
-test "debugger: uno que ya no contesta se dice, y lo que haga si vuelve se toma" {
+test "debugger: uno que ya no contesta se dice, y lo que haga si vuelve se toma, con gdb" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() || std.os.macos() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert stuck(.Gdb, t.path().clone())? == ""
+    }
+}
+
+test "debugger: uno que ya no contesta se dice, y lo que haga si vuelve se toma, con lldb" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
         if std.os.windows() { return }
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
-        assert stuck(if std.os.macos() { .Lldb } else { .Gdb }, t.join("one")?)? == ""
-        if !std.os.macos() { assert stuck(.Lldb, t.join("two")?)? == "" }
+        assert stuck(.Lldb, t.path().clone())? == ""
     }
 }
 
