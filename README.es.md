@@ -82,6 +82,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+G | Ir a una línea, o a una línea y un carácter: `120` o `120:9` (⌘L en un Mac) |
 | Ctrl+Mayús+O | Ir a una función, un tipo o una constante de este archivo |
 | Ctrl+T | Lo mismo, de toda la carpeta |
+| Ctrl+Mayús+P | Todo lo que se puede hacer, escribiendo parte de cómo se llama. Cada cosa con sus teclas |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
