@@ -84,6 +84,8 @@ fn wished(all: Vec<Wish>) -> str {
             .Read { id, path, from, lines } => out.push("read ${id} ${path} ${from} ${lines}")
             .Write { id, path, text } => out.push("write ${id} ${path} ${text}")
             .Never { id } => out.push("never ${id}")
+            .Near { path } => out.push("near ${path}")
+            .Changed { feat, swaps } => { out.push("changed ${feat}"); for s in swaps { out.push(" ${s.path}:${s.old ?? "-"}>${s.new}") } }
         }
         out.push("\n")
     }
@@ -94,7 +96,7 @@ test "agent: it is greeted, and then asked for a conversation about the folder" 
     let c = Chat.new("/p", .En, "1.0.0")
     assert posted(mut c) == "0 initialize{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"fleam\",\"title\":\"Fleam Code Editor\",\"version\":\"1.0.0\"}}\n"
     assert c.mood is .Greeting
-    assert !c.say("too soon")
+    assert !c.say(" ")
     assert hears(mut c, GREETED).is_empty()
     assert posted(mut c) == "1 session/new{\"cwd\":\"/p\",\"mcpServers\":[]}\n"
     assert c.mood is .Opening
@@ -191,8 +193,8 @@ test "agent: what goes with what it is told" {
     assert out.contains("{\"type\":\"resource_link\",\"uri\":\"${uri_of("/p/c.blood")}\"")
     assert out.contains("{\"type\":\"resource\",\"resource\":{\"uri\":\"${uri_of("/p/a b.blood")}#L3-L4\",\"text\":\"fn a()\\n\"}}")
     assert c.mood is .Busy
-    // One thing at a time, and never nothing.
-    assert !c.say("more")
+    // Never nothing.
+    assert !c.say("")
     assert told_so_far(c) == "mine: look \"here\"\n"
     hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
     assert c.mood is .Ready
@@ -446,4 +448,108 @@ test "agent: what may have changed the files is known" {
     assert std.mem.take(mut c.stirred)
     news_of(mut c, r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","status":"completed"}"#)
     assert !c.stirred
+}
+
+const MODES: str = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","modes":{"currentModeId":"ask","availableModes":[{"id":"ask","name":"Manual"},{"id":"auto","name":"Auto","description":"It decides"}]}}}"#
+
+test "agent: what it is told while it starts, or works, waits for its turn" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    posted(mut c)
+    assert c.hears_more() && c.say(" first ", [About { path: "/p/c.blood" }])
+    // One waits, and no more.
+    assert !c.hears_more() && !c.say("second") && posted(mut c) == ""
+    hears(mut c, GREETED)
+    assert c.mood is .Opening && !posted(mut c).contains("prompt")
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+    let sent = posted(mut c)
+    assert sent.starts_with("2 session/prompt{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\" first \"}") && sent.contains("c.blood")
+    assert c.mood is .Busy && c.held is .None && c.unsaid == "" && told_so_far(c) == "mine: first\n"
+    // At work, the same.
+    assert c.hears_more() && c.say("then") && !c.say("and") && posted(mut c) == "" && told_so_far(c) == "mine: first\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert c.mood is .Busy && posted(mut c).starts_with("3 session/prompt") && told_so_far(c) == "mine: first\nmine: then\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)
+    assert c.mood is .Ready && c.held is .None && posted(mut c) == ""
+}
+
+test "agent: what was waiting is given back if it is not going to be told" {
+    // Told to leave it.
+    let c = working()
+    assert c.say("then")
+    c.hush()
+    assert c.unsaid == "then" && c.held is .None && !c.hears_more()
+    posted(mut c)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}"#)
+    assert c.mood is .Ready && posted(mut c) == ""
+    // It could not go on, or it did not want to: what comes next may be another thing.
+    for answer in [r#""result":{"stopReason":"refusal"}"#, r#""result":{"stopReason":"max_tokens"}"#, r#""error":{"code":-32603,"message":"no"}"#] {
+        let d = working()
+        assert d.say("then")
+        hears(mut d, "{\"jsonrpc\":\"2.0\",\"id\":2,${answer}}")
+        assert d.mood is .Ready && d.unsaid == "then" && d.held is .None && posted(mut d) == ""
+    }
+    // It has ended, before it began or in the middle.
+    let e = Chat.new("/p", .En, "1.0.0")
+    assert e.say("hello")
+    hears(mut e, r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":2}}"#)
+    assert e.mood is .Over && e.unsaid == "hello"
+    let f = working()
+    assert f.say("then")
+    f.end("It has ended.", "Ha terminado.")
+    assert f.unsaid == "then" && !f.hears_more() && !f.say("more")
+    // While it wants to know who it is, it waits.
+    let g = Chat.new("/p", .En, "1.0.0")
+    assert g.say("hello")
+    hears(mut g, GREETED)
+    hears(mut g, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}"#)
+    assert g.mood is .Locked && g.held is .Some(_) && g.unsaid == "" && !g.hears_more()
+}
+
+test "agent: it works in the mode it is asked to, once it says so" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    // There are none before it says which.
+    c.work_in("auto")
+    hears(mut c, GREETED)
+    hears(mut c, MODES)
+    posted(mut c)
+    c.work_in("other")
+    c.work_in("ask")
+    assert posted(mut c) == ""
+    c.work_in("auto")
+    assert posted(mut c) == "2 session/set_mode{\"sessionId\":\"s1\",\"modeId\":\"auto\"}\n" && c.works_in() == .Some(("Manual", ""))
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{}}"#)
+    assert c.works_in() == .Some(("Auto", "It decides")) && c.mood is .Ready
+    // It does not want to: it says why, and goes on as it was. Also in the middle of something.
+    assert c.say("do it")
+    c.work_in("ask")
+    posted(mut c)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32603,"message":"not now"}}"#)
+    assert c.works_in() == .Some(("Auto", "It decides")) && c.mood is .Busy
+    assert told_so_far(c) == "mine: do it\nremark: The assistant has not changed its mode: not now\n"
+    // It ends up in another one: what it says last is what counts.
+    c.work_in("ask")
+    news_of(mut c, r#"{"sessionUpdate":"current_mode_update","currentModeId":"auto"}"#)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":5,"result":null}"#)
+    assert c.works_in() == .Some(("Auto", "It decides"))
+}
+
+test "agent: what it changes by itself is told when it is done, and again if it says it better" {
+    let c = working()
+    let all = ""
+    let hear = [
+        r#"{"sessionUpdate":"tool_call","toolCallId":"e","title":"Edit","kind":"edit","status":"pending"}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","title":"Edit a","locations":[{"path":"/p/a"}]}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","content":[{"type":"diff","path":"/p/a","oldText":"x","newText":"y"}]}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","status":"completed","content":null}"#
+        r#"{"sessionUpdate":"tool_call_update","toolCallId":"e","content":[{"type":"diff","path":"/p/a","oldText":"1\nx","newText":"1\ny"},{"type":"diff","path":"/p/a","oldText":"x\n9","newText":"y\n9"}]}"#
+        // Done at once, it is late to look; what fails or only looks changes nothing.
+        r#"{"sessionUpdate":"tool_call","toolCallId":"f","title":"Write","kind":"edit","status":"completed","content":[{"type":"diff","path":"/p/b","oldText":null,"newText":"n"}]}"#
+        r#"{"sessionUpdate":"tool_call","toolCallId":"g","title":"Edit","kind":"edit","status":"failed","content":[{"type":"diff","path":"/p/a","oldText":"x","newText":"y"}]}"#
+        r#"{"sessionUpdate":"tool_call","toolCallId":"h","title":"Read","kind":"read","status":"in_progress","locations":[{"path":"/p/a"}]}"#
+    ]
+    for h in hear { all.push("- ${wished(news_of(mut c, h))}") }
+    assert all.replace("\n", ";") == "- - near /p/a;- - changed 0 /p/a:x>y;- changed 0 /p/a:1;x>1;y /p/a:x;9>y;9;- near /p/b;changed 1 /p/b:->n;- near /p/a;- "
+    // Two places of one file are told as one change.
+    assert c.feats[0].rewrites.len() == 1 && c.feats[0].rewrites[0].came == 2 && c.feats[0].rewrites[0].gone == 2
+    assert c.feats[0].rewrites[0].lines == [(.Stays, "1"), (.Goes, "x"), (.Comes, "y"), (.Skips, ""), (.Goes, "x"), (.Comes, "y"), (.Stays, "9")]
 }

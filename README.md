@@ -191,13 +191,15 @@ Each one has its own account and its own terms, and that is between you and it.
 - **It is a program with your permissions, like any other that you run.** It can read your files, run
   commands and send what it reads to its company. Fleam does not lock it in: it shows what it says it does,
   and passes you its questions with the command or the file whole.
-- Some do things without asking, unless they are told otherwise in their own settings. If it says in which mode it
-  works, Fleam shows it before you tell it anything.
+- Some do things without asking, unless they are told otherwise. If it says in which mode it works, Fleam shows it, and
+  you can choose another one there: at the bottom right of the column.
+- What you write to it while it starts, or while it is at something, goes as soon as it can be told.
 - What it writes through Fleam stays inside the open folder, and Fleam asks you first for what could make
   something run by itself, like hidden files. “Changes” lists all of it, and puts back one file or
   everything. In the files that are open, Ctrl+Z works too.
-- Some assistants write to the disk on their own. That is not in “Changes”: Fleam reloads the file, and git
-  has the rest.
+- Some assistants write to the disk on their own, and tell what they have changed. That is in “Changes” too, and it is
+  put back if Fleam can tell for sure what there was before; if not, it leaves the file alone and says so. What they do
+  with commands is not there: git has that.
 
 ## What it does not do yet
 
