@@ -29,6 +29,10 @@ const MOST_PRESSES: u64 = 10
 const DRAIN_NS: u64 = 2000000000
 /// Cuánto se toma en cada vuelta de lo que escriben el programa o el compilador.
 const MOST_OUTPUT: u64 = 262144
+/// Lo que dice el compilador cuando otro ha puesto en su sitio, a la vez, una pieza que estaban
+/// haciendo los dos. El programa no tiene nada malo: si se compila otra vez, sale.
+const SNATCHED: str = "object changed under the build"
+const MOST_BUILDS: u64 = 4
 /// Cuántas unidades de información de depuración se repasan en cada vuelta.
 const RELABEL_UNITS: u64 = 256
 /// Lo que se escribe para el programa y aún no ha leído: no se guarda más que esto.
@@ -326,6 +330,9 @@ pub struct Debugger {
     priv talk: Talk = Talk.idle()
     /// El compilador, y luego lo que prepara la información de depuración.
     priv build: Option<std.sys.IoChild> = .None
+    /// El final de lo que ha dicho el compilador, y cuántas veces se le ha puesto a compilar otra vez.
+    priv said: str = ""
+    priv again: u64 = 0
     priv tool: Option<std.sys.IoChild> = .None
     priv relabel: Option<Relabel> = .None
     /// La información de depuración del programa está como la necesita este depurador, y lo que dice de
@@ -459,6 +466,7 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.typed.clear()
     d.key = 0
     d.shut = false
+    d.again = 0
     d.phase = .Ending
     d.until = now
     d.next = .Some(now)
@@ -470,6 +478,12 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
         }
     }
     d.made = true
+    d.build_it()
+}
+
+/// Hace que el compilador construya el programa.
+fn Debugger.build_it(mut d: Debugger) needs { std.sys.Env, std.sys.Process } {
+    d.said = ""
     let env = tool_env(d.plan.env)
     let args: Vec<str> = ["--no-color", "build", d.plan.entry.clone(), "--dev", "--symbols", "-o", d.plan.program.clone()]
     let line = "$$ blood ${std.text.join(args, " ")}\n"
@@ -526,12 +540,16 @@ fn Debugger.drain(mut d: Debugger, mut c: std.sys.IoChild) -> bool {
     true
 }
 
+/// El final de un texto, `most` bytes como mucho.
+fn last_of(text: str, most: u64) -> str { text[text.floor_char_boundary(text.len().saturating_sub(most))..text.len()].clone() }
+
 /// El compilador trabajando: se enseña lo que dice, y cuando termina le toca al depurador.
 fn Debugger.building(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     let .Some(c) = std.mem.take(mut d.build) else { d.phase = .Ending; return }
     // Se mira antes de leer: una vez que ha acabado, esta lectura se lleva el resto.
     let done = c.try_wait() ?? .Some(.Unknown)
     let said = d.drain(mut c)
+    if said { d.said = last_of("${d.said}${std.text.from_utf8_lossy(d.piece.view_of())}", 4096) }
     if done is .None || said {
         d.hold_build(move c)
         d.next = .Some(now + (if said { 0 } else { 20000000 }))
@@ -539,6 +557,15 @@ fn Debugger.building(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env,
     }
     std.sys.IoChild.abort(move c)
     if !(done is .Some(.Code { code: 0 })) {
+        if d.again + 1 < MOST_BUILDS && d.said.contains(SNATCHED) {
+            d.again += 1
+            d.remark("Blood was building something else at the same time, and both needed the same piece. It is built again.", "Blood estaba compilando otra cosa a la vez, y las dos necesitaban la misma pieza. Se compila otra vez.")
+            d.phase = .Ending
+            d.until = now
+            d.next = .Some(now)
+            d.build_it()
+            return
+        }
         d.fail(Trouble { en: "The program could not be built, so there is nothing to debug.", es: "No se ha podido compilar el programa, así que no hay nada que depurar." })
         d.phase = .Ending
         d.until = now
