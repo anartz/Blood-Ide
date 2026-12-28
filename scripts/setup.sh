@@ -41,7 +41,7 @@ if command -v blood >/dev/null; then
   say "Blood ya está instalado: $(blood --version)"
 else
   say "Blood $BLOOD_VERSION, con su instalador oficial"
-  curl -fsSL -o "$tmp/install.sh" \
+  curl -fsSL --retry 5 -o "$tmp/install.sh" \
     "https://raw.githubusercontent.com/anomalyco/blood/v$BLOOD_VERSION/tools/install/install.sh"
   sh "$tmp/install.sh" --version "$BLOOD_VERSION"
   say "Añade Blood a tu PATH:  export PATH=\"\$HOME/.blood/bin:\$PATH\""
