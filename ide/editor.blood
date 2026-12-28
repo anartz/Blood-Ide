@@ -23,8 +23,9 @@ pub fn line_of(size: f32) -> f32 { std.f32.round(size * LINE / USUAL) }
 pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
 
 /// The visible area of the code; how wide a letter is, how tall a line, and the size of the letter. In points.
+/// And whether it is the half on the right.
 @derive(Copy, Eq)
-pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL }
+pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL, right: bool = false }
 
 pub struct Doc {
     path: str
@@ -43,6 +44,8 @@ pub struct Doc {
     /// The bracket at the cursor and the one that goes with it, and what the text and the cursor were then.
     pair: Option<(Pos, Pos)> = .None
     paired: Option<(u64, Pos, Pos)> = .None
+    /// Its tab is in the half on the right. With `buf.other`, it has one in each.
+    right: bool = false
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
@@ -52,12 +55,12 @@ pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
     d
 }
 
-/// Prepares the colouring up to the first visible line.
+/// Prepares the colouring up to the first visible line, in whichever half it is further down.
 pub fn Doc.prime(mut d: Doc) {
     let keep = d.buf.touched / STRIDE + 1
     if d.marks.len() > keep { d.marks.truncate(keep) }
     d.buf.touched = std.u64.MAX
-    let first = d.top.to_u64()
+    let first = std.f32.max(d.top, if d.buf.other is .Some(e) { e.top } else { 0.0 }).to_u64()
     let spans: Vec<syntax.Span> = []
     let parts: Vec<Part> = []
     while d.marks.len() * STRIDE <= first && d.marks.len() * STRIDE < d.buf.lines.len() {
@@ -72,10 +75,19 @@ fn Doc.bottom(d: Doc, area: Area) -> f32 {
     std.f32.max(d.buf.lines.len().to_f32() - (area.h - PAD) / area.line, 0.0)
 }
 
-pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
-    d.top = std.f32.clamp(d.top + dy / area.line, 0.0, d.bottom(area))
-    d.left = std.f32.max(d.left + dx / area.cell, 0.0)
+/// How far a view of the document is once it is moved by so many points.
+fn Doc.scrolled(d: Doc, e: Eye, dx: f32, dy: f32, area: Area) -> Eye {
+    Eye { top: std.f32.clamp(e.top + dy / area.line, 0.0, d.bottom(area)), left: std.f32.max(e.left + dx / area.cell, 0.0), ..e }
 }
+
+pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
+    let e = d.scrolled(d.eye(), dx, dy, area)
+    d.top = e.top
+    d.left = e.left
+}
+
+/// The same for the view that the other half has of it.
+pub fn Doc.scroll_other(mut d: Doc, dx: f32, dy: f32, area: Area) { if d.buf.other is .Some(e) { d.buf.other = .Some(d.scrolled(e, dx, dy, area)) } }
 
 /// Moves the view just enough to show the cursor.
 pub fn Doc.reveal(mut d: Doc, area: Area) {
@@ -325,7 +337,11 @@ pub fn gutter_width(lines: u64, cell: f32) -> f32 {
 /// What the editor is doing: whether it has the keyboard, the mouse is dragging, a question is
 /// waiting, and where the text was when the pointer got to it.
 @derive(Copy)
-pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None }
+pub struct Mode {
+    typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None
+    /// There are two halves; and if the writing is in the other one, the width that one has for the code: what is typed goes there.
+    parted: bool = false, theirs: Option<f32> = .None
+}
 
 /// Underlines what an error is about and tells it after the end of the line.
 fn draw_flag(mut v: ui.View<Msg>, line: str, f: Flag, s: Slot, w: f32) {
@@ -347,21 +363,21 @@ fn draw_after(mut v: ui.View<Msg>, line: str, text: str, s: Slot, w: f32, color:
     let _ = v.paint_text(brief_to(text, room.to_u64()), ui.PaintText { at: ui.Rect.new(x, s.y + s.tall * DROP, w - x, s.tall), color: rgb(color), font: code_font(s.size) })
 }
 
-/// Draws a document in `w` of width, of which the text gets what `area` says.
-pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: f32, area: Area, mode: Mode, signs: Signs, l: Lang) {
+/// Draws a document as it is seen from `eye`, in `w` of width, of which the text gets what `area` says.
+pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, eye: Eye, find: Find, card: Option<Card>, w: f32, area: Area, mode: Mode, signs: Signs, l: Lang) {
     let count = d.buf.lines.len()
     let Area { h, cell, line: tall, size, .. } = area
     let gutter = w - area.w
-    let left = d.left * cell
-    let first = std.num.min<u64>(d.top.to_u64(), count - 1)
+    let left = eye.left * cell
+    let first = std.num.min<u64>(eye.top.to_u64(), count - 1)
     let end = std.num.min<u64>(first + (h / tall).to_u64() + 2, count)
-    let caret = d.buf.caret
+    let caret = eye.caret
     v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
         let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
         v.stack("gutter", ui.Box { w: .Fixed { pt: gutter }, h: .Fill, style: clip }) { mut v =>
             for i in first..end {
                 let n = "${i + 1}"
-                let y = (i.to_f32() - d.top) * tall
+                let y = (i.to_f32() - eye.top) * tall
                 let sign = signs.at(i)
                 let stop = sign == .Some(.Full)
                 let here = signs.here == .Some(i)
@@ -387,11 +403,11 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
             }
         }
         v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
-            let (from, to) = d.buf.selection()
-            let y = (caret.line.to_f32() - d.top) * tall
+            let (from, to) = eye.selection()
+            let y = (caret.line.to_f32() - eye.top) * tall
             if from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, tall), fill: rgb(0x1a1a1eu32) }) }
-            if signs.outer is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - d.top) * tall, w, tall), fill: rgb(0x2b2618u32) }) }
-            if signs.here is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - d.top) * tall, w, tall), fill: rgb(0x4a3a14u32) }) }
+            if signs.outer is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: rgb(0x2b2618u32) }) }
+            if signs.here is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: rgb(0x4a3a14u32) }) }
             if find.open {
                 for at in find.hits {
                     if at.line < first || at.line >= end { continue }
@@ -399,17 +415,17 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                     let a = visual(line, at.col)
                     let z = visual(line, std.num.min<u64>(at.col + find.what.value.len(), line.len()))
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (at.line.to_f32() - d.top) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (at.line.to_f32() - eye.top) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
                         fill: rgb(0x5a4a1cu32), radius: 2.0
                     })
                 }
             }
             // The bracket at the cursor and the one that goes with it.
-            if d.pair is .Some((one, other)) {
+            if mode.theirs is .None && d.pair is .Some((one, other)) {
                 for at in [one, other] {
                     if at.line < first || at.line >= end { continue }
                     let x = PAD + visual(d.buf.lines[at.line], at.col).to_f32() * cell - left
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (at.line.to_f32() - d.top) * tall + 2.5, cell + 1.0, tall - 3.0), fill: rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: rgb(0x6b6b78u32) })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (at.line.to_f32() - eye.top) * tall + 2.5, cell + 1.0, tall - 3.0), fill: rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: rgb(0x6b6b78u32) })
                 }
             }
             if from != to {
@@ -419,7 +435,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                     // A selected line break shows as one more cell.
                     let z = if i == to.line { visual(line, to.col) } else { visual(line, line.len()) + 1 }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (i.to_f32() - d.top) * tall, (z - a).to_f32() * cell, tall)
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (i.to_f32() - eye.top) * tall, (z - a).to_f32() * cell, tall)
                         fill: rgb(0x2f4870u32)
                     })
                 }
@@ -427,7 +443,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
             let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - left
             let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, tall - 4.0), fill: rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
 
-            let cover = if d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, area) } else { Cover {} }
+            let cover = if mode.theirs is .None && d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, eye, area) } else { Cover {} }
             let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
             let painter = d.marks[mark].clone()
             let spans: Vec<syntax.Span> = []
@@ -436,7 +452,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                 let line = d.buf.lines[i]
                 painter.line(line, mut spans, mut parts)
                 if i < first { continue }
-                let s = Slot { y: (i.to_f32() - d.top) * tall, left, first: d.left.to_u64(), last: (d.left + w / cell).to_u64() + 1, cell, tall, size }
+                let s = Slot { y: (i.to_f32() - eye.top) * tall, left, first: eye.left.to_u64(), last: (eye.left + w / cell).to_u64() + 1, cell, tall, size }
                 let covered = i >= cover.line && i < cover.line + cover.rows
                 if !covered && d.buf.flag_at(i) is .Some(k) { draw_flag(mut v, line, d.buf.flags[k], s, w) }
                     else if !covered && signs.at(i) == .Some(.Empty) { draw_after(mut v, line, l.say("The program has no code on this line", "El programa no tiene código en esta línea"), s, w, 0x77777fu32) }
@@ -446,7 +462,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                     if cover.last < s.last { paint_parts(mut v, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
                 } else { paint_parts(mut v, line, parts, s) }
             }
-            if d.menu is .Some(m) { draw_menu(mut v, m, cover, d.top, area) } else if card is .Some(c) { draw_card(mut v, c, cover, d.top, area) }
+            if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, m, cover, eye.top, area) } else if card is .Some(c) { draw_card(mut v, c, cover, eye.top, area) }
         }
     }
     let code = extension(d.path) == "blood"
@@ -514,6 +530,9 @@ fn draw_menu(mut v: ui.View<Msg>, m: Menu, c: Cover, top: f32, area: Area) {
     }
 }
 
+/// What there is for the code where the writing is, which may be the other half.
+fn written_in(area: Area, mode: Mode) -> Area { if mode.theirs is .Some(w) { Area { w, right: !area.right, ..area } } else { area } }
+
 fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: bool) -> ui.Reply<Msg> {
     let area = Area { w: e.rect.w - gutter, h: e.rect.h, ..seen }
     let x = e.x - gutter
@@ -523,7 +542,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
         .Down { button, clicks } => {
             if !(button is .Left) { return .Pass }
             // The margin is for breakpoints, where there can be any.
-            if x < 0.0 && code { return .Send(.Breakpoint { down: .Some(y / area.line) }) }
+            if x < 0.0 && code { return .Send(.Breakpoint { down: .Some(y / area.line), right: area.right }) }
             if mods.cmd && !mods.shift && clicks == 1u32 { return .Send(.Follow { x, y, area }) }
             .Send(.Press { x, y, clicks, extend: mods.shift, area })
         }
@@ -548,11 +567,12 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             .Send(.Scroll { dx: dx * k, dy: dy * k, area })
         }
         .Key { key, .. } => {
+            let area = written_in(area, mode)
             let page = std.num.max<u64>((area.h / area.line).to_u64(), 2) - 1
             if command(key, mods, page) is .Some(cmd) { .Send(.Do { cmd, area }) } else { .Pass }
         }
-        .Text { text } => .Send(.Type { text: move text, area })
-        .Focus => .Send(.Typing(true))
+        .Text { text } => .Send(.Type { text: move text, area: written_in(area, mode) })
+        .Focus => .Send(if mode.parted { .Half(area.right) } else { .Typing(true) })
         .Blur => .Send(.Typing(false))
         _ => .Pass
     }

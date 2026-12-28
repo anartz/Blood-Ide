@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The code in two halves, side by side. Each has its own tabs. A file may have one in both: it is a
+/// single text, with a single history, seen from two places.
+namespace ide
+
+/// `right` is the half where the writing is, the one `App.active` is about, and `other` is the document
+/// the other one shows. The left one takes `share` of the width.
+@derive(Copy, Eq)
+pub struct Split { right: bool, other: u64, share: f32 = 0.5 }
+
+/// The narrowest that a half gets, if there is room for both.
+const NARROW: f32 = 180.0
+/// What there is between them, to be dragged.
+pub const SEAM: f32 = 5.0
+
+/// Whether the document has a tab in that half.
+pub fn Doc.on(d: Doc, right: bool) -> bool { d.buf.other is .Some(_) || d.right == right }
+
+pub fn Doc.eye(d: Doc) -> Eye { Eye { top: d.top, left: d.left, caret: d.buf.caret, anchor: d.buf.anchor } }
+
+fn Doc.look_from(mut d: Doc, e: Eye) {
+    d.buf.place(e.anchor, false)
+    d.buf.place(e.caret, true)
+    d.top = e.top
+    d.left = e.left
+}
+
+/// The half where the writing is. With only one, it counts as the left one.
+pub fn App.right(app: App) -> bool { if app.split is .Some(s) { s.right } else { false } }
+
+/// The document that a half shows.
+pub fn App.shown(app: App, right: bool) -> u64 { if app.split is .Some(s) && s.right != right { s.other } else { app.active } }
+
+/// From where a half shows its document.
+pub fn App.eye(app: App, right: bool) -> Eye {
+    let d = app.docs[app.shown(right)]
+    if right != app.right() && d.buf.other is .Some(e) { e } else { d.eye() }
+}
+
+/// How wide each half is, when both have `w`.
+pub fn App.widths(app: App, w: f32) -> (f32, f32) {
+    let .Some(s) = app.split else { return (w, 0.0) }
+    let room = std.f32.max(w - SEAM, 0.0)
+    let least = std.f32.min(NARROW, room / 2.0)
+    let left = std.f32.round(std.f32.clamp(room * s.share, least, room - least))
+    (left, room - left)
+}
+
+/// Takes the writing to the other half.
+fn turn_half(mut app: App) {
+    let .Some(s) = app.split else { return }
+    app.docs[app.active].menu = .None
+    for d in mut app.docs {
+        let .Some(there) = d.buf.other else { continue }
+        d.buf.other = .Some(d.eye())
+        d.look_from(there)
+    }
+    app.split = .Some(Split { right: !s.right, other: app.active, ..s })
+    app.active = s.other
+    app.dragging = false
+    app.find.stale = true
+}
+
+/// Shows a document in the half where the writing is, which gets a tab for it if it has none.
+fn bring(mut app: App, i: u64) {
+    if !app.docs[i].on(app.right()) { app.docs[i].buf.other = .Some(app.docs[i].eye()) }
+    app.active = i
+}
+
+/// Shows a document wherever its tab is.
+fn turn_to(mut app: App, i: u64) {
+    if !app.docs[i].on(app.right()) { turn_half(mut app) }
+    app.active = i
+}
+
+/// Shows a document that something leads to: if it is already in view in the other half, that is where to go.
+fn lead_to(mut app: App, i: u64) {
+    if i != app.active && app.split is .Some(s) && s.other == i { turn_half(mut app) } else { bring(mut app, i) }
+}
+
+/// The tab of a half that is next to where the document `i` was: the one after it or, with none, the one before.
+fn App.beside(app: App, i: u64, right: bool) -> Option<u64> {
+    for k in i..app.docs.len() { if app.docs[k].on(right) { return .Some(k) } }
+    let k = std.num.min<u64>(i, app.docs.len())
+    while k > 0 {
+        k -= 1
+        if app.docs[k].on(right) { return .Some(k) }
+    }
+    .None
+}
+
+/// Forgets that there were two halves. The documents stay as the one where the writing is has them.
+fn one_half(mut app: App) {
+    for d in mut app.docs {
+        d.buf.other = .None
+        d.right = false
+    }
+    app.split = .None
+}
+
+/// Takes away the tab that a half has of a document that has one in both.
+fn drop_tab(mut app: App, i: u64, right: bool) {
+    let .Some(there) = app.docs[i].buf.other else { return }
+    let own = right == app.right()
+    let was = app.shown(right) == i
+    if own { app.docs[i].look_from(there) }
+    app.docs[i].buf.other = .None
+    app.docs[i].right = !right
+    if !was { return }
+    let .Some(s) = app.split else { return }
+    let next = app.beside(i, right)
+    if next is .Some(k) {
+        if own { app.active = k } else { app.split = .Some(Split { other: k, ..s }) }
+        return
+    }
+    // It was the only one it had: the other half takes the whole width.
+    if own { app.active = s.other }
+    one_half(mut app)
+}
+
+/// Closes a tab. The document goes with it unless it has another one in the other half.
+fn close_tab(mut app: App, i: u64, right: bool) { if app.docs[i].buf.other is .Some(_) { drop_tab(mut app, i, right) } else { close_doc(mut app, i) } }
+
+/// What each half shows once the document `i` is gone from the list, where those after it have moved up.
+fn settle_halves(mut app: App, i: u64) {
+    let of = app.split ?? Split { right: false, other: i }
+    let mine: Option<u64> = if app.active == i { app.beside(i, of.right) } else { .Some(if app.active > i { app.active - 1 } else { app.active }) }
+    let theirs: Option<u64> = if of.other == i { app.beside(i, !of.right) } else { .Some(if of.other > i { of.other - 1 } else { of.other }) }
+    app.active = mine ?? theirs ?? 0
+    if app.split is .None { return }
+    if mine is .Some(_) && theirs is .Some(other) { app.split = .Some(Split { other, ..of }) } else { one_half(mut app) }
+}
+
+/// Parts the window in two, both with the document in view.
+fn split(mut app: App) {
+    if app.split is .Some(_) || app.docs.is_empty() { return }
+    let i = app.active
+    app.docs[i].menu = .None
+    app.docs[i].buf.other = .Some(app.docs[i].eye())
+    app.split = .Some(Split { right: true, other: i })
+}
+
+/// Passes the tab in view to the other half, just as it is, and the writing with it.
+fn pass_tab(mut app: App) {
+    if app.docs.is_empty() { return }
+    let i = app.active
+    let from = app.right()
+    if app.split is .Some(s) {
+        app.docs[i].buf.other = .Some(app.docs[i].eye())
+        app.split = .Some(Split { other: i, ..s })
+        turn_half(mut app)
+    } else { split(mut app) }
+    // With a single tab in all, there is nothing to leave in its place: it stays in both.
+    if app.docs.len() > 1 { drop_tab(mut app, i, from) }
+}
+
+/// Opens a file in the other half, which appears if there was only one.
+fn open_beside(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return open_file(mut app, path, true) }
+    let i = app.active
+    let new = app.split is .None
+    if new { split(mut app) } else { turn_half(mut app) }
+    let done = open_file(mut app, path, true)
+    // The half has appeared for this file, and not to see the one there was twice.
+    if new { if !done || app.active != i { drop_tab(mut app, i, true) } } else if !done { turn_half(mut app) }
+    done
+}
+
+/// The half that something is done on, if it is done on one in particular. What is typed goes wherever the
+/// writing is, and the wheel only moves what is under the pointer.
+fn half_of(msg: Msg) -> Option<bool> {
+    match msg {
+        .Press { area, .. } | .Drag { area, .. } | .Follow { area, .. } => .Some(area.right)
+        .Breakpoint { down: .Some(_), right } | .Pick { right, .. } | .Half(right) => .Some(right)
+        _ => .None
+    }
+}

@@ -15,13 +15,19 @@ const MOST_MEMORY: u64 = 1000000
 /// The last folder that was open is the first.
 pub struct Memory { letter: f32 = USUAL, folders: Vec<Past> = [] }
 
-/// A folder as it was left. `active` is the tab in view, and `given` the arguments of its programs.
+/// A folder as it was left. `active` is the tab in view, and `given` the arguments of its programs. With two
+/// halves, `active` is where the writing was, and `split.other` the tab in view in the other one.
 @derive(Eq)
-pub struct Past { root: str, tabs: Vec<Tab> = [], active: u64 = 0, given: Vec<Given> = [] }
+pub struct Past { root: str, tabs: Vec<Tab> = [], active: u64 = 0, given: Vec<Given> = [], split: Option<Split> = .None }
 
-/// An open file: where the cursor was, and the first line that was whole in view.
+/// A place in a file: where the cursor was, and the first line that was whole in view.
+@derive(Copy, Eq)
+pub struct Spotted { line: u64, col: u64, top: u64 }
+
+/// An open file and its place. It is in the half on the right or, if it is in both, `there` is its place in the
+/// one where the writing was not.
 @derive(Eq)
-pub struct Tab { path: str, line: u64, col: u64, top: u64 }
+pub struct Tab { path: str, line: u64, col: u64, top: u64, right: bool = false, there: Option<Spotted> = .None }
 
 /// Where it is kept, if there is anywhere to.
 pub fn memory_file() -> Option<str> needs { std.sys.Env } {
@@ -46,9 +52,12 @@ pub fn Memory.text(m: Memory) -> str {
     for f in m.folders {
         out.push("folder ${f.root}\n")
         for g in f.given { out.push("program ${g.at}\ngiven ${g.text}\n") }
+        if f.split is .Some(s) { out.push("split ${if s.right { "right" } else { "left" }} ${(s.share * 1000.0 + 0.5).to_u64()}\n") }
         for i in 0..f.tabs.len() {
             let t = f.tabs[i]
             out.push("${if i == f.active { "active" } else { "tab" }} ${t.line + 1} ${t.col} ${t.top + 1} ${t.path}\n")
+            if t.there is .Some(p) { out.push("both ${p.line + 1} ${p.col} ${p.top + 1}\n") } else if t.right { out.push("on right\n") }
+            if f.split is .Some(s) && s.other == i { out.push("shown there\n") }
         }
     }
     out
@@ -81,6 +90,14 @@ pub fn Memory.read(text: str) -> Memory {
             if m.folders.is_empty() || at.is_empty() || rest.trim().is_empty() || rest.len() > MOST_GIVEN || arguments_in(rest) is .None { continue }
             let k = m.folders.len() - 1
             if m.folders[k].given.len() < MOST_PROGRAMS && !m.folders[k].given.any({ g => g.at == at }) { m.folders[k].given.push(Given { at: move at, text: move rest }) }
+        } else if m.folders.len() > 0 && word == "split" && (rest.starts_with("left ") || rest.starts_with("right ")) {
+            let k = m.folders.len() - 1
+            let right = rest.starts_with("right ")
+            let from: u64 = if right { 6 } else { 5 }
+            // The other tab is not known until its line comes.
+            if count_in(rest[from..rest.len()]) is .Some(n) && n <= 1000 { m.folders[k].split = .Some(Split { right, other: MOST_TABS, share: n.to_f32() / 1000.0 }) }
+        } else if m.folders.len() > 0 && (word == "on" || word == "both" || word == "shown") {
+            m.folders[m.folders.len() - 1].read_half(word, rest)
         } else if (word == "tab" || word == "active") && m.folders.len() > 0 {
             let .Some(t) = read_tab(rest) else { continue }
             let k = m.folders.len() - 1
@@ -89,23 +106,57 @@ pub fn Memory.read(text: str) -> Memory {
             m.folders[k].tabs.push(move t)
         }
     }
+    for f in mut m.folders { f.halve() }
     m
 }
 
 /// A tab: three numbers and a path, which may have spaces.
 fn read_tab(text: str) -> Option<Tab> {
+    let (p, at) = read_spotted(text)?
+    if at >= text.len() { return .None }
+    let path = text[at..text.len()].clone()
+    if !keepable(path) { return .None }
+    .Some(Tab { path: move path, line: p.line, col: p.col, top: p.top })
+}
+
+/// Three numbers and where what comes after them starts.
+fn read_spotted(text: str) -> Option<(Spotted, u64)> {
     let n: [u64; 3] = [0; 3]
     let at: u64 = 0
     for i in 0..3u64 {
+        if at > text.len() { return .None }
         let end = at
         while end < text.len() && text.byte(end) != ' ' { end += 1 }
-        if end == text.len() { return .None }
         n[i] = count_in(text[at..end])?
         at = end + 1
     }
-    let path = text[at..text.len()].clone()
-    if n[0] == 0 || n[2] == 0 || !keepable(path) { return .None }
-    .Some(Tab { path: move path, line: n[0] - 1, col: n[1], top: n[2] - 1 })
+    if n[0] == 0 || n[2] == 0 { return .None }
+    .Some((Spotted { line: n[0] - 1, col: n[1], top: n[2] - 1 }, at))
+}
+
+/// What a line says of the halves the last tab is in.
+fn Past.read_half(mut f: Past, word: str, rest: str) {
+    let n = f.tabs.len()
+    if n == 0 { return }
+    if word == "on" { f.tabs[n - 1].right = rest == "right" }
+        else if word == "both" { if read_spotted(rest) is .Some((p, _)) { f.tabs[n - 1].there = .Some(p) } }
+        else if f.split is .Some(s) { f.split = .Some(Split { other: n - 1, ..s }) }
+}
+
+/// Whether that tab is in that half.
+fn Past.has(f: Past, i: u64, right: bool) -> bool { i < f.tabs.len() && (f.tabs[i].there is .Some(_) || f.tabs[i].right == right) }
+
+/// Two halves need a tab in view in each. If that is not what there is, there is only one half.
+fn Past.halve(mut f: Past) {
+    if f.split is .Some(s) {
+        if f.has(f.active, s.right) && f.has(s.other, !s.right) {
+            // Which one is said only of those that are in a single one.
+            for t in mut f.tabs { if t.there is .Some(_) { t.right = false } }
+            return
+        }
+    }
+    f.split = .None
+    for t in mut f.tabs { t.right = false; t.there = .None }
 }
 
 /// How the folder is now. Only the files that are in it count: those of another one, open since
@@ -117,8 +168,11 @@ fn App.past(app: App) -> Past {
         let d = app.docs[i]
         if !within(d.path, app.tree.root) || !keepable(d.path) || p.tabs.len() == MOST_TABS { continue }
         if i == app.active { p.active = p.tabs.len() }
-        p.tabs.push(Tab { path: d.path.clone(), line: d.buf.caret.line, col: d.buf.caret.col, top: std.f32.ceil(d.top).to_u64() })
+        if app.split is .Some(s) && i == s.other { p.split = .Some(Split { other: p.tabs.len(), ..s }) }
+        let there: Option<Spotted> = if d.buf.other is .Some(e) { .Some(Spotted { line: e.caret.line, col: e.caret.col, top: std.f32.ceil(e.top).to_u64() }) } else { .None }
+        p.tabs.push(Tab { path: d.path.clone(), line: d.buf.caret.line, col: d.buf.caret.col, top: std.f32.ceil(d.top).to_u64(), right: d.right, there })
     }
+    p.halve()
     p
 }
 
@@ -155,16 +209,24 @@ pub fn remember(app: App, file: str) -> bool needs { std.sys.Fs } {
 /// Returns the one that was in view.
 pub fn bring_back(mut app: App, m: Memory) -> Option<str> needs { std.sys.Fs } {
     let shown: Option<str> = .None
+    // The halves are only for what they were for.
+    let alone = app.docs.is_empty()
     for f in m.folders {
         if f.root != app.tree.root { continue }
         app.given = f.given.clone()
+        let places: Vec<Option<u64>> = []
         for i in 0..f.tabs.len() {
             let t = f.tabs[i]
-            if find_doc(app, t.path) is .Some(_) || stamp(t.path) is .None || !open_file(mut app, t.path) { continue }
+            if find_doc(app, t.path) is .Some(_) || stamp(t.path) is .None || !open_file(mut app, t.path) { places.push(.None); continue }
             let d = app.active
+            places.push(.Some(d))
             app.docs[d].buf.place(Pos { line: t.line, col: t.col }, false)
             app.docs[d].top = std.num.min<u64>(t.top, app.docs[d].buf.lines.len() - 1).to_f32()
             if i == f.active { shown = .Some(app.docs[d].path.clone()) }
+        }
+        if alone && f.split is .Some(s) {
+            part_again(mut app, f, s, places)
+            if app.split is .Some(_) { shown = .Some(app.docs[app.active].path.clone()) }
         }
     }
     // What was over the text, or stood out in it, was of another.
@@ -177,11 +239,29 @@ pub fn bring_back(mut app: App, m: Memory) -> Option<str> needs { std.sys.Fs } {
     shown
 }
 
+/// Parts the window as it was. `places` is where in the list of documents each of the tabs is now: some
+/// files may be gone.
+fn part_again(mut app: App, f: Past, s: Split, places: Vec<Option<u64>>) {
+    for i in 0..f.tabs.len() {
+        let .Some(d) = places[i] else { continue }
+        app.docs[d].right = f.tabs[i].right
+        let .Some(p) = f.tabs[i].there else { continue }
+        let at = app.docs[d].buf.clamp(Pos { line: p.line, col: p.col })
+        app.docs[d].buf.other = .Some(Eye { top: std.num.min<u64>(p.top, app.docs[d].buf.lines.len() - 1).to_f32(), caret: at, anchor: at })
+    }
+    let mine: Option<u64> = if places[f.active] is .Some(d) { .Some(d) } else { app.beside(0, s.right) }
+    let theirs: Option<u64> = if places[s.other] is .Some(d) { .Some(d) } else { app.beside(0, !s.right) }
+    if mine is .Some(a) && theirs is .Some(other) {
+        app.active = a
+        app.split = .Some(Split { other, ..s })
+    } else { one_half(mut app) }
+}
+
 /// What has to change for it to be worth writing down before the end.
 @derive(Eq)
-struct Outline { root: str, tabs: u64, active: u64, gave: u64 }
+struct Outline { root: str, tabs: u64, active: u64, gave: u64, split: Option<Split> }
 
-fn App.outline(app: App) -> Outline { Outline { root: app.tree.root.clone(), tabs: app.docs.len(), active: app.active, gave: app.gave } }
+fn App.outline(app: App) -> Outline { Outline { root: app.tree.root.clone(), tabs: app.docs.len(), active: app.active, gave: app.gave, split: app.split } }
 
 /// How long the tabs have to stay as they are before that, in nanoseconds: opening several is a single change.
 const SETTLE_NS: u64 = 2000000000

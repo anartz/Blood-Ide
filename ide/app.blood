@@ -17,6 +17,8 @@ const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
 const SIDE: f32 = 268.0
+/// The button that parts the code in two.
+const PARTER: f32 = 58.0
 const OUT_LINE: f32 = 18.0
 const CTRL: str = if std.os.macos() { "⌘" } else { "Ctrl+" }
 const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
@@ -46,8 +48,9 @@ pub struct Bookmark { path: str, at: Pos }
 pub enum Msg {
     Open(str)
     Fold(str)
-    Pick(u64)
-    Close(u64)
+    /// The tab of a half, to show it or to close it.
+    Pick { tab: u64, right: bool }
+    Close { tab: u64, right: bool }
     CloseActive
     Save
     Start(Action)
@@ -66,8 +69,8 @@ pub enum Msg {
     Uses
     Follow { x: f32, y: f32, area: Area }
     GoBack { area: Area }
-    /// Puts or takes away a breakpoint: at that height of the margin, or on the line of the cursor.
-    Breakpoint { down: Option<f32> }
+    /// Puts or takes away a breakpoint: at that height of the margin of a half, or on the line of the cursor.
+    Breakpoint { down: Option<f32>, right: bool }
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
@@ -78,6 +81,17 @@ pub enum Msg {
     Do { cmd: Cmd, area: Area }
     Type { text: str, area: Area }
     Typing(bool)
+    /// Parts the window in two halves, or leaves one.
+    Split
+    Whole
+    /// Takes the writing to a half.
+    Half(bool)
+    /// Passes the tab in view to the other half.
+    Across
+    /// Opens a file in the other half.
+    Beside(str)
+    /// Moves what is between them.
+    Seam { share: f32 }
     OutScroll { top: u64, follow: bool }
     OutPick(u64)
     OutCopy
@@ -127,6 +141,8 @@ pub struct App {
     lang: Lang = .En
     docs: Vec<Doc> = []
     active: u64 = 0
+    /// The two halves of the window, when it is parted.
+    split: Option<Split> = .None
     console: Console = Console {}
     out_top: u64 = 0
     out_follow: bool = true
@@ -219,7 +235,8 @@ fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) ||
 /// The focus event does not arrive if the editor has just appeared, so asking for focus counts as having it.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
     app.typing = true
-    cmds.focus(ui.key("root").child("app").child("body").child("main").child("editor"))
+    let main = ui.key("root").child("app").child("body").child("main")
+    cmds.focus((if app.split is .Some(s) { main.child("halves").child(if s.right { "right" } else { "left" }) } else { main }).child("editor"))
 }
 
 fn find_field(name: str) -> ui.Id { ui.key("root").child("app").child("body").child("main").child("find").child("fields").child(if name == "with" { "second" } else { "first" }).child(name) }
@@ -263,22 +280,26 @@ fn find_doc(app: App, path: str) -> Option<u64> {
     .None
 }
 
-pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+/// Shows a file, opening it if it is not. One that is in view in the other half is shown there, unless it is
+/// wanted `here`.
+pub fn open_file(mut app: App, path: str, here: bool = false) -> bool needs { std.sys.Fs } {
     if find_doc(app, path) is .Some(i) {
-        app.active = i
+        if here { bring(mut app, i) } else { lead_to(mut app, i) }
         return true
     }
     // One file may have several paths, through links or with other capitals: it has a single tab.
     for i in 0..app.docs.len() {
         if same_file(app.docs[i].path, path) {
-            app.active = i
+            if here { bring(mut app, i) } else { lead_to(mut app, i) }
             return true
         }
     }
     // The stamp is taken before reading: if the file changes in between, it will show later.
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return false } }
-    app.docs.push(Doc.new(path, text, at))
+    let d = Doc.new(path, text, at)
+    d.right = app.right()
+    app.docs.push(move d)
     app.active = app.docs.len() - 1
     flag_doc(mut app, app.active)
     take_stops(mut app, app.active)
@@ -388,7 +409,7 @@ fn forget_card(mut app: App) {
 
 /// Asks the server about a place in the document in view, if there is a name there.
 fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
-    let i = app.active
+    let i = app.shown(area.right)
     let .Some((from, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
     // About `fn` or `needs` the server would tell of the function they are in.
     if !app.docs[i].is_code(at.line, from, to) { return false }
@@ -403,9 +424,9 @@ fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
 /// Shows the card of a place: what its error says, and what the server answers later. Past the end
 /// of the line there is the text of the error, which may have been cut.
 fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
-    let i = app.active
+    let i = app.shown(area.right)
     let text = app.docs[i].buf.lines[line].clone()
-    let card = Card { line, from: text.len(), to: text.len() }
+    let card = Card { line, from: text.len(), to: text.len(), right: area.right }
     if col is .Some(c) && word_at(text, c) is .Some((from, to)) { card.from = from; card.to = to }
     for f in app.docs[i].buf.flags {
         if f.line != line { continue }
@@ -426,26 +447,29 @@ fn define(mut app: App, area: Area) {
     let at = app.docs[app.active].buf.caret
     let line = app.docs[app.active].buf.lines[at.line].clone()
     let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
-    if !ask_about(mut app, Pos { line: at.line, col }, false, area) && !app.insight.reaches(app.docs[app.active].path) {
+    if !ask_about(mut app, Pos { line: at.line, col }, false, Area { right: app.right(), ..area }) && !app.insight.reaches(app.docs[app.active].path) {
         app.notice = app.lang.say("Definitions are only known in the code of a Blood project.", "Solo se conocen las definiciones en el código de un proyecto de Blood.")
     }
 }
 
-/// An answer is to what was asked last, about the document in view with the same text.
-fn answers(app: App, asked: Option<Query>, path: str, rev: u64, at: Pos) -> bool {
+/// An answer is to what was asked last, about the document in view in a half with the same text.
+fn answers(app: App, asked: Option<Query>, right: bool, path: str, rev: u64, at: Pos) -> bool {
     let .Some(q) = asked else { return false }
-    q.path == path && q.rev == rev && q.at == at && app.docs.len() > 0 && app.docs[app.active].path == path
-        && app.docs[app.active].buf.rev == rev && at.line < app.docs[app.active].buf.lines.len()
+    if app.docs.is_empty() { return false }
+    let d = app.docs[app.shown(right)]
+    q.path == path && q.rev == rev && q.at == at && d.path == path && d.buf.rev == rev && at.line < d.buf.lines.len()
 }
 
 /// Adds to the card what the server says about a name. Returns whether there was something to add.
 pub fn explained(mut app: App, h: Hover) -> bool {
-    if !answers(app, app.about, h.path, h.rev, h.at) { return false }
+    // Asked by the pointer, wherever it is; or with the keys, where the writing is.
+    let right = if app.over is .Some(o) && o.frame is .Some(f) { f.area.right } else { app.right() }
+    if !answers(app, app.about, right, h.path, h.rev, h.at) { return false }
     app.about = .None
     let .Some(o) = app.over else { return false }
-    let line = app.docs[app.active].buf.lines[h.at.line].clone()
+    let line = app.docs[app.shown(right)].buf.lines[h.at.line].clone()
     let .Some((from, to)) = word_at(line, h.at.col) else { return false }
-    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to } }
+    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to, right } }
     // For what it does not know, it tells about the function around it.
     if has_word(h.text, line[from..to].clone()) {
         if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
@@ -460,7 +484,7 @@ pub fn explained(mut app: App, h: Hover) -> bool {
 /// Goes to the definition the server has found, and remembers where it left from.
 /// Returns whether that was still wanted.
 pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
-    if !answers(app, app.seeking, p.path, p.rev, p.at) { return false }
+    if !answers(app, app.seeking, app.right(), p.path, p.rev, p.at) { return false }
     app.seeking = .None
     if app.busy() { return true }
     let .Some((path, at)) = p.to else {
@@ -506,7 +530,7 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
     let path = app.docs[i].path.clone()
     let now = stamp(path)
     if !force && now is .Some(_) && now != app.docs[i].stamp {
-        app.active = i
+        turn_to(mut app, i)
         app.ask = .Overwrite(i)
         return false
     }
@@ -552,13 +576,13 @@ fn drop_doc(mut app: App, i: u64) {
     app.insight.gone.push(gone.path.clone())
     app.new_history(gone.path)
     if !gone.buf.stops.is_empty() { app.stops.push(Stops { path: gone.path.clone(), lines: gone.buf.stops.clone() }) }
-    if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
+    settle_halves(mut app, i)
 }
 
 /// Closes a document, or asks first if it has unsaved changes.
 fn close_doc(mut app: App, i: u64) {
     if app.docs[i].buf.dirty() {
-        app.active = i
+        turn_to(mut app, i)
         app.ask = .Close(i)
     } else { drop_doc(mut app, i) }
 }
@@ -580,6 +604,8 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
         d.top = app.docs[i].top
         d.left = app.docs[i].left
         put_stops(mut d.buf, app.docs[i].buf.stops)
+        d.right = app.docs[i].right
+        if app.docs[i].buf.other is .Some(e) { d.buf.other = .Some(Eye { top: std.f32.min(e.top, (d.buf.lines.len() - 1).to_f32()), caret: d.buf.clamp(e.caret), anchor: d.buf.clamp(e.anchor), ..e }) }
         app.docs[i] = move d
         app.new_history(path)
     } else { app.docs[i].buf.renew(text) }
@@ -626,6 +652,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
 fn look_again(mut app: App) {
     if app.docs.is_empty() { return }
     app.docs[app.active].prime()
+    if app.split is .Some(s) { app.docs[s.other].prime() }
     app.docs[app.active].match_up()
     app.find.update(app.docs[app.active])
 }
@@ -847,21 +874,26 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    // What is done on a half takes the writing to it.
+    if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
+        turn_half(mut app)
+        look_again(mut app)
+    }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // After clicking a button you keep typing where you were.
-    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Erase(_) | .FindClose
+    let resume = msg is .Save | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Erase(_) | .FindClose
     // Looking at what the program has is not doing something else.
     let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_))
     // The suggestions only stay while the writing goes on. The mouse going by does not end it.
-    if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
+    if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .Seam { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
     if !looking && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // The answer may take a while: nobody is taken elsewhere after going on to something else.
-    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
+    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
     match move msg {
         .Point { frame, x, y } => {
             app.over = .Some(Over { frame: .Some(frame) })
@@ -871,8 +903,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let .Some(o) = app.over else { return }
             if !open || o.told { return }
             app.over = .Some(Over { told: true, ..o })
-            if o.at is .Some((line, cell)) && o.frame is .Some(f) && line < app.docs[now].buf.lines.len() && app.docs[now].menu is .None {
-                look_at(mut app, line, byte_under(app.docs[now].buf.lines[line], cell), f.area)
+            let .Some(f) = o.frame else { return }
+            let .Some((line, cell)) = o.at else { return }
+            let d = app.docs[app.shown(f.area.right)]
+            if line < d.buf.lines.len() && (f.area.right != app.right() || d.menu is .None) {
+                let col = byte_under(d.buf.lines[line], cell)
+                look_at(mut app, line, col, f.area)
             }
         }
         .Away => ()
@@ -895,7 +931,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             // Right after a word also counts as being on it.
             let col = if word_at(line, at.col) is .None && at.col > 0 && word_at(line, at.col - 1) is .Some(_) { at.col - 1 } else { at.col }
             app.over = .Some(Over { told: true })
-            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, area)
+            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, Area { right: app.right(), ..area })
         }
         .Define { area } => { if open { define(mut app, area) } }
         .Uses => { look_for_uses(mut app) }
@@ -914,7 +950,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.notice = ""
             app.first = .None
             // The tab may already have it under another path, and that is the one the buttons work on.
-            if open_file(mut app, path) {
+            if open_file(mut app, path, true) {
                 app.picked = app.docs[app.active].path.clone()
                 focus_editor(mut app, mut cmds)
             } else { app.picked = move path }
@@ -923,13 +959,28 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.tree.toggle(path)
             app.picked = move path
         }
-        .Pick(i) => {
+        .Pick { tab: i, right } => {
+            if i >= app.docs.len() || !app.docs[i].on(right) { return }
             app.active = i
             app.picked = app.docs[i].path.clone()
             focus_editor(mut app, mut cmds)
         }
-        .Close(i) => close_doc(mut app, i)
-        .CloseActive => { if open { close_doc(mut app, now) } }
+        .Close { tab, right } => { if tab < app.docs.len() && app.docs[tab].on(right) { close_tab(mut app, tab, right) } }
+        .CloseActive => { if open { close_tab(mut app, now, app.right()) } }
+        .Split => split(mut app)
+        .Whole => one_half(mut app)
+        // The keyboard got there, or has to get there.
+        .Half(right) => { if app.split is .Some(_) && app.right() == right { app.typing = true } }
+        .Across => pass_tab(mut app)
+        .Beside(path) => {
+            app.notice = ""
+            app.first = .None
+            if open_beside(mut app, path) {
+                app.picked = app.docs[app.active].path.clone()
+                focus_editor(mut app, mut cmds)
+            } else { app.picked = move path }
+        }
+        .Seam { share } => { if app.split is .Some(s) { app.split = .Some(Split { share: std.f32.clamp(share, 0.05, 0.95), ..s }) } }
         .Save => {
             app.notice = ""
             if open { let _ = save_doc(mut app, now, false) }
@@ -939,7 +990,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             start(mut app, action)
         }
         .Stop => { app.stop = app.running }
-        .Breakpoint { down } => {
+        .Breakpoint { down, .. } => {
             // Only the code of a Blood program can stop.
             if !open || extension(app.docs[now].path) != "blood" { return }
             let line = app.docs[now].buf.caret.line
@@ -966,7 +1017,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.docs[now].reveal(area)
         }
         .Release => { app.dragging = false }
-        .Scroll { dx, dy, area } => { if open { app.docs[now].scroll(dx, dy, area) } }
+        .Scroll { dx, dy, area } => {
+            if !open { return }
+            // The wheel moves what is under the pointer, and the writing stays where it is.
+            let i = app.shown(area.right)
+            if area.right != app.right() && app.docs[i].buf.other is .Some(_) { app.docs[i].scroll_other(dx, dy, area) } else { app.docs[i].scroll(dx, dy, area) }
+        }
         .Zoom { by, area } => {
             app.turned = if app.turned * by < 0.0 { by } else { app.turned + by }
             let whole = std.f32.trunc(app.turned)
@@ -1179,10 +1235,9 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let edit_h = app.code_height(v.height())
     let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
     let letter = if app.letter == USUAL { cell } else { v.measure_text("0000000000", code_font(app.letter)) / 10.0 }
-    let area = Area {
-        w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), letter) } else { 0.0 })
-        h: edit_h, cell: letter, line: line_of(app.letter), size: app.letter
-    }
+    // What the keys do is done in the half where the writing is.
+    let (left, right) = app.widths(main_w)
+    let area = app.area_of(app.right(), if app.right() { right } else { left }, edit_h, letter)
     v.stack("root", ui.Box.fill()) { mut v =>
         let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
         v.col("app", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
@@ -1195,17 +1250,16 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 draw_side(app, mut v, cell)
                 ui.kit.divider_v(mut v, "d2", .Dark)
                 v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    draw_tabs(app, mut v)
+                    draw_tabs(app, mut v, main_w)
                     ui.kit.divider_h(mut v, "d3", .Dark)
                     if finding { draw_find(app, mut v, area) }
-                    if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, area, Mode {
-                            typing: app.typing && app.focused
-                            dragging: app.dragging
-                            blocked: app.busy()
-                            over: if app.over is .Some(o) { o.frame } else { .None }
-                        }, app.signs(app.active), app.lang)
-                    } else { draw_empty(mut v, edit_h, app.lang) }
+                    if !open { draw_empty(mut v, edit_h, app.lang) } else if app.split is .None { draw_half(app, mut v, false, main_w, area, area.w) } else {
+                        v.row("halves", ui.Box { w: .Fill, h: .Fixed { pt: edit_h } }) { mut v =>
+                            v.stack("left", ui.Box { w: .Fixed { pt: left }, h: .Fill }) { mut v => draw_half(app, mut v, false, left, app.area_of(false, left, edit_h, letter), area.w) }
+                            draw_seam(mut v, main_w)
+                            v.stack("right", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_half(app, mut v, true, right, app.area_of(true, right, edit_h, letter), area.w) }
+                        }
+                    }
                     ui.kit.divider_h(mut v, "d4", .Dark)
                     draw_console(app, mut v, main_w, area)
                 }
@@ -1221,6 +1275,35 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     }
 }
 
+/// What a half that is `w` wide has for its code.
+fn App.area_of(app: App, right: bool, w: f32, h: f32, letter: f32) -> Area {
+    let margin = if app.docs.is_empty() { 0.0 } else { gutter_width(app.docs[app.shown(right)].buf.lines.len(), letter) }
+    Area { w: w - margin, h, cell: letter, line: line_of(app.letter), size: app.letter, right }
+}
+
+/// The document of a half, in `w` of width. `typed` is the width of the code where the writing is.
+fn draw_half(app: App, mut v: ui.View<Msg>, right: bool, w: f32, area: Area, typed: f32) {
+    let i = app.shown(right)
+    let aside = right != app.right()
+    let over: Option<Frame> = if app.over is .Some(o) && o.frame is .Some(f) && f.area.right == right { .Some(f) } else { .None }
+    let card: Option<Card> = if app.card is .Some(c) && c.right == right { .Some(c.clone()) } else { .None }
+    // What is found is of the document where the writing is, which may be in both.
+    let nothing = Find {}
+    draw_doc(mut v, app.docs[i], app.eye(right), if i == app.active { app.find } else { nothing }, card, w, area, Mode {
+        typing: app.typing && app.focused && !aside
+        dragging: app.dragging && !aside
+        blocked: app.busy()
+        over, parted: app.split is .Some(_), theirs: if aside { .Some(typed) } else { .None }
+    }, app.signs(i), app.lang)
+}
+
+/// What there is between the two halves: dragging it makes one wider and the other narrower.
+fn draw_seam(mut v: ui.View<Msg>, main_w: f32) {
+    v.rect("seam", ui.Box { w: .Fixed { pt: SEAM }, h: .Fill, style: v.style(ui.Style { bg: .Some(rgb(0x27272au32)), hover_bg: .Some(rgb(0x4a4a55u32)) }) })
+    // Where it was when it was taken, and how far it has gone since. The code starts after the column of the files.
+    v.on_drag { ev => if ev.kind is .Move { .Some(.Seam { share: (ev.rect.x + ev.dx - SIDE - 1.0) / std.f32.max(main_w - SEAM, 1.0) }) } else { .None } }
+}
+
 /// The keys that do the same as others. The plus may need Shift, or be on the key of the `=`; the zero
 /// of a French keyboard is over the `à`. A Mac has its own to find the next one and to go on step by
 /// step, but those of the rest work there too.
@@ -1230,6 +1313,11 @@ fn more_keys(app: App, mut v: ui.View<Msg>, area: Area) {
     for (ch, mods) in [(61u32, ctrl), (61u32, both), (43u32, both)] { v.key(.Char { ch }, mods, .Zoom { by: 1.0, area }) }
     v.key(typed('-'), both, .Zoom { by: -1.0, area })
     v.key(typed('0'), both, .ZoomBack { area })
+    if !std.os.macos() {
+        // Where the numbers are over other signs.
+        v.key(typed('1'), both, .Half(false))
+        v.key(typed('2'), both, if app.split is .Some(_) { .Half(true) } else { .Split })
+    }
     v.key(typed('g'), both, .FindStep { down: false, area })
     if !std.os.macos() { return }
     v.key(typed('g'), ctrl, .FindStep { down: true, area })
@@ -1244,7 +1332,8 @@ fn more_keys(app: App, mut v: ui.View<Msg>, area: Area) {
 /// now ends before.
 fn App.resize_letter(mut app: App, size: f32, area: Area) {
     app.letter = std.f32.clamp(size, SMALL, BIG)
-    for d in mut app.docs { d.scroll(0.0, 0.0, Area { line: line_of(app.letter), ..area }) }
+    let now = Area { line: line_of(app.letter), ..area }
+    for d in mut app.docs { d.scroll(0.0, 0.0, now); d.scroll_other(0.0, 0.0, now) }
 }
 
 /// How tall the code is in a window that tall. The bar to find takes some of it.
@@ -1458,6 +1547,8 @@ fn draw_tree(app: App, mut v: ui.View<Msg>) {
                             text_align: .Some(.Left)
                         })
                         v.button_box(r.path, r.name, .Fill, .Fixed { pt: FILE_ROW }, st, if r.dir { .Fold(r.path.clone()) } else { .Open(r.path.clone()) })
+                        // With Ctrl, in the other half.
+                        if !r.dir { v.on_input { move e => if e.mods.cmd && e.kind is .Down { button: .Left, .. } { .Send(.Beside(r.path.clone())) } else { .Pass } } }
                         // What the icon tells the eye, for a screen reader.
                         if r.dir { v.describe(if r.open { ui.EXPANDED } else { 0u8 }, if r.open { l.say("open folder", "carpeta abierta") } else { l.say("closed folder", "carpeta cerrada") }) }
                     }
@@ -1489,27 +1580,59 @@ fn tab_name(app: App, i: u64) -> str {
     d.name.clone()
 }
 
-fn draw_tabs(app: App, mut v: ui.View<Msg>) {
+/// What a tab takes besides its name: what there is at its sides, and the cross to close it.
+const TAB_MORE: f32 = 42.0
+
+/// The tabs of each half over it, and the button to have two or only one.
+fn draw_tabs(app: App, mut v: ui.View<Msg>, w: f32) {
+    let l = app.lang
+    let room = w - PARTER
     v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for i in 0..app.docs.len() {
-            let current = i == app.active
-            let st = v.style(ui.Style { bg: .Some(if current { rgb(0x111113u32) } else { ui.Color.clear() }) })
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
-                let name = v.style(ui.Style {
-                    pad: ui.Insets { left: 14.0, top: 8.0, right: 6.0, bottom: 8.0 }
-                    bg: .Some(ui.Color.clear())
-                    color: .Some(rgb(if current { 0xf4f4f5u32 } else { 0xa1a1aau32 }))
-                    font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-                })
-                let dot = if app.docs[i].buf.dirty() { "● " } else { "" }
-                v.button_styled("pick", "${dot}${tab_name(app, i)}", name, .Pick(i))
-                let close = v.style(ui.Style {
-                    pad: ui.Insets.xy(7.0, 3.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x3f3f46u32))
-                    color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-                })
-                v.button_styled("close", "×", close, .Close(i))
-                v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        if app.split is .Some(_) {
+            let (left, _) = app.widths(w)
+            v.row("left", ui.Box { w: .Fixed { pt: left + SEAM }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, false, left) }
+            v.row("right", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, true, room - left - SEAM) }
+        } else { v.row("one", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, false, room) } }
+        if app.docs.len() > 0 {
+            v.row("part", ui.Box { w: .Fixed { pt: PARTER }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if app.split is .Some(_) { tool(mut v, "whole", l.say("Join", "Juntar"), true, .Whole) } else { tool(mut v, "split", l.say("Split", "Partir"), false, .Split) }
             }
+        }
+    }
+}
+
+/// The tabs of a half that has `room` for them. If they do not fit, the first ones are left out until the
+/// one in view does.
+fn half_tabs(app: App, mut v: ui.View<Msg>, right: bool, room: f32) {
+    if app.docs.is_empty() { return }
+    let shown = app.shown(right)
+    let font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let names: Vec<str> = []
+    let used: f32 = 0.0
+    let from = shown + 1
+    for i in 0..app.docs.len() { names.push(if app.docs[i].on(right) { "${if app.docs[i].buf.dirty() { "● " } else { "" }}${tab_name(app, i)}" } else { "" }) }
+    while from > 0 {
+        if app.docs[from - 1].on(right) {
+            used += v.measure_text(names[from - 1], font) + TAB_MORE
+            if used > room && from <= shown { break }
+        }
+        from -= 1
+    }
+    for i in from..app.docs.len() {
+        if !app.docs[i].on(right) { continue }
+        let current = i == shown
+        // Where the writing is, the name in view is the brightest.
+        let color = if !current { 0xa1a1aau32 } else if right == app.right() { 0xf4f4f5u32 } else { 0xc8c8ceu32 }
+        let st = v.style(ui.Style { bg: .Some(if current { rgb(0x111113u32) } else { ui.Color.clear() }) })
+        v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+            let name = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 8.0, right: 6.0, bottom: 8.0 }, bg: .Some(ui.Color.clear()), color: .Some(rgb(color)), font })
+            v.button_styled("pick", names[i], name, .Pick { tab: i, right })
+            let close = v.style(ui.Style {
+                pad: ui.Insets.xy(7.0, 3.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x3f3f46u32))
+                color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            })
+            v.button_styled("close", "×", close, .Close { tab: i, right })
+            v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
         }
     }
 }
