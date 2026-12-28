@@ -182,7 +182,7 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 
 “Assistant”, or Ctrl+Shift+A, opens a column to work with an AI assistant: ask about the code, or have it
 written. Fleam has none of its own. It speaks [ACP](https://agentclientprotocol.com), the protocol that
-editors and assistants share, with the one you have installed: Gemini CLI, GitHub Copilot, OpenCode, Qwen
+editors and assistants share, with the one you have installed: Claude Agent, Gemini CLI, GitHub Copilot, OpenCode, Qwen
 Code, goose, Mistral Vibe, Cursor, Junie, Auggie, Cline, or any other that speaks it, by writing what
 starts it. Codex does not speak it, so Fleam has a bridge of its own to it, written in Blood like everything else.
 Each one has its own account and its own terms, and that is between you and it.
@@ -191,6 +191,8 @@ Each one has its own account and its own terms, and that is between you and it.
 - **It is a program with your permissions, like any other that you run.** It can read your files, run
   commands and send what it reads to its company. Fleam does not lock it in: it shows what it says it does,
   and passes you its questions with the command or the file whole.
+- Some do things without asking, unless they are told otherwise in their own settings. If it says in which mode it
+  works, Fleam shows it before you tell it anything.
 - What it writes through Fleam stays inside the open folder, and Fleam asks you first for what could make
   something run by itself, like hidden files. “Changes” lists all of it, and puts back one file or
   everything. In the files that are open, Ctrl+Z works too.
