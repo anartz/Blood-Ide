@@ -1744,6 +1744,82 @@ test "debugger: a program that does not build is not debugged, and what the comp
     }
 }
 
+/// A compiler that says so many times that somebody has put a piece in its place, and is then the real one.
+const SNATCHER: str = r#"
+namespace snatcher
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process } {
+    let note = "NOTE"
+    let left = std.num.parse_u64(std.sys.Fs.read_text(note) ?? "0") ?? 0
+    if left > 0 {
+        std.sys.write_text(note, "${left - 1}") ?? ()
+        std.sys.Stdio.eprintln("[lower] rejected emit: object changed under the build during compile (shard_std_2)")
+        return 1
+    }
+    let cmd = std.sys.command("blood")
+    let i: u64 = 1
+    while std.sys.Env.arg(i) is .Some(a) {
+        std.sys.arg(mut cmd, a)
+        i += 1
+    }
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 2 }
+    std.sys.Stdio.eprintln("${o.stdout}${o.stderr}")
+    if o.status is .Code { code } { code } else { 3 }
+}
+"#
+
+/// Builds it in a folder, and returns the program and the file where it reads how many times are left.
+fn snatcher_in(dir: str) -> (str, str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } fails { std.sys.IoError } {
+    let note = join(dir, "left.txt")
+    std.sys.Fs.make_dir_all(dir)?
+    std.sys.write_text(join(dir, "package.blood"), "Package { name: \"snatcher\" }\n")?
+    std.sys.write_text(join(dir, "main.blood"), SNATCHER.replace("NOTE", note.replace("\\", "/")))?
+    let program = join(dir, if std.os.windows() { "snatcher.exe" } else { "snatcher" })
+    // It may happen to this one too, with other tests building at the same time.
+    for _ in 0..MOST_BUILDS {
+        let cmd = std.sys.command("blood")
+        for a in ["build", "snatcher.main", "--dev", "-o", program.clone()] { std.sys.arg(mut cmd, a) }
+        std.sys.in_dir(mut cmd, dir)
+        let o = std.sys.Process.run_status(cmd)?
+        if !"${o.stdout}${o.stderr}".contains(SNATCHED) { std.sys.Stdio.eprintln("${o.stdout}${o.stderr}"); break }
+    }
+    (move program, move note)
+}
+
+fn times(text: str, what: str) -> u64 { text.split(what).len() - 1 }
+
+test "debugger: a build that another one gets in the way of is done again, and not for ever" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (program, note) = snatcher_in(t.join("snatcher")?)?
+        assert stamp(program) is .Some(_)
+        let path = project(t.join("again")?, PROBE)?
+        let again = "It is built again."
+        // As many times as it is done, and one more: it is given up, and it is said that it was not built.
+        for (left, builds, end) in [(MOST_BUILDS - 1, MOST_BUILDS, "failed The debugger could not be started"), (MOST_BUILDS + 5, MOST_BUILDS, "failed The program could not be built")] {
+            std.sys.write_text(note, "${left}")?
+            let plan = plan_in(parent(path) ?? "", [Adapter { speaks: .Gdb, program: "no-such-debugger" }])?
+            plan.compilers = [program.clone()]
+            let d = Debugger.new(.En)
+            defer Debugger.stop(move d)
+            d.start(move plan, std.sys.Clock.now())
+            let got: Vec<Report> = []
+            let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+            let words = in_words(got)
+            assert times(words, "$$ blood ") == builds && times(words, again) == builds - 1
+            assert last_word(got).starts_with(end) && d.phase == .Idle
+        }
+        // Any other mistake is said at once.
+        let broken = project(t.join("mistake")?, "namespace probe\n\npub fn main() { let n: u64 = \"no\" }\n")?
+        let d = session_with(parent(broken) ?? "", [Adapter { speaks: .Gdb, program: "no-such-debugger" }], [], 0)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+        assert times(in_words(got), "$$ blood ") == 1 && times(in_words(got), again) == 0
+    }
+}
+
 test "debugger: ended while it builds, nothing is started and nothing is left" {
     provide { std.sys.Host, std.os.Libc, UnixSys } {
         let t = std.r#test.TempDir.new()?
