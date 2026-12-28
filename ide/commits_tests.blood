@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of what is read from git, against git itself: it makes the commits, and says what there was.
+namespace ide
+
+/// Runs git with nobody's settings, and gives what it says; nothing if there is no git here or it fails.
+fn git(dir: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let all: Vec<str> = ["-C", dir.clone(), "-c", "user.name=somebody", "-c", "user.email=somebody@example.org", "-c", "core.autocrlf=false", "-c", "init.defaultBranch=main", "-c", "commit.gpgsign=false"]
+    for a in args { all.push(a.clone()) }
+    let cmd = std.sys.Command { program: "git", args: move all, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 20000000000 }
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return .None }
+    if o.status is .Code { code } && code == 0 { .Some(o.stdout.clone()) } else { .None }
+}
+
+/// A text of many lines, one of them its own.
+fn long_text(which: u64) -> str {
+    let out = ""
+    for i in 0..400u64 { out.push(if i == which * 7 { "this one is the ${which}, año\n" } else { "line ${i} of a file that is long enough\n" }) }
+    out
+}
+
+/// Leaves a text in a file and in a commit.
+fn commit(dir: str, name: str, text: str) -> bool needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.write_text(join(dir, name), text)?
+    git(dir, ["add", "-A"]) is .Some(_) && git(dir, ["commit", "-q", "-m", "one more"]) is .Some(_)
+}
+
+fn as_it_was(path: str) -> Option<str> needs { std.sys.Fs } {
+    let c = commits_of(path)?
+    c.text_at(c.last()?, path)
+}
+
+test "commits: a file is read as it was at the last one, however git keeps it" {
+    provide { std.sys.Host } {
+        for long in [false, true] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = join(std.sys.Fs.resolve(t.path())?, "a folder ñ")
+            std.sys.Fs.make_dir_all(join(dir, "src/deep"))?
+            // With no git here there is nothing to try it with; an old one does not know the long names.
+            if git(dir, if long { ["init", "-q", "--object-format=sha256"] } else { ["init", "-q"] }) is .None { return }
+            let (file, other) = (join(dir, "src/deep/a.blood"), join(dir, "b.blood"))
+            assert as_it_was(file) is .None
+            std.sys.write_text(other, "nothing yet\n")?
+            for i in 0..8u64 { assert commit(dir, "src/deep/a.blood", long_text(i))? }
+            std.sys.write_text(file, "it is another thing now\n")?
+            assert as_it_was(file) == .Some(long_text(7)) && as_it_was(other) == .Some("nothing yet\n")
+            assert as_it_was(join(dir, "src/deep")) is .None && as_it_was(join(dir, "src/none")) is .None && as_it_was(join(dir, "src/deep/a.blood/x")) is .None
+            // All together in one file, most of them as what changes from another one, and the branches in a list.
+            assert git(dir, ["gc", "-q", "--aggressive", "--prune=now"]) is .Some(_)
+            let names = git(dir, ["rev-list", "HEAD"]) ?? ""
+            let c = commits_of(file) ?? Commits { work: "", own: "", common: "" }
+            assert c.work == dir && std.sys.Fs.list(join(dir, ".git/objects/pack"))?.len() >= 2
+            let i: u64 = 8
+            for name in names.lines() {
+                i -= 1
+                assert loose(join(dir, ".git/objects/${name[0..2]}/${name[2..name.len()]}")) is .None
+                assert c.text_at(name, file) == .Some(long_text(i))
+            }
+            assert i == 0 && as_it_was(file) == .Some(long_text(7))
+            // One on its own after them, with no branch; and another folder of the same repository.
+            assert commit(dir, "b.blood", "something\r\nelse")?
+            assert git(dir, ["checkout", "-q", "--detach"]) is .Some(_) && as_it_was(other) == .Some("something\r\nelse")
+            let second = join(std.sys.Fs.resolve(t.path())?, "second")
+            assert git(dir, ["worktree", "add", "-q", second.clone(), "HEAD~1"]) is .Some(_)
+            assert as_it_was(join(second, "b.blood")) == .Some("nothing yet\n") && as_it_was(join(second, "src/deep/a.blood")) == .Some(long_text(7))
+        }
+    }
+}
+
+test "commits: whatever there is where git keeps its things, nothing breaks" (seed: u64) {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = std.sys.Fs.resolve(t.path())?
+        if git(dir, ["init", "-q"]) is .None { return }
+        for i in 0..5u64 { assert commit(dir, "a.blood", long_text(i))? }
+        assert git(dir, ["gc", "-q", "--aggressive", "--prune=now"]) is .Some(_) && commit(dir, "b.blood", "b")?
+        // Everything that is read, as it was before it was broken.
+        let files: Vec<str> = [join(dir, ".git/HEAD"), join(dir, ".git/packed-refs"), join(dir, ".git/refs/heads/main")]
+        for e in std.sys.Fs.list(join(dir, ".git/objects"))? { if e.name.len() == 2 { for f in std.sys.Fs.list(join(dir, ".git/objects/${e.name}"))? { files.push(join(dir, ".git/objects/${e.name}/${f.name}")) } } }
+        for f in std.sys.Fs.list(join(dir, ".git/objects/pack"))? { files.push(join(dir, ".git/objects/pack/${f.name}")) }
+        let path = join(dir, "a.blood")
+        let rng = std.rand.seeded(seed)
+        let read_well: u64 = 0
+        for _ in 0..150u64 {
+            let which = files[rng.below(files.len())].clone()
+            let good = std.sys.Fs.read(which)?.view_of().to_vec()
+            let bad = good.clone()
+            if rng.below(4) == 0 { bad.truncate(rng.below(bad.len() + 1)) } else { for _ in 0..1 + rng.below(4) { let at = rng.below(bad.len()); bad[at] = rng.below(256).to_u8() } }
+            // They are only for reading, and where that counts for this too, that one stays as it was.
+            if (try std.sys.Fs.write_atomic(which, bad)) is .Err(_) { continue }
+            let said = as_it_was(path)
+            if said == .Some(long_text(4)) { read_well += 1 }
+            std.sys.Fs.write_atomic(which, good)?
+        }
+        assert read_well > 0 && as_it_was(path) == .Some(long_text(4))
+    }
+}
+
+test "commits: an object is made of pieces of another one, and never of what it does not have" {
+    let old = std.bytes.of_str("one two three")
+    // 13 bytes that become 11: from the 4th, 3; the text `-new-`; from the first, 3.
+    let delta: Vec<u8> = [13, 11, 0x91, 4, 3, 5, '-', 'n', 'e', 'w', '-', 0x90, 3]
+    let made = changed_by(old, delta) ?? []
+    assert std.text.from_utf8_lossy(made) == "two-new-one"
+    for bad in [[12u8, 11, 0x91, 4, 3], [13u8, 3, 0x91, 12, 3], [13u8, 2, 0x91, 4, 3], [13u8, 9, 0x91, 4, 3], [13u8, 3, 0, 4, 3]] { assert changed_by(old, bad) is .None }
+    assert changed_by(old, []) is .None && changed_by(old, [13u8, 5, 9, 'a']) is .None
+}
+
+test "commits: a branch is inside its folder, and nowhere else" {
+    for good in ["refs/heads/main", "refs/heads/a/b.c", "refs/remotes/origin/HEAD"] { assert is_branch(good) }
+    for bad in ["HEAD", "../../x", "refs/../../x", "refs/heads/..", "refs//x", "refs/heads/.x", "/etc/passwd", "refs/C:x", "refs/heads\\..\\x", "refs/"] { assert !is_branch(bad) }
+}
+
+test "commits: a folder that looks like a repository, with nothing in it or half made, has no commits" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = std.sys.Fs.resolve(t.path())?
+        std.sys.write_text(join(dir, "a.txt"), "one\n")?
+        std.sys.Fs.make_dir_all(join(dir, ".git/objects"))?
+        std.sys.write_text(join(dir, ".git/config"), "")?
+        for head in ["", "\n", "ref: refs/heads/main\n", "ref: ../../a.txt\n", "ref: HEAD\n", "0", "${"0".repeat(40)}\n", "${"z".repeat(40)}\n"] {
+            if !head.is_empty() { std.sys.write_text(join(dir, ".git/HEAD"), head)? }
+            let .Some(c) = commits_of(join(dir, "a.txt")) else { continue }
+            assert c.text_at(c.last() ?? "", join(dir, "a.txt")) is .None
+        }
+    }
+}
