@@ -11,13 +11,14 @@ namespace ide
 const MOST_ALTERED: u64 = 67108864
 const MOST_CHANGED: u64 = 1000
 
-/// A file that it has changed: what there was in it before, or nothing if there was no file, and what it left.
+/// A file that it has changed: what there was in it before, or nothing if there was no file, and what it left. And
+/// how many lines have come and gone.
 @derive(Eq)
-pub struct Altered { path: str, before: Option<str>, after: str }
+pub struct Altered { path: str, before: Option<str>, after: str, came: u64 = 0, gone: u64 = 0 }
 
 /// What it has done with the files. `seen` are those that it has been told or has written, with what tells
 /// their text from any other.
-pub struct Errands { changes: Vec<Altered> = [], priv seen: Vec<(str, u64)> = [] }
+pub struct Errands { changes: Vec<Altered> = [], seen: Vec<(str, u64)> = [] }
 
 /// A file of the open folder that it has given the path of: how the editor calls it, and from the folder on.
 pub struct Located { path: str, name: str }
@@ -78,8 +79,8 @@ fn Errands.saw(mut e: Errands, path: str, text: str) {
 }
 
 /// Tells it what a file says, from a line on and so many of them.
-pub fn read_for(mut app: App, mut e: Errands, path: str, from: u64, lines: Option<u64>) -> str needs { std.sys.Fs } fails { Refused } {
-    let p = place_for(path, app.tree.root)?
+pub fn read_for(app: App, mut e: Errands, root: str, path: str, from: u64, lines: Option<u64>) -> str needs { std.sys.Fs } fails { Refused } {
+    let p = place_for(path, root)?
     let .Some(text) = now_says(app, p.path)? else { fail Refused { code: -32002, ..cannot("${p.name} does not exist.", "${p.name} no existe.") } }
     e.saw(p.path, text)
     if from == 0 && lines is .None { return text }
@@ -99,8 +100,8 @@ pub fn read_for(mut app: App, mut e: Errands, path: str, from: u64, lines: Optio
 
 /// Leaves a text in a file, and creates it if there is none. It is done to the open document, as one step that
 /// can be undone, and saved.
-pub fn write_for(mut app: App, mut e: Errands, path: str, text: str) needs { std.sys.Fs } fails { Refused } {
-    let p = place_for(path, app.tree.root)?
+pub fn write_for(mut app: App, mut e: Errands, root: str, path: str, text: str) needs { std.sys.Fs } fails { Refused } {
+    let p = place_for(path, root)?
     if is_dir(p.path) { fail cannot("${p.name} is a folder.", "${p.name} es una carpeta.") }
     if text.len() > MAX_FILE { fail cannot("That is too long for a file (the limit is 8 MB).", "Es demasiado largo para un archivo (el límite es 8 MB).") }
     let open = doc_of(app, p.path)
@@ -153,17 +154,34 @@ fn settled(mut app: App, path: str, text: Option<str>) {
     look_again(mut app)
 }
 
+/// How many lines come and go from what there was to what there is.
+fn Altered.count(mut c: Altered) {
+    let (came, gone): (u64, u64) = (0, 0)
+    let old: Vec<str> = if c.before is .Some(b) && !b.is_empty() { lines_in(b) } else { [] }
+    for h in compare(old, if c.after.is_empty() { [] } else { lines_in(c.after) }) { came += h.made; gone += h.lost }
+    c.came = came
+    c.gone = gone
+}
+
 /// Remembers a change. Of a file that it changes many times, what counts is how it was the first one.
 fn Errands.keep(mut e: Errands, path: str, move before: Option<str>, after: str) {
-    for c in mut e.changes { if c.path == path { c.after = after.clone(); return } }
+    for c in mut e.changes { if c.path == path { c.after = after.clone(); c.count(); return } }
     if before is .Some(b) { if b == after { return } }
-    e.changes.push(Altered { path: path.clone(), before: move before, after: after.clone() })
-    let size: u64 = 0
-    for c in e.changes { size += c.after.len() + if c.before is .Some(b) { b.len() } else { 0 } }
-    while (size > MOST_ALTERED && e.changes.len() > 1) || e.changes.len() > MOST_CHANGED {
-        let c = e.changes.remove(0) catch { NotFound {} => break }
-        size -= c.after.len() + if c.before is .Some(b) { b.len() } else { 0 }
+    let new = Altered { path: path.clone(), before: move before, after: after.clone() }
+    new.count()
+    e.changes.push(move new)
+    // The oldest ones go when there is too much.
+    let (size, first): (u64, u64) = (0, e.changes.len())
+    while first > 0 {
+        let c = e.changes[first - 1]
+        size += c.after.len() + if c.before is .Some(b) { b.len() } else { 0 }
+        if first < e.changes.len() && (size > MOST_ALTERED || e.changes.len() - first >= MOST_CHANGED) { break }
+        first -= 1
     }
+    if first == 0 { return }
+    let old = std.mem.take(mut e.changes)
+    let i: u64 = 0
+    for c in move old { if i >= first { e.changes.push(move c) }; i += 1 }
 }
 
 /// Puts back a file as it was before it changed it, if nobody else has since.

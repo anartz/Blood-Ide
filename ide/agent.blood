@@ -19,6 +19,11 @@ const MOST_WORDS: u64 = 1024 * 1024
 const MOST_PARTS: u64 = 4000
 /// At most this many things of each kind are taken from a message: options, files, steps.
 const MOST_EACH: u64 = 200
+/// Of a file it changes, at most this many lines are shown, and this much of each. And of what something it did
+/// says, this much is kept.
+const MOST_CHANGED_LINES: u64 = 160
+const MOST_LINE: u64 = 400
+const MOST_TOLD: u64 = 65536
 
 /// How the conversation is.
 @derive(Copy, Eq, Show)
@@ -49,8 +54,13 @@ pub enum Aim { Read, Edit, Delete, Move, Search, Run, Think, Fetch, Mode, Other 
 @derive(Copy, Eq, Show)
 pub enum Course { Waiting, Doing, Done, Failed, Stopped }
 
-/// A file it changes: what there was in the part that it shows, or nothing if the file is new, and what there will be.
-pub struct Rewrite { path: str, before: Option<str>, after: str }
+/// What becomes of a line in a change. `Skips` is not one: it tells of those that are not shown.
+@derive(Copy, Eq, Show)
+pub enum Fate { Stays, Goes, Comes, Skips }
+
+/// A file it changes: whether it is new, how many lines come and go, and which, with one more around them. Of a
+/// very long change, only the first ones.
+pub struct Rewrite { path: str, fresh: bool, came: u64, gone: u64, lines: Vec<(Fate, str)> }
 
 /// Something it does: read a file, change it, run a program. `title` and `said` are its own words;
 /// `command` is what it says it runs, whole.
@@ -130,6 +140,8 @@ pub struct Chat {
     note: str = ""
     /// Counts what changes in it, for whoever draws it.
     rev: u64 = 0
+    /// Something it has done may have changed the files, and nobody has looked yet.
+    stirred: bool = false
     priv session: str = ""
     /// It takes the text of a file with what it is told, and not only its name.
     priv takes_text: bool = false
@@ -245,9 +257,9 @@ fn means_of(word: str) -> Means {
 }
 
 /// Adds to a text of the conversation, up to what is kept of one.
-fn add_words(mut text: str, more: str) {
-    if text.len() >= MOST_WORDS { return }
-    text.push(more[0..more.floor_char_boundary(std.num.min<u64>(more.len(), MOST_WORDS - text.len()))])
+fn add_words(mut text: str, more: str, most: u64 = MOST_WORDS) {
+    if text.len() >= most { return }
+    text.push(more[0..more.floor_char_boundary(std.num.min<u64>(more.len(), most - text.len()))])
 }
 
 /// What a piece of content says, if it is text or the name of something.
@@ -516,9 +528,43 @@ fn Chat.heard_feat(mut c: Chat, up: std.json.Cursor) -> Option<u64> {
         c.feats.push(Feat { id: move id })
         c.put(.Did(at))
     }
+    let before = c.feats[at].course
     c.feats[at].hear(up)
+    let over = c.feats[at].course is .Done || c.feats[at].course is .Failed
+    // Only what looks, thinks or asks somebody else changes nothing for sure.
+    if over && before != c.feats[at].course && !(c.feats[at].aim is .Read | .Search | .Think | .Fetch | .Mode) { c.stirred = true }
     c.rev += 1
     .Some(at)
+}
+
+/// A line of a file as it can be shown: with what cannot be seen told, and only the beginning of a very long one.
+fn line_shown(line: str) -> str {
+    let text = plain_words(line, true)
+    if text.len() <= MOST_LINE { text } else { "${text[0..text.floor_char_boundary(MOST_LINE)]}…" }
+}
+
+/// The change from one text to another, or to a new file if there was none.
+fn rewrite_of(path: str, before: Option<str>, after: str) -> Rewrite {
+    let old: Vec<str> = if before is .Some(b) && !b.is_empty() { lines_in(b) } else { [] }
+    let new: Vec<str> = if after.is_empty() { [] } else { lines_in(after) }
+    let r = Rewrite { path: path.clone(), fresh: before is .None, came: 0, gone: 0, lines: [] }
+    // Up to which line of the old text it has been told.
+    let told: u64 = 0
+    let shown: u64 = 0
+    for h in compare(old, new) {
+        r.came += h.made
+        r.gone += h.lost
+        if r.lines.len() >= MOST_CHANGED_LINES { continue }
+        let near = h.was.saturating_sub(1)
+        if near > told && told > 0 { r.lines.push((.Skips, "")) }
+        for i in std.num.max<u64>(near, told)..h.was { r.lines.push((.Stays, line_shown(old[i]))) }
+        for i in h.was..h.was + h.lost { if r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Goes, line_shown(old[i]))); shown += 1 } }
+        for i in h.now..h.now + h.made { if r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Comes, line_shown(new[i]))); shown += 1 } }
+        told = h.was + h.lost
+        if told < old.len() && r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Stays, line_shown(old[told]))); told += 1 }
+    }
+    if shown < r.came + r.gone { r.lines.push((.Skips, "${r.came + r.gone - shown}")) }
+    r
 }
 
 /// Puts in it what there is in a message.
@@ -543,11 +589,11 @@ fn Feat.hear(mut d: Feat, up: std.json.Cursor) {
         let kind = text_of(piece, "type")
         if kind == "content" {
             if part_of(piece, "content") is .Some(inner) {
-                if !said.is_empty() { add_words(mut said, "\n") }
-                add_words(mut said, content_of(inner))
+                if !said.is_empty() { add_words(mut said, "\n", MOST_TOLD) }
+                add_words(mut said, content_of(inner), MOST_TOLD)
             }
         } else if kind == "diff" {
-            rewrites.push(Rewrite { path: text_of(piece, "path"), before: words_of(piece, "oldText"), after: text_of(piece, "newText") })
+            rewrites.push(rewrite_of(text_of(piece, "path"), words_of(piece, "oldText"), text_of(piece, "newText")))
         }
     }
     d.said = move said
@@ -639,7 +685,9 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
         }
         match matter {
             .Hello => c.end("The assistant refused to start: ${why}", "El asistente se ha negado a empezar: ${why}")
-            .Open => c.end("The assistant could not begin the conversation: ${why}", "El asistente no ha podido empezar la conversación: ${why}")
+            .Open => if code == .Some(-32000) {
+                c.end("The assistant wants to know first who you are: ${why}\nStart it once in a terminal, sign in there and come back.", "El asistente quiere saber primero quién eres: ${why}\nArráncalo una vez en un terminal, inicia sesión ahí y vuelve.")
+            } else { c.end("The assistant could not begin the conversation: ${why}", "El asistente no ha podido empezar la conversación: ${why}") }
             .Door => {
                 c.mood = .Locked
                 c.note = move why
