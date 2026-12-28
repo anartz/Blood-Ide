@@ -6,7 +6,7 @@ namespace forge
 /// Generates the code of a program for a system in `to`. `dir` is the workspace it is in.
 fn generate_one(dir: str, entry: str, s: System, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
     run(Call { program: "blood", args: ["--no-color", "build", entry.clone(), "--emit", "ir", "--target", s.target(), "-o", to.clone()], dir: dir.clone(), vars: s.vars() })?
-    if s is .MacIntel { mend_folder(to)? }
+    if s is .MacIntel || s is .MacArm64 { mend_folder(to, s)? }
 }
 
 /// The IDE for the three systems and, for each of them, this program itself: it has to be there before
@@ -20,37 +20,89 @@ fn generate(root: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.En
     }
 }
 
-// ---- Intel Macs ----
+// ---- Macs ----
 
-/// What has been put right in the code for Intel Macs.
+/// What has been put right in the code for a Mac.
 @derive(Copy, Eq)
-struct Mended { stats: u64 = 0, names: u64 = 0 }
+struct Mended { waits: u64 = 0, names: u64 = 0 }
 
 const UNKNOWN: str = " = external hidden constant i8"
 
-/// Puts right the code generated for Intel Macs:
-/// - `stat` and its siblings still fill in the old structure there; the one Blood expects belongs to
-///   the symbols that end in `$INODE64`.
-/// - LLVM cannot compute there the distance to data in another file. The names of functions that
-///   error messages use are declared as weak definitions: the linker keeps the real one.
+/// The oldest macOS that Blood makes programs for, unless told otherwise. It takes no answer under 14.4.
+const THEIRS: str = "-apple-macosx15.0"
+
+/// Something of the system that came with macOS 14.4, as the code declares it, and the same made here with
+/// what the system has had since 10.12, which is what Blood itself used up to 0.0.22.
+struct Later { declared: str, instead: str }
+
+fn later() -> Vec<Later> {
+    // Bit 24 is not to touch `errno`, which nobody looks at after these; bit 8 is to wake them all.
+    [
+        Later { declared: "declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wait_on_address(ptr %at, i64 %was, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wait(i32 16777217, ptr %at, i64 %was, i32 0)
+  ret i32 %r
+}
+" }
+        Later { declared: "declare i32 @os_sync_wake_by_address_any(ptr, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wake_by_address_any(ptr %at, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wake(i32 16777217, ptr %at, i64 0)
+  ret i32 %r
+}
+" }
+        Later { declared: "declare i32 @os_sync_wake_by_address_all(ptr, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wake_by_address_all(ptr %at, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wake(i32 16777473, ptr %at, i64 0)
+  ret i32 %r
+}
+" }
+        // This one does leave in `errno` why it came back. The time is in millionths of a second and has
+        // 32 bits: what does not fit is waited for in part, and answered as if it had been woken, which
+        // is to look again and go on.
+        Later { declared: "declare i32 @os_sync_wait_on_address_with_timeout(i64, i64, i64, i32, i32, i64)", instead: "define linkonce_odr hidden i32 @os_sync_wait_on_address_with_timeout(i64 %at, i64 %was, i64 %size, i32 %flags, i32 %clock, i64 %ns) {
+  %p = inttoptr i64 %at to ptr
+  %up = add i64 %ns, 999
+  %us = udiv i64 %up, 1000
+  %long = icmp ugt i64 %us, 4294967295
+  %fits = select i1 %long, i64 4294967295, i64 %us
+  %for = trunc i64 %fits to i32
+  %r = call i32 @__ulock_wait(i32 1, ptr %p, i64 %was, i32 %for)
+  %said = select i1 %long, i32 0, i32 %r
+  ret i32 %said
+}
+" }
+    ]
+}
+
+/// Puts right the code generated for a Mac:
+/// - Blood waits for other threads with functions that came with macOS 14.4, and what is built here works
+///   on older ones: `later` has them made with others.
+/// - On an Intel one, LLVM cannot compute the distance to data in another file. The names of functions
+///   that error messages use are declared as weak definitions: the linker keeps the real one.
 /// `patches/mac-intel.patch` does the same inside Blood's compiler.
-fn mend(text: str, mut m: Mended) -> str {
+fn mend(text: str, intel: bool, mut m: Mended) -> str {
+    let news = later()
     let out = str.with_capacity(text.len() + text.len() / 64)
+    let waits = m.waits
     let at: u64 = 0
     while at < text.len() {
         let end = std.text.find_byte_in(text, at, text.len(), 10u8)
         let next = std.num.min<u64>(end + 1, text.len())
-        // Lines that start with `@` are data: the compiler itself has these names in its texts.
-        if text.byte(at) == '@' {
-            if is_name(text[at..end]) {
-                m.names += 1
-                out.push(text[at..end - UNKNOWN.len()])
-                out.push(" = linkonce hidden constant i8 0")
-                out.push(text[end..next])
+        // A line that starts with `@` is data, and one that starts with `declare` says what comes from outside.
+        if intel && text.byte(at) == '@' && is_name(text[at..end]) {
+            m.names += 1
+            out.push(text[at..end - UNKNOWN.len()])
+            out.push(" = linkonce hidden constant i8 0")
+            out.push(text[end..next])
+        } else if text[at..end].starts_with("declare i32 @os_sync_") {
+            let line = text[at..end]
+            let ours: Option<str> = .None
+            for n in news { if line == n.declared || line == "${n.declared} nounwind" { ours = .Some(n.instead.clone()) } }
+            if ours is .Some(made) {
+                m.waits += 1
+                out.push(made)
             } else { out.push(text[at..next]) }
-        } else { mend_calls(text[at..next], mut out, mut m) }
+        } else { out.push(text[at..next]) }
         at = next
     }
+    if m.waits != waits { out.push("declare i32 @__ulock_wait(i32, ptr, i64, i32)\ndeclare i32 @__ulock_wake(i32, ptr, i64)\n") }
     out
 }
 
@@ -64,36 +116,20 @@ fn is_name(line: str) -> bool {
     true
 }
 
-fn mend_calls(line: str, mut out: str, mut m: Mended) {
-    let from: u64 = 0
-    let at: u64 = 0
-    while at < line.len() {
-        at = std.text.find_byte_in(line, at, line.len(), 64u8)
-        if at >= line.len() { break }
-        at += 1
-        for name in ["stat(", "fstat(", "lstat(", "fstatat("] {
-            if line[at..line.len()].starts_with(name) {
-                at += name.len() - 1
-                out.push(line[from..at])
-                out.push("$$INODE64")
-                from = at
-                m.stats += 1
-                break
-            }
-        }
-    }
-    out.push(line[from..line.len()])
-}
-
-fn mend_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+/// Puts right a folder of code for a Mac, and says there which is the oldest macOS it is for.
+fn mend_folder(dir: str, s: System) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let m = Mended {}
     for name in names(dir)? {
         if !name.ends_with(".ll") { continue }
         let path = join(dir, name)
         let (was, text) = (m, read(path)?)
-        let fixed = mend(text, mut m)
+        let fixed = mend(text, s is .MacIntel, mut m)
+        if fixed.contains("\ndeclare i32 @os_sync_") { fail Trouble { text: "${s.name()}: ${name} asks macOS 14.4 for something that is not known here" } }
         if m != was { write(path, fixed)? }
     }
-    say("mac-intel: ${m.stats} calls to stat and ${m.names} names")
-    if m.stats == 0 || m.names == 0 { fail Trouble { text: "mac-intel: there was nothing to put right; has the generated code changed?" } }
+    let list = join(dir, "MANIFEST.txt")
+    let text = read(list)?
+    say("${s.name()}: ${m.waits} functions of macOS 14.4 and ${m.names} names")
+    if m.waits == 0 || (s is .MacIntel && m.names == 0) || !text.contains(THEIRS) { fail Trouble { text: "${s.name()}: there was nothing to put right; has the generated code changed?" } }
+    write(list, text.replace(THEIRS, "-apple-macosx${s.oldest()}"))?
 }
