@@ -73,6 +73,8 @@ pub enum Msg {
     Breakpoint { down: Option<f32>, right: bool }
     /// A click on the edge of the margin, where the changes since the last commit are marked.
     PastAt { y: f32, area: Area }
+    /// Runs one test alone: the one that starts at that height of the margin of a half, or the one that the cursor is in.
+    TestAt { down: Option<f32>, right: bool }
     /// Goes to the next change since the last commit, or to the one before.
     PastStep { down: bool, area: Area }
     /// Puts back what there was where the cursor is.
@@ -231,6 +233,7 @@ pub struct App {
     sight: Sight = Sight {}
     /// The assistant, as far as the window knows.
     parley: Parley = Parley {}
+    trials: Trials = Trials {}
 }
 
 /// The list of the panel is of where a name is used.
@@ -655,6 +658,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
     app.sight.typed = ui.TextField {}
     resync(mut app)
     mark_faults(mut app)
+    app.tried()
     if std.mem.take(mut app.kept) is .Some(kept) { app.mended(kept) }
     app.insight.reread = true
 }
@@ -845,7 +849,7 @@ fn go_to_hit(mut app: App, i: u64, area: Area) -> bool needs { std.sys.Fs } {
 /// What is in view, which says what is checked, tested or run: the open file or, with none, the folder.
 fn App.here(app: App) -> str { if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() } }
 
-fn start(mut app: App, action: Action) needs { std.sys.Fs } {
+fn start(mut app: App, action: Action, only: Option<str> = .None) needs { std.sys.Fs } {
     if app.running || !save_all(mut app, false) { return }
     for d in app.docs { if d.buf.dirty() { app.notice = app.lang.say("${d.name} is no longer on disk and has not been saved.", "${d.name} ya no está en el disco y no se ha guardado.") } }
     // What you see when starting the command is what gets compiled.
@@ -862,6 +866,12 @@ fn start(mut app: App, action: Action) needs { std.sys.Fs } {
     app.console = Console {}
     app.show_hits = false
     let line = "$$ blood ${std.text.join(job.args, " ")}"
+    if only is .Some(name) {
+        for a in ["-k", name.clone(), "--exact"] { job.args.push(a.clone()) }
+        // As it would be written in a terminal.
+        line.push(" -k '${name.replace("'", "'\\''")}' --exact")
+    }
+    if action is .Test { app.try_out(job.at, only) }
     if action is .Run {
         let text = app.given_to(job.at)
         if !text.is_empty() {
@@ -888,7 +898,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // While a question is showing, the window's keyboard shortcuts do nothing.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     // What is done on a half takes the writing to it.
     if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
         turn_half(mut app)
@@ -1004,6 +1014,21 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             start(mut app, action)
         }
         .Stop => { app.stop = app.running }
+        .TestAt { down, .. } => {
+            if !open { return }
+            let line = app.docs[now].buf.caret.line
+            if down is .Some(at) {
+                app.typing = true
+                let .Some(under) = app.docs[now].line_under(at) else { return }
+                line = under
+            }
+            if extension(app.docs[now].path) != "blood" { return }
+            let there: Option<u64> = if down is .Some(_) { .Some(line) } else { app.docs[now].test_around(line) }
+            if there is .Some(k) && app.docs[now].test_at(k) is .Some(name) {
+                app.notice = ""
+                start(mut app, .Test, .Some(name))
+            } else if down is .Some(_) { app.docs[now].buf.toggle_stop(line) } else { app.notice = app.lang.say("The cursor is not in a test.", "El cursor no está en ningún test.") }
+        }
         .Breakpoint { down, .. } => {
             // Only the code of a Blood program can stop.
             if !open || extension(app.docs[now].path) != "blood" { return }
@@ -1322,12 +1347,15 @@ fn draw_half(app: App, mut v: ui.View<Msg>, right: bool, w: f32, area: Area, typ
     let card: Option<Card> = if app.card is .Some(c) && c.right == right { .Some(c.clone()) } else { .None }
     // What is found is of the document where the writing is, which may be in both.
     let nothing = Find {}
+    let signs = app.signs(i)
+    let top = app.eye(right).top.to_u64()
+    signs.tests = app.tests_in(i, top, top + (area.h / area.line).to_u64() + 2)
     draw_doc(mut v, app.docs[i], app.eye(right), if i == app.active { app.find } else { nothing }, card, w, area, Mode {
         typing: app.typing && app.focused && !aside
         dragging: app.dragging && !aside
         blocked: app.busy()
         over, parted: app.split is .Some(_), theirs: if aside { .Some(typed) } else { .None }
-    }, app.signs(i), app.lang)
+    }, signs, app.lang)
 }
 
 /// What there is between the two halves: dragging it makes one wider and the other narrower.

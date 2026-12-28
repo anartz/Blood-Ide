@@ -1,0 +1,216 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The tests of a file, each with its mark in the margin: a click on it runs that one alone, and its colour says
+/// how it came out the last time, for as long as the code is still the one that was tested.
+namespace ide
+
+/// How wide the place for the marks is, on the left of the margin, for whoever clicks on it, in letters.
+const TEST_REACH: f32 = 2.0
+
+/// How the tests of a package came out.
+pub struct Outcome {
+    /// Where the package is.
+    at: str
+    good: Vec<str> = []
+    bad: Vec<str> = []
+    /// All of them were run: the ones that are in neither list came out well.
+    whole: bool = false
+}
+
+/// What is being tested, or was the last time.
+pub struct Trials {
+    /// The package that is being tested, and the only test that is run, if it is not all of them.
+    under: Option<str> = .None
+    only: Option<str> = .None
+    last: Option<Outcome> = .None
+    /// The text that every open document had when that began.
+    texts: Vec<(str, u64)> = []
+    /// Some is already another one.
+    stale: bool = false
+}
+
+/// The name in a line that starts a test, as the compiler knows it. With something in it that cannot be told
+/// here, or without its end, it has none.
+fn test_name(line: str) -> Option<str> {
+    let at: u64 = line.len() - line.trim_start().len()
+    if !line[at..line.len()].starts_with("test") { return .None }
+    let from = line.len() - line[at + 4..line.len()].trim_start().len()
+    let text = line[from..line.len()].clone()
+    if text.starts_with("\"") { return unquoted(text[1..text.len()]) }
+    if from == at + 4 || !text.starts_with("r") { return .None }
+    // Between `r"` and `"`, with as many `#` as there may be, it is as it is written.
+    let signs: u64 = 0
+    while 1 + signs < text.len() && text.byte(1 + signs) == '#' { signs += 1 }
+    if 1 + signs >= text.len() || text.byte(1 + signs) != '"' { return .None }
+    let inner = text[2 + signs..text.len()]
+    let end = inner.find("\"${"#".repeat(signs)}") catch { NotFound {} => return .None }
+    .Some(inner[0..end].clone())
+}
+
+/// What is written from after a quote to the next one. With an end of line in it, it would not be told whole.
+fn unquoted(text: str) -> Option<str> {
+    let out = ""
+    let at: u64 = 0
+    while at < text.len() {
+        let c = text.decode_char(at)
+        let next: u8 = if at + 1 < text.len() { text.byte(at + 1) } else { 0 }
+        at += c.len
+        if c.len > 1 { out.push(text[at - c.len..at]); continue }
+        let b = text.byte(at - 1)
+        if b == '"' { return .Some(out) }
+        if b == '$' && next == '$' { at += 1 }
+            else if b == '$' && (next == '{' || is_word(next) && !std.text.is_ascii_digit(next)) { return .None }
+        if b != '\\' { out.push(text[at - 1..at]); continue }
+        if next == 't' { out.push("\t") }
+            else if next == '"' || next == '\\' { out.push(text[at..at + 1]) }
+            else { return .None }
+        at += 1
+    }
+    .None
+}
+
+/// The whole name of the test that starts in a line, with the namespace that it is in.
+fn Doc.test_at(d: Doc, line: u64) -> Option<str> {
+    let text = d.buf.lines[line]
+    let start = text.len() - text.trim_start().len()
+    let name = test_name(text)?
+    // In a comment, or inside a text of several lines, there is none.
+    if !(d.role_before(Pos { line, col: start + 4 }) is .Keyword) { return .None }
+    let i = line
+    while i > 0 {
+        i -= 1
+        let up = d.buf.lines[i]
+        if !up.starts_with("namespace ") || !(d.role_before(Pos { line: i, col: 9 }) is .Keyword) { continue }
+        let rest = up[10..up.len()].trim_start()
+        let end: u64 = 0
+        while end < rest.len() && (is_word(rest.byte(end)) || rest.byte(end) == '.') { end += 1 }
+        return .Some("${rest[0..end]}.${name}")
+    }
+    .Some(name)
+}
+
+/// The test that a line is part of: the last one that starts before it, with nothing else starting after.
+fn Doc.test_around(d: Doc, line: u64) -> Option<u64> {
+    let i = line
+    loop {
+        if d.test_at(i) is .Some(_) { return .Some(i) }
+        let text = d.buf.lines[i]
+        // Where something else is declared, that test is over. What closes it is still part of it.
+        if i == 0 || (!text.is_empty() && !(text.byte(0) == ' ' || text.byte(0) == '\t' || text.byte(0) == '}' || text.byte(0) == '/')) { return .None }
+        i -= 1
+    }
+}
+
+/// How a test came out, if it is known.
+fn Outcome.of(o: Outcome, name: str) -> Option<bool> {
+    if o.bad.contains(name) { return .Some(false) }
+    if o.whole || o.good.contains(name) { .Some(true) } else { .None }
+}
+
+/// What the mark of a test says.
+@derive(Copy, Eq, Show)
+pub enum Luck { Untold, Trying, Good, Bad }
+
+fn App.luck(app: App, d: Doc, name: str) -> Luck {
+    let t = app.trials
+    if t.under is .Some(at) && within(d.path, at) && (t.only is .None || t.only == .Some(name.clone())) { return .Trying }
+    if t.last is .Some(o) && within(d.path, o.at) && o.of(name) is .Some(good) { return if good { .Good } else { .Bad } }
+    .Untold
+}
+
+/// The marks of the tests in the lines of a document that can be seen.
+pub fn App.tests_in(app: App, i: u64, from: u64, to: u64) -> Vec<(u64, Luck)> {
+    let d = app.docs[i]
+    let out: Vec<(u64, Luck)> = []
+    if extension(d.path) != "blood" { return out }
+    for line in from..std.num.min<u64>(to, d.buf.lines.len()) { if d.test_at(line) is .Some(name) { out.push((line, app.luck(d, name))) } }
+    out
+}
+
+/// Draws the mark of a test: a triangle that points to it.
+fn draw_test(mut v: ui.View<Msg>, f: Luck, x: f32, y: f32, tall: f32) {
+    let color = rgb(match f { .Untold => 0x77777fu32, .Trying => 0xd9a441u32, .Good => 0x57ab5au32, .Bad => 0xf47067u32 })
+    let half = 5.0
+    for k in 0..8u64 {
+        let up = half * (8 - k).to_f32() / 8.0
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + k.to_f32(), y + tall / 2.0 + 1.0 - up, 1.0, 2.0 * up), fill: color })
+    }
+}
+
+/// How the tests came out, as `blood test` tells it: those that it says, and whether that was all of them. Without
+/// its last line, or with something that did not compile, only those that it says are known.
+fn outcome_in(lines: Vec<str>, at: str) -> Outcome {
+    let out = Outcome { at: at.clone() }
+    let name: Option<str> = .None
+    for line in lines {
+        // `  pass cases=1`, after the line of its name.
+        if line.starts_with("  ") && line.contains(" cases=") {
+            let how = line.clone()
+            how = how[2..std.num.max<u64>(index_of(how, " cases=") ?? 2, 2)].clone()
+            if how == "pass" { if std.mem.take(mut name) is .Some(n) { out.good.push(move n) } }
+                else if how == "fail" || how == "timeout" || how == "crash" { if std.mem.take(mut name) is .Some(n) { out.bad.push(move n) } }
+            continue
+        }
+        // `demo.sum of two (depth 0, Direct) native`. The name may have that too: it is the last one that counts.
+        if line.contains(" (depth ") { name = .Some(line[0..std.text.rfind(line, " (depth ") catch { NotFound {} => 0 }].clone()) }
+        if !line.starts_with("listed=") && !line.starts_with("ok listed=") { continue }
+        out.whole = count_of(line, " failed=") == .Some(out.bad.len()) && count_of(line, " refused=") == .Some(0) && count_of(line, " skipped=") == .Some(0) && count_of(line, " passed=") != .Some(0)
+    }
+    out
+}
+
+/// The number after a word.
+fn count_of(line: str, word: str) -> Option<u64> {
+    let from = index_of(line, word)? + word.len()
+    let end = from
+    while end < line.len() && std.text.is_ascii_digit(line.byte(end)) { end += 1 }
+    (try std.text.parse_u64(line[from..end])).ok()
+}
+
+/// What is tested from now on, in the package at `at`.
+fn App.try_out(mut app: App, at: str, only: Option<str>) {
+    app.trials.under = .Some(at.clone())
+    app.trials.only = only.clone()
+    app.trials.stale = false
+    app.trials.texts = [(d.path.clone(), d.buf.rev) for d in app.docs]
+}
+
+/// The tests have ended: says how they came out.
+fn App.tried(mut app: App) {
+    let .Some(at) = std.mem.take(mut app.trials.under) else { return }
+    let only = std.mem.take(mut app.trials.only)
+    // It was something else that was tested.
+    if app.trials.stale { return }
+    let now = outcome_in(app.console.lines, at)
+    let .Some(name) = only else { app.trials.last = .Some(move now); return }
+    let last = if std.mem.take(mut app.trials.last) is .Some(o) && o.at == at { o } else { Outcome { at: at.clone() } }
+    last.good.retain { n => n != name }
+    last.bad.retain { n => n != name }
+    if now.bad.contains(name) { last.bad.push(name.clone()) } else if now.whole { last.good.push(name.clone()) } else {
+        // It did not get to run: nothing is known of it, nor that the others would.
+        last.whole = false
+    }
+    app.trials.last = .Some(move last)
+}
+
+/// How they came out is no longer known once some text is another one. Gives whether that has just happened.
+pub fn App.outdated(mut app: App) -> bool {
+    if app.trials.last is .None && app.trials.under is .None { return false }
+    let other = false
+    for d in app.docs {
+        let seen = false
+        for (path, rev) in app.trials.texts {
+            if path != d.path { continue }
+            seen = true
+            if rev != d.buf.rev { other = true }
+        }
+        // One that has just been opened is as it is on the disk.
+        if !seen { app.trials.texts.push((d.path.clone(), d.buf.rev)) }
+    }
+    if !other { return false }
+    app.trials.stale = app.trials.under is .Some(_)
+    let had = app.trials.last is .Some(_)
+    app.trials.last = .None
+    app.trials.texts = [(d.path.clone(), d.buf.rev) for d in app.docs]
+    had
+}

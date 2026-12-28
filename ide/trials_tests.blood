@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of the marks of the tests.
+namespace ide
+
+test "tests: the name of each one is as the compiler knows it" {
+    for (line, wanted) in [
+        ("test \"sum of two\" {", "sum of two"), ("  test   \"two\"{ x }", "two"), ("test \"\" {", "")
+        ("test \"it's $$5, \\\"quoted\\\" * and ñ: x.y\" (seed: u64) {", "it's $$5, \"quoted\" * and ñ: x.y"), ("test \"a\\tb $$$$x \\\\\" {", "a\tb $$x \\")
+        ("test r\"raw \\n\" {", "raw \\n"), ("test r#\"raw \"x\" y\"# {", "raw \"x\" y")
+    ] { assert test_name(line) == .Some(wanted.clone()) }
+    for line in ["", "test", "test \"", "test \"a", "test \"a\\", "test \"a\\u{41}\" {", "test \"a\\nb\" {", "test \"$${x}\" {", "test \"a $$x\" {", "tests \"a\" {", "testr\"a\" {", "test r#\"a\" {", "test name {", "// test \"a\" {", "let test = \"a\"", "test r"] {
+        assert test_name(line) is .None
+    }
+}
+
+/// Several namespaces in one file, and what looks like a test and is not.
+const SOME_TESTS: str = "/// One\ntest \"alone\" { assert true }\nnamespace demo\n\n// test \"no\" {\ntest \"sum\" {\n    let a = 1\n\n    assert a == 1\n}\n\nfn b() {\n}\nnamespace demo.other;\ntest \"sum\" { assert true }\nconst C: str = r\"\ntest \"x\n\"\n"
+
+test "tests: each one is found in its namespace, and the cursor knows which one it is in" {
+    provide { std.sys.Host } {
+        let d = Doc.new("/p/a.blood", SOME_TESTS, .None)
+        let found: Vec<str> = []
+        for i in 0..d.buf.lines.len() { if d.test_at(i) is .Some(name) { found.push("${i} ${name}") } }
+        assert found == ["1 alone", "5 demo.sum", "14 demo.other.sum"]
+        let around = ""
+        for i in 0..15u64 { around.push(if d.test_around(i) is .Some(k) { "${k} " } else { "- " }) }
+        assert around == "- 1 - - - 5 5 5 5 5 5 - - - 14 "
+    }
+}
+
+test "tests: how they came out is read from what the compiler says" {
+    let said = "query-v2 test scope=local\ndemo.bad seed (depth 0, Direct) native\n  fail cases=4 seed=3: blood failure: assert failed in demo:demo.bad seed (main.blood:7)\n3 >= 3\n\n  original: bt1_13_demo.bad seed_3\ndemo.for ever (depth 0, Direct) vm\n  cutover to native: x\n  timeout cases=1: case timed out after 2000 ms\ndemo.good (depth 0, Direct) native\n  pass cases=1\n  fail cases=1: this is what it writes\ndemo.traps (depth 3, x) here (depth 0, Direct) native\n  crash cases=1: signal 11\n"
+    let all = "${said}listed=0 picked=6 executed=4 passed=3 failed=3 skipped=0 refused=0"
+    let o = outcome_in(lines_in(all), "/p")
+    assert o.whole && o.good == ["demo.good"] && o.bad == ["demo.bad seed", "demo.for ever", "demo.traps (depth 3, x) here"]
+    assert o.of("demo.good") == .Some(true) && o.of("demo.another") == .Some(true) && o.of("demo.for ever") == .Some(false)
+    // Cut off, with some that did not compile or with one that is not told, nothing is known of the others.
+    for end in ["", "listed=0 picked=6 executed=4 passed=2 failed=3 skipped=0 refused=1", "listed=0 picked=6 executed=4 passed=2 failed=4 skipped=0 refused=0", "listed=0 picked=6 executed=4 passed=2 failed=3 skipped=1 refused=0"] {
+        let p = outcome_in(lines_in("${said}${end}"), "/p")
+        assert !p.whole && p.of("demo.another") is .None && p.of("demo.for ever") == .Some(false) && p.of("demo.good") == .Some(true)
+    }
+    let fine = outcome_in(["ok listed=0 picked=2 executed=0 passed=2 failed=0 skipped=0 refused=0 cached=2"], "/p")
+    assert fine.whole && fine.of("x") == .Some(true)
+    // What has no sense breaks nothing.
+    let odd = outcome_in(["  cases=1", " (depth ", "   cases=", "  pass cases=1", "listed= failed=99999999999999999999999 refused=", "refused x (depth 3, x) here: no", "  fail cases="], "/p")
+    assert !odd.whole && odd.good == [""] && odd.bad == ["refused x"]
+    assert !outcome_in(["listed=0 picked=0 executed=0 passed=0 failed=0 skipped=0 refused=0"], "/p").whole
+}
+
+/// What the marks of a document say, in order.
+fn told_by(app: App) -> str {
+    let out = ""
+    for (line, f) in app.tests_in(app.active, 0, 100) { out.push("${line}:${f} ") }
+    out.trim_end().clone()
+}
+
+/// A command ends, having written something.
+fn ends_with_text(mut app: App, text: str) needs { std.sys.Fs } {
+    app.job = .None
+    for line in text.split("\n") { app.console.note(line) }
+    command_over(mut app)
+}
+
+test "tests: a click on its mark runs that one alone, and its colour says how it came out until the code is another" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        std.sys.write_text(join(dir, "package.blood"), "Package { name: \"demo\" }\n")?
+        std.sys.write_text(join(dir, "a.blood"), "namespace demo\ntest \"one\" { assert true }\ntest \"two\" { assert true }\n")?
+        let app = App { tree: Tree { root: dir.clone() } }
+        assert open_file(mut app, join(dir, "a.blood")) && told_by(app) == "1:Luck.Untold 2:Luck.Untold"
+        let _ = send(mut app, .TestAt { down: .Some(1.5), right: false })
+        assert app.running && app.job is .Some(j) && j.args == ["--no-color", "test", ".", "-k", "demo.one", "--exact"] && j.cwd == dir
+        assert app.console.lines[0].contains(" test . -k 'demo.one' --exact") && told_by(app) == "1:Luck.Trying 2:Luck.Untold"
+        // While one is running no other starts.
+        let _ = send(mut app, .TestAt { down: .Some(2.5), right: false })
+        assert told_by(app) == "1:Luck.Trying 2:Luck.Untold"
+        ends_with_text(mut app, "ok listed=0 picked=1 executed=0 passed=1 failed=0 skipped=0 refused=0 cached=1")
+        assert told_by(app) == "1:Luck.Good 2:Luck.Untold" && !app.outdated()
+        // The other one, from inside of it and with the keys.
+        app.docs[0].buf.place(Pos { line: 2, col: 5 }, false)
+        let _ = send(mut app, .TestAt { down: .None, right: false })
+        ends_with_text(mut app, "demo.two (depth 0, Direct) native\n  fail cases=1: blood failure: assert failed in demo:demo.two (a.blood:3)\nlisted=0 picked=1 executed=1 passed=0 failed=1 skipped=0 refused=0")
+        assert told_by(app) == "1:Luck.Good 2:Luck.Bad"
+        // All of them.
+        let _ = send(mut app, .Start(.Test))
+        assert app.job is .Some(j) && j.args.len() == 3 && told_by(app) == "1:Luck.Trying 2:Luck.Trying"
+        ends_with_text(mut app, "ok listed=0 picked=2 executed=0 passed=2 failed=0 skipped=0 refused=0 cached=2")
+        assert told_by(app) == "1:Luck.Good 2:Luck.Good"
+        // Another command says nothing of the tests, nor does saving or opening another file.
+        let _ = send(mut app, .Start(.Check))
+        ends_with_text(mut app, "ok: check")
+        assert open_file(mut app, join(dir, "package.blood")) && !app.outdated()
+        let _ = send(mut app, .Pick { tab: 0, right: false })
+        assert told_by(app) == "1:Luck.Good 2:Luck.Good"
+        // With one letter, it is not known.
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        assert app.outdated() && !app.outdated() && told_by(app) == "1:Luck.Untold 2:Luck.Untold"
+        // And what is written while it is being tested makes what it says late.
+        let _ = send(mut app, .Start(.Test))
+        let _ = send(mut app, .Type { text: " ", area: AREA })
+        let _ = app.outdated()
+        ends_with_text(mut app, "ok listed=0 picked=2 executed=0 passed=2 failed=0 skipped=0 refused=0 cached=2")
+        assert told_by(app) == "1:Luck.Untold 2:Luck.Untold"
+        // Where there is no test, the margin is for breakpoints.
+        let _ = send(mut app, .TestAt { down: .Some(0.5), right: false })
+        assert app.docs[0].buf.stops == [0] && !app.running
+        app.docs[0].buf.place(Pos {}, false)
+        let _ = send(mut app, .TestAt { down: .None, right: false })
+        assert app.notice == "The cursor is not in a test." && !app.running
+    }
+}
