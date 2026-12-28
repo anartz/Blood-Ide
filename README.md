@@ -184,7 +184,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 written. Fleam has none of its own. It speaks [ACP](https://agentclientprotocol.com), the protocol that
 editors and assistants share, with the one you have installed: Gemini CLI, GitHub Copilot, OpenCode, Qwen
 Code, goose, Mistral Vibe, Cursor, Junie, Auggie, Cline, or any other that speaks it, by writing what
-starts it. Each one has its own account and its own terms, and that is between you and it.
+starts it. Codex does not speak it, so Fleam has a bridge of its own to it, written in Blood like everything else.
+Each one has its own account and its own terms, and that is between you and it.
 
 - It only starts when you press its button, never by opening a folder, and Fleam keeps no password or key.
 - **It is a program with your permissions, like any other that you run.** It can read your files, run
@@ -260,6 +261,7 @@ The IDE's code is in `ide/`:
 | `compare.blood` | Which lines change from one text to another |
 | `past.blood` | The marks of what has changed since the last commit |
 | `agent.blood` | The conversation with an assistant, in ACP |
+| `codex.blood` | The bridge to Codex, which has a language of its own |
 | `assistant.blood` | The program of an assistant: finding it, starting it, ending it |
 | `errands.blood` | What an assistant asks to be done with the files, and putting it back |
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
