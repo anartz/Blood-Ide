@@ -15,23 +15,26 @@ const MOST_GOING: u64 = 262144
 /// A question of its cannot be answered until it has been in view for this long: whoever was about to click on
 /// what there was in its place has not read it.
 const LOOK_NS: u64 = 500000000
+/// So many conversations of before are offered at first, and the rest if they are asked for.
+const FEW_BYGONES: u64 = 6
 
 /// How a line of the conversation looks. A click on one that `Copies` copies the code under it.
 @derive(Copy, Eq, Show)
 pub enum Tone { Plain, Mine, Head, Code, Quiet, Good, Bad, Goes, Comes, Leads, Copies }
 
 /// How a piece of a line stands out from the rest of it: as code of some kind, or because it is told louder or as
-/// a name of the code.
+/// a name of the code. Or because it matters less.
 @derive(Copy, Eq, Show)
-pub enum Ink { Code(Role), Loud, Named }
+pub enum Ink { Code(Role), Loud, Named, Faint }
 
 /// A piece of a line, `from..to` in bytes, that stands out.
 @derive(Copy, Eq, Show)
 pub struct Dab { from: u64, to: u64, ink: Ink }
 
 /// A line of the conversation, before it is folded to fit. `lead` is the place in a file it leads to, if it is
-/// one of those: which one of `leads`. `dabs` are the pieces of it that stand out, in order.
-pub struct Uttered { text: str, tone: Tone = .Plain, lead: Option<u64> = .None, dabs: Vec<Dab> = [] }
+/// one of those: which one of `leads`. `past`, the conversation of before that it goes on with. `dabs` are the pieces
+/// of it that stand out, in order.
+pub struct Uttered { text: str, tone: Tone = .Plain, lead: Option<u64> = .None, past: Option<u64> = .None, dabs: Vec<Dab> = [] }
 
 /// What it waits for an answer to: whether it may do something of its own, or whether the editor
 /// writes for it in a file that is not like the others.
@@ -105,6 +108,10 @@ pub struct Parley {
     drawn: Option<u64> = .None
     top: u64 = 0
     follow: bool = true
+    /// All the conversations of before are in view, and not only the last ones. And what day it is, to tell how old
+    /// they are: nanoseconds from 1970.
+    all_pasts: bool = false
+    today: i64 = 0
     /// When the loop has to come back for it.
     wake: Option<u64> = .None
 }
@@ -161,6 +168,7 @@ fn Parley.begin(mut p: Parley, line: str, root: str, l: Lang) {
     p.look = false
     p.changes = false
     p.follow = true
+    p.all_pasts = false
     p.retell(root)
 }
 
@@ -176,8 +184,9 @@ pub fn App.new_folder(mut app: App) {
 
 /// Sees to the assistant: starts it if it has been chosen, moves what there is between it and the conversation, and
 /// does what it asks for. Returns whether the window has to be drawn for it.
-pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock } {
     let news = false
+    app.parley.today = std.sys.Clock.wall().ns
     if std.mem.take(mut app.parley.look) && app.parley.open {
         app.parley.offered = offered()
         let last = app.parley.command.clone()
@@ -462,6 +471,10 @@ fn pick_line(mut app: App, line: u64, area: Area, mut cmds: ui.Cmds<Msg>) needs 
         if go_to(mut app, Bookmark { path: p.path.clone(), at: Pos { line: at, col: 0 } }, area, false) { focus_editor(mut app, mut cmds) }
         return
     }
+    if app.parley.lines[line].past is .Some(i) {
+        pick_bygone(mut app, i, mut cmds)
+        return
+    }
     if !(app.parley.lines[line].tone is .Copies) { return }
     let to = line + 1
     while to < app.parley.lines.len() && app.parley.lines[to].tone is .Code { to += 1 }
@@ -469,6 +482,22 @@ fn pick_line(mut app: App, line: u64, area: Area, mut cmds: ui.Cmds<Msg>) needs 
     for i in line + 1..to { out.push(app.parley.lines[i].text.clone()) }
     app.copied(ui.engine.host_clipboard_write(app.host, std.text.join(out, "\n")))
     if app.notice.is_empty() { app.notice = app.lang.say("The code is copied.", "El código está copiado.") }
+}
+
+/// Goes on with a conversation of before or, past the last one, shows all of them.
+fn pick_bygone(mut app: App, i: u64, mut cmds: ui.Cmds<Msg>) {
+    let all = false
+    app.with_chat { mut c => if i < c.pasts.len() { let id = c.pasts[i].id.clone(); c.recall(id) } else { all = true } }
+    if all {
+        app.parley.all_pasts = true
+        app.parley.drawn = .None
+        // They are read from the first one on.
+        app.parley.follow = false
+        app.parley.top = 0
+        return
+    }
+    app.parley.follow = true
+    write_to_it(mut app, mut cmds)
 }
 
 /// Puts back files as they were before the assistant changed them, those that nobody else has changed since.
@@ -545,21 +574,24 @@ fn Parley.retell(mut p: Parley, root: str) {
     let name = helper_name(p.command)
     match c.mood {
         .Greeting | .Opening => {
-            t.quiet(c.lang.say("Starting ${name}…", "Arrancando ${name}…"))
+            t.quiet(if c.recalling() { c.lang.say("Bringing back what was said…", "Recuperando lo que se dijo…") } else { c.lang.say("Starting ${name}…", "Arrancando ${name}…") })
             if !c.note.is_empty() { t.quiet(c.note) }
         }
         .Locked => {
             t.add(c.lang.say("${name} wants to know who you are.", "${name} quiere saber quién eres."), .Head)
             if !c.note.is_empty() { t.quiet(c.note) }
         }
-        .Ready => if c.parts.is_empty() {
-            t.quiet(c.lang.say("${name} is ready. Tell it what you need.", "${name} está listo. Dile lo que necesitas."))
-            // Whether it will ask or not depends on it, and it is good to know before telling it anything.
-            if c.works_in() is .Some((mode, about)) {
-                t.gap()
-                let what = if about.is_empty() { "" } else { " (${about})" }
-                t.quiet(c.lang.say("It works in the mode “${mode}”${what}. That is changed under this, on the right.", "Trabaja en el modo «${mode}»${what}. Eso se cambia aquí debajo, a la derecha."))
+        .Ready => {
+            if c.parts.is_empty() {
+                t.quiet(c.lang.say("${name} is ready. Tell it what you need.", "${name} está listo. Dile lo que necesitas."))
+                // Whether it will ask or not depends on it, and it is good to know before telling it anything.
+                if c.works_in() is .Some((mode, about)) {
+                    t.gap()
+                    let what = if about.is_empty() { "" } else { " (${about})" }
+                    t.quiet(c.lang.say("It works in the mode “${mode}”${what}. That is changed under this, on the right.", "Trabaja en el modo «${mode}»${what}. Eso se cambia aquí debajo, a la derecha."))
+                }
             }
+            if c.untouched() { t.bygones(c.pasts, p.all_pasts, p.today) }
         }
         .Busy => t.quiet(c.lang.say("Working…", "Trabajando…"))
         .Stopping => t.quiet(c.lang.say("Stopping…", "Parando…"))
@@ -574,6 +606,35 @@ fn Parley.retell(mut p: Parley, root: str) {
     let Telling { lines, leads, .. } = move t
     p.lines = move lines
     p.leads = move leads
+}
+
+/// How long ago something was, more or less. Both in nanoseconds from 1970.
+fn ago(at: i64, now: i64, l: Lang) -> str {
+    // The clock of whoever says it may be ahead.
+    let minutes = if at < now { (now - at) / 60000000000 } else { 0 }
+    let (hours, days) = (minutes / 60, minutes / 1440)
+    if minutes < 1 { return l.say("just now", "ahora mismo") }
+    if hours < 1 { return l.say("${minutes} min ago", "hace ${minutes} min") }
+    if days < 1 { return l.say("${hours} h ago", "hace ${hours} h") }
+    if days == 1 { return l.say("1 day ago", "hace 1 día") }
+    if days < 60 { return l.say("${days} days ago", "hace ${days} días") }
+    l.say("${days / 30} months ago", "hace ${days / 30} meses")
+}
+
+/// Those of before that it can go on with, each on a line that leads to it: the first ones, and one more line for the
+/// rest.
+fn Telling.bygones(mut t: Telling, all: Vec<Bygone>, whole: bool, now: i64) {
+    if all.is_empty() { return }
+    t.gap()
+    t.add(t.l.say("Or go on with an earlier one:", "O sigue con una anterior:"), .Head)
+    let shown = if whole || all.len() <= FEW_BYGONES + 1 { all.len() } else { FEW_BYGONES }
+    for i in 0..shown {
+        let title = if all[i].title.is_empty() { t.l.say("With no name", "Sin nombre") } else { all[i].title.clone() }
+        let when = if all[i].at is .Some(at) { "  ${ago(at, now, t.l).replace(" ", "\u{a0}")}" } else { "" }
+        let end = title.len() + when.len() + 2
+        t.lines.push(Uttered { text: "  ${title}${when}", tone: .Leads, past: .Some(i), dabs: if when.is_empty() { [] } else { [Dab { from: title.len() + 2, to: end, ink: .Faint }] } })
+    }
+    if shown < all.len() { t.lines.push(Uttered { text: t.l.say("  … and ${all.len() - shown} more", "  … y ${all.len() - shown} más"), tone: .Leads, past: .Some(all.len()) }) }
 }
 
 /// The lines, while they are put together.
@@ -596,7 +657,7 @@ fn Telling.part(mut t: Telling, c: Chat, p: Passage) {
     let deeds = p is .Did(_) && t.lines.len() > 0 && !(t.lines[t.lines.len() - 1].tone is .Plain | .Mine | .Code)
     if !deeds { t.gap() }
     match p {
-        .Mine(text) => t.each(text, .Mine)
+        .Mine(text) => t.each(text.trim(), .Mine)
         .Said(text) => t.said(text)
         .Thought(text) => for line in text.trim().split("\n") { let (bare, _) = without_signs(line); t.add(bare, .Quiet) }
         .Remark(text) => t.quiet(text)
