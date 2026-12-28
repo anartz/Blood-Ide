@@ -1,0 +1,165 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What `blood lint` finds: going from one mark to the next, and letting it put right what it can by
+/// itself, which is done to the files on the disk and can be undone here.
+namespace ide
+
+/// The most code that is kept to undo what a command does to it, in bytes: what it becomes takes as much again.
+const MOST_BEFORE: u64 = 67108864
+
+/// How the code was before a command that changes it.
+pub struct Kept { files: Vec<(str, str)> = [] }
+
+/// Reads all the code of a folder, or of one file. None if it is more than can be kept to be put back.
+fn keep(root: str, most: u64 = MOST_BEFORE) -> Option<Kept> needs { std.sys.Fs } {
+    let out = Kept {}
+    let size: u64 = 0
+    let todo: Vec<Todo> = [Todo { path: root.clone(), dir: is_dir(root) }]
+    loop {
+        let next = todo.pop() catch { NotFound {} => return .Some(out) }
+        if next.dir {
+            for t in entries_of(next.path) { todo.push(t.clone()) }
+            continue
+        }
+        if extension(next.path) != "blood" { continue }
+        // What cannot be read cannot be changed either.
+        let text = load(next.path) catch { Trouble { .. } => continue }
+        size += text.len()
+        if size > most { return .None }
+        out.files.push((next.path.clone(), move text))
+    }
+}
+
+/// The files the command says it has changed: `committed: wrote a.blood, b.blood`.
+fn rewritten(lines: Vec<str>, cwd: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in lines {
+        if !line.starts_with("committed: wrote ") { continue }
+        for name in line[17..line.len()].trim().split(", ") { out.push(normalize(if is_abs(name) { name.clone() } else { join(cwd, name) })) }
+    }
+    out
+}
+
+/// Where a text is not the other any more: for each group of lines, where it begins in one and in the other.
+/// As many lines as there were are the same ones, and each is one place.
+fn changes(old: Vec<str>, new: Vec<str>) -> Vec<(Pos, Pos)> {
+    let out: Vec<(Pos, Pos)> = []
+    let i: u64 = 0
+    let k: u64 = 0
+    while i < old.len() || k < new.len() {
+        if i < old.len() && k < new.len() && old[i] == new[k] { i += 1; k += 1; continue }
+        // Up to the nearest place where two lines are the same in both again.
+        let (x, y) = meeting(old, new, i, k)
+        let alike = x - i == y - k
+        for n in 0..if alike { x - i } else { 1 } {
+            let (a, b) = (std.num.min<u64>(i + n, old.len() - 1), std.num.min<u64>(k + n, new.len() - 1))
+            if alike && old[a] == new[b] { continue }
+            let col = head_of(old[a], new[b])
+            out.push((Pos { line: a, col: old[a].floor_char_boundary(col) }, Pos { line: b, col: new[b].floor_char_boundary(col) }))
+        }
+        i = x
+        k = y
+    }
+    out
+}
+
+/// How far two lines are the same.
+fn head_of(a: str, b: str) -> u64 {
+    let n: u64 = 0
+    while n < a.len() && n < b.len() && a.byte(n) == b.byte(n) { n += 1 }
+    n
+}
+
+/// How many lines are looked at to find where two texts go on alike.
+const MOST_ASTRAY: u64 = 400
+
+fn meeting(old: Vec<str>, new: Vec<str>, i: u64, k: u64) -> (u64, u64) {
+    for d in 1..MOST_ASTRAY {
+        for a in 0..d + 1 {
+            let (x, y) = (i + a, k + d - a)
+            if x > old.len() || y > new.len() { continue }
+            if x == old.len() && y == new.len() { return (x, y) }
+            if x == old.len() || y == new.len() || old[x] != new[y] { continue }
+            // One alone may be alike by chance: a bracket, or nothing.
+            let ends = x + 1 == old.len() && y + 1 == new.len()
+            if ends || (x + 1 < old.len() && y + 1 < new.len() && old[x + 1] == new[y + 1]) { return (x, y) }
+        }
+    }
+    (old.len(), new.len())
+}
+
+/// The command that puts things right is over, and the files that were open have been read again: what it
+/// has changed can be undone, in all of them at once.
+fn App.mended(mut app: App, kept: Kept) needs { std.sys.Fs } {
+    let wrote = rewritten(app.console.lines, app.cwd)
+    let s = Sweep { what: "", with: "", mended: true }
+    for (path, before) in kept.files {
+        if !wrote.any({ w => same_path(w, path) }) { continue }
+        let after = load(path) catch { Trouble { .. } => continue }
+        if after == before { continue }
+        let f = Swept { path: path.clone(), before: before.clone(), after: move after, was: [], places: [] }
+        for (was, now) in changes(Buffer.new(f.before).lines, Buffer.new(f.after).lines) {
+            f.was.push(was)
+            f.places.push(now)
+        }
+        if doc_of(app, path) is .Some(i) && !app.docs[i].buf.dirty() && app.docs[i].buf.text() == f.after {
+            f.step = top_id(app.docs[i].buf)
+            f.open = app.docs[i].path.clone()
+        }
+        s.files.push(move f)
+    }
+    if s.files.is_empty() {
+        // It has found things, and none that it knows how to put right.
+        if !app.faults.is_empty() && !app.faults.any({ f => !f.advice }) { app.console.note(app.lang.say("None of this can be fixed by itself: it is up to you.", "Nada de esto se puede corregir solo: te toca a ti.")) }
+        return
+    }
+    app.show_sweep(s)
+    // What the command says comes first.
+    app.show_hits = false
+    app.sweep = .Some(move s)
+    app.console.note(app.lang.say("What has been changed is in “Found”, where it can be undone.", "Lo que se ha cambiado está en «Encontrado», donde se puede deshacer."))
+}
+
+/// The marks there are, in order: those of the open files, which move with their text, and those the last
+/// command left in the others.
+fn App.flaws(app: App) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for d in app.docs {
+        for f in d.buf.flags {
+            let line = d.buf.lines[std.num.min<u64>(f.line, d.buf.lines.len() - 1)]
+            out.push(Bookmark { path: d.path.clone(), at: d.buf.clamp(Pos { line: f.line, col: f.col ?? indent_of(line) }) })
+        }
+    }
+    for f in app.faults { if find_doc(app, f.path) is .None { out.push(Bookmark { path: f.path.clone(), at: Pos { line: f.line, col: f.col ?? 0 } }) } }
+    out.sort_by({ a, b => goes_first(a, b) })
+    out
+}
+
+fn goes_first(a: Bookmark, b: Bookmark) -> std.Ordering {
+    if a.path != b.path { return std.text.cmp(a.path, b.path) }
+    if a.at == b.at { .Equal } else if a.at.before(b.at) { .Less } else { .Greater }
+}
+
+/// Which one comes after a place, or before it. After the last one comes the first.
+fn flaw_from(all: Vec<Bookmark>, here: Bookmark, down: bool) -> Option<u64> {
+    if all.is_empty() { return .None }
+    if down {
+        for i in 0..all.len() { if goes_first(here, all[i]) is .Less { return .Some(i) } }
+        return .Some(0)
+    }
+    let found = all.len() - 1
+    for i in 0..all.len() { if goes_first(all[i], here) is .Less { found = i } else { break } }
+    .Some(if goes_first(all[0], here) is .Less { found } else { all.len() - 1 })
+}
+
+/// Goes to the next mark, or to the one before, in whatever file it is.
+fn go_to_flaw(mut app: App, down: bool, area: Area) -> bool needs { std.sys.Fs } {
+    let all = app.flaws()
+    let here = if app.docs.is_empty() { Bookmark { path: "", at: Pos {} } } else { Bookmark { path: app.docs[app.active].path.clone(), at: app.docs[app.active].buf.caret } }
+    let .Some(i) = flaw_from(all, here, down) else {
+        app.notice = app.lang.say("Nothing is marked. F7 checks the project, and Shift+F7 looks for what could be better.", "No hay nada marcado. F7 comprueba el proyecto, y Mayús+F7 busca lo que se puede mejorar.")
+        return false
+    }
+    app.notice = ""
+    go_to(mut app, all[i], area, false)
+}

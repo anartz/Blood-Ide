@@ -85,6 +85,8 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Shift+P | Everything that can be done, by writing part of what it is called. Each with its keys |
 | F7 | Check (`blood check`) |
 | F8 | Test (`blood test`) |
+| Shift+F7 | Look for what could be better (`blood lint`) |
+| F4, Shift+F4 | Go to the next error or advice, in whatever file it is, or to the one before |
 | F5 | Run (`blood run`), or go on when the debugger has it stopped |
 | F6 | Run it under the debugger, or pause it |
 | Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
@@ -203,6 +205,7 @@ The IDE's code is in `ide/`:
 | `sweep.blood` | A change in many files at once, done and undone in all of them or in none |
 | `commands.blood` | The list of everything that can be done, and the keys of each |
 | `errors.blood` | The errors in the output, to mark them on the code |
+| `mend.blood` | From one mark to the next, and undoing what the linter has fixed |
 | `server.blood` | The conversation with Blood's language server |
 | `pipes.blood` | The language server's process, and who writes to it and reads from it |
 | `cards.blood` | The card about what is under the pointer |

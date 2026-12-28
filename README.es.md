@@ -86,6 +86,8 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Mayús+P | Todo lo que se puede hacer, escribiendo parte de cómo se llama. Cada cosa con sus teclas |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
+| Mayús+F7 | Buscar lo que se puede mejorar (`blood lint`) |
+| F4, Mayús+F4 | Ir al siguiente error o consejo, esté en el archivo que esté, o al anterior |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
 | Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
@@ -160,7 +162,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   lo rodean.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
-- Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
+- Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado, y Ctrl+Z trae lo que había.
+  Pregunta antes de pisar el otro.
+- «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
+  lista, y se puede deshacer en todos los archivos a la vez.
 
 ## Lo que aún no hace
 
@@ -205,6 +210,7 @@ El código del IDE está en `ide/`:
 | `sweep.blood` | Un cambio en muchos archivos a la vez, hecho y deshecho en todos o en ninguno |
 | `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
+| `mend.blood` | De una marca a la siguiente, y deshacer lo que ha corregido el lint |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
 | `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |
 | `cards.blood` | El recuadro sobre lo que hay bajo el puntero |

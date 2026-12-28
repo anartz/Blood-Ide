@@ -106,6 +106,8 @@ pub enum Msg {
     FindWith(ui.FieldChange)
     FindExact { area: Area }
     FindStep { down: bool, area: Area }
+    /// To the next mark, or to the one before.
+    Flaw { down: bool, area: Area }
     Swap { all: bool, area: Area }
     /// Looks in the whole folder, or only in the open file again.
     FindIn { everywhere: bool, swap: bool }
@@ -143,6 +145,8 @@ pub struct App {
     /// any has been.
     given: Vec<Given> = []
     gave: u64 = 0
+    /// How the code was, while a command changes it.
+    kept: Option<Kept> = .None
     stop: bool = false
     /// The file requested at startup: it opens once the window is running, so that it gets the keyboard.
     first: Option<str> = .None
@@ -559,21 +563,33 @@ fn close_doc(mut app: App, i: u64) {
     } else { drop_doc(mut app, i) }
 }
 
-/// Reads a document from disk again, keeping your place in it.
+/// The longest text that is read again as one step more of its history: a longer one starts anew.
+const MOST_AGAIN: u64 = 8388608
+
+/// Reads a document from disk again, keeping your place in it, and what there was a step away.
 fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     let path = app.docs[i].path.clone()
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
-    let d = Doc.new(path, text, at)
-    // It is another text: whatever was said about the one before must not pass for being about it.
-    d.buf.rev = app.docs[i].buf.rev + 1
-    d.buf.place(app.docs[i].buf.caret, false)
-    d.top = std.f32.min(app.docs[i].top, (d.buf.lines.len() - 1).to_f32())
-    d.left = app.docs[i].left
-    put_stops(mut d.buf, app.docs[i].buf.stops)
-    d.prime()
-    app.docs[i] = move d
-    app.new_history(path)
+    let rev = app.docs[i].buf.rev
+    if text.len() > MOST_AGAIN {
+        let d = Doc.new(path, text, .None)
+        // It is another text: whatever was said about the one before must not pass for being about it.
+        d.buf.rev = rev + 1
+        d.buf.place(app.docs[i].buf.caret, false)
+        d.top = app.docs[i].top
+        d.left = app.docs[i].left
+        put_stops(mut d.buf, app.docs[i].buf.stops)
+        app.docs[i] = move d
+        app.new_history(path)
+    } else { app.docs[i].buf.renew(text) }
+    app.docs[i].stamp = at
+    app.docs[i].buf.mark_saved()
+    if app.docs[i].buf.rev == rev { return }
+    app.docs[i].menu = .None
+    app.docs[i].buf.flags.clear()
+    app.docs[i].top = std.f32.min(app.docs[i].top, (app.docs[i].buf.lines.len() - 1).to_f32())
+    app.docs[i].prime()
     app.find.stale = true
     drop_faults(mut app, path)
 }
@@ -601,6 +617,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
     app.sight.typed = ui.TextField {}
     resync(mut app)
     mark_faults(mut app)
+    if std.mem.take(mut app.kept) is .Some(kept) { app.mended(kept) }
     app.insight.reread = true
 }
 
@@ -795,6 +812,14 @@ fn start(mut app: App, action: Action) needs { std.sys.Fs } {
     // What you see when starting the command is what gets compiled.
     resync(mut app)
     let job = job_for(action, app.here()) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    app.kept = .None
+    if action is .Mend {
+        app.kept = keep(if is_dir(job.at) { job.cwd } else { job.at })
+        if app.kept is .None {
+            app.notice = app.lang.say("There is too much code here to be able to undo it. In a terminal: blood lint --fix", "Aquí hay demasiado código para poder deshacerlo. En una terminal: blood lint --fix")
+            return
+        }
+    }
     app.console = Console {}
     app.show_hits = false
     let line = "$$ blood ${std.text.join(job.args, " ")}"
@@ -822,7 +847,7 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
@@ -1087,6 +1112,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.find.swapped = .None
             if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
+        .Flaw { down, area } => { if go_to_flaw(mut app, down, area) { focus_editor(mut app, mut cmds) } }
         .FindStep { down, area } => {
             app.find.swapped = .None
             if app.find.everywhere || app.of_name() {
@@ -1644,7 +1670,10 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
             else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, 0xe6c66cu32, 11.5) }) }
             else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
-            else if flag is .Some(i) { v.text("fault", brief_to(app.docs[app.active].buf.flags[i].text, 110), loud) }
+            else if flag is .Some(i) {
+                let f = app.docs[app.active].buf.flags[i]
+                v.text("fault", brief_to(f.text, 110), if f.advice { label_style(mut v, 0xe6c66cu32, 11.5) } else { loud })
+            }
             else { v.text("credit", CREDIT, quiet) }
         if app.insight.root is .Some(_) { draw_live(mut v, app.lang, app.insight, app.busy()) }
     }
