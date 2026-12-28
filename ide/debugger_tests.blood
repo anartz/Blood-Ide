@@ -345,6 +345,7 @@ fn in_words(reports: Vec<Report>) -> str {
             }
             .Ended { code } => out.push("ended ${if code is .Some(c) { "${c}" } else { "-" }}")
             .Failed { why } => out.push("failed ${why.en}")
+            .Mute => out.push("mute")
         }
         out.push("\n")
     }
@@ -648,7 +649,9 @@ fn wrote_text(reports: Vec<Report>) -> str { std.text.from_utf8_lossy(written(re
 
 /// A program that reads a line while it is debugged: it is given what is typed for it where that
 /// can be done, and nothing where it cannot, and either way it goes on and so does the session.
-fn reading(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+/// With `files`, what it says and what it complains of go to one file each: nothing tells which of
+/// the two it wrote first.
+fn reading(mut d: Debugger, files: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
     let got: Vec<Report> = []
     // It asks, and waits for an answer if it has somewhere to read one from.
@@ -660,7 +663,9 @@ fn reading(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.En
     // lines end as Windows ends them. With nothing to read, it finds the end at once.
     let count = if !typing { "0" } else if std.os.windows() { "5" } else { "4" }
     let shown = if typing { "name? Ana\ngot ${count}\ncareful\n" } else { "name? got 0\ncareful\n" }
-    w.same("what it wrote before the breakpoint", wrote_text(got), shown)
+    let wrote = wrote_text(got)
+    if files && wrote == shown.replace("got ${count}\ncareful\n", "careful\ngot ${count}\n") { wrote = shown.clone() }
+    w.same("what it wrote before the breakpoint", wrote, shown)
     w.has("it stopped after reading", in_words(got), "stopped breakpoint at main.blood:8 in probe.main")
     w.same("what it read", var_named(inside(mut d, call_named(got, "probe.main")), "got").text, count)
     // The conversation with the debugger is whole: it still does as it is told.
@@ -685,7 +690,7 @@ test "debugger: with gdb, a program reads what is typed for it" {
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
         defer Debugger.stop(move d)
-        assert reading(mut d) == ""
+        assert reading(mut d, false) == ""
     }
 }
 
@@ -695,9 +700,9 @@ test "debugger: with lldb, a program reads what is typed for it, or nothing wher
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], false)? else { return }
-        if std.os.windows() { assert with_thread(move d) { mut d => reading(mut d) } == ""; return }
+        if std.os.windows() { assert with_thread(move d) { mut d => reading(mut d, true) } == ""; return }
         defer Debugger.stop(move d)
-        assert reading(mut d) == ""
+        assert reading(mut d, false) == ""
     }
 }
 
@@ -707,9 +712,9 @@ test "debugger: with lldb, a program given files in place of a terminal writes t
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], true)? else { return }
-        if std.os.windows() { assert with_thread(move d) { mut d => reading(mut d) } == ""; return }
+        if std.os.windows() { assert with_thread(move d) { mut d => reading(mut d, true) } == ""; return }
         defer Debugger.stop(move d)
-        assert reading(mut d) == ""
+        assert reading(mut d, true) == ""
     }
 }
 
@@ -752,7 +757,7 @@ test "debugger: with a thread of its own, what a program writes to its files com
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("asks")?, ASKS)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [8] }], true)? else { return }
-        assert with_thread(move d) { mut d => reading(mut d) } == ""
+        assert with_thread(move d) { mut d => reading(mut d, true) } == ""
         let path = project(t.join("odd")?, ODD)?
         let .Some(d) = session(.Lldb, parent(path) ?? "", [], true)? else { return }
         assert with_thread(move d) { mut d => oddities(mut d) } == ""
@@ -1721,6 +1726,67 @@ test "debugger: one that never answers is ended, and it is said" {
         let pid = std.sys.Fs.read_text(note)?.trim().clone()
         wait_until(5000) { is_over(pid) }
         assert std.num.parse_u64(pid)? > 1 && is_over(pid) && d.phase == .Idle && d.wake() is .None
+    }
+}
+
+/// Sends a signal to a process, with the system's own command.
+fn signals(name: str, pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    for a in ["-${name}", pid.clone()] { std.sys.arg(mut cmd, a) }
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    o.status is .Code { code } && code == 0
+}
+
+/// A session with a debugger that, once the program has stopped and been sent on, no longer moves: the system
+/// holds it. Returns what was wrong: that is to be told, once, and to be of no matter when it comes back.
+fn stuck(speaks: Speaks, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let real = on_hand(speaks)
+    if real.is_empty() { return "" }
+    let w = Wrong {}
+    let path = project(join(dir, "stuck"), SLOW)?
+    let note = join(dir, "its-number")
+    // It says its number and becomes the debugger.
+    let words = std.text.join(["'${a}'" for a in real[0].args], " ")
+    let d = session_with(parent(path) ?? "", [Adapter { env: real[0].env.clone(), ..not_one(speaks, "echo $$$$ > '${note}'; exec '${real[0].program}' ${words}") }], [Stops { path: path.clone(), lines: [11] }], 0)?
+    defer Debugger.stop(move d)
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("it stops", in_words(got), "stopped breakpoint at main.blood:11 in probe.main")
+    d.mark([])
+    d.go()
+    got.clear()
+    let _ = pump(mut d, 1000, mut got) { g => is_done(g) }
+    w.same("and goes on", in_words(got).replace("marked main.blood:\n", ""), "running\n")
+    let pid = std.sys.Fs.read_text(note)?.trim().clone()
+    if !signals("STOP", pid) { return "it cannot be held" }
+    got.clear()
+    d.pause()
+    let begun = std.sys.Clock.now()
+    let _ = pump(mut d, 30000, mut got) { g => g.any { r => r is .Mute } || is_done(g) }
+    let took = (std.sys.Clock.now() - begun) / 1000000
+    w.same("it is said", in_words(got), "mute\n")
+    if took < 5000 || took > 20000 { w.all.push("it was said after ${took} ms\n") }
+    // Not again.
+    got.clear()
+    let _ = pump(mut d, 3000, mut got) { g => is_done(g) }
+    w.same("and only once", in_words(got), "")
+    if !signals("CONT", pid) { return "it cannot be let go" }
+    let _ = pump(mut d, 30000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("back, it has paused the program", in_words(got), "stopped pause at main.blood:")
+    got.clear()
+    d.halt(std.sys.Clock.now())
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.has("and it can be ended", in_words(got), "ended")
+    w.all
+}
+
+test "debugger: one that no longer answers is told of, and what it does if it comes back is taken" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert stuck(if std.os.macos() { .Lldb } else { .Gdb }, t.join("one")?)? == ""
+        if !std.os.macos() { assert stuck(.Lldb, t.join("two")?)? == "" }
     }
 }
 

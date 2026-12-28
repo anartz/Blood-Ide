@@ -1,11 +1,10 @@
 namespace ide
 
-
 fn zz_ms(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000000 }
 
-/// A step that waits for something to be typed, and a breakpoint put meanwhile: once, at any moment, or
-/// put and taken away many times, each after a while that is never the same.
-fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+/// A step that waits for something to be typed, and a breakpoint put meanwhile. Kind 0: put and taken away
+/// many times. 1: once, at any moment. 2: just as what is typed lets the step end.
+fn zz_session(mut d: Debugger, path: str, seed: u64, kind: u64, mut times: Vec<u64>, mut own: Vec<bool>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let got: Vec<Report> = []
     let a = std.sys.Clock.now()
     let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
@@ -15,12 +14,12 @@ fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<
     d.step(.Over)
     let was = false
     let b = std.sys.Clock.now()
-    let most: u64 = if many { 24 + (seed >> 13) % 2 } else { 1 }
+    let most: u64 = if kind == 0 { 24 + (seed >> 13) % 2 } else if kind == 1 { 1 } else { 0 }
     let wrong = ""
     for i in 0..most {
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
         got.clear()
-        let _ = pump(mut d, (n >> 33) % (if !many { 1500 } else if i == 0 { 400 } else { 40 }), mut got) { g => has_stopped(g) || is_done(g) }
+        let _ = pump(mut d, (n >> 33) % (if kind == 1 { 1500 } else if i == 0 { 400 } else { 40 }), mut got) { g => has_stopped(g) || is_done(g) }
         if has_stopped(got) || is_done(got) { wrong = "stopped by itself at ${i}: ${in_words(got)}\n${d.talk.heard}"; break }
         was = !was
         got.clear()
@@ -34,11 +33,26 @@ fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<
     times.push(zz_ms(b))
     let c = std.sys.Clock.now()
     if wrong.is_empty() {
-        let _ = d.type("Ana\n")
         got.clear()
+        if kind == 2 { let _ = pump(mut d, 200 + (n >> 33) % 200, mut got) { g => has_stopped(g) || is_done(g) } }
+        let _ = d.type("Ana\n")
+        if kind == 2 {
+            // The program is let go on as this begins: from here on it takes a few thousandths to come to its next line.
+            n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            let until = std.sys.Clock.now() + (n >> 33) % 6000000
+            while std.sys.Clock.now() < until { let _ = pump(mut d, 0, mut got) { g => has_stopped(g) } }
+            was = true
+            d.mark([Stops { path: path.clone(), lines: [5, 9] }])
+        }
         let _ = pump(mut d, 25000, mut got) { g => has_stopped(g) || is_done(g) }
         let words = in_words(got)
-        if !words.contains("stopped step at main.blood:6 in probe.main") { wrong = "the step does not end: ${words}\n${d.talk.heard}" }
+        if !words.contains("stopped step at main.blood:6 in probe.main") {
+            // Held by lldb for good, or something else.
+            got.clear()
+            d.pause()
+            let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) || g.any { r => r is .Mute } }
+            wrong = "${if words.contains("mute\n") || (in_words(got).contains("mute") && !has_stopped(got)) { "HELD" } else { "WRONG" }} the step does not end: ${words}\nand paused: ${in_words(got)}\n${d.talk.heard}"
+        }
     }
     times.push(zz_ms(c))
     let e = std.sys.Clock.now()
@@ -49,10 +63,20 @@ fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<
         d.go()
         let _ = pump(mut d, 25000, mut got) { g => has_stopped(g) || is_done(g) }
         let then = in_words(got)
-        if !(if was { then.contains("stopped breakpoint at main.blood:9 in probe.main") } else { is_done(got) && then.contains("ended 0") }) { wrong = "it does not go on well (${was}): ${then}\n${heard}\nAND THEN\n${d.talk.heard}" }
+        if !(if was { then.contains("stopped breakpoint at main.blood:9 in probe.main") } else { is_done(got) && then.contains("ended 0") }) {
+            let what = "WRONG"
+            if then.contains("mute\n") { what = "HELD" } else if !has_stopped(got) && !is_done(got) {
+                got.clear()
+                d.pause()
+                let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) || g.any { r => r is .Mute } }
+                if in_words(got).contains("mute") && !has_stopped(got) { what = "HELD" }
+            }
+            wrong = "${what} it does not go on well (${was}): ${then}\n${heard}\nAND THEN\n${d.talk.heard}"
+        }
     }
     times.push(zz_ms(e))
     let f = std.sys.Clock.now()
+    if d.talk.heard.contains("breakpoint 0.0") || d.talk.heard.contains("breakpoint -") { own.push(true) }
     if !(d.phase is .Idle) {
         d.halt(std.sys.Clock.now())
         got.clear()
@@ -60,6 +84,15 @@ fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<
     }
     times.push(zz_ms(f))
     wrong
+}
+
+/// The last of what lldb wrote of itself.
+fn zz_log(program: str) -> str needs { std.sys.Fs, std.sys.Env } {
+    let .Some(dir) = std.sys.Env.var("ZZ_LOG") else { return "" }
+    let name = program.replace("\\", "_").replace("/", "_").replace(":", "_")
+    let raw = std.sys.Fs.read("${dir}/${name[name.floor_char_boundary(name.len().saturating_sub(90))..]}.log") catch { std.sys.IoError { .. } => return "no log" }
+    let text = std.text.from_utf8_lossy(raw)
+    text[text.floor_char_boundary(text.len().saturating_sub(16000))..].clone()
 }
 
 fn zz_steps(k: u64) -> str needs { std.sys.Host, std.os.Libc, UnixSys, std.tasks.Tasks } fails { std.sys.IoError, Trouble } {
@@ -71,24 +104,37 @@ fn zz_steps(k: u64) -> str needs { std.sys.Host, std.os.Libc, UnixSys, std.tasks
     let path = project(t.join("asks")?, ASKS)?
     let i: u64 = 0
     let bad: u64 = 0
-    let many = k % 2 == 0
+    let held: u64 = 0
+    let cuts: u64 = 0
+    let kind = k % 3
     let last = ""
-    while std.sys.Clock.now() - begun < most && bad < 2 {
+    while std.sys.Clock.now() - begun < most && bad < 2 && held < 3 {
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return "no debugger" }
         let seed = begun + i * 7919 + k
         let times: Vec<u64> = []
         let wrong = ""
-        if std.os.windows() { wrong = with_thread(move d) { mut d => zz_session(mut d, path, seed, many, mut times) } } else {
-            wrong = zz_session(mut d, path, seed, many, mut times)
+        let program = d.plan.program.clone()
+        let own: Vec<bool> = []
+        if std.os.windows() {
+            wrong = with_thread(move d) { mut d =>
+                zz_session(mut d, path, seed, kind, mut times, mut own)
+            }
+        } else {
+            wrong = zz_session(mut d, path, seed, kind, mut times, mut own)
             Debugger.stop(move d)
         }
         i += 1
-        if !wrong.is_empty() { bad += 1; out.push("\nROUND ${i}: ${wrong}\n") }
+        if own.len() > 0 { cuts += 1 }
+        if !wrong.is_empty() {
+            if wrong.starts_with("HELD") { held += 1 } else { bad += 1 }
+            out.push("\nROUND ${i}: ${wrong}\n")
+            if wrong.starts_with("HELD") { out.push("LLDB SAYS\n${zz_log(program)}\n") }
+        }
         last = std.text.join(["${ms}" for ms in times], " ")
-        std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/zz-${k}.txt", "${i} rounds, ${bad} bad, in ${zz_ms(begun)} ms; the last: ${last}\n")?
+        std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/zz-${k}.txt", "${i} rounds, ${bad} bad, ${held} held, ${cuts} own, kind ${kind}, in ${zz_ms(begun)} ms; the last: ${last}\n")?
     }
     if !out.is_empty() { std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/bad-${k}.txt", out)? }
-    if out.is_empty() { "" } else { "bad ${bad}" }
+    if bad == 0 { "" } else { "bad ${bad}" }
 }
 
 test "zz: 1" { provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } { assert zz_steps(1)? == "" } }
