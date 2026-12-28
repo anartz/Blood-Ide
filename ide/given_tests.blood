@@ -1,0 +1,237 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of the arguments a program is started with and of what is typed for it.
+namespace ide
+
+/// One that says what it is given, a line each, and greets whoever it reads until there are no more.
+const GREETS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    for a in std.os.args() { std.sys.Stdio.write_out("[${a}]\n")? }
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        std.sys.Stdio.write_out("name? ")?
+        let line = lines.next_line() catch { _ => .None }
+        if line is .Some(name) { std.sys.Stdio.write_out("Hello, ${name}!\n")? } else { break }
+    }
+    std.sys.Stdio.write_out("Goodbye.\n")?
+}
+"#
+
+/// Arguments of every kind that somebody could get wrong on the way: with spaces, empty, with quotes,
+/// with what a Unix shell or a Windows one would take for something else, and starting as if they
+/// were the compiler's own.
+const HARD: str = r#"one "two  three" "" 'say "hi"' "it's" a\b\ "c d\" $HOME * 50% -x -- --release ñandú"#
+
+fn hard_ones() -> Vec<str> {
+    ["one", "two  three", "", "say \"hi\"", "it's", "a\\b\\", "c d\\", "$$HOME", "*", "50%", "-x", "--", "--release", "ñandú"]
+}
+
+fn answer_name(mut app: App, text: str) { if std.mem.take(mut app.naming) is .Some(n) { n.field.set(text); app.naming = .Some(move n) } }
+
+test "arguments: they are told apart by spaces, except between quotes" {
+    let all: [(str, Vec<str>); 10] = [
+        ("", []), ("   ", []), ("one", ["one"]), (" one  two ", ["one", "two"]), ("\"one two\" three", ["one two", "three"])
+        ("''", [""]), ("a\"b c\"d", ["ab cd"]), ("\"'\" '\"'", ["'", "\""]), ("ñ\"€ \"", ["ñ€ "]), ("C:\\a\\b.txt \"C:\\my files\\\"", ["C:\\a\\b.txt", "C:\\my files\\"])
+    ]
+    for (text, wanted) in all { assert arguments_in(text) == .Some(wanted.clone()) }
+    for text in ["\"", "'", "one \"two", "it's", "\"a' "] { assert arguments_in(text) is .None }
+    assert arguments_in(HARD) == .Some(hard_ones())
+}
+
+test "arguments: whatever they are, written between quotes they are read the same" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let parts = ["a", " ", "'", "\\", "ñ", "-", "$$", "€", "*", "%"]
+        let (all, text): (Vec<str>, str) = ([], "")
+        for _ in 0..t.pick(6) {
+            let one = ""
+            for _ in 0..t.pick(5) { one.push(parts[t.pick(10)]) }
+            text.push(std.text.repeat(" ", 1 + t.pick(3)))
+            text.push("\"${one}\"")
+            all.push(move one)
+        }
+        arguments_in(text) == .Some(all)
+    }
+}
+
+test "arguments: they are asked for each program, kept, and given to it when it runs" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("probe")?, "namespace probe\n\npub fn main() {}\n")?
+        let alone = t.join("alone.blood")?
+        std.sys.write_text(alone, "namespace script\n\npub fn main() {}\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, settled: true }
+        // In a folder without a package there is no program.
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .None && app.notice.contains("package.blood")
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Name(.Given))
+        assert app.notice == "" && app.naming is .Some(n) && n.name == "probe.main" && n.field.value == ""
+        answer_name(mut app, "one \"two")
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .Some(n) && n.trouble == "There is a quote that is not closed." && app.given.is_empty()
+        answer_name(mut app, std.text.repeat("a", MOST_GIVEN + 1))
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .Some(n) && n.trouble.starts_with("It is too long") && app.given.is_empty()
+        // Of what is pasted, the lines come together.
+        answer_name(mut app, " one\n\"two three\"\t ")
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .None && app.given.len() == 1 && app.given[0].text == "one \"two three\"" && app.typing
+
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .Some(job) && job.args == ["--no-color", "run", "probe.main", "--", "one", "two three"]
+        assert app.console.lines[0] == "$$ blood --no-color run probe.main -- one \"two three\""
+        app.job = .None
+        command_over(mut app)
+        // Neither checking nor testing it has any.
+        for action in [Action.Check, Action.Test] {
+            let _ = send(mut app, .Start(action))
+            assert app.job is .Some(job) && job.args.len() == 3 && !app.can_type()
+            app.job = .None
+            command_over(mut app)
+        }
+
+        // A file by itself has its own.
+        let _ = send(mut app, .Open(alone.clone()))
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .Some(n) && n.name == "alone.blood" && n.field.value == ""
+        answer_name(mut app, "three")
+        let _ = send(mut app, .NameDone)
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .Some(job) && job.args == ["--no-color", "run", alone.clone(), "--", "three"]
+        app.job = .None
+        command_over(mut app)
+
+        // They are there another day, and they follow the folder if it changes its name.
+        let file = t.join("kept/memory.txt")?
+        assert remember(app, file)
+        let later = App { tree: Tree { root: t.path().clone() }, settled: true }
+        let _ = bring_back(mut later, recall(file))
+        assert later.given == app.given && later.given.len() == 2
+        follow_rename(mut later, t.join("probe")?, t.join("other")?)
+        assert later.given_to(t.join("other")?) == "one \"two three\"" && later.given_to(t.join("probe")?) == ""
+        // And with nothing written there are none.
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .Some(n) && n.field.value == "three"
+        answer_name(mut app, " ")
+        let _ = send(mut app, .NameDone)
+        assert app.given.len() == 1 && app.given_to(alone) == ""
+        // Another folder has nothing to do with them.
+        std.sys.Fs.make_dir_all(t.join("empty")?)?
+        open_folder(mut app, t.join("empty")?)
+        assert app.given.is_empty()
+    }
+}
+
+/// Starts what F5 starts and has it go on until `done`, or for a while if it never is. Returns what the output shows.
+fn go_until(mut app: App, mut p: pty.Pty, done: str -> bool from { done }) -> str needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let begun = std.sys.Clock.now()
+    loop {
+        let over = p.try_wait() is .Some(_)
+        app.pass_on(mut p)
+        let news = false
+        let quiet = app.hear(mut p, mut bytes, mut news)
+        let shown = std.text.join(app.console.lines, "\n")
+        if done(shown) || (over && quiet) || std.sys.Clock.now() - begun > 25000000000 { return shown }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "arguments: a program started with F5 gets them as they are, and reads what is typed for it" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("probe")?, GREETS)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Name(.Given))
+        answer_name(mut app, HARD)
+        let _ = send(mut app, .NameDone)
+        assert !app.can_type()
+        let _ = send(mut app, .Start(.Run))
+        assert app.can_type()
+        let .Some(job) = std.mem.take(mut app.job) else { fail std.sys.IoError { kind: .NotFound, path: "job" } }
+        let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay([("NO_COLOR", "1")]), size: pty.WinSize.new(ROWS, COLS) }
+        let p = pty.Pty.spawn("blood", job.args, options)?
+        defer { let _ = pty.Pty.kill_and_close(move p) }
+        // Typed before it has even been built: it finds it when it starts to read.
+        for name in ["Ana", "ñandú"] {
+            app.sight.typed.set(name)
+            let _ = send(mut app, .Bug(.TypedSend))
+            assert app.sight.typed.value == ""
+        }
+        let shown = go_until(mut app, mut p) { s => s.contains("Hello, Ana!") && s.contains("name? ") }
+        for one in hard_ones() { assert shown.contains("[${one}]") }
+        let _ = send(mut app, .Bug(.TypedEnd))
+        let last = go_until(mut app, mut p) { s => s.contains("Goodbye.") }
+        assert last.contains("Hello, Ana!") && last.contains("Goodbye.") && app.telling.is_empty()
+        // Once it is over there is nobody to type to.
+        command_over(mut app)
+        assert !app.can_type()
+        app.sight.typed.set("late")
+        let _ = send(mut app, .Bug(.TypedSend))
+        assert app.telling.is_empty()
+    }
+}
+
+test "arguments: what is typed for a program that does not read does not pile up without end" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, running: true, reads: true }
+        let line = std.text.repeat("a", 6000)
+        for _ in 0..20 {
+            app.sight.typed.set(line)
+            let _ = send(mut app, .Bug(.TypedSend))
+        }
+        assert app.telling.len() <= MOST_TYPED && app.telling.len() > MOST_TYPED - 12000
+        // What did not fit is still there to be sent later, and it is said.
+        assert app.sight.typed.value == line && app.notice == "The program is not reading what is typed for it."
+    }
+}
+
+/// What a program that is debugged says it was given.
+fn telling_it(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+    let w = Wrong {}
+    let wanted = ""
+    for one in hard_ones() { wanted.push("[${one}]\n") }
+    w.same("what it was given", wrote_text(got), wanted)
+    w.has("how it ended", in_words(got), "ended 0\n")
+    w.all
+}
+
+/// A session with one of the debuggers of a kind that are here, for a program that says what it is given.
+fn session_given(speaks: Speaks, dir: str) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let path = project(dir, "namespace probe\n\npub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {\n    for a in std.os.args() { std.sys.Stdio.write_out(\"[$${a}]\\n\")? }\n}\n")?
+    let with = on_hand(speaks)
+    if with.is_empty() { return .None }
+    let plan = plan_in(parent(path) ?? "", move with)?
+    plan.args = arguments_in(HARD) ?? []
+    let d = Debugger.new(.En)
+    d.start(move plan, std.sys.Clock.now())
+    .Some(move d)
+}
+
+test "arguments: a program debugged with gdb gets them as they are" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let .Some(d) = session_given(.Gdb, t.join("probe")?)? else { return }
+        defer Debugger.stop(move d)
+        assert telling_it(mut d) == ""
+    }
+}
+
+test "arguments: a program debugged with lldb gets them as they are" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let .Some(d) = session_given(.Lldb, t.join("probe")?)? else { return }
+        if std.os.windows() { assert with_thread(move d) { mut d => telling_it(mut d) } == ""; return }
+        defer Debugger.stop(move d)
+        assert telling_it(mut d) == ""
+    }
+}

@@ -87,6 +87,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | F8 | Test (`blood test`) |
 | F5 | Run (`blood run`), or go on when the debugger has it stopped |
 | F6 | Run it under the debugger, or pause it |
+| Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
 | F9, or a click on the margin | Put or take away a breakpoint |
 | F10, F11, Shift+F11 | While it is stopped: next line, into the function, out of it (⌘', ⌘; and ⇧⌘; on a Mac) |
 | Shift+F5 | Stop whatever is running |
@@ -146,7 +147,12 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   it under the debugger. It stops at your breakpoints, when you pause it, and where it was about to
   fail. The column on the left then shows the functions it is in and their variables: click a function
   to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
-  read all of it. Under the output you can type for the program.
+  read all of it.
+- While a program runs, with F5 or with F6, you can type for it under the output: Enter sends the line,
+  and Ctrl+D says that there is nothing more to read.
+- The arguments of the program (Shift+F6) are written as they would be after its name: with spaces
+  between them, and between quotes if they have spaces inside. Nothing else means anything, neither `$`
+  nor `*` nor `\`. Each program has its own, and Fleam remembers them with the folder.
 - Brackets and quotes close by themselves as you open them, unless there is something right after. Writing
   the one that closes goes past it, erasing takes both if there is nothing inside, and with text selected
   they go around it.
@@ -156,12 +162,9 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 
 ## What it does not do yet
 
-- Replace in all the files of the project at once: only in the open one.
-- Go to definitions inside Blood's library, or list where a name is used: Blood's language server
-  does not tell.
+- Go to definitions inside Blood's library: Blood's language server does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
-- Send text to a program started with F5. With F6 you can.
-- Debug the tests, give the program arguments, change a variable, or stop only when something is true.
+- Debug the tests, change a variable, or stop only when something is true.
 - Show in the debugger the variable of a `for` that goes through texts or structures, or what is inside an
   `Option` or an `enum`: Blood does not describe them to debuggers yet.
 - Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
@@ -196,6 +199,7 @@ The IDE's code is in `ide/`:
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
 | `uses.blood` | Where a name is used, which it asks of a language server of its own |
+| `rename.blood` | Changing a name wherever it is used, once Blood has seen that it can be |
 | `sweep.blood` | A change in many files at once, done and undone in all of them or in none |
 | `commands.blood` | The list of everything that can be done, and the keys of each |
 | `errors.blood` | The errors in the output, to mark them on the code |
@@ -206,6 +210,7 @@ The IDE's code is in `ide/`:
 | `dap.blood` | The conversation with `gdb` or `lldb` |
 | `values.blood` | What a debugger says of a value, the way Blood writes it |
 | `dwarf.blood` | A correction to the program's symbols, for `lldb` to show its variables |
+| `given.blood` | The arguments of the program, and what is typed for it |
 | `terminal.blood` | The terminal of the program that is debugged |
 | `watching.blood` | The debugger in the window |
 | `app.blood` | Window state and appearance |

@@ -30,11 +30,12 @@ pub enum Answer { Cancel, Save, Discard }
 
 /// What a name is being written for.
 @derive(Copy, Eq)
-pub enum Act { File, Folder, Rename, Word }
+pub enum Act { File, Folder, Rename, Word, Given }
 
 /// A name being written. `at` is the folder where something new goes, or what is to be renamed: of a word of the
-/// code, the word itself, which is at `spot`.
-pub struct Naming { act: Act, at: str, spot: Pos = Pos {}, field: ui.TextField = ui.TextField {}, trouble: str = "" }
+/// code, the word itself, which is at `spot`; and of the arguments of a program, where it is, and `name` is
+/// what it is called.
+pub struct Naming { act: Act, at: str, name: str = "", spot: Pos = Pos {}, field: ui.TextField = ui.TextField {}, trouble: str = "" }
 
 /// What is about to be deleted. A folder says how many files it has inside.
 pub struct Doomed { path: str, files: Option<u64> = .None }
@@ -135,6 +136,13 @@ pub struct App {
     /// The folder of the last command: the paths in its errors start there.
     cwd: str = ""
     running: bool = false
+    /// It reads what is typed for it, which waits here until it does.
+    reads: bool = false
+    telling: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// The arguments of each program, the last one that was changed at the end, and how many times
+    /// any has been.
+    given: Vec<Given> = []
+    gave: u64 = 0
     stop: bool = false
     /// The file requested at startup: it opens once the window is running, so that it gets the keyboard.
     first: Option<str> = .None
@@ -225,6 +233,7 @@ pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std
     app.search = .None
     app.uses = .None
     app.sweep = .None
+    app.given.clear()
     app.sweeping = false
     app.show_hits = false
     app.tree.refresh()
@@ -587,6 +596,9 @@ pub fn resync(mut app: App) needs { std.sys.Fs } {
 pub fn command_over(mut app: App) needs { std.sys.Fs } {
     app.running = false
     app.stop = false
+    app.reads = false
+    app.telling.clear()
+    app.sight.typed = ui.TextField {}
     resync(mut app)
     mark_faults(mut app)
     app.insight.reread = true
@@ -629,6 +641,7 @@ fn ask_name(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs }
 fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     let .Some(n) = std.mem.take(mut app.naming) else { return }
     if n.act is .Word { finish_word(mut app, move n, mut cmds); return }
+    if n.act is .Given { finish_given(mut app, move n, mut cmds); return }
     if n.act is .Rename {
         // A tab that is still open for something that is gone would end up with the same path.
         let to = join(parent(n.at) ?? ".", n.field.value)
@@ -689,6 +702,7 @@ fn follow_rename(mut app: App, from: str, to: str) {
         app.sweep = .Some(move s)
     }
     for i in 0..app.stops.len() { if moved(app.stops[i].path, from, to) is .Some(next) { app.stops[i].path = move next } }
+    for i in 0..app.given.len() { if moved(app.given[i].at, from, to) is .Some(next) { app.given[i].at = move next } }
     app.tree.renamed(from, to)
     app.index.renamed(from, .Some(to.clone()))
     app.find.stale = true
@@ -772,21 +786,33 @@ fn go_to_hit(mut app: App, i: u64, area: Area) -> bool needs { std.sys.Fs } {
     true
 }
 
+/// What is in view, which says what is checked, tested or run: the open file or, with none, the folder.
+fn App.here(app: App) -> str { if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() } }
+
 fn start(mut app: App, action: Action) needs { std.sys.Fs } {
     if app.running || !save_all(mut app, false) { return }
     for d in app.docs { if d.buf.dirty() { app.notice = app.lang.say("${d.name} is no longer on disk and has not been saved.", "${d.name} ya no está en el disco y no se ha guardado.") } }
     // What you see when starting the command is what gets compiled.
     resync(mut app)
-    let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
-    let job = job_for(action, target) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let job = job_for(action, app.here()) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
     app.console = Console {}
     app.show_hits = false
-    app.console.note("$ blood ${std.text.join(job.args, " ")}")
+    let line = "$$ blood ${std.text.join(job.args, " ")}"
+    if action is .Run {
+        let text = app.given_to(job.at)
+        if !text.is_empty() {
+            line.push(" -- ${text}")
+            job.args.push("--")
+            job.args.append_move(arguments_in(text) ?? [])
+        }
+    }
+    app.console.note(line)
     app.out_follow = true
     app.cwd = job.cwd.clone()
     app.job = .Some(move job)
     app.running = true
     app.stop = false
+    app.reads = action is .Run
 }
 
 /// Says so if something could not be copied: whoever pastes it later would get something else.
@@ -976,7 +1002,11 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .PickFolder => { app.picking = PICKER && !app.running }
         .Name(act) => {
             app.notice = ""
-            if act is .Word { ask_word(mut app, mut cmds) } else { ask_name(mut app, act, mut cmds) }
+            match act {
+                .Word => ask_word(mut app, mut cmds)
+                .Given => ask_given(mut app, mut cmds)
+                _ => ask_name(mut app, act, mut cmds)
+            }
         }
         .NameEdit(change) => {
             let .Some(n) = std.mem.take(mut app.naming) else { return }
@@ -1315,6 +1345,7 @@ fn draw_naming(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
         .Folder => l.say("New folder", "Carpeta nueva")
         .Rename => l.say("Rename ${relative(root, n.at)}", "Renombrar ${relative(root, n.at)}")
         .Word => l.say("Change `${n.at}` in the whole project", "Cambiar `${n.at}` en todo el proyecto")
+        .Given => l.say("Arguments of ${n.name}", "Argumentos de ${n.name}")
     }
     ui.kit.dialog(mut v, "name", true, title, .Dark, .NameCancel) { mut v => draw_name(mut v, n, root, l) }
 }
@@ -1325,15 +1356,19 @@ fn draw_name(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
         let st = label_style(mut v, 0x8b8b95u32, 12.0)
         v.text("where", l.say("In ${where}", "En ${where}"), st)
     }
+    if n.act is .Given {
+        let st = label_style(mut v, 0x8b8b95u32, 12.0)
+        v.text("how", l.say("With spaces between them. What has spaces inside goes between quotes.", "Separados por espacios. Lo que lleve espacios dentro va entre comillas."), st)
+    }
     let st = input_style(mut v, v.scope_id().child("field"), n.field.value.is_empty())
-    v.text_field("field", l.say("Name", "Nombre"), n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
+    v.text_field("field", if n.act is .Given { l.say("Arguments", "Argumentos") } else { l.say("Name", "Nombre") }, n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
     v.on_key(.Enter, ui.Mods {}, .NameDone)
     if !n.trouble.is_empty() {
         let st = label_style(mut v, 0xf47067u32, 12.0)
         v.text("trouble", n.trouble, st)
     }
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", if n.act is .Rename { l.say("Rename", "Renombrar") } else if n.act is .Word { l.say("Change", "Cambiar") } else { l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .NameDone)
+        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .NameDone)
         ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .NameCancel)
     }
 }
