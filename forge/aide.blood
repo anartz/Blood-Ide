@@ -1,0 +1,104 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A made-up assistant, for trying the one of the IDE on any system and with no account: it speaks the
+/// protocol as a real one does, and what it does is always the same. Told anything, it reads `main.blood`
+/// through the IDE, changes a word of it, asks leave to run something, and leaves in `aide.txt` what it was
+/// answered. It runs nothing.
+namespace forge
+
+/// What it changes in the file, and what it puts there.
+const BEFORE: str = "{ Red, Green }"
+const AFTER: str = "{ Red, Green, Blue }"
+
+/// What it has been told so far: the folder, and which question it has to answer when it is done.
+struct Pretend { dir: str = "", prompt: str = "", out: std.bytes.Bytes }
+
+/// What there is in a message, or nothing if it is not there or is something else.
+fn inside(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
+
+fn told(c: std.json.Cursor, key: str) -> str { if (try c.opt_str(key)).ok() is .Some(.Some(text)) { text.clone() } else { "" } }
+
+/// A text as it goes in a message.
+fn as_told(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+    std.text.from_utf8_lossy(out)
+}
+
+fn Pretend.send(mut p: Pretend, rest: str) {
+    p.out.push_str("{\"jsonrpc\":\"2.0\",")
+    p.out.push_str(rest)
+    p.out.push_str("}\n")
+}
+
+fn Pretend.asks(mut p: Pretend, id: u64, method: str, rest: str) { p.send("\"id\":${id},\"method\":\"${method}\",\"params\":{\"sessionId\":\"s1\",${rest}}") }
+
+fn Pretend.tells(mut p: Pretend, update: str) { p.send("\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{${update}}}") }
+
+fn Pretend.says(mut p: Pretend, text: str) { p.tells("\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":${as_told(text)}}") }
+
+/// It has nothing more to do with what it was told.
+fn Pretend.done(mut p: Pretend) {
+    let id = std.mem.take(mut p.prompt)
+    p.send("\"id\":${id},\"result\":{\"stopReason\":\"end_turn\"}")
+}
+
+/// Reads a message, and leaves in `out` what it answers. Gives what it was answered when it asked leave.
+fn Pretend.hear(mut p: Pretend, line: [u8]) -> Option<str> {
+    let c = std.json.Cursor.new(line)
+    // As it came: it is given back, and nothing else.
+    let id = if inside(c, "id") is .Some(i) { if (try i.raw()).ok() is .Some(raw) { std.text.from_utf8_lossy(raw) } else { "" } } else { "" }
+    let file = as_told("${p.dir}/main.blood")
+    match told(c, "method") {
+        "initialize" => p.send("\"id\":${id},\"result\":{\"protocolVersion\":1,\"agentCapabilities\":{}}")
+        "session/new" => {
+            p.dir = if inside(c, "params") is .Some(q) { told(q, "cwd").replace("\\", "/") } else { "" }
+            p.send("\"id\":${id},\"result\":{\"sessionId\":\"s1\"}")
+        }
+        "session/prompt" => {
+            p.prompt = id
+            p.asks(100, "fs/read_text_file", "\"path\":${file}")
+        }
+        "" => {
+            let .Some(r) = inside(c, "result") else {
+                p.says("That could not be done.")
+                p.done()
+                return .None
+            }
+            match id {
+                "100" => p.asks(101, "fs/write_text_file", "\"path\":${file},\"content\":${as_told(told(r, "content").replace(BEFORE, AFTER))}")
+                "101" => p.asks(102, "session/request_permission", "\"toolCall\":{\"toolCallId\":\"t1\",\"title\":\"See that it is right\",\"kind\":\"execute\",\"status\":\"pending\",\"rawInput\":{\"command\":\"blood check .\"}},\"options\":[{\"optionId\":\"yes\",\"name\":\"Yes\",\"kind\":\"allow_once\"},{\"optionId\":\"no\",\"name\":\"No\",\"kind\":\"reject_once\"}]")
+                "102" => {
+                    let chosen = if inside(r, "outcome") is .Some(o) { told(o, "optionId") } else { "" }
+                    p.says("Done: `main.blood` has one more colour.")
+                    p.done()
+                    return .Some(chosen)
+                }
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    .None
+}
+
+/// Speaks until whoever started it closes its input.
+fn aide() needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+    let p = Pretend { out: std.bytes.Bytes.new() }
+    let heard = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut heard) catch { e => fail Trouble { text: "${e}" } }
+        if n == 0 { return }
+        let whole: Vec<u8> = heard.view_of().to_vec()
+        heard.clear()
+        let from: u64 = 0
+        for at in 0..whole.len() {
+            if whole[at] != 10u8 { continue }
+            if p.hear(whole[from..at]) is .Some(chosen) { write("${p.dir}/aide.txt", chosen)? }
+            from = at + 1
+        }
+        heard.push_bytes(whole[from..whole.len()])
+        std.sys.Stdio.write_out(p.out.view_of()) catch { e => fail Trouble { text: "${e}" } }
+        p.out.clear()
+    }
+}
