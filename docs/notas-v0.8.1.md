@@ -6,6 +6,7 @@
 - **On Windows, types with the same name no longer get mixed up.** When a structure had another one inside with the same name, from another file, the debugger could take one for the other. Now each is shown as what it is.
 - **F5 no longer gives up when something else is being built.** If Blood was building another program at that same moment, one of the two could stop with `object changed under the build`, with nothing wrong in your code. Fleam now says so and builds it again.
 - **A step no longer ends halfway.** With LLDB, on Windows above all, putting or taking away a breakpoint just when a step was about to end could leave it on the same line, as if it had not moved. Now it ends where it has to.
+- **If the debugger stops answering, Fleam says so.** Until now a debugger that got stuck looked like a program that never came back. Now, some ten seconds after asking it for a pause in vain, Fleam tells you, and that the way out is to end the session.
 - **The same Macs as before.** Blood 0.0.23 and later ask for macOS 14.4 or newer. Fleam still opens on macOS 10.15 with an Intel processor and on macOS 11 with Apple Silicon, and the compiler for Intel Macs still builds programs for them.
 - **Blood's compiler on its own,** for Intel Macs and PCs without AVX2, is 0.0.25 too. They are the files that start with `Blood-`. It is not an official build: if your computer can use [theirs](https://github.com/anomalyco/blood), use theirs. You do not need these files for Fleam.
 
@@ -35,6 +36,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - The debugger does not show the variable of a `for` that goes through texts or structures, nor what is inside an `Option` or an `enum`: Blood does not describe them to debuggers yet.
 - On Windows, a list of your own structures only says how many it has. Lists of numbers and of texts open.
 - On Mac, the debugger cannot tell apart two types with the same name, and to it all tuples have the same one. It says so.
+- On Windows, LLDB itself can get stuck in the middle of a step, very rarely, and mostly with the computer very busy. LLVM has already put it right in its code, but no released version has it yet.
 - LLDB reads your own `~/.lldbinit`, as it always does. Files of that kind that a project brings are not run.
 - On Windows and Linux it is built for PCs from 2011 onwards, but it has not been tested on a real computer that old.
 - It does not run on Windows 7 or 8, nor on macOS on a 2011 Mac. That Mac can use it with Linux.
@@ -47,6 +49,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **En Windows, los tipos con el mismo nombre ya no se confunden.** Si una estructura llevaba dentro otra llamada igual, de otro archivo, el depurador podía tomar una por la otra. Ahora enseña cada una como lo que es.
 - **F5 ya no se rinde si se está compilando otra cosa.** Si Blood compilaba otro programa en ese mismo momento, uno de los dos podía pararse con `object changed under the build`, sin nada malo en tu código. Ahora Fleam lo dice y lo compila otra vez.
 - **Un paso ya no se queda a la mitad.** Con LLDB, sobre todo en Windows, poner o quitar un punto de parada justo cuando un paso iba a terminar podía dejarlo en la misma línea, como si no se hubiera movido. Ahora termina donde tiene que terminar.
+- **Si el depurador deja de contestar, Fleam lo dice.** Hasta ahora, un depurador atascado parecía un programa que no volvía nunca. Ahora, unos diez segundos después de pedirle una pausa en vano, Fleam te avisa, y te dice que la salida es terminar la sesión.
 - **Los mismos Mac que antes.** Blood 0.0.23 y las siguientes piden macOS 14.4 o posterior. Fleam se sigue abriendo en macOS 10.15 con procesador Intel y en macOS 11 con Apple Silicon, y el compilador para los Mac con Intel sigue construyendo programas para ellos.
 - **El compilador de Blood, por separado,** para los Mac con Intel y los PC sin AVX2, también es el 0.0.25. Son los archivos que empiezan por `Blood-`. No es una versión oficial: si tu equipo puede usar [la suya](https://github.com/anomalyco/blood), usa la suya. Para Fleam no te hacen falta estos archivos.
 
@@ -76,6 +79,7 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital,
 - El depurador no enseña la variable de un `for` que recorre textos o estructuras, ni lo que hay dentro de un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
 - En Windows, una lista de estructuras tuyas solo dice cuántas tiene. Las de números y textos sí se abren.
 - En Mac, el depurador no distingue dos tipos con el mismo nombre, y para él todas las tuplas se llaman igual. Lo dice.
+- En Windows, el propio LLDB puede quedarse atascado a mitad de un paso, muy rara vez, y sobre todo con el equipo muy cargado. LLVM ya lo ha corregido en su código, pero todavía no hay ninguna versión publicada que lo lleve.
 - LLDB lee tu propio `~/.lldbinit`, como siempre hace. Los archivos de ese tipo que traiga un proyecto no se ejecutan.
 - En Windows y Linux está compilado para PC de 2011 en adelante, pero no se ha probado en un equipo real de esa época.
 - No funciona en Windows 7 ni 8, ni en macOS en un Mac de 2011. En ese Mac sí puede usarse con Linux.
