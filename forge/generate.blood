@@ -6,7 +6,7 @@ namespace forge
 /// Genera en `to` el código de un programa para un sistema. `dir` es el espacio de trabajo en el que está.
 fn generate_one(dir: str, entry: str, s: System, to: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio } fails { Trouble } {
     run(Call { program: "blood", args: ["--no-color", "build", entry.clone(), "--emit", "ir", "--target", s.target(), "-o", to.clone()], dir: dir.clone(), vars: s.vars() })?
-    if s is .MacIntel { mend_folder(to)? }
+    if s is .MacIntel || s is .MacArm64 { mend_folder(to, s)? }
 }
 
 /// El IDE para los tres sistemas y, para cada uno, este mismo programa: tiene que estar antes que Blood
@@ -20,37 +20,89 @@ fn generate(root: str, out: str) needs { std.sys.Fs, std.sys.Process, std.sys.En
     }
 }
 
-// ---- Los Mac con Intel ----
+// ---- Los Mac ----
 
-/// Lo que se ha corregido en el código para los Mac con Intel.
+/// Lo que se ha corregido en el código para un Mac.
 @derive(Copy, Eq)
-struct Mended { stats: u64 = 0, names: u64 = 0 }
+struct Mended { waits: u64 = 0, names: u64 = 0 }
 
 const UNKNOWN: str = " = external hidden constant i8"
 
-/// Corrige el código generado para los Mac con Intel:
-/// - `stat` y sus parientes rellenan ahí todavía la estructura antigua; la que espera Blood es la de los
-///   símbolos que terminan en `$INODE64`.
-/// - LLVM no sabe calcular ahí la distancia a datos de otro archivo. Los nombres de funciones que usan los
-///   mensajes de error se declaran como definiciones débiles: el enlazador se queda con la de verdad.
+/// El macOS más antiguo para el que Blood hace programas si no se le dice otro. Por debajo de 14.4 no admite ninguno.
+const THEIRS: str = "-apple-macosx15.0"
+
+/// Algo del sistema que llegó con macOS 14.4, tal como lo declara el código, y lo mismo hecho aquí con lo que
+/// el sistema tiene desde la 10.12, que es lo que usaba el propio Blood hasta la 0.0.22.
+struct Later { declared: str, instead: str }
+
+fn later() -> Vec<Later> {
+    // El bit 24 es no tocar `errno`, que nadie mira después de estas; el bit 8 es despertarlos a todos.
+    [
+        Later { declared: "declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wait_on_address(ptr %at, i64 %was, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wait(i32 16777217, ptr %at, i64 %was, i32 0)
+  ret i32 %r
+}
+" }
+        Later { declared: "declare i32 @os_sync_wake_by_address_any(ptr, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wake_by_address_any(ptr %at, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wake(i32 16777217, ptr %at, i64 0)
+  ret i32 %r
+}
+" }
+        Later { declared: "declare i32 @os_sync_wake_by_address_all(ptr, i64, i32)", instead: "define linkonce_odr hidden i32 @os_sync_wake_by_address_all(ptr %at, i64 %size, i32 %flags) {
+  %r = call i32 @__ulock_wake(i32 16777473, ptr %at, i64 0)
+  ret i32 %r
+}
+" }
+        // Esta sí deja en `errno` por qué volvió. El tiempo va en millonésimas de segundo y tiene 32 bits:
+        // de lo que no cabe se espera una parte, y se responde como si lo hubieran despertado, que es volver
+        // a mirar y seguir.
+        Later { declared: "declare i32 @os_sync_wait_on_address_with_timeout(i64, i64, i64, i32, i32, i64)", instead: "define linkonce_odr hidden i32 @os_sync_wait_on_address_with_timeout(i64 %at, i64 %was, i64 %size, i32 %flags, i32 %clock, i64 %ns) {
+  %p = inttoptr i64 %at to ptr
+  %up = add i64 %ns, 999
+  %us = udiv i64 %up, 1000
+  %long = icmp ugt i64 %us, 4294967295
+  %fits = select i1 %long, i64 4294967295, i64 %us
+  %for = trunc i64 %fits to i32
+  %r = call i32 @__ulock_wait(i32 1, ptr %p, i64 %was, i32 %for)
+  %said = select i1 %long, i32 0, i32 %r
+  ret i32 %said
+}
+" }
+    ]
+}
+
+/// Corrige el código generado para un Mac:
+/// - Blood espera a otros hilos con funciones que llegaron con macOS 14.4, y lo que se construye aquí funciona
+///   en otros más antiguos: `later` las tiene hechas con otras.
+/// - En uno con Intel, LLVM no sabe calcular la distancia a datos de otro archivo. Los nombres de funciones que
+///   usan los mensajes de error se declaran como definiciones débiles: el enlazador se queda con la de verdad.
 /// `patches/mac-intel.patch` hace lo mismo dentro del compilador de Blood.
-fn mend(text: str, mut m: Mended) -> str {
+fn mend(text: str, intel: bool, mut m: Mended) -> str {
+    let news = later()
     let out = str.with_capacity(text.len() + text.len() / 64)
+    let waits = m.waits
     let at: u64 = 0
     while at < text.len() {
         let end = std.text.find_byte_in(text, at, text.len(), 10u8)
         let next = std.num.min<u64>(end + 1, text.len())
-        // Las líneas que empiezan por `@` son datos: el propio compilador lleva estos nombres en sus textos.
-        if text.byte(at) == '@' {
-            if is_name(text[at..end]) {
-                m.names += 1
-                out.push(text[at..end - UNKNOWN.len()])
-                out.push(" = linkonce hidden constant i8 0")
-                out.push(text[end..next])
+        // Una línea que empieza por `@` son datos, y una que empieza por `declare` dice qué viene de fuera.
+        if intel && text.byte(at) == '@' && is_name(text[at..end]) {
+            m.names += 1
+            out.push(text[at..end - UNKNOWN.len()])
+            out.push(" = linkonce hidden constant i8 0")
+            out.push(text[end..next])
+        } else if text[at..end].starts_with("declare i32 @os_sync_") {
+            let line = text[at..end]
+            let ours: Option<str> = .None
+            for n in news { if line == n.declared || line == "${n.declared} nounwind" { ours = .Some(n.instead.clone()) } }
+            if ours is .Some(made) {
+                m.waits += 1
+                out.push(made)
             } else { out.push(text[at..next]) }
-        } else { mend_calls(text[at..next], mut out, mut m) }
+        } else { out.push(text[at..next]) }
         at = next
     }
+    if m.waits != waits { out.push("declare i32 @__ulock_wait(i32, ptr, i64, i32)\ndeclare i32 @__ulock_wake(i32, ptr, i64)\n") }
     out
 }
 
@@ -64,36 +116,20 @@ fn is_name(line: str) -> bool {
     true
 }
 
-fn mend_calls(line: str, mut out: str, mut m: Mended) {
-    let from: u64 = 0
-    let at: u64 = 0
-    while at < line.len() {
-        at = std.text.find_byte_in(line, at, line.len(), 64u8)
-        if at >= line.len() { break }
-        at += 1
-        for name in ["stat(", "fstat(", "lstat(", "fstatat("] {
-            if line[at..line.len()].starts_with(name) {
-                at += name.len() - 1
-                out.push(line[from..at])
-                out.push("$$INODE64")
-                from = at
-                m.stats += 1
-                break
-            }
-        }
-    }
-    out.push(line[from..line.len()])
-}
-
-fn mend_folder(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
+/// Corrige una carpeta de código para un Mac, y dice en ella cuál es el macOS más antiguo para el que es.
+fn mend_folder(dir: str, s: System) needs { std.sys.Fs, std.sys.Stdio } fails { Trouble } {
     let m = Mended {}
     for name in names(dir)? {
         if !name.ends_with(".ll") { continue }
         let path = join(dir, name)
         let (was, text) = (m, read(path)?)
-        let fixed = mend(text, mut m)
+        let fixed = mend(text, s is .MacIntel, mut m)
+        if fixed.contains("\ndeclare i32 @os_sync_") { fail Trouble { text: "${s.name()}: ${name} le pide a macOS 14.4 algo que aquí no se conoce" } }
         if m != was { write(path, fixed)? }
     }
-    say("mac-intel: ${m.stats} llamadas a stat y ${m.names} nombres")
-    if m.stats == 0 || m.names == 0 { fail Trouble { text: "mac-intel: no había nada que corregir; ¿ha cambiado el código generado?" } }
+    let list = join(dir, "MANIFEST.txt")
+    let text = read(list)?
+    say("${s.name()}: ${m.waits} funciones de macOS 14.4 y ${m.names} nombres")
+    if m.waits == 0 || (s is .MacIntel && m.names == 0) || !text.contains(THEIRS) { fail Trouble { text: "${s.name()}: no había nada que corregir; ¿ha cambiado el código generado?" } }
+    write(list, text.replace(THEIRS, "-apple-macosx${s.oldest()}"))?
 }

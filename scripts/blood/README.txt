@@ -1,4 +1,4 @@
-Blood 0.0.22 for older computers. Unofficial build.
+Blood 0.0.25 for older computers. Unofficial build.
 
 This is the compiler of the Blood language, made by its authors: https://github.com/anomalyco/blood
 anartz has built it for computers that have no official download:
@@ -26,7 +26,8 @@ On a Mac, the system blocks what is not signed by Apple. To let this folder thro
 
 What is different from the official one
 
-- Mac: it generates code that Apple's tools accept for Intel processors.
+- Mac: it generates code that Apple's tools accept for Intel processors, and programs that open on macOS
+  10.15 if MACOSX_DEPLOYMENT_TARGET says so. The official one goes no further back than 14.4.
 - Windows: `--symbols` leaves the tables that a debugger needs.
 - All: they are built without instructions from processors later than 2011.
 The changes and how it is built are in https://github.com/anartz/Blood-Ide, in patches/ and forge/.
