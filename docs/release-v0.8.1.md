@@ -3,6 +3,7 @@
 **New in 0.8.1: Blood 0.0.25**
 - **Fleam comes with Blood 0.0.25,** the latest one. The packages for Windows, Linux and Intel Macs have it inside, and Fleam itself is built with it. 0.8.0 had 0.0.22.
 - **The debugger opens tuples.** It shows what each one has: numbers, texts, lists, structures and other tuples. Your program has to be built with Blood 0.0.25, which describes them to debuggers. Not yet on a Mac, where the debugger takes all tuples for one: there it says so.
+- **On Windows, types with the same name no longer get mixed up.** When a structure had another one inside with the same name, from another file, the debugger could take one for the other. Now each is shown as what it is.
 - **The same Macs as before.** Blood 0.0.23 and later ask for macOS 14.4 or newer. Fleam still opens on macOS 10.15 with an Intel processor and on macOS 11 with Apple Silicon, and the compiler for Intel Macs still builds programs for them.
 - **Blood's compiler on its own,** for Intel Macs and PCs without AVX2, is 0.0.25 too. They are the files that start with `Blood-`. It is not an official build: if your computer can use [theirs](https://github.com/anomalyco/blood), use theirs. You do not need these files for Fleam.
 
@@ -41,6 +42,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 **Novedades de la 0.8.1: Blood 0.0.25**
 - **Fleam trae Blood 0.0.25,** la última. Los paquetes de Windows, Linux y los Mac con Intel la llevan dentro, y el propio Fleam está construido con ella. La 0.8.0 llevaba la 0.0.22.
 - **El depurador abre las tuplas.** Enseña lo que tiene cada una: números, textos, listas, estructuras y otras tuplas. Tu programa tiene que estar construido con Blood 0.0.25, que se las describe a los depuradores. En un Mac todavía no, porque su depurador toma todas las tuplas por una: ahí lo dice.
+- **En Windows, los tipos con el mismo nombre ya no se confunden.** Si una estructura llevaba dentro otra llamada igual, de otro archivo, el depurador podía tomar una por la otra. Ahora enseña cada una como lo que es.
 - **Los mismos Mac que antes.** Blood 0.0.23 y las siguientes piden macOS 14.4 o posterior. Fleam se sigue abriendo en macOS 10.15 con procesador Intel y en macOS 11 con Apple Silicon, y el compilador para los Mac con Intel sigue construyendo programas para ellos.
 - **El compilador de Blood, por separado,** para los Mac con Intel y los PC sin AVX2, también es el 0.0.25. Son los archivos que empiezan por `Blood-`. No es una versión oficial: si tu equipo puede usar [la suya](https://github.com/anomalyco/blood), usa la suya. Para Fleam no te hacen falta estos archivos.
 
