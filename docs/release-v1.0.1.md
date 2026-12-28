@@ -4,7 +4,7 @@
 - **You can put back what the assistant writes by itself.** Claude Agent writes to the files on its own, and until now “Changes” did not have that. Now it does: one file, or everything. What you have written meanwhile in other lines stays. If Fleam cannot tell for sure what there was before, it leaves the file alone and says so.
 - **What it answers reads well.** Bold, lists, titles and names of the code, instead of asterisks and backticks. The pieces of code have the colours of the editor, and are still copied with one click.
 - **Choose its mode from Fleam.** At the bottom right it says in which one it works: ask before each change, plan first, and so on. A click shows the ones it has. Those that ask nothing are its own, and you decide.
-- **Write to it without waiting.** What you send while it starts, or while it is at something, goes as soon as it can be told. If you stop it, or it fails, your text comes back to where you wrote it.
+- **Write to it without waiting.** What you send while it starts, or while it is at something, goes as soon as it can be told. If you stop it, it fails, or it asks you to sign in first, your text comes back to where you wrote it.
 - **The command it wants to run is told once.** When it asked for permission, some showed it twice.
 - **“expected exactly one build entry”, explained.** Blood says that when it does not find where your program begins. Fleam now adds what is missing and in which file: nearly always, a line with `namespace`.
 
@@ -34,7 +34,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Linux:** the packages that the included `.sh` file installs. If the last one you used came with 0.6.0 or earlier, run the new one once: the window needs others now.
 
 **Limits**
-- Claude Agent has been tried with a real account, on Linux. Codex, Gemini CLI and OpenCode, with their own programs but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Blood-Ide/issues).
+- Claude Agent has been tried with a real account, on Linux. On Windows and on an Intel Mac, without one: that it starts, and tells how to sign in. Codex, Gemini CLI and OpenCode, with their own programs but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Blood-Ide/issues).
 - On a Mac, debugging needs Xcode 16 or its command line tools, version 16 or later.
 - The debugger does not show the variable of a `for` that goes through texts or structures, nor what is inside an `Option` or an `enum`: Blood does not describe them to debuggers yet.
 - On Windows, a list of your own structures only says how many it has. Lists of numbers and of texts open.
@@ -50,7 +50,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Puedes devolver lo que el asistente escribe por su cuenta.** Claude Agent escribe él mismo en los archivos, y hasta ahora eso no estaba en «Cambios». Ahora sí: un archivo, o todos. Lo que hayas escrito tú mientras tanto en otras líneas se queda. Si Fleam no puede saber con seguridad qué había antes, no toca el archivo y te lo dice.
 - **Lo que contesta se lee bien.** Negritas, listas, títulos y nombres del código, en vez de asteriscos y comillas raras. Los trozos de código llevan los colores del editor, y se siguen copiando con un clic.
 - **Elige su modo desde Fleam.** Abajo a la derecha dice en cuál trabaja: preguntar antes de cada cambio, hacer primero un plan… Con un clic salen los que tiene. Los que no preguntan nada son suyos, y decides tú.
-- **Escríbele sin esperar.** Lo que envías mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir. Si lo paras, o falla, tu texto vuelve a donde lo escribiste.
+- **Escríbele sin esperar.** Lo que envías mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir. Si lo paras, falla, o te pide que inicies sesión antes, tu texto vuelve a donde lo escribiste.
 - **La orden que quiere ejecutar sale una sola vez.** Al pedir permiso, algunos la enseñaban repetida.
 - **«expected exactly one build entry», explicado.** Blood dice eso cuando no encuentra dónde empieza tu programa. Fleam añade ahora qué falta y en qué archivo: casi siempre, una línea con `namespace`.
 
@@ -80,7 +80,7 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital,
 - **Linux:** los paquetes que instala el archivo `.sh` incluido. Si el último que usaste venía con la 0.6.0 o una anterior, ejecuta el nuevo una vez: la ventana necesita ahora otros.
 
 **Límites**
-- Claude Agent se ha probado con una cuenta de verdad, en Linux. Codex, Gemini CLI y OpenCode, con sus propios programas pero sin cuenta; los demás, solo con el protocolo. Si el tuyo hace algo raro, [cuéntalo](https://github.com/anartz/Blood-Ide/issues), por favor.
+- Claude Agent se ha probado con una cuenta de verdad, en Linux. En Windows y en un Mac con Intel, sin cuenta: que arranca, y que dice cómo iniciar sesión. Codex, Gemini CLI y OpenCode, con sus propios programas pero sin cuenta; los demás, solo con el protocolo. Si el tuyo hace algo raro, [cuéntalo](https://github.com/anartz/Blood-Ide/issues), por favor.
 - En un Mac, depurar necesita Xcode 16 o sus herramientas de línea de comandos, versión 16 o posterior.
 - El depurador no enseña la variable de un `for` que recorre textos o estructuras, ni lo que hay dentro de un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
 - En Windows, una lista de estructuras tuyas solo dice cuántas tiene. Las de números y textos sí se abren.
