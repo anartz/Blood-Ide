@@ -4,7 +4,8 @@
 ///
 /// Solo los archivos de la carpeta abierta, lleven a donde lleven los enlaces de una ruta. Lo que está abierto se dice
 /// como está en la pantalla, con lo que no se ha guardado. Y no se escribe nada encima de algo que el asistente no ha
-/// visto, para que no se pierda lo que escribe entretanto quien usa el editor. Lo que cambia se puede devolver.
+/// así que lo que escriba mientras tanto quien usa el editor no se pierde. Lo que cambia se puede devolver,
+/// también lo que escribe por su cuenta, siempre que lo cuente.
 namespace ide
 
 /// Como mucho se guarda este texto para devolver lo que ha cambiado, en bytes, y tantos archivos.
@@ -13,12 +14,15 @@ const MOST_CHANGED: u64 = 1000
 
 /// Un archivo que ha cambiado: lo que había en él antes, o nada si no había archivo, y lo que dejó. Y
 /// cuántas líneas han entrado y salido.
-@derive(Eq)
-pub struct Altered { path: str, before: Option<str>, after: str, came: u64 = 0, gone: u64 = 0 }
+///
+/// De uno que ha cambiado por su cuenta, `own`, solo están los cambios, uno tras otro, en `swaps`: lo que había
+/// antes se saca de lo que hay ahora.
+pub struct Altered { path: str, before: Option<str> = .None, after: str = "", came: u64 = 0, gone: u64 = 0, own: bool = false, swaps: Vec<Swap> = [] }
 
 /// Lo que ha hecho con los archivos. `seen` son los que se le han dicho o ha escrito, con lo que distingue
-/// su texto de cualquier otro.
-pub struct Errands { changes: Vec<Altered> = [], seen: Vec<(str, u64)> = [] }
+/// su texto de cualquier otro. `absent`, los que estaba a punto de cambiar y no estaban. Y `past`, cuántas cosas
+/// se hicieron en las conversaciones de antes de esta, cuyos cambios siguen aquí.
+pub struct Errands { changes: Vec<Altered> = [], seen: Vec<(str, u64)> = [], absent: Vec<str> = [], past: u64 = 0 }
 
 /// Un archivo de la carpeta abierta del que ha dado la ruta: cómo lo llama el editor, y desde la carpeta.
 pub struct Located { path: str, name: str }
@@ -159,27 +163,187 @@ fn settled(mut app: App, path: str, text: Option<str>) {
     look_again(mut app)
 }
 
+/// Si el archivo no estaba antes de él.
+pub fn Altered.fresh(c: Altered) -> bool { if c.own { c.swaps.len() > 0 && c.swaps[0].old is .None && c.swaps[0].sure } else { c.before is .None } }
+
 /// Cuántas líneas entran y salen de lo que había a lo que hay.
 fn Altered.count(mut c: Altered) {
-    let (came, gone): (u64, u64) = (0, 0)
-    let old: Vec<str> = if c.before is .Some(b) && !b.is_empty() { lines_in(b) } else { [] }
-    for h in compare(old, if c.after.is_empty() { [] } else { lines_in(c.after) }) { came += h.made; gone += h.lost }
-    c.came = came
-    c.gone = gone
+    let r = rewrite_of("", c.before, c.after)
+    c.came = r.came
+    c.gone = r.gone
 }
 
-/// Recuerda un cambio. De un archivo que cambia muchas veces, lo que cuenta es cómo era la primera.
+/// Lo mismo, de uno que ha cambiado por su cuenta: en total, o en cada cambio si no se sabe lo que había.
+fn Altered.weigh(mut c: Altered, now: str) {
+    c.came = 0
+    c.gone = 0
+    if back_from(now, c.swaps) is .Some(was) {
+        let r = rewrite_of("", was, now)
+        c.came = r.came
+        c.gone = r.gone
+        return
+    }
+    for s in c.swaps {
+        let r = rewrite_of("", s.old, s.new)
+        c.came += r.came
+        c.gone += r.gone
+    }
+}
+
+/// Un texto con `new`, unas líneas enteras de él, como `old` otra vez, en `many` sitios. Nada si no están ahí esas
+/// mismas veces, ni más ni menos.
+fn swapped(text: str, new: str, old: str, many: u64) -> Option<str> {
+    if text == new { return if many == 1 { .Some(old.clone()) } else { .None } }
+    let less: u64 = if new.ends_with("\n") && old.ends_with("\n") { 1 } else { 0 }
+    let (from, to) = (new[0..new.len() - less].clone(), old[0..old.len() - less].clone())
+    if from.is_empty() { return .None }
+    let (out, done, found) = ("", 0u64, 0u64)
+    let at: u64 = 0
+    while at < text.len() {
+        let i = std.text.find_from(text, from, at) catch { NotFound {} => break }
+        let end = i + from.len()
+        if (i == 0 || text.byte(i - 1) == '\n') && (end == text.len() || text.byte(end) == '\n') {
+            found += 1
+            // Uno encima de otro: podría ser cualquiera de los dos.
+            if found > many || i < done { return .None }
+            out.push(text[done..i])
+            out.push(to)
+            // Sin nada en su sitio, su última línea no se queda como una vacía.
+            done = if to.is_empty() && end < text.len() { end + 1 } else { end }
+        }
+        // El siguiente empieza en otra línea.
+        at = line_end(text, i) + 1
+    }
+    if found != many { return .None }
+    out.push(text[done..text.len()])
+    .Some(move out)
+}
+
+/// Lo que había en un archivo antes de unos cambios, `.Some(.None)` si no había archivo, sacado de lo que hay ahora.
+/// Nada si no se puede saber con seguridad: otro ha cambiado las mismas líneas desde entonces, por ejemplo.
+fn back_from(now: str, swaps: Vec<Swap>) -> Option<Option<str>> {
+    // Los cambios se cuentan con finales de línea normales, sean los que sean los del archivo.
+    let windows = uses_crlf(now)
+    let text = if windows { now.replace("\r\n", "\n") } else { now.clone() }
+    if text.contains("\r") { return .None }
+    let undone = std.Vec.filled<bool>(swaps.len(), false)
+    for k in 0..swaps.len() {
+        let i = swaps.len() - 1 - k
+        if undone[i] { continue }
+        let s = swaps[i]
+        let new = s.new.replace("\r\n", "\n")
+        let .Some(old) = s.old else {
+            // Antes de eso no hay nada.
+            return if s.sure && i == 0 && text == new { .Some(.None) } else { .None }
+        }
+        // Lo mismo en muchos sitios, todo a la vez: uno a uno, no se sabría cuál era.
+        let many: u64 = 0
+        for j in 0..i + 1 { if !undone[j] && swaps[j].by == s.by && swaps[j].new == s.new && swaps[j].old == s.old { undone[j] = true; many += 1 } }
+        text = swapped(text, new, old.replace("\r\n", "\n"), many)?
+    }
+    .Some(.Some(if windows { text.replace("\n", "\r\n") } else { move text }))
+}
+
+/// La conversación ha terminado. Lo que cambió se queda, y nada de lo que venga en otra trata de ello.
+pub fn Errands.part(mut e: Errands, feats: u64) {
+    e.seen.clear()
+    e.absent.clear()
+    e.past += feats
+}
+
+/// Está a punto de cambiar un archivo por su cuenta: si está ahí no se sabrá después.
+pub fn Errands.near(mut e: Errands, root: str, path: str) needs { std.sys.Fs } {
+    let p = place_for(path, root) catch { Refused { .. } => return }
+    e.absent.retain { a => a != p.path }
+    if !taken(p.path) && e.absent.len() < MOST_CHANGED { e.absent.push(p.path.clone()) }
+}
+
+/// Dice lo que ha cambiado por su cuenta en algo que ha hecho, `feat`. Los archivos de la carpeta abierta se recuerdan,
+/// para devolverlos. Puede decirlo otra vez de otra manera, más exacta: la última es la que cuenta.
+pub fn Errands.told(mut e: Errands, root: str, feat: u64, swaps: Vec<Swap>) needs { std.sys.Fs } {
+    let by = e.past + feat
+    let known: Vec<str> = []
+    let places: Vec<(str, u64)> = []
+    for c in mut e.changes {
+        for i in 0..c.swaps.len() {
+            if c.swaps[i].by != by { continue }
+            if !places.any({ p => p.0 == c.path }) { places.push((c.path.clone(), i)) }
+            if c.swaps[i].old is .None && c.swaps[i].sure { known.push(c.path.clone()) }
+        }
+        c.swaps.retain { s => s.by != by }
+    }
+    let texts: Vec<(str, str)> = []
+    for s in swaps {
+        if s.old == .Some(s.new.clone()) { continue }
+        let p = place_for(s.path, root) catch { Refused { .. } => continue }
+        if !texts.any({ t => t.0 == p.path }) {
+            let now = load(p.path) catch { Trouble { .. } => continue }
+            texts.push((p.path.clone(), move now))
+        }
+        let now = ""
+        for t in texts { if t.0 == p.path { now = t.1.clone() } }
+        let sure = s.old is .Some(_) || e.absent.contains(p.path) || known.contains(p.path)
+        let new = Swap { path: p.path.clone(), old: s.old.clone(), new: s.new.clone(), by, sure }
+        let at = e.changes.len()
+        for i in 0..e.changes.len() { if e.changes[i].path == p.path { at = i } }
+        if at < e.changes.len() && !e.changes[at].own {
+            // Escrito a través del editor, ya se recuerda: esto es cómo lo cuenta él.
+            if e.changes[at].after == now { continue }
+            // O ha seguido desde ahí por su cuenta. Si ha sido otro, lo que cuenta es esto.
+            if back_from(now, [new.clone()]) == .Some(.Some(e.changes[at].after.clone())) {
+                e.changes[at].after = move now
+                e.changes[at].count()
+                continue
+            }
+            let _ = e.changes.remove(at) catch { NotFound {} => continue }
+            at = e.changes.len()
+        }
+        if at == e.changes.len() { e.changes.push(Altered { path: p.path.clone(), own: true }) }
+        // Cada uno donde estaba, si ya lo había contado antes: se deshacen del último al primero.
+        let to = e.changes[at].swaps.len()
+        for p in mut places { if p.0 == e.changes[at].path && p.1 < to { to = p.1; p.1 += 1 } }
+        e.changes[at].swaps.insert(to, move new) catch { NotFound {} => continue }
+    }
+    e.changes.retain { c => !c.own || !c.swaps.is_empty() }
+    for c in mut e.changes { for t in texts { if c.own && t.0 == c.path { c.weigh(t.1) } } }
+    e.trim()
+}
+
+/// Si dijo lo bastante para devolverlo.
+pub fn Altered.can_go_back(c: Altered) -> bool {
+    for i in 0..c.swaps.len() { if c.swaps[i].old is .None && (i > 0 || !c.swaps[i].sure) { return false } }
+    true
+}
+
+/// Recuerda un cambio. De un archivo que cambia muchas veces, lo que cuenta es cómo estaba la primera, salvo que
+/// otro lo haya cambiado en medio: entonces es como lo dejó ese otro, para que lo suyo no se pierda.
 fn Errands.keep(mut e: Errands, path: str, move before: Option<str>, after: str) {
-    for c in mut e.changes { if c.path == path { c.after = after.clone(); c.count(); return } }
+    for c in mut e.changes {
+        if c.path != path { continue }
+        if c.own {
+            let known: Option<Option<str>> = if before is .Some(b) { back_from(b, c.swaps) } else { .None }
+            c.before = known ?? move before
+            c.swaps.clear()
+            c.own = false
+        } else if before != .Some(c.after.clone()) { c.before = move before }
+        c.after = after.clone()
+        c.count()
+        return
+    }
     if before is .Some(b) { if b == after { return } }
     let new = Altered { path: path.clone(), before: move before, after: after.clone() }
     new.count()
     e.changes.push(move new)
-    // Los más viejos se van cuando hay demasiado.
+    e.trim()
+}
+
+/// Los cambios más viejos se van cuando hay demasiado.
+fn Errands.trim(mut e: Errands) {
     let (size, first): (u64, u64) = (0, e.changes.len())
     while first > 0 {
         let c = e.changes[first - 1]
         size += c.after.len() + if c.before is .Some(b) { b.len() } else { 0 }
+        for s in c.swaps { size += s.new.len() + if s.old is .Some(o) { o.len() } else { 0 } }
         if first < e.changes.len() && (size > MOST_ALTERED || e.changes.len() - first >= MOST_CHANGED) { break }
         first -= 1
     }
@@ -189,16 +353,23 @@ fn Errands.keep(mut e: Errands, path: str, move before: Option<str>, after: str)
     for c in move old { if i >= first { e.changes.push(move c) }; i += 1 }
 }
 
-/// Devuelve un archivo a como era antes de que lo cambiara, si nadie más lo ha hecho desde entonces.
+/// Devuelve un archivo a como estaba antes de que lo cambiara, si nadie más lo ha hecho desde entonces. De uno que
+/// cambió por su cuenta, lo que vuelve es lo que cambió: lo demás se queda como está.
 pub fn put_back(mut app: App, mut e: Errands, path: str) needs { std.sys.Fs } fails { Trouble } {
     let at = e.changes.len()
     for i in 0..e.changes.len() { if e.changes[i].path == path { at = i } }
     if at == e.changes.len() { return }
     let now = now_says(app, path) catch { r => { let Refused { why, .. } = move r; fail why } }
-    if now is .Some(text) && text != e.changes[at].after {
-        fail Trouble { en: "${short(path)} has changed since the assistant wrote it: it has not been put back.", es: "${short(path)} ha cambiado desde que lo escribió el asistente: no se ha devuelto." }
+    let was = e.changes[at].before.clone()
+    let other = false
+    if !e.changes[at].own { if now is .Some(text) { other = text != e.changes[at].after } } else {
+        // Lo que no está guardado podría tratar de las mismas líneas, o ser de antes de que escribiera.
+        if doc_of(app, path) is .Some(i) { if app.docs[i].buf.dirty() { fail Trouble { en: "${short(path)} has changes that are not saved: it has not been put back.", es: "${short(path)} tiene cambios sin guardar: no se ha devuelto." } } }
+        let known: Option<Option<str>> = if taken(path) { back_from(load(path)?, e.changes[at].swaps) } else { .None }
+        if known is .Some(w) { was = w } else { other = true }
     }
-    if e.changes[at].before is .Some(before) { leave_in(mut app, path, before)? } else if now is .Some(_) {
+    if other { fail Trouble { en: "${short(path)} has changed since the assistant wrote it: it has not been put back.", es: "${short(path)} ha cambiado desde que lo escribió el asistente: no se ha devuelto." } }
+    if move was is .Some(before) { leave_in(mut app, path, before)? } else if now is .Some(_) {
         erase(path)?
         // Con su pestaña abierta sigue habiendo algo que mirar: es como si nunca se hubiera guardado.
         settled(mut app, path, .None)

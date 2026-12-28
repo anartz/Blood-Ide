@@ -5,7 +5,7 @@
 namespace ide
 
 /// La versión que se le dice al asistente.
-pub const VERSION: str = "1.0.0"
+pub const VERSION: str = "1.0.1"
 /// De una conversación muy larga se enseñan más o menos tantas líneas: las últimas.
 const MOST_TOLD_LINES: u64 = 6000
 /// De lo que dice algo que ha hecho, como mucho tantas líneas.
@@ -20,9 +20,18 @@ const LOOK_NS: u64 = 500000000
 @derive(Copy, Eq, Show)
 pub enum Tone { Plain, Mine, Head, Code, Quiet, Good, Bad, Goes, Comes, Leads, Copies }
 
+/// Cómo destaca un trozo de una línea del resto: como código de alguna clase, o porque se dice más alto o como un
+/// nombre del código.
+@derive(Copy, Eq, Show)
+pub enum Ink { Code(Role), Loud, Named }
+
+/// Un trozo de una línea, `from..to` en bytes, que destaca.
+@derive(Copy, Eq, Show)
+pub struct Dab { from: u64, to: u64, ink: Ink }
+
 /// Una línea de la conversación, antes de doblarla para que quepa. `lead` es el sitio de un archivo al que lleva, si es
-/// una de esas: cuál de `leads`.
-pub struct Uttered { text: str, tone: Tone = .Plain, lead: Option<u64> = .None }
+/// uno de esos: cuál de `leads`. `dabs` son los trozos que destacan, en orden.
+pub struct Uttered { text: str, tone: Tone = .Plain, lead: Option<u64> = .None, dabs: Vec<Dab> = [] }
 
 /// Aquello para lo que espera una respuesta: si puede hacer algo suyo, o si el editor
 /// escribe por él en un archivo que no es como los demás.
@@ -48,6 +57,9 @@ pub enum Helper {
     Answer { id: str, choice: str }
     /// Lo que está abierto va con lo que se le dice, o no.
     With(bool)
+    /// Enseña los modos en que puede trabajar, o no, y hace que trabaje en uno.
+    Modes(bool)
+    WorkIn(str)
     /// Escribe el nombre de algo que se le puede decir que haga.
     Trick(str)
     Scroll { top: u64, follow: bool }
@@ -85,6 +97,8 @@ pub struct Parley {
     todo: Vec<Wish> = []
     errands: Errands = Errands {}
     changes: bool = false
+    /// Los modos en que puede trabajar están a la vista, para elegir uno.
+    modes: bool = false
     /// La conversación como se dibuja, y de qué versión de ella es.
     lines: Vec<Uttered> = []
     leads: Vec<(str, u64)> = []
@@ -102,14 +116,30 @@ fn talk_field() -> ui.Id { ui.key("root").child("app").child("body").child("talk
 
 fn other_field() -> ui.Id { ui.key("root").child("app").child("body").child("talk").child("offers").child("other").child("line") }
 
+/// Lo que al final no se le pudo decir vuelve a donde se escribió.
+fn Parley.reclaim(mut p: Parley) {
+    let .Some(chat) = std.mem.take(mut p.chat) else { return }
+    let c = move chat
+    let text = std.mem.take(mut c.unsaid)
+    p.chat = .Some(move c)
+    if !text.is_empty() { p.field.set(if p.field.value.trim().is_empty() { move text } else { "${text} ${p.field.value}" }) }
+}
+
 /// Acaba la conversación. Lo que había pedido ya no sirve de nada.
 fn Parley.part(mut p: Parley) {
+    if std.mem.take(mut p.chat) is .Some(chat) {
+        let c = move chat
+        c.unhold()
+        p.errands.part(c.feats.len())
+        p.chat = .Some(move c)
+    }
+    p.reclaim()
+    p.modes = false
     p.chat = .None
     p.start = .None
     p.parting = true
     p.pleas.clear()
     p.todo.clear()
-    p.errands.seen.clear()
     p.drawn = .None
     p.lines.clear()
     p.leads.clear()
@@ -233,6 +263,8 @@ fn see_to(mut app: App, now: u64) -> bool needs { std.sys.Fs } {
                 app.parley.changes = false
                 news = true
             }
+            .Near { path } => e.near(root, path)
+            .Changed { feat, swaps } => { e.told(root, feat, swaps); news = true }
             .Read { id, path, from, lines } => {
                 if !c.waits_for(id) { continue }
                 let text = read_for(app, mut e, root, path, from, lines) catch { Refused { why, code } => { c.refuse(id, why.en, code); continue } }
@@ -303,6 +335,12 @@ pub fn on_helper(mut app: App, move what: Helper, mut cmds: ui.Cmds<Msg>) needs 
         .Hush => stop_it(mut app)
         .Answer { id, choice } => answer_plea(mut app, id, choice, mut cmds)
         .With(on) => { app.parley.with = on; write_to_it(mut app, mut cmds) }
+        .Modes(shown) => { app.parley.modes = shown; write_to_it(mut app, mut cmds) }
+        .WorkIn(mode) => {
+            app.with_chat { mut c => c.work_in(mode) }
+            app.parley.modes = false
+            write_to_it(mut app, mut cmds)
+        }
         .Trick(name) => {
             app.parley.field.set("/${name} ")
             write_to_it(mut app, mut cmds)
@@ -320,7 +358,7 @@ pub fn on_helper(mut app: App, move what: Helper, mut cmds: ui.Cmds<Msg>) needs 
         .PutBack(path) => put_these_back(mut app, [move path])
         .PutAllBack => {
             let paths: Vec<str> = []
-            for c in app.parley.errands.changes { paths.push(c.path.clone()) }
+            for c in app.parley.errands.changes { if c.can_go_back() { paths.push(c.path.clone()) } }
             put_these_back(mut app, paths)
         }
         .Copy(text) => app.copied(ui.engine.host_clipboard_write(app.host, text))
@@ -371,7 +409,7 @@ fn say_it(mut app: App) {
     let text = app.parley.field.value.clone()
     let with: Vec<About> = if app.going() is .Some(a) { [a] } else { [] }
     let said = false
-    app.with_chat { mut c => said = c.say(text, with) }
+    app.with_chat { mut c => said = c.say(text, move with) }
     if !said { return }
     app.parley.field = ui.TextField {}
     app.parley.follow = true
@@ -447,11 +485,20 @@ fn put_these_back(mut app: App, paths: Vec<str>) needs { std.sys.Fs } {
 /// De la orden para la que pide permiso, como mucho se puede leer esto antes de contestar: se dice que falta el resto.
 const MOST_ASKED: u64 = 65536
 
+/// Si dos textos dicen lo mismo, sin mirar cómo están espaciados.
+fn same_words(a: str, b: str) -> bool {
+    let (x, y): (Vec<str>, Vec<str>) = ([], [])
+    for w in a.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() { x.push(w.clone()) } }
+    for w in b.replace("\n", " ").replace("\t", " ").split(" ") { if !w.is_empty() { y.push(w.clone()) } }
+    x == y
+}
+
 /// Lo que hay que leer antes de dejarle hacer algo: lo que dice que es, la orden y los archivos, enteros.
 fn told_of_feat(d: Feat, choices: Vec<Choice>, root: str, l: Lang) -> Vec<Uttered> {
     let t = Telling { root: root.clone(), l }
     t.add(l.say("It asks whether it may:", "Pregunta si puede:"), .Head)
-    if !d.title.is_empty() { t.each(d.title, .Plain) }
+    // Muchos ponen la propia orden como nombre de lo que hacen: con una vez basta.
+    if !d.title.is_empty() && !same_words(d.title, d.command) { t.each(d.title, .Plain) }
     if d.aim is .Run && d.command.is_empty() { t.add(l.say("It does not say what it would run.", "No dice qué ejecutaría."), .Bad) }
     if !d.command.is_empty() {
         let end = d.command.floor_char_boundary(std.num.min<u64>(d.command.len(), MOST_ASKED))
@@ -478,6 +525,7 @@ fn told_of_file(app: App, p: Located, text: str, root: str) -> Vec<Uttered> need
 
 /// Vuelve a juntar las líneas de la conversación, si ha cambiado desde que se juntaron.
 fn Parley.retell(mut p: Parley, root: str) {
+    p.reclaim()
     let .Some(c) = p.chat else { return }
     if p.drawn == .Some(c.rev) { return }
     let t = Telling { root: root.clone(), l: c.lang }
@@ -510,12 +558,17 @@ fn Parley.retell(mut p: Parley, root: str) {
             if c.works_in() is .Some((mode, about)) {
                 t.gap()
                 let what = if about.is_empty() { "" } else { " (${about})" }
-                t.quiet(c.lang.say("It says that it works in the mode “${mode}”${what}. That is changed in its own settings.", "Dice que trabaja en el modo «${mode}»${what}. Eso se cambia en sus propios ajustes."))
+                t.quiet(c.lang.say("It works in the mode “${mode}”${what}. That is changed under this, on the right.", "Trabaja en el modo «${mode}»${what}. Eso se cambia aquí debajo, a la derecha."))
             }
         }
         .Busy => t.quiet(c.lang.say("Working…", "Trabajando…"))
         .Stopping => t.quiet(c.lang.say("Stopping…", "Parando…"))
         .Over => t.each(c.note, .Bad)
+    }
+    if c.held is .Some((text, _)) {
+        t.gap()
+        t.quiet(c.lang.say("As soon as it can be, it will be told:", "En cuanto se pueda, se le dirá:"))
+        t.each(text.trim(), .Mine)
     }
     p.drawn = .Some(c.rev)
     let Telling { lines, leads, .. } = move t
@@ -545,7 +598,7 @@ fn Telling.part(mut t: Telling, c: Chat, p: Passage) {
     match p {
         .Mine(text) => t.each(text, .Mine)
         .Said(text) => t.said(text)
-        .Thought(text) => t.quiet(text.trim())
+        .Thought(text) => for line in text.trim().split("\n") { let (bare, _) = without_signs(line); t.add(bare, .Quiet) }
         .Remark(text) => t.quiet(text)
         .Intents(all) => for i in all {
             let (sign, tone): (str, Tone) = match i.course { .Done => ("✓", .Quiet), .Doing => ("▸", .Head), _ => ("·", .Plain) }
@@ -555,17 +608,173 @@ fn Telling.part(mut t: Telling, c: Chat, p: Passage) {
     }
 }
 
-/// Lo que dice, distinguiendo el código y los títulos.
+/// Lo que dice, escrito en Markdown como hacen todos: el código con sus colores, y los títulos, las listas y lo que
+/// destaca, distinguidos sin los signos que lo dicen.
 fn Telling.said(mut t: Telling, text: str) {
     let code = false
+    let painter = Painter.new("")
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
     for line in text.trim_end().split("\n") {
-        if line.trim_start().starts_with("```") {
+        let bare = line.trim()
+        if bare.starts_with("```") {
             code = !code
-            if code { t.add(t.l.say("Copy the code", "Copiar el código"), .Copies) }
+            if code {
+                painter = Painter.new(bare[3..bare.len()].trim())
+                t.add(t.l.say("Copy the code", "Copiar el código"), .Copies)
+            }
             continue
         }
-        t.add(line, if code { .Code } else if line.starts_with("#") { .Head } else { .Plain })
+        if code {
+            painter.line(line, mut spans, mut parts)
+            let dabs: Vec<Dab> = []
+            for p in parts { if !(p.role is .Text) { dabs.push(Dab { from: p.from, to: p.to, ink: .Code(p.role) }) } }
+            t.lines.push(Uttered { text: line.clone(), tone: .Code, dabs: move dabs })
+            continue
+        }
+        let level: u64 = 0
+        while level < bare.len() && bare.byte(level) == '#' { level += 1 }
+        if level > 0 && level <= 6 && level < bare.len() && bare.byte(level) == ' ' {
+            let (title, _) = without_signs(bare[level..bare.len()].trim())
+            let end = title.len()
+            t.lines.push(Uttered { text: move title, tone: .Head, dabs: [Dab { from: 0, to: end, ink: .Loud }] })
+            continue
+        }
+        if bare == "---" || bare == "***" || bare == "___" { t.add("────────", .Quiet); continue }
+        let lead = line.len() - line.trim_start().len()
+        let item = bare.starts_with("- ") || bare.starts_with("* ") || bare.starts_with("+ ")
+        let quote = bare.starts_with("> ")
+        let start = if item || quote { "${line[0..lead]}${if item { "•" } else { "│" }} " } else { line[0..lead].clone() }
+        let (rest, dabs) = without_signs(if item || quote { bare[2..bare.len()] } else { line[lead..line.len()] })
+        for d in mut dabs { d.from += start.len(); d.to += start.len() }
+        t.lines.push(Uttered { text: "${start}${rest}", tone: if quote { .Quiet } else { .Plain }, dabs: move dabs })
     }
+}
+
+/// Una línea sin los signos de Markdown, y lo que distinguían. Lo que no se cierra se deja como está, y también lo
+/// que solo parece un signo: `2 * 3`, `*.txt`.
+fn without_signs(line: str) -> (str, Vec<Dab>) {
+    let out = ""
+    let dabs: Vec<Dab> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let c = line.byte(at)
+        let from = out.len()
+        if c == '`' {
+            let ticks = at
+            while ticks < line.len() && line.byte(ticks) == '`' { ticks += 1 }
+            if closing_ticks(line, ticks, ticks - at) is .Some(end) {
+                let inside = line[ticks..end]
+                // Un espacio a cada lado solo está para distinguir los signos de lo que hay dentro.
+                if inside.len() > 2 && inside.starts_with(" ") && inside.ends_with(" ") { inside = inside[1..inside.len() - 1] }
+                out.push(inside)
+                dabs.push(Dab { from, to: out.len(), ink: .Named })
+                at = end + (ticks - at)
+                continue
+            }
+            out.push(line[at..ticks])
+            at = ticks
+            continue
+        }
+        if c == '\\' && at + 1 < line.len() && is_sign(line.byte(at + 1)) {
+            out.push(line[at + 1..at + 2])
+            at += 2
+            continue
+        }
+        if c == '*' {
+            let wide: u64 = 1
+            while at + wide < line.len() && line.byte(at + wide) == '*' { wide += 1 }
+            if closing_stars(line, at, wide) is .Some(end) {
+                // Lo que hay dentro puede tener los suyos.
+                let (inside, more) = without_signs(line[at + wide..end])
+                out.push(inside)
+                let done = from
+                for d in more {
+                    if done < from + d.from { dabs.push(Dab { from: done, to: from + d.from, ink: .Loud }) }
+                    dabs.push(Dab { from: from + d.from, to: from + d.to, ink: d.ink })
+                    done = from + d.to
+                }
+                if done < out.len() { dabs.push(Dab { from: done, to: out.len(), ink: .Loud }) }
+                at = end + wide
+                continue
+            }
+            out.push(line[at..at + wide])
+            at += wide
+            continue
+        }
+        if c == '[' {
+            if link_at(line, at) is .Some((name, to, end)) {
+                let (inside, _) = without_signs(name)
+                out.push(inside)
+                // Adónde lleva no se esconde nunca.
+                if to != inside { out.push(" (${to})") }
+                dabs.push(Dab { from, to: out.len(), ink: .Named })
+                at = end
+                continue
+            }
+        }
+        let next = ui.doc.boundary(line, at + 1, .After)
+        out.push(line[at..next])
+        at = next
+    }
+    (out, dabs)
+}
+
+/// Uno de esos a los que Markdown da un significado, que una `\` delante les quita.
+fn is_sign(c: u8) -> bool { c == '*' || c == '`' || c == '_' || c == '#' || c == '[' || c == ']' || c == '<' || c == '>' || c == '|' || c == '~' || c == '\\' }
+
+/// Dónde vuelve a haber esos mismos acentos, y no más.
+fn closing_ticks(line: str, from: u64, many: u64) -> Option<u64> {
+    let at = from
+    while at < line.len() {
+        if line.byte(at) != '`' { at += 1; continue }
+        let end = at
+        while end < line.len() && line.byte(end) == '`' { end += 1 }
+        if end - at == many { return .Some(at) }
+        at = end
+    }
+    .None
+}
+
+/// Una letra o una cifra de las corrientes, o `_`.
+fn in_word(c: u8) -> bool { c < 0x80 && is_word(c) }
+
+/// Dónde se cierran los asteriscos que empiezan en `at`, si abren algo: pegados a lo suyo, por los dos lados, y
+/// nunca en medio de una palabra, de la que un `¡` o una raya no son parte.
+fn closing_stars(line: str, at: u64, wide: u64) -> Option<u64> {
+    let from = at + wide
+    if wide > 3 || from >= line.len() || line.byte(from) == ' ' || (at > 0 && in_word(line.byte(at - 1))) { return .None }
+    let i = from
+    while i + wide <= line.len() {
+        let c = line.byte(i)
+        // Dentro de un trozo de código no se cierra nada.
+        if c == '`' {
+            let end = i
+            while end < line.len() && line.byte(end) == '`' { end += 1 }
+            i = if closing_ticks(line, end, end - i) is .Some(close) { close + end - i } else { end }
+            continue
+        }
+        if c == '\\' { i += 2; continue }
+        if c != '*' { i += 1; continue }
+        let end = i
+        while end < line.len() && line.byte(end) == '*' { end += 1 }
+        let closes = line.byte(i - 1) != ' ' && (end == line.len() || !in_word(line.byte(end)))
+        // Tres juntos cierran los dos: los de dentro van primero.
+        if closes && (end - i == wide || end - i == 3) { return .Some(end - wide) }
+        i = end
+    }
+    .None
+}
+
+/// El nombre de un enlace que empieza en `at`, adónde lleva y dónde termina.
+fn link_at(line: str, at: u64) -> Option<(str, str, u64)> {
+    let shut = std.text.find_from(line, "](", at) catch { NotFound {} => return .None }
+    let name = line[at + 1..shut]
+    if name.is_empty() || name.contains("[") { return .None }
+    let end = std.text.find_from(line, ")", shut) catch { NotFound {} => return .None }
+    let to = line[shut + 2..end]
+    if to.is_empty() || to.contains(" ") { return .None }
+    .Some((name.clone(), to.clone(), end + 1))
 }
 
 /// Cómo se enseña la ruta de un archivo: desde la carpeta si está en ella, y contando lo que no se ve.
@@ -609,7 +818,7 @@ fn Telling.feat(mut t: Telling, d: Feat) {
 }
 
 fn Telling.change(mut t: Telling, r: Rewrite) {
-    t.leading(r.path, .None, if r.fresh { t.l.say("  new, ${r.came} lines", "  nuevo, ${r.came} líneas") } else { "  +${r.came} −${r.gone}" })
+    t.leading(r.path, .None, if r.fresh { if r.came == 1 { t.l.say("  new, 1 line", "  nuevo, 1 línea") } else { t.l.say("  new, ${r.came} lines", "  nuevo, ${r.came} líneas") } } else { "  +${r.came} −${r.gone}" })
     for (fate, text) in r.lines {
         match fate {
             .Stays => t.quiet("    ${text}")

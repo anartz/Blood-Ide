@@ -198,13 +198,15 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - **Es un programa con tus permisos, como cualquier otro que ejecutes.** Puede leer tus archivos, ejecutar
   órdenes y enviar a su empresa lo que lee. Fleam no lo encierra: enseña lo que dice que hace, y te pasa sus
   preguntas con la orden o el archivo entero.
-- Algunos hacen cosas sin preguntar, si no se les dice otra cosa en sus propios ajustes. Si él dice en qué modo
-  trabaja, Fleam lo enseña antes de que le digas nada.
+- Algunos hacen cosas sin preguntar, si no se les dice otra cosa. Si él dice en qué modo trabaja, Fleam lo enseña, y
+  puedes elegir otro ahí mismo: abajo a la derecha de la columna.
+- Lo que le escribes mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir.
 - Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
   hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
   todos. En los archivos abiertos también vale Ctrl+Z.
-- Algunos asistentes escriben en el disco por su cuenta. Eso no está en «Cambios»: Fleam recarga el archivo, y
-  git tiene lo demás.
+- Algunos asistentes escriben en el disco por su cuenta, y cuentan lo que han cambiado. Eso también está en «Cambios»,
+  y se devuelve si Fleam puede saber con seguridad qué había antes; si no, no toca el archivo y lo dice. Lo que hacen
+  con órdenes no está ahí: eso lo tiene git.
 
 ## Lo que aún no hace
 
