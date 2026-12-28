@@ -210,7 +210,11 @@ fn talk_at_random(mut app: App, mut r: Rng, root: str) -> u64 needs { ui.WindowH
         if r.below(5) > 0 { app.with_chat { mut c => { hears(mut c, GREETED); let _ = hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#) } } }
         return 0
     }
-    let path = match r.below(12) { 0 => "${root}/../out", 1 => ".git/config", 2 => join(root, ".git/config"), 3 => "", 4 => join(root, "link/a.blood"), 5 => join(root, "new/deep/x.txt"), _ => join(root, some_file(mut r)) }
+    // It gets somewhere sooner or later, and then it is mostly about what is open.
+    let mood: Mood = if app.parley.chat is .Some(c) { c.mood } else { .Over }
+    if mood is .Over && r.coin() { app.parley.part(); return 0 }
+    if (mood is .Greeting || mood is .Opening) && r.coin() { app.with_chat { mut c => { hears(mut c, GREETED); let _ = hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#) } } }
+    let path = if app.docs.len() > 0 && r.coin() { app.docs[r.below(app.docs.len())].path.clone() } else { match r.below(12) { 0 => "${root}/../out", 1 => ".git/config", 2 => join(root, ".git/config"), 3 => "", 4 => join(root, "link/a.blood"), 5 => join(root, "new/deep/x.txt"), _ => join(root, some_file(mut r)) } }
     if r.coin() {
         let id = r.below(9)
         let line = match r.below(14) {
@@ -220,10 +224,11 @@ fn talk_at_random(mut app: App, mut r: Rng, root: str) -> u64 needs { ui.WindowH
             6 => "{\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}"
             7 => "{\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":${id}}}"
             8 | 9 => read_request(id, path)
-            10 => out_line(mut r)
-            _ => write_request(id, path, content(mut r))
+            10 => out_line(mut r).replace("\n", " ")
+            // One that knows its trade reads a file before it writes it: over what it has not seen, nothing is written.
+            _ => "${read_request(id, path)}\n${write_request(id + 10, path, content(mut r))}"
         }
-        app.with_chat { mut c => { c.back.push_str(line.replace("\n", " ")); c.back.push_str("\n") } }
+        app.with_chat { mut c => { c.back.push_str(line); c.back.push_str("\n") } }
         let wishes: Vec<Wish> = []
         app.with_chat { mut c => wishes.append_move(c.read()) }
         for w in move wishes { app.parley.todo.push(move w) }
@@ -570,54 +575,74 @@ fn seed_files(root: str) needs { std.sys.Fs } {
     std.sys.Fs.symlink(join(root, "src"), join(root, "link")) catch { std.sys.IoError { .. } => return }
 }
 
-test "at random: nothing the window can send stops the editor or loses a text" (seed: u64) {
-    provide { std.sys.Host, ui.WindowHost } {
-        let t = std.r#test.TempDir.new()?
-        defer std.r#test.TempDir.close(move t)?
-        let root = t.path().clone()
-        seed_files(root)
-        let app = App { tree: Tree { root: root.clone() }, cwd: root.clone(), insight: Insight { root: .Some(root.clone()) } }
-        app.tree.refresh()
-        let r = Rng { s: seed * 7919 + 13 }
-        for step in 0..600 {
-            if step % 150 == 149 { seed_files(root) }
-            let before = unsaved(app)
-            let was = if app.docs.len() > 0 { app.docs[app.active].buf.text() } else { "" }
-            let at = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
-            let texts: Vec<str> = []
-            for d in app.docs { texts.push(d.buf.text()) }
-            let what = act(mut app, mut r, root)
-            assert sound(app)
-            // What stands out in the text is always what is being looked for.
-            if app.find.open && app.docs.len() > 0 {
-                assert app.find.hits == find_all(app.docs[app.active].buf, app.find.what.value, app.find.exact)
-            }
-            // Only an edit or an answer may change or drop a text that is not saved.
-            if what == 0 { assert kept(before, unsaved(app)) }
-            // What the assistant writes can be undone, with whatever there was in the window without saving.
-            if what == 4 {
-                assert texts.len() == app.docs.len()
-                for i in 0..texts.len() {
-                    if app.docs[i].buf.text() == texts[i] { continue }
-                    app.docs[i].buf.undo()
-                    assert app.docs[i].buf.text() == texts[i]
-                    app.docs[i].buf.redo()
-                }
-                look_again(mut app)
-                // And nothing of it is out of the folder.
-                assert stamp("${root}/../out") is .None
-            }
-            if what == 3 && app.ask == .Nothing && app.notice.is_empty() && !at.is_empty() {
-                let disk = load(at) catch { Trouble { .. } => "?" }
-                assert disk == was
-            }
-            let v = ui.View.new<Msg>(1024, 760.0 + r.below(500).to_f32(), 520.0 + r.below(300).to_f32())
-            app.shade = if r.coin() { .Light } else { .Dark }
-            draw(app, mut v)
-            // In the light one there is nothing of the other.
-            if app.shade is .Light { assert std.text.join(strays(v), " ") == "" }
+/// Someone at a window for a while, doing anything at all, with everything that has to hold looked at after each
+/// thing. In a `chatty` one it is mostly the assistant that works, while other programs write in the files too.
+fn wander(seed: u64, chatty: bool) needs { ui.WindowHost, std.sys.Fs, std.sys.Env } fails { std.sys.IoError } {
+    let t = std.r#test.TempDir.new()?
+    defer std.r#test.TempDir.close(move t)?
+    let root = t.path().clone()
+    seed_files(root)
+    let app = App { tree: Tree { root: root.clone() }, cwd: root.clone(), insight: Insight { root: .Some(root.clone()) } }
+    app.tree.refresh()
+    let r = Rng { s: seed * 7919 + 13 }
+    for step in 0..600 {
+        if step % 150 == 149 || (chatty && r.below(25) == 0) { seed_files(root) }
+        let before = unsaved(app)
+        let was = if app.docs.len() > 0 { app.docs[app.active].buf.text() } else { "" }
+        let at = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { "" }
+        let texts: Vec<str> = []
+        let names: Vec<str> = [d.path.clone() for d in app.docs]
+        // Those that another program has written in meanwhile: they are read again before the assistant writes in them.
+        let moved: Vec<bool> = []
+        for d in app.docs { texts.push(d.buf.text()); moved.push(stamp(d.path) != d.stamp) }
+        let waiting: u64 = 0
+        for w in app.parley.todo { if w is .Write { .. } { waiting += 1 } }
+        let what = if chatty && r.below(3) > 0 { talk_at_random(mut app, mut r, root) } else { act(mut app, mut r, root) }
+        assert sound(app)
+        // What stands out in the text is always what is being looked for.
+        if app.find.open && app.docs.len() > 0 {
+            assert app.find.hits == find_all(app.docs[app.active].buf, app.find.what.value, app.find.exact)
         }
+        // Only an edit or an answer may change or drop a text that is not saved.
+        if what == 0 { assert kept(before, unsaved(app)) }
+        // What the assistant writes can be undone, with whatever there was in the window without saving.
+        if what == 4 {
+            // A click on what it says may open a file, after those there were.
+            assert texts.len() <= app.docs.len()
+            for i in 0..texts.len() { assert app.docs[i].path == names[i] }
+            for i in 0..texts.len() {
+                if app.docs[i].buf.text() == texts[i] { continue }
+                // One step for each time that it writes: also what had to wait for a question of the window's,
+                // and one more if another program had written in it.
+                let most = 1 + waiting + (if moved[i] { 1u64 } else { 0u64 })
+                let steps: u64 = 0
+                while app.docs[i].buf.text() != texts[i] && steps < most { app.docs[i].buf.undo(); steps += 1 }
+                assert app.docs[i].buf.text() == texts[i]
+                for _ in 0..steps { app.docs[i].buf.redo() }
+            }
+            look_again(mut app)
+            // And nothing of it is out of the folder.
+            assert stamp("${root}/../out") is .None
+        }
+        // With something else open over the code, it does nothing.
+        if what == 3 && !app.busy() && app.notice.is_empty() && !at.is_empty() {
+            let disk = load(at) catch { Trouble { .. } => "?" }
+            assert disk == was
+        }
+        let v = ui.View.new<Msg>(1024, 760.0 + r.below(500).to_f32(), 520.0 + r.below(300).to_f32())
+        app.shade = if r.coin() { .Light } else { .Dark }
+        draw(app, mut v)
+        // In the light one there is nothing of the other.
+        if app.shade is .Light { assert std.text.join(strays(v), " ") == "" }
     }
+}
+
+test "at random: nothing the window can send stops the editor or loses a text" (seed: u64) {
+    provide { std.sys.Host, ui.WindowHost } { wander(seed, false)? }
+}
+
+test "at random: an assistant that does not stop loses no text, and nothing of its is out of the folder" (seed: u64) {
+    provide { std.sys.Host, ui.WindowHost } { wander(seed, true)? }
 }
 
 test "at random: any output can be read for errors" (seed: u64) {
