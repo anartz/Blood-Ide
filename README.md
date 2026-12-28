@@ -100,6 +100,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl++, Ctrl+-, Ctrl+0 | A bigger letter for the code, a smaller one, and the usual one. Also Ctrl and the wheel |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
+| Shift+F12 | See where the name is used, in the whole project |
 | Alt+← | Come back (Ctrl+- on a Mac) |
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
@@ -188,6 +189,8 @@ The IDE's code is in `ide/`:
 | `files.blood` | Creating, renaming and deleting |
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
+| `uses.blood` | Where a name is used, which it asks of a language server of its own |
+| `commands.blood` | The list of everything that can be done, and the keys of each |
 | `errors.blood` | The errors in the output, to mark them on the code |
 | `server.blood` | The conversation with Blood's language server |
 | `pipes.blood` | The language server's process, and who writes to it and reads from it |

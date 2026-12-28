@@ -19,12 +19,13 @@ fn glance(mut r: ui.app.Runner<ui.app.Main, Msg>) -> Option<(f32, f32, f32)> {
     .Some(at)
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut bug: Debugger) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
     app.host = r.window_handle(ui.app.MAIN)
     // Neither the language server, the debugger nor a command that is running are waited for: the
     // loop comes back by itself to see whether there is something from them. Without a message, so
     // that nothing is drawn again if there is not.
-    let idle = std.num.min<u64>(rest(app.insight.wake, ui.WindowHost.now_ns()), rest(app.watch.wake, ui.WindowHost.now_ns()))
+    let servers = std.num.min<u64>(rest(app.insight.wake, ui.WindowHost.now_ns()), rest(app.uses_wake, ui.WindowHost.now_ns()))
+    let idle = std.num.min<u64>(servers, rest(app.watch.wake, ui.WindowHost.now_ns()))
     r.set_idle_wait_ms(if app.running && !app.debugging() { std.num.min<u64>(idle, 40) } else { idle })
     let open = r.next(
         mut app,
@@ -49,9 +50,10 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
     let (x, y, tall) = glance(mut r) ?? (0.0, 0.0, 0.0)
     let gone = app.over is .Some(_) && track(mut app, x, y, now)
     // Tried again, the compiler may be somewhere it was not before.
-    if app.insight.retry { server.programs = compilers() }
+    if app.insight.retry { server.programs = compilers(); scout.programs = compilers() }
     let said = watch_over(mut app, mut bug, app.code_height(tall), now)
-    if serve(mut app, mut server, now) || gone || said { r.invalidate(ui.app.MAIN) }
+    let found = seek_uses(mut app, mut scout, now)
+    if serve(mut app, mut server, now) || found || gone || said { r.invalidate(ui.app.MAIN) }
     true
 }
 
@@ -162,7 +164,7 @@ fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.
 }
 
 /// Starts a command and stays with it until it ends. Returns false if the program has to quit.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut bug: Debugger, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
     let begun = ui.WindowHost.now_ns()
     let p = launch(job) catch {
         std.sys.IoError { kind, .. } => {
@@ -176,7 +178,7 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Serv
     }
     let bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
-        if !turn(mut r, mut app, mut server, mut bug) {
+        if !turn(mut r, mut app, mut server, mut scout, mut bug) {
             let _ = pty.Pty.kill_and_close(move p)
             return false
         }
@@ -205,6 +207,7 @@ fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Serv
     command_over(mut app)
     // A command may have put right what kept the language server off, or brought the compiler.
     server.programs = compilers()
+    scout.programs = compilers()
     server.revive()
     r.invalidate(ui.app.MAIN)
     true
@@ -250,11 +253,11 @@ fn start_app(arg: Option<str>, m: Memory) -> App needs { Native, std.sys.Fs, std
 }
 
 /// The window, from when it opens until it closes. Returns what the program ends with.
-fn window(mut app: App, mut server: Server, mut bug: Debugger) -> u8 needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
+fn window(mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger) -> u8 needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let keeper = Keeper.new(app)
-    while turn(mut r, mut app, mut server, mut bug) && r.open_error_count() == 0 {
+    while turn(mut r, mut app, mut server, mut scout, mut bug) && r.open_error_count() == 0 {
         keeper.look(app, ui.WindowHost.now_ns())
         if app.picking {
             app.picking = false
@@ -262,7 +265,7 @@ fn window(mut app: App, mut server: Server, mut bug: Debugger) -> u8 needs { Nat
             r.invalidate(ui.app.MAIN)
         }
         if std.mem.take(mut app.job) is .Some(job) {
-            if !attend(mut r, mut app, mut server, mut bug, move job) { break }
+            if !attend(mut r, mut app, mut server, mut scout, mut bug, move job) { break }
         }
     }
     if r.open_error_count() > 0 {
@@ -288,18 +291,20 @@ pub fn main() -> u8 {
                 // `FLEAM_SERVER=0` leaves the language server off.
                 app.insight.wanted = std.sys.Env.var("FLEAM_SERVER") != .Some("0")
                 let server = Server.new(compilers())
+                let scout = Server.new(compilers())
                 let bug = Debugger.new(app.lang)
                 if !std.os.windows() {
-                    let code = window(mut app, mut server, mut bug)
+                    let code = window(mut app, mut server, mut scout, mut bug)
                     // Ended last, once the window has closed: the program that was being debugged first.
                     Debugger.stop(move bug)
+                    Server.stop(move scout)
                     Server.stop(move server)
                     return code
                 }
                 // On Windows, writing to a pipe waits for the other side to read: a thread of its own
                 // looks after the server's, and another after the debugger's, so that one that has
                 // stopped reading cannot hold the window.
-                provide { std.tasks.PoolTasks } { minded(move server) { mut server => watched(move bug) { mut bug => window(mut app, mut server, mut bug) } } }
+                provide { std.tasks.PoolTasks } { minded(move server) { mut server => minded(move scout) { mut scout => watched(move bug) { mut bug => window(mut app, mut server, mut scout, mut bug) } } } }
             }
         }
     }

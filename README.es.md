@@ -101,6 +101,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
+| Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
 | Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
@@ -191,6 +192,8 @@ El código del IDE está en `ide/`:
 | `files.blood` | Crear, renombrar y borrar |
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
+| `uses.blood` | Dónde se usa un nombre, que se lo pregunta a un servidor de lenguaje propio |
+| `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
 | `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |

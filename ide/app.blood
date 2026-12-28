@@ -60,6 +60,8 @@ pub enum Msg {
     Explain { area: Area }
     /// Goes to where the name at the cursor is defined, or the one that is clicked.
     Define { area: Area }
+    /// Looks for where the name at the cursor is used.
+    Uses
     Follow { x: f32, y: f32, area: Area }
     GoBack { area: Area }
     /// Puts or takes away a breakpoint: at that height of the margin, or on the line of the cursor.
@@ -154,6 +156,9 @@ pub struct App {
     faults: Vec<Fault> = []
     /// The search in the whole folder, with what it has found so far.
     search: Option<Search> = .None
+    /// The name that is being looked for in the project, and when the loop has to come back for it.
+    uses: Option<Uses> = .None
+    uses_wake: Option<u64> = .None
     /// The panel below shows it, instead of the output.
     show_hits: bool = false
     hits_top: u64 = 0
@@ -183,6 +188,9 @@ pub struct App {
     sight: Sight = Sight {}
 }
 
+/// The list of the panel is of where a name is used.
+fn App.of_name(app: App) -> bool { if app.search is .Some(s) { app.show_hits && !(s.sought is .Text) } else { false } }
+
 /// The search in the folder has not finished.
 pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
@@ -205,6 +213,7 @@ pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std
     app.settled = true
     app.picked = ""
     app.search = .None
+    app.uses = .None
     app.show_hits = false
     app.tree.refresh()
     app.index.read_folder(path)
@@ -355,9 +364,9 @@ fn forget_card(mut app: App) {
 /// Asks the server about a place in the document in view, if there is a name there.
 fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
     let i = app.active
-    let .Some((_, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
+    let .Some((from, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
     // About `fn` or `needs` the server would tell of the function they are in.
-    if app.docs[i].role_before(Pos { line: at.line, col: to }) is .Keyword | .Str | .Comment | .Number { return false }
+    if !app.docs[i].is_code(at.line, from, to) { return false }
     if !app.insight.reaches(app.docs[i].path) { return false }
     let q = Query { hover, path: app.docs[i].path.clone(), at, rev: app.docs[i].buf.rev, theirs: .Some(to_server(app.docs[i].buf.returns(), at)) }
     app.asked = area
@@ -709,6 +718,7 @@ fn open_find(mut app: App, swap: bool, mut cmds: ui.Cmds<Msg>) {
 /// single letter is everywhere, and only counts when it is asked for with Enter.
 fn search_folder(mut app: App, asked: bool) {
     let what = app.find.what.value.clone()
+    app.uses = .None
     app.hit = .None
     app.hits_top = 0
     if what.is_empty() || (!asked && std.text.char_count(what) < 2) {
@@ -763,7 +773,7 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // While a question is showing, the window's keyboard shortcuts do nothing.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
@@ -814,6 +824,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, area)
         }
         .Define { area } => { if open { define(mut app, area) } }
+        .Uses => { look_for_uses(mut app) }
         .Follow { x, y, area } => {
             if !open { return }
             app.typing = true
@@ -1020,7 +1031,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .FindStep { down, area } => {
             app.find.swapped = .None
-            if app.find.everywhere {
+            if app.find.everywhere || app.of_name() {
                 let n = if app.search is .Some(s) { s.hits.len() } else { 0 }
                 // What is written has not been searched yet: a single letter, for instance.
                 if app.search is .None { search_folder(mut app, true) }
@@ -1420,6 +1431,7 @@ fn line_color(line: str) -> u32 {
 fn tally(app: App) -> str {
     let l = app.lang
     let .Some(s) = app.search else { return "" }
+    if !(s.sought is .Text) { return "" }
     let n = s.hits.len()
     if !s.done() { return l.say("${n} so far…", "${n} hasta ahora…") }
     if n == 0 { return l.say("Nothing found", "Sin resultados") }
@@ -1449,10 +1461,10 @@ fn draw_hits(app: App, s: Search, mut v: ui.View<Msg>, w: f32, area: Area) {
                 let from = visual(place, place.len()) + 2
                 let a = visual_from(h.text, 0, h.at, from)
                 let z = visual_from(h.text, h.at, std.num.min<u64>(h.at + s.what.len(), h.text.len()), a)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + a.to_f32() * cell, y + 1.0, (z - a).to_f32() * cell, OUT_LINE - 2.0), fill: rgb(0x5a4a1cu32), radius: 2.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + a.to_f32() * cell, y + 1.0, (z - a).to_f32() * cell, OUT_LINE - 2.0), fill: rgb(if h.sure { 0x5a4a1cu32 } else { 0x33333bu32 }), radius: 2.0 })
                 let line = Slot { y: y - (LINE - OUT_LINE) / 2.0, ..slot }
-                let _ = paint_span(mut v, place, 0, place.len(), 0, line, rgb(0x6cb6ffu32))
-                let _ = paint_span(mut v, h.text, 0, h.text.len(), from, line, rgb(0xd4d4d8u32))
+                let _ = paint_span(mut v, place, 0, place.len(), 0, line, rgb(if h.sure { 0x6cb6ffu32 } else { 0x8b8b95u32 }))
+                let _ = paint_span(mut v, h.text, 0, h.text.len(), from, line, rgb(if h.sure { 0xd4d4d8u32 } else { 0x8b8b95u32 }))
             }
         }
     }
@@ -1484,6 +1496,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
         if app.search is .Some(s) {
             tool(mut v, "output", title, !app.show_hits, .Panel { hits: false })
             tool(mut v, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
+            if app.show_hits && !(s.sought is .Text) { v.text("told", told_of(s, app.lang), v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) }
         } else { v.text("t", title, head) }
         v.space()
         ui.kit.button(mut v, "copy", app.lang.say("Copy", "Copiar"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OutCopy)
