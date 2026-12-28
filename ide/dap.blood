@@ -1287,6 +1287,7 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     if trap_kind(first) is .Some(kind) { return .Trap(move kind) }
     let r = t.reason
     let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
+    if t.halfway(r) { return .Pause }
     if r.reason == "step" { return .Step }
     if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
     if r.reason == "pause" || (t.pausing && t.paused()) || t.own { return .Pause }
@@ -1301,6 +1302,12 @@ fn Talk.paused(t: Talk) -> bool {
     if r.reason == "pause" { return true }
     t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
 }
+
+/// Si eso no es una parada del programa: `lldb` lo estaba moviendo de instrucción en instrucción, a mitad
+/// de un paso o al salir de un punto de parada, y justo entonces llegó una pausa, o la parada de otro
+/// hilo. Dice lo mismo de un paso que ha terminado, salvo en la descripción. Lo que estaba haciendo sigue
+/// si el programa sigue.
+fn Talk.halfway(t: Talk, r: TheirStop) -> bool { t.speaks is .Lldb && r.reason == "step" && r.description == "trace" }
 
 /// Si una pila es la del hilo que Windows arranca en un programa para pararlo para un depurador:
 /// así llega allí una pausa, como una excepción en un hilo que no es de los del programa.
@@ -1408,6 +1415,12 @@ fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
 /// suele estar en varios, con lo que llama entre medias: al seguir desde una línea así se pararía en ella
 /// una y otra vez. `gdb` solo se para en el primer tramo, y esto también.
 fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
+    let halfway = t.halfway(t.reason)
+    if halfway && !t.pausing {
+        t.held = false
+        t.send_on("continue")
+        return
+    }
     if t.broke_in(calls) {
         // Ese hilo es del sistema y no se para para nadie más que un depurador. Si ya no se quiere ninguna
         // pausa, el programa sigue; si se quiere, se miran los hilos del programa, y esta pila
@@ -1437,7 +1450,7 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     }
     // Una pausa puede pillar al programa en un hilo que no tiene nada de su código: se busca
     // otro, para que lo que se enseñe sea por dónde va el programa.
-    let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
+    let paused = t.reason.reason == "pause" || (t.pausing && (halfway || t.paused()))
     if paused && !t.in_sight(calls) {
         t.spare = calls.clone()
         t.spare_of = t.thread
@@ -1695,7 +1708,10 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         }
     } else if m.event == "stopped" {
         if t.status is .Over { return }
-        t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        let why = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        // `lldb` habla de cada hilo que tiene algo que decir, uno tras otro.
+        if (t.held || t.status is .Stopped) && t.halfway(why) { return }
+        t.reason = move why
         // A la ventana solo se le dice cuando se sabe dónde: hasta entonces es como si corriera.
         if t.status is .Stopped { t.resumed() }
         t.held = true
