@@ -102,6 +102,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
 | Shift+F12 | See where the name is used, in the whole project |
+| Shift+F2 | Change the name in the whole project. Ctrl+Z undoes it in every file |
 | Alt+← | Come back (Ctrl+- on a Mac) |
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
@@ -134,6 +135,10 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Finding in the whole folder starts as you type, from the second letter, and lists each match with its
   line. Click one, or press Enter, to go to it. What you have not saved yet counts too. Hidden files,
   links and files that are not text are left out, and it stops at 5000 matches.
+- Changing a name (Shift+F2) changes it where it is that one and nowhere else, not in comments nor in
+  texts. Before touching anything, Blood reads the project as it would be left: if the new name is
+  already something else there, or something would be wrong, nothing changes and Fleam says why. What a
+  structure has inside cannot be changed yet: Blood does not say where it is used.
 - As you type, a list suggests keywords, words from your files, what your project defines and what
   Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
   Tab accepts (Enter too, once you have chosen) and Esc closes the list.

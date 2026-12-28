@@ -1,0 +1,503 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Changes a name in the whole project. First it is found out where it is used. Then the texts are made as they
+/// would be, without touching anything, and given to Blood: each place has to lead to where the name is defined,
+/// no other place may, and there may be nothing wrong that was not wrong before. Only then are they changed, in
+/// one step that is undone at once.
+namespace ide
+
+/// How many times it is looked at again with one more place, one that Blood only told of by what was wrong
+/// without it.
+const MOST_ROUNDS: u64 = 40
+
+/// Something wrong that Blood finds in a text, and where.
+struct Flaw { line: u64, col: u64, text: str }
+
+/// A name on its way to being another. What there is after the first one is known once it has been seen where
+/// the name is used.
+struct Recast {
+    with: str
+    /// Where it was asked for, and what was open then.
+    from: Pos = Pos {}
+    open: Vec<(str, str)> = []
+    puts: Vec<(str, Vec<Put>)> = []
+    /// The places that may be it or not.
+    doubts: Vec<(str, Pos)> = []
+    /// What was already wrong.
+    flaws: Vec<(str, Vec<Flaw>)> = []
+    /// The change, ready to be done.
+    made: Option<Sweep> = .None
+    rounds: u64 = 0
+}
+
+// ---- What a name can be ----
+
+/// Whether something can be called so: with letters, digits and `_`, and not like a word of the language.
+fn can_be_a_name(name: str) -> bool {
+    if name.is_empty() || name == "_" || std.text.is_ascii_digit(name.byte(0)) { return false }
+    for i in 0..name.len() { if !is_word(name.byte(i)) || name.byte(i) >= 128u8 { return false } }
+    !KEYWORDS.split(" ").any({ k => k == name })
+}
+
+// ---- Two things with one name ----
+
+/// The parts of a text between quotes that are code: what is between `${` and `}`, and what comes after `$`.
+fn holes_in(line: str, from: u64, to: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let i = from
+    while i < to {
+        let c = line.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c != '$' || i + 1 >= to { i += 1; continue }
+        if line.byte(i + 1) == '$' { i += 2; continue }
+        let start = i + 1
+        if line.byte(start) == '{' {
+            let depth: u64 = 1
+            start += 1
+            i = start
+            while i < to && depth > 0 {
+                if line.byte(i) == '{' { depth += 1 }
+                if line.byte(i) == '}' { depth -= 1 }
+                i += 1
+            }
+            out.push((start, if depth == 0 { i - 1 } else { i }))
+            continue
+        }
+        i = start
+        while i < to && is_word(line.byte(i)) { i += 1 }
+        if i > start { out.push((start, i)) }
+    }
+    out
+}
+
+/// The lines with nothing but the code there is in them, each thing where it was. Of what is between quotes, only
+/// the quotes and its holes.
+fn bare(lines: Vec<str>) -> Vec<str> {
+    let painter = Painter.new("blood")
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
+    let out: Vec<str> = []
+    let raw = false
+    for line in lines {
+        painter.line(line, mut spans, mut parts)
+        let past = raw
+        raw = if parts.is_empty() { past } else { parts[parts.len() - 1].role is .Str && is_raw(line, parts[parts.len() - 1].from, past) }
+        let b = std.bytes.Bytes.with_capacity(line.len())
+        for i in 0..line.len() { b.push_byte(if line.byte(i) < 128u8 { line.byte(i) } else { ' ' }) }
+        for p in parts {
+            if !(p.role is .Comment | .Str) { continue }
+            let kept = if p.role is .Str && !is_raw(line, p.from, past) { holes_in(line, p.from, p.to) } else { [] }
+            let k: u64 = 0
+            for i in p.from..std.num.min<u64>(p.to, line.len()) {
+                while k < kept.len() && i >= kept[k].1 { k += 1 }
+                if k == kept.len() || i < kept[k].0 { b.set(i, if p.role is .Str && (i == p.from || i + 1 == p.to) { '"' } else { ' ' }) }
+            }
+        }
+        out.push(b.into_str_lossy())
+    }
+    out
+}
+
+/// The next thing in the code that is not a blank, from a place on.
+fn sign_after(code: Vec<str>, from: Pos) -> Option<(u8, Pos)> {
+    let at = from
+    while at.line < code.len() {
+        let line = code[at.line]
+        while at.col < line.len() {
+            if !blank(line.byte(at.col)) { return .Some((line.byte(at.col), at)) }
+            at.col += 1
+        }
+        at = Pos { line: at.line + 1, col: 0 }
+    }
+    .None
+}
+
+/// The one before a place.
+fn sign_back(code: Vec<str>, from: Pos) -> Option<(u8, Pos)> {
+    let at = from
+    loop {
+        let line = code[at.line]
+        while at.col > 0 {
+            at.col -= 1
+            if !blank(line.byte(at.col)) { return .Some((line.byte(at.col), at)) }
+        }
+        if at.line == 0 { return .None }
+        at = Pos { line: at.line - 1, col: code[at.line - 1].len() }
+    }
+}
+
+/// The word that ends right before a place, blanks apart, and where it starts.
+fn word_back(code: Vec<str>, from: Pos) -> (str, Pos) {
+    let .Some((c, last)) = sign_back(code, from) else { return ("", from) }
+    if !is_word(c) { return ("", from) }
+    let line = code[last.line]
+    let start = last.col
+    while start > 0 && is_word(line.byte(start - 1)) { start -= 1 }
+    (line[start..last.col + 1].clone(), Pos { line: last.line, col: start })
+}
+
+/// The bracket a place is in, if there is one.
+fn bracket_of(code: Vec<str>, from: Pos) -> Option<(u8, Pos)> {
+    let depth: u64 = 0
+    let at = from
+    while sign_back(code, at) is .Some((c, p)) {
+        at = p
+        if c == ')' || c == ']' || c == '}' { depth += 1 }
+        if c == '(' || c == '[' || c == '{' {
+            if depth == 0 { return .Some((c, p)) }
+            depth -= 1
+        }
+    }
+    .None
+}
+
+/// Where the bracket at a place is closed.
+fn close_of(code: Vec<str>, open: Pos) -> Option<Pos> {
+    let depth: u64 = 0
+    let at = open
+    while sign_after(code, at) is .Some((c, p)) {
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' {
+            depth = depth.saturating_sub(1)
+            if depth == 0 { return .Some(p) }
+        }
+        at = Pos { line: p.line, col: p.col + 1 }
+    }
+    .None
+}
+
+/// What comes before a place is on its way to a block: `if a is`, or a function up to what it returns.
+fn before_block(code: Vec<str>, from: Pos) -> bool {
+    let at = from
+    let depth: u64 = 0
+    // What was seen last, going back: after a block, only a sign goes on with the same.
+    let next: u8 = 'a'
+    while sign_back(code, at) is .Some((c, p)) {
+        if is_word(c) {
+            let (word, start) = word_back(code, at)
+            if depth == 0 && ["if", "while", "for", "match", "requires", "where", "fails", "needs"].any({ w => w == word }) { return true }
+            next = 'a'
+            at = start
+            continue
+        }
+        at = p
+        if c == ')' || c == ']' || c == '}' {
+            if depth == 0 && c == '}' && next == 'a' { return false }
+            depth += 1
+        } else if c == '(' || c == '[' || c == '{' {
+            if depth == 0 { return false }
+            depth -= 1
+        } else if depth == 0 {
+            if c == ';' || c == ',' { return false }
+            if c == '>' && p.col > 0 {
+                let arrow = code[p.line].byte(p.col - 1)
+                if arrow == '=' { return false }
+                if arrow == '-' { return true }
+            }
+        }
+        next = c
+    }
+    false
+}
+
+/// A name that says both what something of a structure is called and what is in it, `Point { lat }`: with another
+/// name for what is in it, that is `Point { lat: other }`.
+fn is_both(code: Vec<str>, at: Pos, len: u64) -> bool {
+    let .Some((before, last)) = sign_back(code, at) else { return false }
+    let .Some((after, next)) = sign_after(code, Pos { line: at.line, col: at.col + len }) else { return false }
+    // Between commas, or in a line of its own.
+    let ends: [u8] = [')', ']', '}', '"']
+    if !(before == '{' || before == ',' || (last.line < at.line && (is_word(before) || ends.any({ c => c == before })))) { return false }
+    if !(after == '}' || after == ',' || (next.line > at.line && is_word(after))) { return false }
+    let .Some((kind, open)) = bracket_of(code, at) else { return false }
+    if kind != '{' { return false }
+    let (word, start) = word_back(code, open)
+    // `else { lat }`, `from { lat }`: what is called with its capital is a structure, a case or a constant.
+    if word.is_empty() || !std.text.is_ascii_upper(word.byte(0)) { return false }
+    if before == ',' || after == ',' { return true }
+    // `if a > TOP { lat }`: there it is a block, and in `if a is .Dot { size } { size }` the second one is.
+    if !before_block(code, Pos { line: start.line, col: name_start(code[start.line], start.col) }) { return true }
+    let .Some(end) = close_of(code, open) else { return false }
+    let .Some((then, more)) = sign_after(code, Pos { line: end.line, col: end.col + 1 }) else { return false }
+    let line = code[more.line]
+    if is_word(then) { return ["in", "is", "as", "catch"].any({ w => line[more.col..word_end(line, more.col)] == w }) }
+    let signs: [u8] = ['{', '&', '|', '=', '!', '<', '>', '+', '-', '*', '/', '.', '?']
+    more.line == end.line && signs.any({ c => c == then })
+}
+
+/// `fn each(act: A -> B from { act })`: what is there is what the function is given.
+fn is_lent(line: str, at: u64) -> bool {
+    let i = at
+    while i > 0 && (is_word(line.byte(i - 1)) || blank(line.byte(i - 1)) || line.byte(i - 1) == ',') { i -= 1 }
+    if i == 0 || line.byte(i - 1) != '{' { return false }
+    i -= 1
+    while i > 0 && blank(line.byte(i - 1)) { i -= 1 }
+    let end = i
+    while i > 0 && is_word(line.byte(i - 1)) { i -= 1 }
+    line[i..end] == "from"
+}
+
+/// `.A { x } | .B { x } => x`: the second one is the same as the first. From the end of one to the beginning of the
+/// other there is only the rest of what one is in, and the other's.
+fn is_other(code: Vec<str>, from: Pos, to: Pos) -> bool {
+    if !from.before(to) || to.line - from.line > 40 { return false }
+    let (depth, least): (i64, i64) = (0, 0)
+    let apart = false
+    let at = from
+    let last: u8 = 0
+    while sign_after(code, at) is .Some((c, p)) {
+        if !p.before(to) { break }
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { depth -= 1 }
+        if depth < least { least = depth; apart = false }
+        if c == '|' {
+            if last == '|' { return false }
+            if depth == least && least < 0 { apart = true }
+        }
+        if c == ';' || (c == '>' && last == '=') { return false }
+        last = c
+        at = Pos { line: p.line, col: p.col + 1 }
+    }
+    apart && depth == 0
+}
+
+// ---- Going on ----
+
+fn nothing_done(en: str, es: str) -> Trouble { Trouble { en: "${en} Nothing has been changed.", es: "${es} No se ha cambiado nada." } }
+
+/// The name at the cursor, if it is one of the code of a project. If not, it says why.
+fn name_here(mut app: App) -> Option<(Pos, str)> {
+    app.notice = ""
+    if app.docs.is_empty() { return .None }
+    let d = app.active
+    let at = app.docs[d].buf.caret
+    let line = app.docs[d].buf.lines[at.line].clone()
+    let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
+    let (from, to) = word_at(line, col)?
+    if !app.docs[d].is_code(at.line, from, to) { return .None }
+    if !checked(app.docs[d].path, app.insight.root ?? "") {
+        app.notice = app.lang.say("Where a name is used is only known in the code of a Blood project.", "Solo se sabe dónde se usa un nombre en el código de un proyecto de Blood.")
+        return .None
+    }
+    .Some((Pos { line: at.line, col: from }, line[from..to].clone()))
+}
+
+/// Asks what the name at the cursor is to be called.
+fn ask_word(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    let .Some((at, what)) = name_here(mut app) else { return }
+    if !can_be_a_name(what) { return }
+    // The whole of it is seen: it is what the list will be about.
+    app.docs[app.active].buf.settle(at, Pos { line: at.line, col: at.col + what.len() })
+    let n = Naming { act: .Word, at: what.clone(), spot: at }
+    n.field.set(what)
+    n.field.select(0, what.len())
+    app.naming = .Some(move n)
+    cmds.focus(name_field())
+}
+
+/// Starts changing it. If it cannot be called so, says why and keeps asking.
+fn finish_word(mut app: App, move n: Naming, mut cmds: ui.Cmds<Msg>) {
+    let with = n.field.value.trim().clone()
+    if with == n.at { focus_editor(mut app, mut cmds); return }
+    if !can_be_a_name(with) {
+        n.trouble = if with.is_empty() { "" }
+            else if KEYWORDS.split(" ").any({ k => k == with }) { app.lang.say("`${with}` is a word of the language.", "`${with}` es una palabra del lenguaje.") }
+            else { app.lang.say("A name has only letters without accents, digits and `_`, and does not start with a digit.", "Un nombre solo lleva letras sin tildes, cifras y `_`, y no empieza por una cifra.") }
+        app.naming = .Some(move n)
+        cmds.focus(name_field())
+        return
+    }
+    let u = Uses.new(app.docs, app.active, n.spot, n.at, app.insight.root ?? "", with)
+    u.recast = .Some(Recast { with: with.clone(), from: n.spot, open: texts_of(app, app.insight.root ?? "") })
+    app.uses = .Some(move u)
+    app.search = .Some(Search { what: n.at.clone(), exact: true, sought: .Uses, pending: true, told: app.lang.say("Changing `${n.at}` to `${with}`", "Cambiando `${n.at}` por `${with}`") })
+    app.hit = .None
+    app.hits_top = 0
+    app.show_hits = true
+    focus_editor(mut app, mut cmds)
+}
+
+fn is_name_at(line: str, at: u64, what: str) -> bool { at + what.len() <= line.len() && matches_at(line, at, what, true) && !(at > 0 && is_word(line.byte(at - 1))) && !(at + what.len() < line.len() && is_word(line.byte(at + what.len()))) }
+
+fn flaws_of(all: Vec<(str, Vec<Flaw>)>, path: str) -> Vec<Flaw> {
+    for (p, flaws) in all { if p == path { return flaws.clone() } }
+    []
+}
+
+/// What is wrong in the first line of a text with more wrong in it than before. What was not said before goes first.
+fn new_flaws(old: Vec<Flaw>, now: Vec<Flaw>) -> Vec<Flaw> {
+    for f in now {
+        let had = old.filter { o => o.line == f.line }
+        let has = now.filter { o => o.line == f.line }
+        if has.len() <= had.len() { continue }
+        let out = has.filter { x => !had.any({ o => o.text == x.text }) }
+        out.append_move(has.filter({ x => had.any({ o => o.text == x.text }) }))
+        return out
+    }
+    []
+}
+
+/// Where a place of a text is once what comes before it in its line has changed.
+fn Recast.shifted(r: Recast, path: str, at: Pos, long: u64) -> u64 {
+    let col = at.col
+    for (p, puts) in r.puts {
+        if p != path { continue }
+        for put in puts { if put.at.line == at.line && put.at.col < at.col { col = col + put.with.len() - long } }
+    }
+    col
+}
+
+/// Of the places that may be it, the one that is, by what is wrong without it: it goes with the others.
+fn Recast.own_up(mut r: Recast, what: str, path: str, f: Flaw) -> bool {
+    if !f.text.contains("`.${what}`") { return false }
+    let best: Option<u64> = .None
+    let least = std.u64.MAX
+    for i in 0..r.doubts.len() {
+        let at = r.doubts[i].1
+        if r.doubts[i].0 != path || at.line != f.line { continue }
+        let col = r.shifted(path, at, what.len())
+        // What is wrong is said of what comes before the dot, from where it starts.
+        if col >= f.col && col < least { best = .Some(i); least = col }
+    }
+    let .Some(i) = best else { return false }
+    let (_, at) = r.doubts.remove(i) catch { NotFound {} => return false }
+    let put = Put { at, with: r.with.clone() }
+    for k in 0..r.puts.len() {
+        if r.puts[k].0 != path { continue }
+        let n: u64 = 0
+        while n < r.puts[k].1.len() && r.puts[k].1[n].at.before(at) { n += 1 }
+        r.puts[k].1.insert(n, move put) catch { NotFound {} => return false }
+        return true
+    }
+    r.puts.push((path.clone(), [move put]))
+    true
+}
+
+/// Where the name is used is known: whether it can be another, as far as that tells.
+fn Recast.allowed(r: Recast, u: Uses, s: Search) fails { Trouble } {
+    let what = u.what
+    if s.sought is .Blind { fail nothing_done("There are errors that keep Blood from reading the project, and F7 shows them.", "Hay errores que no dejan a Blood leer el proyecto, y F7 los enseña.") }
+    if s.full { fail nothing_done("`${what}` is in more than ${MOST_FOUND} places: too many to change at once.", "`${what}` está en más de ${MOST_FOUND} sitios: son demasiados para cambiarlos de una vez.") }
+    let .Some(home) = u.home else { fail not_known(what) }
+    if s.sought is .Alike { fail not_known(what) }
+    if !checked(home.path, u.root) { fail nothing_done("`${what}` is not of this project.", "`${what}` no es de este proyecto.") }
+    if what == "main" && home.kin is .Thing { fail nothing_done("A program starts at `main`: it has to be called so.", "Un programa empieza en `main`: tiene que llamarse así.") }
+    for (path, _) in r.doubts {
+        if !flaws_of(r.flaws, path).is_empty() { fail nothing_done("There are errors in ${short(path)}, and of some `${what}` there Blood does not say whose it is.", "Hay errores en ${short(path)}, y de algún `${what}` de ahí Blood no dice de quién es.") }
+    }
+}
+
+fn not_known(what: str) -> Trouble { nothing_done("Blood does not say whose `${what}` is.", "Blood no dice de quién es `${what}`.") }
+
+/// Makes the change without doing it, and what it takes to look at it: the same as to see where a name is used,
+/// with the texts as they would be.
+fn remade(app: App, mut r: Recast, u: Uses, what: str) -> Uses needs { std.sys.Fs } fails { Trouble } {
+    let made = ready(app, what, r.with, r.puts) { line, col => is_name_at(line, col, what) }?
+    let out = Uses { what: r.with.clone(), also: what.clone(), root: u.root.clone(), first: u.first.clone(), from: u.from, again: true }
+    let found = false
+    for i in 0..made.files.len() {
+        // `lat: other`: it is `other` that is the name.
+        for k in 0..made.files[i].places.len() { made.files[i].places[k].col += r.puts[i].1[k].with.len() - r.with.len() }
+        let f = made.files[i]
+        out.own.push((f.path.clone(), f.after.clone()))
+        if f.path != u.first { continue }
+        for k in 0..f.was.len() { if f.was[k] == r.from { out.from = f.places[k]; found = true } }
+        out.pages.push(page_of(f.path, f.after, r.with))
+    }
+    if !found { fail not_known(what) }
+    for (path, text) in u.own { if !out.is_own(path) { out.own.push((path.clone(), text.clone())) } }
+    out.seen = Search { what: r.with.clone(), exact: true, sought: .Uses, pending: true }
+    r.made = .Some(move made)
+    r.rounds += 1
+    out
+}
+
+/// The beginning of what Blood says is wrong, in a few words.
+fn gist_of(text: str) -> str {
+    let line = text.split("\n")[0].clone()
+    if line.starts_with("rejected ") { line = line[9..line.len()].clone() }
+    line = line.split(" (first ")[0].trim().clone()
+    if line.len() > 140 { "${line[..line.floor_char_boundary(138)]}…" } else { line }
+}
+
+fn collides(with: str, path: str, line: u64) -> Trouble { nothing_done("`${with}` is already something else in ${short(path)}, line ${line + 1}.", "`${with}` ya es otra cosa en ${short(path)}, línea ${line + 1}.") }
+
+/// What is wrong with the change, now that Blood has seen it. Nothing if all is well. True if it is to be looked at
+/// again, with a place more.
+fn Recast.judged(mut r: Recast, u: Uses, what: str) -> bool fails { Trouble } {
+    let with = r.with.clone()
+    let more = false
+    for (path, now) in u.flaws {
+        let new = new_flaws(flaws_of(r.flaws, path), now)
+        if new.is_empty() { continue }
+        if r.rounds < MOST_ROUNDS {
+            let owned = false
+            for f in new { if !owned && r.own_up(what, path, f) { owned = true } }
+            if owned { more = true; continue }
+        }
+        // What it says may go on for several lines.
+        let why = gist_of(new[0].text)
+        fail nothing_done("With `${with}` something would be wrong in ${short(path)}, line ${new[0].line + 1}: ${why}.", "Con `${with}` habría algo mal en ${short(path)}, línea ${new[0].line + 1}: ${why}.")
+    }
+    if more { return true }
+    if u.seen.sought is .Blind | .Alike || u.seen.full { fail nothing_done("With `${with}` Blood could not read the project: there may already be something called so.", "Con `${with}`, Blood no podría leer el proyecto: puede que ya haya algo que se llame así.") }
+    // Each of the places, and no other.
+    let places: Vec<(str, Pos)> = []
+    if r.made is .Some(m) { for f in m.files { for p in f.places { places.push((f.path.clone(), p)) } } }
+    let order = std.Map.new<str, u64>()
+    for i in 0..places.len() { order.insert("${places[i].0}:${places[i].1.line}:${places[i].1.col}", i) }
+    let found = Vec.filled(places.len(), false)
+    for h in u.seen.hits {
+        if order.get_cloned("${h.path}:${h.line}:${h.col}") is .Some(i) { found[i] = true } else if h.sure { fail collides(with, h.path, h.line) }
+    }
+    for i in 0..places.len() { if !found[i] { fail collides(with, places[i].0, places[i].1.line) } }
+    false
+}
+
+/// The texts of the project that are open, as they are.
+fn texts_of(app: App, root: str) -> Vec<(str, str)> { [(d.path.clone(), d.buf.text()) for d in app.docs if checked(d.path, root)] }
+
+/// One of them that is not as it was when it was asked. One opened since then is as its file is.
+fn Recast.written_since(r: Recast, app: App, root: str) -> Option<str> {
+    for d in app.docs {
+        if !checked(d.path, root) { continue }
+        let was = r.open.any { it => it.0 == d.path }
+        if if was { !r.open.any({ it => it.0 == d.path && it.1 == d.buf.text() }) } else { d.buf.dirty() } { return .Some(d.path.clone()) }
+    }
+    .None
+}
+
+/// A look is over: the name is looked at as it would be, once more, or it is changed.
+fn recast_on(mut app: App, move u: Uses, move s: Search, now: u64) needs { std.sys.Fs } {
+    let .Some(r) = std.mem.take(mut u.recast) else { app.search = .Some(move s); return }
+    let what = s.what.clone()
+    try {
+        if !u.again {
+            if s.hits.is_empty() { app.show_hits = false }
+            r.flaws = u.flaws.clone()
+            r.puts = std.mem.take(mut u.puts)
+            r.doubts = std.mem.take(mut u.doubts)
+            r.allowed(u, s)?
+        }
+        if r.written_since(app, u.root) is .Some(path) { fail changed_since(path) }
+        if !u.again || r.judged(u, what)? {
+            let again = remade(app, mut r, u, what)?
+            s.told = app.lang.say("Checking the project with `${r.with}`", "Comprobando el proyecto con `${r.with}`")
+            s.pending = true
+            s.looked = 0
+            s.of = 0
+            again.recast = .Some(move r)
+            app.uses = .Some(move again)
+            app.uses_wake = .Some(now)
+        } else if std.mem.take(mut r.made) is .Some(it) {
+            sweep(mut app, mut it, false)?
+            app.show_sweep(it)
+            app.sweep = .Some(move it)
+            return
+        }
+    } catch {
+        // What was found stays on sight, as it is.
+        Trouble { en, es } => { app.notice = app.lang.say(en, es) }
+    }
+    if s.pending || !s.hits.is_empty() { app.search = .Some(move s) }
+}

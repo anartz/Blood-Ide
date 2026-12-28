@@ -103,6 +103,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
 | Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
+| Mayús+F2 | Cambiar el nombre en todo el proyecto. Ctrl+Z lo deshace en todos los archivos |
 | Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
@@ -136,6 +137,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Buscar en toda la carpeta empieza mientras escribes, desde la segunda letra, y muestra cada resultado
   con su línea. Haz clic en uno, o pulsa Intro, para ir a él. También cuenta lo que no has guardado. Deja
   fuera los archivos ocultos, los enlaces y lo que no es texto, y se para en 5000 resultados.
+- Cambiar un nombre (Mayús+F2) lo cambia donde es ese y en ningún otro sitio, ni en los comentarios ni en
+  los textos. Antes de tocar nada, Blood lee el proyecto como quedaría: si el nombre nuevo ya es otra cosa
+  ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. Lo que una estructura lleva dentro
+  todavía no se puede cambiar: Blood no dice dónde se usa.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
   ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
