@@ -132,25 +132,9 @@ fn go_until(mut app: App, mut p: pty.Pty, done: str -> bool from { done }) -> st
         let over = p.try_wait() is .Some(_)
         app.pass_on(mut p)
         let news = false
-        let quiet = app.hear(mut p, mut bytes, mut news)
+        let heard = app.hear(mut p, mut bytes, mut news)
         let shown = std.text.join(app.console.lines, "\n")
-        if done(shown) || (over && quiet) || std.sys.Clock.now() - begun > 25000000000 {
-            // How it was left, and what came after that.
-            let ms = (std.sys.Clock.now() - begun) / 1000000
-            let was = "done ${done(shown)} over ${over} quiet ${quiet} eof ${p.is_eof()} after ${ms} ms, to tell ${app.telling.len()}"
-            if !done(shown) {
-                let more: u64 = 0
-                let t = std.sys.Clock.now()
-                while std.sys.Clock.now() - t < 1500000000 && !p.is_eof() {
-                    let again = false
-                    let _ = app.hear(mut p, mut bytes, mut again)
-                    if again { more = (std.sys.Clock.now() - t) / 1000000 + 1 }
-                    std.sys.Clock.sleep(std.time.millis(1))
-                }
-                app.notice = "${was}; more until ${more} ms later, eof ${p.is_eof()}: ${std.text.join(app.console.lines, "|")}"
-            }
-            return shown
-        }
+        if done(shown) || (over && heard.is_whole()) || std.sys.Clock.now() - begun > 25000000000 { return shown }
         std.sys.Clock.sleep(std.time.millis(5))
     }
 }
@@ -182,7 +166,7 @@ test "arguments: a program started with F5 gets them as they are, and reads what
         for one in hard_ones() { assert shown.contains("[${one}]") }
         let _ = send(mut app, .Bug(.TypedEnd))
         let last = go_until(mut app, mut p) { s => s.contains("Goodbye.") }
-        if !(last.contains("Hello, Ana!") && last.contains("Goodbye.") && app.telling.is_empty()) { assert app.notice == "?" }
+        assert last.contains("Hello, Ana!") && last.contains("Goodbye.") && app.telling.is_empty()
         // Once it is over there is nobody to type to.
         command_over(mut app)
         assert !app.can_type()
@@ -203,6 +187,28 @@ test "arguments: what is typed for a program that does not read does not pile up
         assert app.telling.len() <= MOST_TYPED && app.telling.len() > MOST_TYPED - 12000
         // What did not fit is still there to be sent later, and it is said.
         assert app.sight.typed.value == line && app.notice == "The program is not reading what is typed for it."
+    }
+}
+
+test "arguments: what a command writes last is shown, though it ends right after" {
+    assert Remains.All.is_whole(true) && !Remains.Quiet.is_whole(true) && !Remains.More.is_whole(true)
+    assert Remains.All.is_whole(false) && Remains.Quiet.is_whole(false) && !Remains.More.is_whole(false)
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
+        let (name, first) = if std.os.windows() { ("cmd.exe", "/c") } else { ("/bin/sh", "-c") }
+        for i in 0..40 {
+            let app = App { tree: Tree { root: "/p" } }
+            let p = pty.Pty.spawn(name, [first.clone(), "echo the last ${i}"], pty.SpawnOptions { size: pty.WinSize.new(ROWS, COLS) })?
+            defer { let _ = pty.Pty.kill_and_close(move p) }
+            assert go_until(mut app, mut p) { _ => false }.contains("the last ${i}")
+        }
+        // Something it leaves working, which still has the terminal, holds nobody.
+        if !std.os.windows() {
+            let app = App { tree: Tree { root: "/p" } }
+            let p = pty.Pty.spawn(name, [first.clone(), "sleep 20 & echo done"], pty.SpawnOptions { size: pty.WinSize.new(ROWS, COLS) })?
+            defer { let _ = pty.Pty.kill_and_close(move p) }
+            let begun = std.sys.Clock.now()
+            assert go_until(mut app, mut p) { _ => false }.contains("done") && std.sys.Clock.now() - begun < 10000000000
+        }
     }
 }
 
@@ -250,48 +256,4 @@ test "arguments: a program debugged with lldb gets them as they are" {
         defer Debugger.stop(move d)
         assert telling_it(mut d) == ""
     }
-}
-
-/// How many of `rounds` programs that write one line and end are cut short: by leaving when there is nothing to read
-/// just then, and by leaving when there will be nothing more. And how long after the end the latest came, in milliseconds.
-fn cut_short(rounds: u64) -> str needs { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } fails { std.sys.IoError } {
-    let (soon, late, last): (u64, u64, u64) = (0, 0, 0)
-    for k in 0..rounds {
-        let app = App { tree: Tree { root: "/p" } }
-        let options = pty.SpawnOptions { env: .Overlay([("NO_COLOR", "1")]), size: pty.WinSize.new(ROWS, COLS) }
-        let (name, args): (str, Vec<str>) = if std.os.windows() { ("cmd.exe", ["/c", "echo tail${k}"]) } else { ("/bin/sh", ["-c", "echo tail${k}"]) }
-        let p = pty.Pty.spawn(name, args, options)?
-        defer { let _ = pty.Pty.kill_and_close(move p) }
-        let bytes = std.bytes.Bytes.new()
-        let ended: Option<u64> = .None
-        let had = false
-        let begun = std.sys.Clock.now()
-        while std.sys.Clock.now() - begun < 5000000000 {
-            if ended is .None && p.try_wait() is .Some(_) { ended = .Some(std.sys.Clock.now()) }
-            let news = false
-            let quiet = app.hear(mut p, mut bytes, mut news)
-            let there = std.text.join(app.console.lines, "\n").contains("tail${k}")
-            if ended is .Some(at) && !had {
-                if quiet { had = true; if !there { soon += 1 } }
-            }
-            if ended is .Some(at) && news && there { let ms = (std.sys.Clock.now() - at) / 1000000; if ms > last { last = ms } }
-            if ended is .Some(_) && quiet && p.is_eof() { break }
-            std.sys.Clock.sleep(std.time.millis(1))
-        }
-        if !std.text.join(app.console.lines, "\n").contains("tail${k}") { late += 1 }
-    }
-    "of ${rounds}: ${soon} cut by leaving at once, ${late} by waiting; the latest ${last} ms after the end"
-}
-
-test "zz: what a program writes last, 1" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } { assert cut_short(150)? == "" }
-}
-test "zz: what a program writes last, 2" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } { assert cut_short(150)? == "" }
-}
-test "zz: what a program writes last, 3" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } { assert cut_short(150)? == "" }
-}
-test "zz: what a program writes last, 4" {
-    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } { assert cut_short(150)? == "" }
 }
