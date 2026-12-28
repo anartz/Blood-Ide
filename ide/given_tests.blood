@@ -1,0 +1,259 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests de los argumentos con los que arranca un programa y de lo que se escribe para él.
+namespace ide
+
+/// Uno que dice lo que se le da, una línea para cada cosa, y saluda a quien lea hasta que no haya más.
+const GREETS: str = r#"namespace probe
+
+pub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    for a in std.os.args() { std.sys.Stdio.write_out("[${a}]\n")? }
+    let lines = std.io.StdinLineReader.new(std.io.Options {})
+    loop {
+        std.sys.Stdio.write_out("name? ")?
+        let line = lines.next_line() catch { _ => .None }
+        if line is .Some(name) { std.sys.Stdio.write_out("Hello, ${name}!\n")? } else { break }
+    }
+    std.sys.Stdio.write_out("Goodbye.\n")?
+}
+"#
+
+/// Argumentos de todos los tipos que alguien podría estropear por el camino: con espacios, vacíos, con comillas,
+/// con lo que un intérprete de Unix o uno de Windows tomaría por otra cosa, y que empiezan como si
+/// fueran del propio compilador.
+const HARD: str = r#"one "two  three" "" 'say "hi"' "it's" a\b\ "c d\" $HOME * 50% -x -- --release ñandú"#
+
+fn hard_ones() -> Vec<str> {
+    ["one", "two  three", "", "say \"hi\"", "it's", "a\\b\\", "c d\\", "$$HOME", "*", "50%", "-x", "--", "--release", "ñandú"]
+}
+
+fn answer_name(mut app: App, text: str) { if std.mem.take(mut app.naming) is .Some(n) { n.field.set(text); app.naming = .Some(move n) } }
+
+test "argumentos: los separan los espacios, salvo entre comillas" {
+    let all: [(str, Vec<str>); 10] = [
+        ("", []), ("   ", []), ("one", ["one"]), (" one  two ", ["one", "two"]), ("\"one two\" three", ["one two", "three"])
+        ("''", [""]), ("a\"b c\"d", ["ab cd"]), ("\"'\" '\"'", ["'", "\""]), ("ñ\"€ \"", ["ñ€ "]), ("C:\\a\\b.txt \"C:\\my files\\\"", ["C:\\a\\b.txt", "C:\\my files\\"])
+    ]
+    for (text, wanted) in all { assert arguments_in(text) == .Some(wanted.clone()) }
+    for text in ["\"", "'", "one \"two", "it's", "\"a' "] { assert arguments_in(text) is .None }
+    assert arguments_in(HARD) == .Some(hard_ones())
+}
+
+test "argumentos: sean los que sean, escritos entre comillas se leen igual" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let parts = ["a", " ", "'", "\\", "ñ", "-", "$$", "€", "*", "%"]
+        let (all, text): (Vec<str>, str) = ([], "")
+        for _ in 0..t.pick(6) {
+            let one = ""
+            for _ in 0..t.pick(5) { one.push(parts[t.pick(10)]) }
+            text.push(std.text.repeat(" ", 1 + t.pick(3)))
+            text.push("\"${one}\"")
+            all.push(move one)
+        }
+        arguments_in(text) == .Some(all)
+    }
+}
+
+test "argumentos: se preguntan para cada programa, se guardan, y se le dan cuando se ejecuta" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("probe")?, "namespace probe\n\npub fn main() {}\n")?
+        let alone = t.join("alone.blood")?
+        std.sys.write_text(alone, "namespace script\n\npub fn main() {}\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, settled: true }
+        // En una carpeta sin paquete no hay programa.
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .None && app.notice.contains("package.blood")
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Name(.Given))
+        assert app.notice == "" && app.naming is .Some(n) && n.name == "probe.main" && n.field.value == ""
+        answer_name(mut app, "one \"two")
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .Some(n) && n.trouble == "There is a quote that is not closed." && app.given.is_empty()
+        answer_name(mut app, std.text.repeat("a", MOST_GIVEN + 1))
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .Some(n) && n.trouble.starts_with("It is too long") && app.given.is_empty()
+        // De lo que se pega, las líneas se juntan.
+        answer_name(mut app, " one\n\"two three\"\t ")
+        let _ = send(mut app, .NameDone)
+        assert app.naming is .None && app.given.len() == 1 && app.given[0].text == "one \"two three\"" && app.typing
+
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .Some(job) && job.args == ["--no-color", "run", "probe.main", "--", "one", "two three"]
+        assert app.console.lines[0] == "$$ blood --no-color run probe.main -- one \"two three\""
+        app.job = .None
+        command_over(mut app)
+        // Ni comprobarlo ni probarlo tiene ninguno.
+        for action in [Action.Check, Action.Test] {
+            let _ = send(mut app, .Start(action))
+            assert app.job is .Some(job) && job.args.len() == 3 && !app.can_type()
+            app.job = .None
+            command_over(mut app)
+        }
+
+        // Un archivo suelto tiene los suyos.
+        let _ = send(mut app, .Open(alone.clone()))
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .Some(n) && n.name == "alone.blood" && n.field.value == ""
+        answer_name(mut app, "three")
+        let _ = send(mut app, .NameDone)
+        let _ = send(mut app, .Start(.Run))
+        assert app.job is .Some(job) && job.args == ["--no-color", "run", alone.clone(), "--", "three"]
+        app.job = .None
+        command_over(mut app)
+
+        // Siguen ahí otro día, y van con la carpeta si cambia de nombre.
+        let file = t.join("kept/memory.txt")?
+        assert remember(app, file)
+        let later = App { tree: Tree { root: t.path().clone() }, settled: true }
+        let _ = bring_back(mut later, recall(file))
+        assert later.given == app.given && later.given.len() == 2
+        follow_rename(mut later, t.join("probe")?, t.join("other")?)
+        assert later.given_to(t.join("other")?) == "one \"two three\"" && later.given_to(t.join("probe")?) == ""
+        // Y sin nada escrito no hay ninguno.
+        let _ = send(mut app, .Name(.Given))
+        assert app.naming is .Some(n) && n.field.value == "three"
+        answer_name(mut app, " ")
+        let _ = send(mut app, .NameDone)
+        assert app.given.len() == 1 && app.given_to(alone) == ""
+        // Otra carpeta no tiene nada que ver con ellos.
+        std.sys.Fs.make_dir_all(t.join("empty")?)?
+        open_folder(mut app, t.join("empty")?)
+        assert app.given.is_empty()
+    }
+}
+
+/// Arranca lo que arranca F5 y lo deja seguir hasta que se cumpla `done`, o un rato si nunca se cumple. Devuelve lo que enseña la salida.
+fn go_until(mut app: App, mut p: pty.Pty, done: str -> bool from { done }) -> str needs { std.sys.Clock, pty.PtySys, std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    let begun = std.sys.Clock.now()
+    loop {
+        let over = p.try_wait() is .Some(_)
+        app.pass_on(mut p)
+        let news = false
+        let heard = app.hear(mut p, mut bytes, mut news)
+        let shown = std.text.join(app.console.lines, "\n")
+        if done(shown) || (over && heard.is_whole()) || std.sys.Clock.now() - begun > 25000000000 { return shown }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+test "argumentos: un programa que se arranca con F5 los recibe como son, y lee lo que se escribe para él" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("probe")?, GREETS)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Name(.Given))
+        answer_name(mut app, HARD)
+        let _ = send(mut app, .NameDone)
+        assert !app.can_type()
+        let _ = send(mut app, .Start(.Run))
+        assert app.can_type()
+        let .Some(job) = std.mem.take(mut app.job) else { fail std.sys.IoError { kind: .NotFound, path: "job" } }
+        let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay([("NO_COLOR", "1")]), size: pty.WinSize.new(ROWS, COLS) }
+        let p = pty.Pty.spawn("blood", job.args, options)?
+        defer { let _ = pty.Pty.kill_and_close(move p) }
+        // Escrito antes incluso de que esté compilado: lo encuentra cuando empieza a leer.
+        for name in ["Ana", "ñandú"] {
+            app.sight.typed.set(name)
+            let _ = send(mut app, .Bug(.TypedSend))
+            assert app.sight.typed.value == ""
+        }
+        let shown = go_until(mut app, mut p) { s => s.contains("Hello, Ana!") && s.contains("name? ") }
+        for one in hard_ones() { assert shown.contains("[${one}]") }
+        let _ = send(mut app, .Bug(.TypedEnd))
+        let last = go_until(mut app, mut p) { s => s.contains("Goodbye.") }
+        assert last.contains("Hello, Ana!") && last.contains("Goodbye.") && app.telling.is_empty()
+        // Cuando ha terminado no hay a quién escribirle.
+        command_over(mut app)
+        assert !app.can_type()
+        app.sight.typed.set("late")
+        let _ = send(mut app, .Bug(.TypedSend))
+        assert app.telling.is_empty()
+    }
+}
+
+test "argumentos: lo que se escribe para un programa que no lee no se amontona sin fin" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, running: true, reads: true }
+        let line = std.text.repeat("a", 6000)
+        for _ in 0..20 {
+            app.sight.typed.set(line)
+            let _ = send(mut app, .Bug(.TypedSend))
+        }
+        assert app.telling.len() <= MOST_TYPED && app.telling.len() > MOST_TYPED - 12000
+        // Lo que no cabía sigue ahí para mandarlo después, y se dice.
+        assert app.sight.typed.value == line && app.notice == "The program is not reading what is typed for it."
+    }
+}
+
+test "argumentos: lo último que escribe una orden se enseña, aunque termine justo después" {
+    assert Remains.All.is_whole(true) && !Remains.Quiet.is_whole(true) && !Remains.More.is_whole(true)
+    assert Remains.All.is_whole(false) && Remains.Quiet.is_whole(false) && !Remains.More.is_whole(false)
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys } {
+        let (name, first) = if std.os.windows() { ("cmd.exe", "/c") } else { ("/bin/sh", "-c") }
+        for i in 0..40 {
+            let app = App { tree: Tree { root: "/p" } }
+            let p = pty.Pty.spawn(name, [first.clone(), "echo the last ${i}"], pty.SpawnOptions { size: pty.WinSize.new(ROWS, COLS) })?
+            defer { let _ = pty.Pty.kill_and_close(move p) }
+            assert go_until(mut app, mut p) { _ => false }.contains("the last ${i}")
+        }
+        // Algo que deja trabajando, que sigue teniendo la terminal, no retiene a nadie.
+        if !std.os.windows() {
+            let app = App { tree: Tree { root: "/p" } }
+            let p = pty.Pty.spawn(name, [first.clone(), "sleep 20 & echo done"], pty.SpawnOptions { size: pty.WinSize.new(ROWS, COLS) })?
+            defer { let _ = pty.Pty.kill_and_close(move p) }
+            let begun = std.sys.Clock.now()
+            assert go_until(mut app, mut p) { _ => false }.contains("done") && std.sys.Clock.now() - begun < 10000000000
+        }
+    }
+}
+
+/// Lo que un programa que se depura dice que se le dio.
+fn telling_it(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
+    let w = Wrong {}
+    let wanted = ""
+    for one in hard_ones() { wanted.push("[${one}]\n") }
+    w.same("what it was given", wrote_text(got), wanted)
+    w.has("how it ended", in_words(got), "ended 0\n")
+    w.all
+}
+
+/// Una sesión con uno de los depuradores de un tipo que haya aquí, para un programa que dice lo que se le da.
+fn session_given(speaks: Speaks, dir: str) -> Option<Debugger> needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } fails { Trouble, std.sys.IoError } {
+    let path = project(dir, "namespace probe\n\npub fn main() needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {\n    for a in std.os.args() { std.sys.Stdio.write_out(\"[$${a}]\\n\")? }\n}\n")?
+    let with = on_hand(speaks)
+    if with.is_empty() { return .None }
+    let plan = plan_in(parent(path) ?? "", move with)?
+    plan.args = arguments_in(HARD) ?? []
+    let d = Debugger.new(.En)
+    d.start(move plan, std.sys.Clock.now())
+    .Some(move d)
+}
+
+test "argumentos: un programa que se depura con gdb los recibe como son" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let .Some(d) = session_given(.Gdb, t.join("probe")?)? else { return }
+        defer Debugger.stop(move d)
+        assert telling_it(mut d) == ""
+    }
+}
+
+test "argumentos: un programa que se depura con lldb los recibe como son" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let .Some(d) = session_given(.Lldb, t.join("probe")?)? else { return }
+        if std.os.windows() { assert with_thread(move d) { mut d => telling_it(mut d) } == ""; return }
+        defer Debugger.stop(move d)
+        assert telling_it(mut d) == ""
+    }
+}

@@ -77,15 +77,20 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+F | Buscar |
 | Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
 | Ctrl+Mayús+F | Buscar en toda la carpeta |
+| Ctrl+Mayús+H | Buscar y reemplazar en toda la carpeta. Pregunta antes, y Ctrl+Z lo deshace en todos los archivos |
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
 | Ctrl+P | Ir a un archivo de la carpeta escribiendo parte de su nombre |
 | Ctrl+G | Ir a una línea, o a una línea y un carácter: `120` o `120:9` (⌘L en un Mac) |
 | Ctrl+Mayús+O | Ir a una función, un tipo o una constante de este archivo |
 | Ctrl+T | Lo mismo, de toda la carpeta |
+| Ctrl+Mayús+P | Todo lo que se puede hacer, escribiendo parte de cómo se llama. Cada cosa con sus teclas |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
+| Mayús+F7 | Buscar lo que se puede mejorar (`blood lint`) |
+| F4, Mayús+F4 | Ir al siguiente error o consejo, esté en el archivo que esté, o al anterior |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
+| Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
 | F9, o clic en el margen | Poner o quitar un punto de parada |
 | F10, F11, Mayús+F11 | Con el programa parado: siguiente línea, entrar en la función, salir de ella (⌘', ⌘; y ⇧⌘; en un Mac) |
 | Mayús+F5 | Detener lo que esté en marcha |
@@ -100,6 +105,8 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
+| Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
+| Mayús+F2 | Cambiar el nombre en todo el proyecto. Ctrl+Z lo deshace en todos los archivos |
 | Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
@@ -133,6 +140,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Buscar en toda la carpeta empieza mientras escribes, desde la segunda letra, y muestra cada resultado
   con su línea. Haz clic en uno, o pulsa Intro, para ir a él. También cuenta lo que no has guardado. Deja
   fuera los archivos ocultos, los enlaces y lo que no es texto, y se para en 5000 resultados.
+- Cambiar un nombre (Mayús+F2) lo cambia donde es ese y en ningún otro sitio, ni en los comentarios ni en
+  los textos. Antes de tocar nada, Blood lee el proyecto como quedaría: si el nombre nuevo ya es otra cosa
+  ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. Lo que una estructura lleva dentro
+  todavía no se puede cambiar: Blood no dice dónde se usa.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
   ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
@@ -140,23 +151,28 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   el depurador. Se para en tus puntos de parada, cuando lo pones en pausa y donde iba a fallar. La
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
-  ratón sobre una para leerla entera. Debajo de la salida puedes escribirle al programa.
+  ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
+  en esa carpeta una que se cortó se va al volver a abrir Fleam.
+- Mientras un programa está en marcha, con F5 o con F6, puedes escribirle debajo de la salida: Intro manda
+  la línea, y Ctrl+D dice que ya no hay nada más que leer.
+- Los argumentos del programa (Mayús+F6) se escriben como irían detrás de su nombre: separados por
+  espacios, y entre comillas si llevan espacios dentro. Nada más significa nada, ni `$` ni `*` ni `\`.
+  Cada programa tiene los suyos, y Fleam los recuerda con la carpeta.
 - Los corchetes y las comillas se cierran solos al abrirlos, salvo que haya algo pegado detrás. Escribir
   el que cierra pasa por encima, borrar quita los dos si no hay nada dentro, y con texto seleccionado
   lo rodean.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
-- Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado y pregunta antes de pisar el otro.
+- Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado, y Ctrl+Z trae lo que había.
+  Pregunta antes de pisar el otro.
+- «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
+  lista, y se puede deshacer en todos los archivos a la vez.
 
 ## Lo que aún no hace
 
-- Reemplazar en todos los archivos del proyecto a la vez: solo en el abierto.
-- Ir a las definiciones de la biblioteca de Blood, o listar dónde se usa un nombre: el servidor de
-  lenguaje de Blood no lo dice.
+- Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
-- Enviar texto a un programa lanzado con F5. Con F6 sí se puede.
-- Depurar las pruebas, pasarle argumentos al programa, cambiar una variable o parar solo cuando se
-  cumpla algo.
+- Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras, o lo que hay dentro de
   un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
@@ -190,14 +206,21 @@ El código del IDE está en `ide/`:
 | `files.blood` | Crear, renombrar y borrar |
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
+| `uses.blood` | Dónde se usa un nombre, que se lo pregunta a un servidor de lenguaje propio |
+| `rename.blood` | Cambiar un nombre allí donde se usa, cuando Blood ha visto que se puede |
+| `sweep.blood` | Un cambio en muchos archivos a la vez, hecho y deshecho en todos o en ninguno |
+| `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
+| `mend.blood` | De una marca a la siguiente, y deshacer lo que ha corregido el lint |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
 | `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |
 | `cards.blood` | El recuadro sobre lo que hay bajo el puntero |
 | `debugger.blood` | Una sesión con el depurador: compilar, arrancar, parar, terminar |
+| `berths.blood` | Dónde compila cada sesión su programa, y quitar lo que dejó una que se cortó |
 | `dap.blood` | La conversación con `gdb` o `lldb` |
 | `values.blood` | Lo que un depurador dice de un valor, como lo escribe Blood |
 | `dwarf.blood` | Una corrección a los símbolos del programa, para que `lldb` enseñe sus variables |
+| `given.blood` | Los argumentos del programa, y lo que se le escribe |
 | `terminal.blood` | La terminal del programa que se depura |
 | `watching.blood` | El depurador en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |

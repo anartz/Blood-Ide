@@ -1,0 +1,72 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Los amarres donde se compilan los programas que se van a depurar: carpetas numeradas, cada una de una sola sesión a la
+/// vez. Dos ventanas que depuran el mismo proyecto no se estorban, y lo que haya en un amarre que no
+/// tiene nadie lo dejó ahí una ventana que se cortó.
+///
+/// Quien tiene un amarre tiene un cerrojo en el archivo de al lado, `.1.lock` para la carpeta `1`, y es el sistema
+/// el que lo suelta cuando la ventana ya no está, acabara como acabara. Ese archivo se queda: hay uno por amarre,
+/// no por proyecto, y quitarlo dejaría que dos tuvieran el mismo.
+namespace ide
+
+/// El amarre de una sesión. Hay que devolverlo.
+linear struct Berth { dir: str, priv lock: std.sys.Fs.Lock }
+
+const MOST_BERTHS: u64 = 64
+
+/// Lo que dejaron las versiones anteriores a la 0.9 no tiene cerrojo que diga si alguien lo está usando: solo se quita
+/// lo que tiene más tiempo que esto, dos días.
+const OLD_NS: i64 = 172800000000000
+
+/// Quita una carpeta con todo lo que tiene. Devuelve si ya no está: en Windows, un programa que sigue en marcha se queda.
+fn swept(dir: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.remove_tree(dir) ?? ()
+    let left = std.sys.Fs.exists(dir) ?? true
+    !left
+}
+
+/// El primer amarre que no tiene nadie, sin nada dentro. Si no hay, o donde el sistema no tiene cerrojos, no hay ninguno.
+fn take_berth(base: str) -> Option<Berth> needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(base) catch { std.sys.IoError { .. } => return .None }
+    for i in 1..MOST_BERTHS + 1 {
+        let dir = join(base, "${i}")
+        let got = std.sys.Fs.try_lock_path(dir) catch { std.sys.IoError { .. } => return .None }
+        if move got is .Some(lock) {
+            if swept(dir) { return .Some(Berth { dir: move dir, lock: move lock }) }
+            std.sys.Fs.Lock.release(move lock)
+        }
+    }
+    .None
+}
+
+/// Lo devuelve vacío.
+fn Berth.leave(move s: Berth) needs { std.sys.Fs } {
+    let Berth { dir, lock } = move s
+    let _ = swept(dir)
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Lo que puede haber que quitar en la carpeta de los amarres, desde que se abrió la ventana.
+pub struct Leftovers { priv listed: bool = false, priv names: Vec<str> = [] }
+
+/// Quita lo que dejó una ventana que se cortó: una carpeta cada vez, para que la ventana nunca se quede parada.
+pub fn Leftovers.step(mut l: Leftovers, base: str, now: std.time.Timestamp) needs { std.sys.Fs } {
+    if !l.listed {
+        l.listed = true
+        let all = std.sys.Fs.list(base) catch { std.sys.IoError { .. } => return }
+        for e in all { if e.kind is .Dir { l.names.push(e.name.clone()) } }
+        return
+    }
+    let name = l.names.pop() catch { NotFound {} => return }
+    let dir = join(base, name)
+    if name.len() > 2 || !std.bytes.of_str(name).all({ c => std.text.is_ascii_digit(c) }) {
+        let st = std.sys.Fs.lstat(dir) catch { std.sys.IoError { .. } => return }
+        if now.ns - st.modified.ns > OLD_NS { let _ = swept(dir) }
+        return
+    }
+    let got = std.sys.Fs.try_lock_path(dir) catch { std.sys.IoError { .. } => return }
+    if move got is .Some(lock) {
+        let _ = swept(dir)
+        std.sys.Fs.Lock.release(move lock)
+    }
+}

@@ -1,0 +1,317 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que se tiene que cumplir siempre en un cambio en muchos archivos a la vez.
+namespace ide
+
+fn in_places(places: Vec<(u64, u64)>, with: str) -> Vec<Put> {
+    let out: Vec<Put> = []
+    for (line, col) in places { out.push(Put { at: Pos { line, col }, with: with.clone() }) }
+    out
+}
+
+test "de una vez: qué va en cada sitio, y dónde queda entonces" {
+    let (a, p) = put_in("cat cat\n\nx cat", in_places([(0, 0), (0, 4), (2, 2)], "horse"), 3)
+    assert a == "horse horse\n\nx horse"
+    assert p == [Pos { line: 0, col: 0 }, Pos { line: 0, col: 6 }, Pos { line: 2, col: 2 }]
+    // Más corto, o nada, y con los finales de línea y la última línea como estaban.
+    let (b, q) = put_in("cat cat\r\ndog cat\r\n", in_places([(0, 0), (0, 4), (1, 4)], ""), 3)
+    assert b == " \r\ndog \r\n" && q == [Pos { line: 0, col: 0 }, Pos { line: 0, col: 1 }, Pos { line: 1, col: 4 }]
+    // Con los dos finales de línea en un archivo, cada una conserva el suyo.
+    let (c, _) = put_in("cat\r\ncat\ncat", in_places([(0, 0), (1, 0), (2, 0)], "ñ"), 3)
+    assert c == "ñ\r\nñ\nñ"
+    let (d, r) = put_in("nothing\n", [], 3)
+    assert d == "nothing\n" && r.is_empty()
+}
+
+test "de una vez: un texto que pasa a ser otro lo hace en un solo paso, y el cursor se queda junto a lo que estaba" {
+    for (was, next, caret, then) in [
+        ("one\nold old\nthree", "one\nnewer newer\nthree", Pos { line: 2, col: 3 }, Pos { line: 2, col: 3 })
+        ("one\nold old end\nthree", "one\nnewer newer end\nthree", Pos { line: 1, col: 9 }, Pos { line: 1, col: 13 })
+        ("say old", "say newer", Pos { line: 0, col: 2 }, Pos { line: 0, col: 2 })
+        ("old", "", Pos { line: 0, col: 3 }, Pos { line: 0, col: 0 })
+        ("", "old\nmore", Pos { line: 0, col: 0 }, Pos { line: 0, col: 0 })
+        ("a\nb\nc", "a\nc", Pos { line: 0, col: 1 }, Pos { line: 0, col: 1 })
+        ("a\nc", "a\nb\nc", Pos { line: 0, col: 1 }, Pos { line: 0, col: 1 })
+        ("b\nc", "c", Pos { line: 1, col: 1 }, Pos { line: 0, col: 1 })
+        ("c", "b\nc", Pos { line: 0, col: 1 }, Pos { line: 0, col: 1 })
+        ("x\nx\nx", "x\nx", Pos { line: 0, col: 0 }, Pos { line: 0, col: 0 })
+        ("a\r\nb\r\n", "a\r\nñ\r\n", Pos { line: 1, col: 1 }, Pos { line: 1, col: 2 })
+    ] {
+        let b = Buffer.new(was)
+        b.place(caret, false)
+        b.become(next)
+        assert b.text() == next && b.dirty()
+        assert b.caret == then
+        assert b.undo() && b.text() == was && b.caret == caret && !b.dirty()
+        assert !b.undo()
+        assert b.redo() && b.text() == next && b.caret == then
+    }
+    // Los finales son los del documento, también si todos los que quedan parecen otros.
+    let m = Buffer.new("a\r\nb\nc")
+    m.edit(Pos { line: 1, col: 1 }, Pos { line: 2, col: 1 }, "", .Single)
+    assert m.text() == "a\r\nb"
+    m.become("ñ\r\nb")
+    assert m.text() == "ñ\r\nb" && m.undo() && m.text() == "a\r\nb"
+    // El mismo texto no es un cambio.
+    let b = Buffer.new("a\nb")
+    b.become("a\nb")
+    assert !b.dirty() && !b.undo()
+}
+
+/// Escribe qué buscar y con qué reemplazarlo, y lo pide todo en la carpeta entera.
+fn swap_in_folder(mut app: App, what: str, with: str) needs { ui.WindowHost, std.sys.Fs } {
+    app.find.what.set(what)
+    app.find.with.set(with)
+    app.find.everywhere = true
+    let _ = send(mut app, .Swap { all: true, area: AREA })
+    finish_search(mut app)
+}
+
+fn on_disk(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => "?", std.Malformed { .. } => "?" } }
+
+/// Las filas de la lista: el archivo, el sitio, y el texto que destaca en cada una.
+fn rows_of(app: App) -> str {
+    let out = ""
+    let .Some(s) = app.search else { return "" }
+    for h in s.hits { out.push("${short(h.path)}:${h.line}:${h.col} ${h.text[h.at..h.at + s.what.len()]}|") }
+    out
+}
+
+test "de una vez: reemplazar en toda la carpeta pregunta antes, y se deshace y se rehace en todos los archivos" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.Fs.make_dir_all(t.join("src")?)?
+        // Uno que está cerrado, uno abierto tal como está en el disco, uno con algo por guardar, y uno que no tiene nada.
+        let (a, b, c, d) = (t.join("a.txt")?, t.join("b.txt")?, t.join("src/c.txt")?, t.join("src/d.txt")?)
+        std.sys.write_text(a, "old Old\n  old\n")?
+        std.sys.write_text(b, "x old\r\n")?
+        std.sys.write_text(c, "old\n")?
+        std.sys.write_text(d, "none\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        assert open_file(mut app, c) && open_file(mut app, b)
+        app.docs[0].buf.edit(Pos { line: 1, col: 0 }, Pos { line: 1, col: 0 }, "an old one", .Single)
+        app.find.exact = true
+        swap_in_folder(mut app, "old", "new")
+        assert app.ask == .Sweep
+        // No ha cambiado nada hasta que se dice que puede.
+        let _ = send(mut app, .Reply(.Cancel))
+        assert app.ask == .Nothing && on_disk(a) == "old Old\n  old\n" && app.docs[1].buf.text() == "x old\r\n" && app.sweep is .None
+        swap_in_folder(mut app, "old", "new")
+        let _ = send(mut app, .Reply(.Save))
+        assert on_disk(a) == "new Old\n  new\n" && on_disk(b) == "x new\r\n" && on_disk(d) == "none\n"
+        // Lo que tenía algo por guardar lo sigue teniendo, con el cambio dentro.
+        assert on_disk(c) == "old\n" && app.docs[0].buf.text() == "new\nan new one" && app.docs[0].buf.dirty()
+        assert app.docs[1].buf.text() == "x new\r\n" && !app.docs[1].buf.dirty() && stamp(b) == app.docs[1].stamp
+        assert app.notice == "" && app.find.swapped == .Some(5) && app.search is .Some(s) && told_of(s, .En) == "`old` is now `new` in 5 places, in 3 files"
+        // Dónde estaba sale en la lista, y se puede ir ahí.
+        assert rows_of(app) == "c.txt:0:0 new|c.txt:1:3 new|a.txt:0:0 new|a.txt:1:2 new|b.txt:0:2 new|"
+        let _ = send(mut app, .HitPick { i: 3, area: AREA })
+        assert app.docs[app.active].path == a && app.docs[app.active].buf.selected() == "new"
+
+        // En el archivo que se acaba de abrir no hay nada que deshacer: lo hace el botón.
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert on_disk(a) == "new Old\n  new\n"
+        let _ = send(mut app, .TurnSweep)
+        assert on_disk(a) == "old Old\n  old\n" && on_disk(b) == "x old\r\n" && app.docs[0].buf.text() == "old\nan old one" && app.docs[1].buf.text() == "x old\r\n"
+        assert app.docs[0].buf.dirty() && !app.docs[1].buf.dirty() && !app.docs[2].buf.dirty() && app.docs[2].buf.text() == "old Old\n  old\n"
+        assert app.search is .Some(u) && told_of(u, .En) == "`old` is back in 5 places, in 3 files" && rows_of(app) == "c.txt:0:0 old|c.txt:1:3 old|a.txt:0:0 old|a.txt:1:2 old|b.txt:0:2 old|"
+        let _ = send(mut app, .TurnSweep)
+        assert on_disk(a) == "new Old\n  new\n" && on_disk(b) == "x new\r\n" && app.docs[2].buf.text() == "new Old\n  new\n"
+
+        // Las teclas también lo hacen desde cualquiera de los archivos, cuando se ha deshecho lo que vino después.
+        app.active = 1
+        let _ = send(mut app, .Type { text: "z", area: AREA })
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert on_disk(a) == "new Old\n  new\n" && app.docs[1].buf.text() == "x new\r\n"
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert on_disk(a) == "old Old\n  old\n" && on_disk(b) == "x old\r\n" && app.docs[0].buf.text() == "old\nan old one"
+        let _ = send(mut app, .Do { cmd: .Redo, area: AREA })
+        assert on_disk(a) == "new Old\n  new\n" && on_disk(b) == "x new\r\n" && app.docs[0].buf.text() == "new\nan new one"
+        // Y antes de ello está lo que se había escrito en uno.
+        app.active = 0
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert app.docs[0].buf.text() == "old\n" && !app.docs[0].buf.dirty() && on_disk(a) == "old Old\n  old\n"
+    }
+}
+
+test "de una vez: lo que se pone puede ser cualquier cosa, también nada" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "Ñandú ñANDÚ, ñandú\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        swap_in_folder(mut app, "ñandú", "")
+        let _ = send(mut app, .Reply(.Save))
+        assert on_disk(a) == " , \n" && app.search is .Some(s) && told_of(s, .Es) == "`ñandú` is gone from 3 places, in 1 file"
+        let _ = send(mut app, .TurnSweep)
+        assert on_disk(a) == "Ñandú ñANDÚ, ñandú\n"
+        // Lo que se pone puede llevar dentro lo que se buscaba.
+        app.find.exact = true
+        swap_in_folder(mut app, "ñandú", "un ñandú ñandú")
+        let _ = send(mut app, .Reply(.Save))
+        assert on_disk(a) == "Ñandú ñANDÚ, un ñandú ñandú\n"
+        // Sin nada que buscar no hay nada que preguntar.
+        swap_in_folder(mut app, "", "x")
+        assert app.ask == .Nothing && !app.sweeping
+        swap_in_folder(mut app, "zebra", "x")
+        assert app.ask == .Nothing && !app.sweeping && on_disk(a) == "Ñandú ñANDÚ, un ñandú ñandú\n"
+    }
+}
+
+test "de una vez: si un archivo ha cambiado entretanto, o no se puede escribir, no cambia ninguno" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b, c) = (t.join("a.txt")?, t.join("b.txt")?, t.join("c.txt")?)
+        for p in ["a", "b", "c"] { std.sys.write_text(t.join("${p}.txt")?, "old\n")? }
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        assert open_file(mut app, a) && open_file(mut app, c)
+        // Entre la pregunta y la respuesta.
+        swap_in_folder(mut app, "old", "new")
+        std.sys.write_text(b, "gold\n")?
+        let _ = send(mut app, .Reply(.Save))
+        assert app.notice == "b.txt has changed meanwhile. Nothing has been changed." && app.sweep is .None
+        assert on_disk(a) == "old\n" && on_disk(c) == "old\n" && app.docs[0].buf.text() == "old\n" && !app.docs[0].buf.dirty()
+        std.sys.write_text(b, "old\n")?
+        // Uno que está abierto y ha cambiado en el disco, también.
+        swap_in_folder(mut app, "old", "new")
+        std.sys.write_text(c, "old and more\n")?
+        let _ = send(mut app, .Reply(.Save))
+        assert app.notice == "c.txt has changed meanwhile. Nothing has been changed." && on_disk(a) == "old\n" && on_disk(b) == "old\n" && on_disk(c) == "old and more\n"
+        std.sys.write_text(c, "old\n")?
+        resync(mut app)
+        // Y después de ello: entonces solo se puede deshacer en cada uno.
+        swap_in_folder(mut app, "old", "new")
+        let _ = send(mut app, .Reply(.Save))
+        assert on_disk(a) == "new\n" && on_disk(b) == "new\n" && on_disk(c) == "new\n"
+        std.sys.write_text(b, "new and more\n")?
+        app.active = 0
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert app.notice == "b.txt has changed meanwhile. Nothing has been changed. Once more does it only in this file."
+        assert on_disk(a) == "new\n" && on_disk(c) == "new\n" && app.docs[0].buf.text() == "new\n"
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert app.docs[0].buf.text() == "old\n" && app.docs[1].buf.text() == "new\n" && on_disk(b) == "new and more\n"
+    }
+}
+
+test "de una vez: si uno de los archivos no se puede escribir, los que ya lo estaban vuelven atrás" {
+    provide { std.sys.Host, ui.WindowHost } {
+        // Uno que se puede leer y no escribir, lo intente quien lo intente.
+        let fixed = "/proc/version"
+        if !(std.sys.Fs.exists(fixed) ?? false) { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(a, "old\n")?
+        std.sys.write_text(b, "old\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        assert open_file(mut app, b)
+        let said = on_disk(fixed)
+        let s = Sweep { what: "old", with: "new", files: [
+            Swept { path: a.clone(), before: "old\n", after: "new\n", was: [], places: [] }
+            Swept { path: b.clone(), before: "old\n", after: "new\n", was: [], places: [] }
+            Swept { path: fixed.clone(), before: said.clone(), after: "x", was: [], places: [] }
+        ] }
+        let why = ""
+        sweep(mut app, mut s, false) catch { Trouble { en, .. } => { why = en } }
+        assert why.starts_with("version was not saved: ") && why.ends_with(" Nothing has been changed.")
+        assert on_disk(a) == "old\n" && on_disk(b) == "old\n" && app.docs[0].buf.text() == "old\n" && !app.docs[0].buf.dirty() && stamp(b) != .None
+        // Lo que se volvió a poner no se toma por un cambio de otro programa.
+        let _ = send(mut app, .Type { text: "z", area: AREA })
+        let _ = send(mut app, .Save)
+        assert app.ask == .Nothing && on_disk(b) == "zold\n"
+    }
+}
+
+test "de una vez: un archivo que se cierra, se abre otra vez o cambia de nombre después del cambio sigue siendo el suyo" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(a, "old\n")?
+        std.sys.write_text(b, "old\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        app.tree.refresh()
+        assert open_file(mut app, a)
+        swap_in_folder(mut app, "old", "new")
+        let _ = send(mut app, .Reply(.Save))
+        // Abierto otra vez tiene otra historia, cuyo primer paso puede hacer exactamente lo mismo.
+        let _ = send(mut app, .Close(0))
+        std.sys.write_text(a, "old\n")?
+        assert open_file(mut app, a)
+        app.docs[0].buf.edit(Pos { line: 0, col: 0 }, Pos { line: 0, col: 3 }, "new", .Single)
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert app.docs[0].buf.text() == "old\n" && on_disk(b) == "new\n"
+        let _ = send(mut app, .Close(0))
+        std.sys.write_text(a, "new\n")?
+        // Con otro nombre, se deshace igual.
+        app.picked = b.clone()
+        let _ = send(mut app, .Name(.Rename))
+        let all = ui.FieldSelection { anchor: 0, caret: 5 }
+        let _ = send(mut app, .NameEdit(ui.FieldChange { operation: .Type, selection: all, text: "z.txt" }))
+        let _ = send(mut app, .NameDone)
+        let _ = send(mut app, .TurnSweep)
+        assert app.notice == "" && on_disk(a) == "old\n" && on_disk(t.join("z.txt")?) == "old\n"
+    }
+}
+
+test "de una vez: los sitios se listan donde están, también junto a un final de línea en mitad de una línea" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let a = t.join("a.txt")?
+        std.sys.write_text(a, "x\rold\nold\r\nend old")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        swap_in_folder(mut app, "old", "")
+        let _ = send(mut app, .Reply(.Save))
+        assert on_disk(a) == "x\r\n\r\nend " && rows_of(app) == "a.txt:0:2 |a.txt:1:0 |a.txt:2:4 |"
+        let _ = send(mut app, .TurnSweep)
+        assert on_disk(a) == "x\rold\nold\r\nend old" && rows_of(app) == "a.txt:0:2 old|a.txt:1:0 old|a.txt:2:4 old|"
+    }
+}
+
+test "vuelto a leer: los puntos de parada van con su línea, y deshacerlo lo deja todo como estaba" (seed: u64) {
+    let cases: Vec<(str, str, Vec<u64>, Vec<u64>)> = [
+        ("a\nb\nc\n", "new\na\nb\nc\n", [0, 2], [1, 3])
+        ("a\nb\nc\n", "b\nc\n", [0, 1], [0])
+        ("a\n  b\nc\n", "x\na\n\n    b\nc!\n", [1], [3])
+        ("a\nb\nb\nc", "a\nb!\nb\nc!", [1, 3], [2, 3])
+        ("a\nb\nc\nd", "d\nc\nb\na", [0, 1], [2, 3])
+        ("a\r\nb\r\n", "a\nx\nb\n", [1], [2])
+        ("a\nb", "", [1], [])
+    ]
+    for (was, next, stops, then) in cases {
+        let b = Buffer.new(was)
+        b.stops = stops.clone()
+        b.renew(next)
+        assert b.text() == next && b.stops == then
+        assert b.undo() && b.lines == Buffer.new(was).lines && b.stops == stops
+    }
+    // Solo cambian los finales de línea: es lo que hay en el archivo, y no un paso.
+    let b = Buffer.new("a\r\nb\r\n")
+    b.renew("a\nb\n")
+    assert b.text() == "a\nb\n" && !b.dirty() && !b.undo()
+    verify.property(seed: seed, trials: 400) { mut t =>
+        let words = ["a", "b", " b", "c", "", "}"]
+        let texts: Vec<str> = []
+        for _ in 0..2u64 {
+            let lines: Vec<str> = []
+            for _ in 0..1 + t.pick(8) { lines.push(words[t.pick(6)].clone()) }
+            texts.push(std.text.join(lines, "\n"))
+        }
+        let b = Buffer.new(texts[0])
+        for i in 0..b.lines.len() { if t.pick(3) == 0 { b.stops.push(i) } }
+        let stops = b.stops.clone()
+        b.renew(texts[1])
+        let there = b.stops.all { l => l < b.lines.len() }
+        let right = b.text() == texts[1] && there
+        if texts[0] != texts[1] { right = right && b.undo() }
+        right && b.text() == texts[0] && b.stops == stops && !b.dirty()
+    }
+}

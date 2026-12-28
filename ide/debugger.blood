@@ -51,7 +51,7 @@ pub struct Adapter { speaks: Speaks, program: str, args: Vec<str> = [], env: Vec
 
 /// Con qué se arranca `gdb`: sin los archivos de arranque del usuario ni del proyecto, sin cargar nada
 /// porque lo digan el programa o su carpeta, sin traer nada de la red y sin un intérprete de órdenes
-/// entre él y el programa.
+/// intérprete de órdenes entre él y el programa, salvo que tenga argumentos: véase `Debugger.spawn`.
 fn gdb_args() -> Vec<str> {
     // Lo último: un paso que entra en una línea no entra en la biblioteca de Blood. Véase `Talk.strides`.
     ["-q", "-nx", "-iex", "set auto-load off", "-iex", "set debuginfod enabled off", "-iex", "set startup-with-shell off", "-iex", "set style enabled off", "-iex", "skip -rfunction ^std\\.", "--interpreter=dap"]
@@ -211,9 +211,14 @@ fn plain_name(text: str) -> str {
 pub struct Plan {
     /// La carpeta en la que trabaja el compilador: la del espacio de trabajo o la del paquete.
     cwd: str
-    /// Lo que se le dice que compile: el `entry` del paquete.
+    /// Dónde está el paquete, qué se le dice al compilador que compile, que es la `entry` del paquete, y
+    /// los argumentos del programa.
+    at: str = ""
+    args: Vec<str> = []
     entry: str
-    /// La carpeta donde se compila el programa, que se crea para eso y se borra después, y el programa.
+    /// La carpeta en la que se compila el programa, que se hace para él y se quita después, y el programa. Con
+    /// `berths`, es una carpeta del amarre que la sesión toma ahí.
+    berths: str = ""
     dir: str
     program: str
     /// Los compiladores que probar, en orden, con lo que se pone por encima del entorno del editor para ellos.
@@ -252,11 +257,11 @@ pub fn plan_for(path: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Tro
             es: "No hay ninguna carpeta tuya donde compilar el programa (no se conoce tu carpeta personal)."
         }
     }
-    // Una carpeta para cada proyecto, que se vuelve a usar cada vez.
+    // De cada proyecto, la misma cada vez.
     let mark = hex(std.hash.fnv1a(cwd))
     let dir = join(base, "${plain_name(short(cwd))}-${mark[2..mark.len()]}")
     let name = "${plain_name(entry.replace(".", "-"))}${if std.os.windows() { ".exe" } else { "" }}"
-    Plan { cwd: move cwd, entry: move entry, program: join(dir, name), dir: move dir, files: std.os.windows() }
+    Plan { cwd: move cwd, at: move pkg, entry: move entry, program: join(dir, name), dir: move dir, berths: move base, files: std.os.windows() }
 }
 
 /// El entorno del editor para una herramienta que trabaja en la carpeta del proyecto: no debe buscar
@@ -362,6 +367,8 @@ pub struct Debugger {
     priv presses: u64 = 0
     /// Ya se ha dicho que no contesta.
     priv mute: bool = false
+    /// Y que el programa no arranca.
+    priv still: bool = false
     /// Cuánto aguanta sin respuesta antes de que se diga: véase `MUTE_NS`.
     priv patience: u64 = MUTE_NS
     /// Un programa cuyo depurador se fue, o fue terminado, sin decir que lo había terminado, y
@@ -376,6 +383,7 @@ pub struct Debugger {
     /// Cuándo se termina a la fuerza lo que se está terminando, y qué se dice cuando está todo recogido.
     priv until: u64 = 0
     priv last: Option<Report> = .None
+    priv berth: Option<Berth> = .None
     /// La carpeta se creó para esta sesión, y se va con ella.
     priv made: bool = false
     priv reports: Vec<Report> = []
@@ -479,6 +487,11 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.until = now
     d.next = .Some(now)
     if d.plan.adapters.is_empty() { d.fail(no_adapter()); return }
+    if !d.plan.berths.is_empty() && take_berth(d.plan.berths) is .Some(b) {
+        d.plan.program = join(join(b.dir, short(d.plan.dir)), short(d.plan.program))
+        d.plan.dir = join(b.dir, short(d.plan.dir))
+        d.hold_berth(move b)
+    }
     std.sys.Fs.make_dir_all(d.plan.dir) catch {
         std.sys.IoError { kind, .. } => {
             d.fail(Trouble { en: "The folder to build the program in could not be made (${d.plan.dir}): ${io_text(kind, .En)}.", es: "No se ha podido crear la carpeta donde compilar el programa (${d.plan.dir}): ${io_text(kind, .Es)}." })
@@ -532,6 +545,10 @@ fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
 
 fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { UnixSys } {
     if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
+}
+
+fn Debugger.hold_berth(mut d: Debugger, move b: Berth) needs { std.sys.Fs } {
+    if std.mem.replace(mut d.berth, .Some(move b)) is .Some(old) { Berth.leave(move old) }
 }
 
 /// Toma lo que ha escrito un proceso, para enseñarlo: una parte cada vez. Devuelve si había algo.
@@ -695,6 +712,13 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     let ends: Option<Ends> = if apart && d.outputs is .Some(f) { .Some(Ends { input: f.input.clone(), output: f.output.clone(), errors: f.errors.clone() }) } else { .None }
     if speaks is .Gdb {
         if tty is .Some(path) { args.push("-tty=${path}") }
+        if !d.plan.args.is_empty() {
+            // Por sí solo los corta donde hay un espacio y pierde los vacíos; a través de un intérprete de órdenes
+            // llegan como son. El más sencillo, sea cual sea el del usuario: esto es solo para
+            // `gdb`, y el programa sigue encontrando el suyo a su alrededor.
+            args.append_move(["-iex", "set startup-with-shell on"])
+            over.push("SHELL=/bin/sh")
+        }
         if !std.os.windows() && !utf8_locale() { over.push("LC_ALL=C.UTF-8") }
     }
     let cmd = std.sys.Command { program: program.clone(), args: move args, cwd: d.plan.dir.clone(), env: .Some(tool_env(over)), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
@@ -709,7 +733,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
         }
     }
     let launch = Launch {
-        program: d.plan.program.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty, bare: ends is .Some(_), ends: move ends,
+        program: d.plan.program.clone(), args: d.plan.args.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty, bare: ends is .Some(_), ends: move ends,
         ours: d.plan.cwd.clone(), theirs: real_path(d.plan.cwd), wide: !std.os.windows(), types: if speaks is .Lldb { d.types.clone() } else { Types {} }, beyond: std.os.windows(),
     }
     d.talk = Talk.new(speaks, move launch, d.lang)
@@ -721,6 +745,7 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
     d.pressed = 0
     d.presses = 0
     d.mute = false
+    d.still = false
     d.stray = 0
     d.note = ""
     d.phase = .Starting
@@ -894,6 +919,11 @@ fn Debugger.debugging(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env
         d.wind_up(now)
         return
     }
+    // Saludó, y desde entonces nada del programa. `gdb` no lo dice cuando no puede arrancarlo.
+    if d.talk.status is .Starting && !d.still && now.saturating_sub(d.born) > d.plan.patience {
+        d.still = true
+        d.reports.push(.Mute)
+    }
     if d.talk.waits() {
         if d.asked == 0 { d.asked = now } else if now.saturating_sub(d.asked) > URGE_NS { d.talk.urge() }
     }
@@ -1026,10 +1056,10 @@ fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
     d.reports.push(std.mem.take(mut d.last) ?? .Ended { code: .None })
 }
 
-/// Borra la carpeta donde se compiló el programa, si la creó esta sesión.
+/// Quita la carpeta en la que se compiló el programa, si la hizo esta sesión, y devuelve su amarre.
 fn Debugger.clear(mut d: Debugger) needs { std.sys.Fs } {
-    if !std.mem.take(mut d.made) { return }
-    std.sys.Fs.remove_tree(d.plan.dir) ?? ()
+    if std.mem.take(mut d.made) { std.sys.Fs.remove_tree(d.plan.dir) ?? () }
+    if std.mem.take(mut d.berth) is .Some(b) { Berth.leave(move b) }
 }
 
 /// Termina la sesión: lo ha pedido la ventana. Lo que dice cuando se acaba es que ha terminado.
@@ -1099,7 +1129,8 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sy
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
     d.clear()
-    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, .. } = move d
+    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, berth, .. } = move d
+    if move berth is .Some(b) { Berth.leave(move b) }
     if move build is .Some(c) { std.sys.IoChild.abort(move c) }
     if move tool is .Some(c) { std.sys.IoChild.abort(move c) }
     if move relabel is .Some(r) { Relabel.close(move r) }
@@ -1211,13 +1242,15 @@ fn begin(mut app: App, mut bug: Debugger, now: u64) needs { Native, std.sys.Fs, 
     if app.running || !(bug.phase is .Idle) || !save_all(mut app, false) { return }
     // Lo que se compila es lo que se ve al empezar.
     resync(mut app)
-    let target = if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() }
-    let plan = plan_for(target) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let plan = plan_for(app.here()) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
     plan.compilers = compilers()
     for (key, value) in command_env() { plan.env.push("${key}=${value}") }
     plan.adapters = adapters()
+    let given = app.given_to(plan.at)
+    if !given.is_empty() { plan.args = arguments_in(given) ?? [] }
     app.notice = ""
     app.console = Console {}
+    if !given.is_empty() { app.console.note(app.lang.say("Arguments: ${given}", "Argumentos: ${given}")) }
     app.show_hits = false
     app.out_follow = true
     app.cwd = plan.cwd.clone()
@@ -1272,10 +1305,12 @@ pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, 
         app.stop = false
         app.watch.orders.push(.Halt)
     }
+    let news = false
     let orders = std.mem.take(mut app.watch.orders)
     for order in move orders {
         match move order {
-            .Start => begin(mut app, mut bug, now)
+            // También cuando dice por qué no puede.
+            .Start => { begin(mut app, mut bug, now); news = true }
             .Go => bug.go()
             .Pause => bug.pause()
             .Step(how) => bug.step(how)
@@ -1284,12 +1319,12 @@ pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, 
             .Type(text) => { let _ = bug.type(text) }
         }
     }
-    let news = false
     let reports = bug.poll(now)
     for r in move reports {
         news = true
         // Al final ha dicho algo.
-        if r is .Stopped { .. } | .Ended { .. } | .Failed { .. } { if app.notice == mute_text(app.lang) { app.notice = "" } }
+        let after = r is .Stopped { .. } | .Ended { .. } | .Failed { .. } || (r is .Running && app.watch.phase is .Starting)
+        if after && app.notice == mute_text(app.lang) { app.notice = "" }
         match move r {
             .Output { bytes, .. } => app.console.feed(bytes)
             .Marked { path, lines } => {

@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que se le da al programa del usuario: sus argumentos cuando arranca, que se guardan para la próxima vez,
+/// y lo que se escribe para él mientras está en marcha.
+namespace ide
+
+/// Lo largos que pueden ser los argumentos de un programa, y de cuántos programas se recuerdan.
+const MOST_GIVEN: u64 = 4000
+const MOST_PROGRAMS: u64 = 20
+
+/// Cómo termina una línea que se escribe para un programa, y cómo se le dice que no hay más. Una consola
+/// de Windows tiene su propia manera.
+const LINE_END: str = if std.os.windows() { "\r" } else { "\n" }
+const NO_MORE: str = if std.os.windows() { "\u{1a}\r" } else { "\u{4}" }
+
+/// Los argumentos de un programa, tal como se escribieron. `at` es la carpeta de su paquete o, si no está
+/// en ninguno, su archivo.
+@derive(Eq)
+pub struct Given { at: str, text: str }
+
+/// Los argumentos que hay en un texto. Los separan los espacios; lo que está entre
+/// comillas, de cualquiera de las dos, va junto, y ahí dentro las otras son una letra más. Nada
+/// más significa nada, para que una ruta de Windows se escriba como es. Nada si unas comillas no se cierran.
+pub fn arguments_in(text: str) -> Option<Vec<str>> {
+    let out: Vec<str> = []
+    let word = ""
+    let begun = false
+    let quote: Option<std.text.Char> = .None
+    for c in text.chars() {
+        if quote is .Some(q) {
+            if c == q { quote = .None } else { word.push_char(c) }
+        } else if c == '"' || c == '\'' {
+            quote = .Some(c)
+            begun = true
+        } else if c == ' ' {
+            if begun { out.push(std.mem.take(mut word)) }
+            begun = false
+        } else {
+            word.push_char(c)
+            begun = true
+        }
+    }
+    if quote is .Some(_) { return .None }
+    if begun { out.push(move word) }
+    .Some(out)
+}
+
+/// Lo que se escribió para el programa que está en `at`, o un texto vacío.
+pub fn App.given_to(app: App, at: str) -> str {
+    for g in app.given { if g.at == at { return g.text.clone() } }
+    ""
+}
+
+/// Pide los argumentos del programa que se ejecutaría ahora, o dice por qué no hay ninguno.
+fn ask_given(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    let job = job_for(.Run, app.here()) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let n = Naming { act: .Given, at: job.at.clone(), name: job.name.clone() }
+    let text = app.given_to(job.at)
+    n.field.set(text)
+    n.field.select(0, text.len())
+    app.naming = .Some(move n)
+    cmds.focus(name_field())
+}
+
+/// Guarda lo que se escribió, el último de todos, o dice qué tiene de malo y sigue preguntando.
+fn finish_given(mut app: App, move n: Naming, mut cmds: ui.Cmds<Msg>) {
+    // Pegado, puede tener más de una línea.
+    let text = ""
+    for c in n.field.value.chars() { if c < ' ' { text.push(" ") } else { text.push_char(c) } }
+    let text = text.trim().clone()
+    n.trouble = if arguments_in(text) is .None { app.lang.say("There is a quote that is not closed.", "Hay unas comillas sin cerrar.") }
+        else if text.len() > MOST_GIVEN { app.lang.say("It is too long: ${MOST_GIVEN} letters is the most there can be.", "Es demasiado largo: caben ${MOST_GIVEN} letras como mucho.") }
+        else { "" }
+    if !n.trouble.is_empty() {
+        app.naming = .Some(move n)
+        cmds.focus(name_field())
+        return
+    }
+    app.given.retain { g => g.at != n.at }
+    if !text.is_empty() { app.given.push(Given { at: n.at.clone(), text: move text }) }
+    if app.given.len() > MOST_PROGRAMS { app.given = [g.clone() for g in app.given[1..app.given.len()]] }
+    app.gave += 1
+    if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
+}
+
+/// Deja algo para que lo lea un programa que se arrancó con F5. Dice que no si lo que se dejó
+/// antes sigue ahí y no hay sitio: el programa no está leyendo.
+fn App.tell(mut app: App, text: str) -> bool {
+    if app.telling.len() + text.len() > MOST_TYPED { return false }
+    app.telling.push_str(text)
+    true
+}
+
+/// Le da al programa lo que se ha escrito para él, todo lo que coja ahora.
+pub fn App.pass_on(mut app: App, mut p: pty.Pty) needs { pty.PtySys, std.os.Libc } {
+    let all = app.telling.len()
+    if all == 0 { return }
+    let n = p.write_some(app.telling.view_of()) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => 0
+        // Ya no lo va a leer nadie.
+        std.sys.IoError { .. } => all
+    }
+    app.telling.consume(n)
+}
+
+/// Lo que sale de escuchar a una orden: que puede haber más, que ahora mismo no hay nada, o que ya no
+/// habrá nada.
+@derive(Copy, Eq)
+pub enum Remains { More, Quiet, All }
+
+/// Si no falta nada de una orden que ha terminado. En Windows lo último que escribió llega un momento
+/// después de su final, por la consola, que entonces dice que eso es todo. En los demás está ahí enseguida,
+/// y puede que nunca se diga que es todo: algo que dejó trabajando sigue teniendo la terminal.
+pub fn Remains.is_whole(r: Remains, windows: bool = std.os.windows()) -> bool { r == .All || (r == .Quiet && !windows) }
+
+/// Enseña lo que ha escrito una orden, sin esperar a que haya más. Si es mucho no lo coge todo: la
+/// ventana tiene que seguir entretanto.
+pub fn App.hear(mut app: App, mut p: pty.Pty, mut bytes: std.bytes.Bytes, mut news: bool) -> Remains needs { pty.PtySys, std.os.Libc } {
+    for _ in 0..32 {
+        bytes.clear()
+        let n = p.read_within(mut bytes, std.time.millis(0)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => return .Quiet
+            std.sys.IoError { .. } => return .All
+        }
+        if n == 0 { return .All }
+        app.console.feed(bytes.view_of())
+        news = true
+    }
+    .More
+}

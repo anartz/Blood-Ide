@@ -1,0 +1,1065 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Dónde se usa un nombre. De cada palabra igual que haya en el código del proyecto se le pregunta a un servidor del
+/// lenguaje, que sabe de quién es cada una. Tiene uno para él, y al de los errores en vivo se le deja en paz. Se le dan
+/// los archivos a puñados. Con cada uno que se le da vuelve a leer el proyecto entero, salvo que no pueda leer uno de
+/// los que tiene: por eso el primero va estropeado hasta que los tiene todos.
+namespace ide
+
+/// La versión con la que se le da cada texto al servidor, cada uno una vez, y la del primero antes de estar como es.
+const ONLY: u64 = 1
+const SPOILED: u64 = 2
+/// Lo que no se puede leer.
+const SPOIL: str = "}\n"
+/// Cuánto se le da a un mismo servidor para preguntarle por ello, en bytes, y lo que cuenta cada archivo además de lo
+/// que tiene. Cuanto más tiene más despacio va, y tarda tanto en cerrar uno como en abrirlo: otro empieza sin ninguno.
+const ARMFUL: u64 = 4194304
+const FILE_COST: u64 = 16384
+/// Cuánto se lee cada vez buscando archivos con la palabra antes de dejar seguir a la ventana, en bytes.
+const WALK: u64 = 262144
+
+/// Una palabra igual: dónde está en su texto y dónde dice el servidor que se define lo que nombra.
+/// De algo a lo que se llama detrás de un punto (`called`), si el servidor sabe qué es, aunque no esté
+/// en el proyecto: es de la biblioteca de Blood.
+struct Word { at: Pos, to: Option<(str, Pos)> = .None, called: bool = false, known: bool = false }
+
+/// Un texto con palabras iguales. Lo que no está guardado se mira como está en el editor.
+struct Page {
+    path: str
+    text: str
+    lines: Vec<str>
+    returns: Vec<Pos>
+    words: Vec<Word>
+    /// Los nombres con los que empieza lo que da aquello que pide un rasgo o un servicio: uno de ellos lo es.
+    heads: Vec<Word>
+    /// Dónde empieza una de las cosas que tiene. El servidor siempre sabe algo de eso, salvo que haya
+    /// errores que no le dejen leer el proyecto, en este archivo o en cualquier otro: entonces no dice
+    /// nada de ninguna palabra, ni por qué.
+    touch: Option<Pos>
+    alive: bool = false
+    /// Las mismas líneas sin nada más que código, cuando hacen falta.
+    code: Vec<str> = []
+    /// Hay errores en él: de algunas de sus palabras puede que el servidor no diga nada.
+    wrong: bool = false
+}
+
+/// Qué es un nombre, que dice cómo responde el servidor por él.
+@derive(Copy, Eq, Show)
+enum Kin {
+    /// Algo de una función: una variable, un parámetro.
+    Local
+    /// Una función, un método o una constante.
+    Thing
+    /// Una estructura, un enum, un rasgo, un servicio.
+    Type
+    /// Uno de los casos de un enum. El servidor dice dónde está el enum.
+    Case
+    /// Lo que pide un rasgo o un servicio. El servidor dice dónde está eso.
+    Part
+    /// Un tipo que algo deja abierto, con un nombre que solo se conoce dentro de ello: `T`.
+    Open
+}
+
+/// Dónde se define un nombre, como lo cuenta el servidor, o a qué pertenece.
+struct Home {
+    path: str
+    at: Pos
+    kin: Kin
+    /// A qué pertenece, para un caso o una parte, o el tipo de un método.
+    owner: str = ""
+    /// El espacio de nombres de su archivo, y si no lo puede usar nada de fuera de él.
+    space: str = ""
+    hidden: bool = false
+}
+
+/// Un paquete del proyecto: su carpeta, su nombre y los que dice que necesita.
+struct Pack { dir: str, name: str, needs: Vec<str> }
+
+/// Uno que se está buscando.
+pub struct Uses {
+    what: str
+    root: str
+    /// El archivo en que se pidió, y el sitio.
+    first: str
+    from: Pos
+    /// Los textos que no estaban guardados cuando se pidió. El servidor los conserva hasta el final, para que
+    /// diga siempre el mismo sitio de lo que se define en ellos.
+    own: Vec<(str, str)> = []
+    /// Los textos que hay que darle antes de preguntarle, el siguiente al final, y lo que tiene de los demás, en bytes.
+    give: Vec<(str, str, u64)> = []
+    load: u64 = 0
+    /// Lo más que se le da de ellos.
+    most: u64 = ARMFUL
+    /// Tiene los que no estaban guardados.
+    has_own: bool = false
+    /// Los textos por los que queda preguntar. El primero de todos es el de donde se pidió.
+    pages: Vec<Page> = []
+    /// Por cuántos de ellos, los primeros, se le está preguntando al servidor, y si ya se le ha preguntado.
+    held: u64 = 0
+    sent: bool = false
+    /// Con cuántos ha terminado.
+    past: u64 = 0
+    /// Se le ha hablado del proyecto.
+    begun: bool = false
+    home: Option<Home> = .None
+    /// Tienen sus respuestas. Puede que aún no se sepa dónde se define el nombre: que es un
+    /// tipo de este espacio de nombres.
+    said: bool = false
+    lost: Option<str> = .None
+    /// Lo que queda por recorrer del proyecto, lo siguiente al final.
+    todo: Vec<Todo> = []
+    packs: Vec<Pack> = []
+    /// Se sabe cuáles son los archivos, y en qué orden se pregunta por ellos.
+    sorted: bool = false
+    /// Blood no dice de quién es la palabra: se cogen todas las que son iguales.
+    alike: bool = false
+    /// Si un método pertenece al tipo, por dónde se define.
+    kept: std.Map<str, bool> = std.Map.new()
+    /// Otra palabra: también cuentan los textos que la tienen, por lo que pueda estar mal en ellos.
+    also: str = ""
+    /// Lo que está mal en cada texto, como lo dijo el servidor la última vez.
+    flaws: Vec<(str, Vec<Flaw>)> = []
+    /// Si es para cambiar el nombre: cómo va eso, qué va en cada sitio que lo es, y los que pueden serlo.
+    recast: Option<Recast> = .None
+    puts: Vec<(str, Vec<Put>)> = []
+    doubts: Vec<(str, Pos)> = []
+    /// Es la segunda mirada, a los textos como quedarían, y lo que encuentra.
+    again: bool = false
+    seen: Search = Search { what: "" }
+}
+
+// ---- Las palabras de una línea ----
+
+/// Lo que dice en una línea si un byte de un texto entre comillas es código: `$name` y `${code}`.
+/// `from` es dónde empieza el texto.
+fn in_hole(line: str, from: u64, at: u64) -> bool {
+    let i = from
+    while i < at {
+        let c = line.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c != '$' || i + 1 >= line.len() { i += 1; continue }
+        let next = line.byte(i + 1)
+        if next == '$' { i += 2; continue }
+        if next == '{' {
+            let depth: u64 = 1
+            i += 2
+            while i < line.len() && depth > 0 {
+                if i == at { return true }
+                if line.byte(i) == '{' { depth += 1 }
+                if line.byte(i) == '}' { depth -= 1 }
+                i += 1
+            }
+            continue
+        }
+        let end = i + 1
+        while end < line.len() && is_word(line.byte(end)) { end += 1 }
+        if at < end { return true }
+        i = std.num.max<u64>(end, i + 1)
+    }
+    false
+}
+
+/// Si el texto que empieza, o sigue, en un sitio de una línea es uno en el que `$` no dice nada. `past`
+/// lo dice del que estaba abierto cuando empezó la línea.
+fn is_raw(line: str, from: u64, past: bool) -> bool {
+    if from + 1 < line.len() && line.byte(from) == 'r' && (line.byte(from + 1) == '"' || line.byte(from + 1) == '#') { return true }
+    from == 0 && past && !line.starts_with("\"")
+}
+
+/// Las palabras iguales a una que hay en el código de un texto, cada una suelta.
+fn words_like(lines: Vec<str>, what: str) -> Vec<Word> {
+    let out: Vec<Word> = []
+    let painter = Painter.new("blood")
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
+    let raw = false
+    for i in 0..lines.len() {
+        let line = lines[i]
+        painter.line(line, mut spans, mut parts)
+        let from: u64 = 0
+        let past = raw
+        raw = if parts.is_empty() { past } else { parts[parts.len() - 1].role is .Str && is_raw(line, parts[parts.len() - 1].from, past) }
+        while next_match(line, what, true, from) is .Some(at) {
+            from = at + what.len()
+            if (at > 0 && is_word(line.byte(at - 1))) || (from < line.len() && is_word(line.byte(from))) { continue }
+            let code = true
+            for p in parts {
+                if at < p.from || at >= p.to { continue }
+                code = !(p.role is .Comment) && (!(p.role is .Str) || (!is_raw(line, p.from, past) && in_hole(line, p.from, at)))
+            }
+            let called = at > 0 && line.byte(at - 1) == '.' && from < line.len() && (line.byte(from) == '(' || line.byte(from) == '<')
+            if code { out.push(Word { at: Pos { line: i, col: at }, called }) }
+        }
+    }
+    out
+}
+
+fn blank(c: u8) -> bool { c == ' ' || c == '\t' }
+
+/// Dónde empieza un nombre con puntos que tiene algo en `at`, y dónde termina: `p.Point.up`.
+fn name_start(line: str, at: u64) -> u64 {
+    let i = at
+    while i > 0 && (is_word(line.byte(i - 1)) || (line.byte(i - 1) == '.' && i > 1 && is_word(line.byte(i - 2)))) { i -= 1 }
+    i
+}
+
+fn name_end(line: str, at: u64) -> u64 {
+    let i = at
+    while i < line.len() && (is_word(line.byte(i)) || (line.byte(i) == '.' && i + 1 < line.len() && is_word(line.byte(i + 1)))) { i += 1 }
+    i
+}
+
+/// A qué pertenece un nombre, con sus puntos: el `p.Point` de `p.Point.up`, en `up`.
+fn before_dot(line: str, at: u64) -> str {
+    let from = name_start(line, at)
+    if from == at { "" } else { line[from..at - 1].clone() }
+}
+
+/// La palabra que va justo antes del nombre que tiene algo en `at`: el `fn` de `fn Point.up`.
+fn word_before(line: str, at: u64) -> str {
+    let start = name_start(line, at)
+    let end = start
+    while end > 0 && blank(line.byte(end - 1)) { end -= 1 }
+    if end == start { return "" }
+    let from = end
+    while from > 0 && is_word(line.byte(from - 1)) { from -= 1 }
+    line[from..end].clone()
+}
+
+/// El último byte antes de uno que no es un blanco, o 0.
+fn sign_before(line: str, at: u64) -> u8 {
+    let i = at
+    while i > 0 && blank(line.byte(i - 1)) { i -= 1 }
+    if i > 0 { line.byte(i - 1) } else { 0 }
+}
+
+/// Lo que declara una palabra que va antes de un nombre.
+fn kin_of(word: str) -> Option<Kin> {
+    match word {
+        "fn" | "const" => .Some(.Thing)
+        "struct" | "enum" | "trait" | "service" | "layer" | "type" => .Some(.Type)
+        _ => .None
+    }
+}
+
+/// Un nombre con dos puntos detrás dice cómo se llama algo: no es un uso de lo que tiene ese nombre.
+fn is_label(line: str, end: u64) -> bool {
+    let i = end
+    while i < line.len() && blank(line.byte(i)) { i += 1 }
+    i < line.len() && line.byte(i) == ':'
+}
+
+/// Un punto, y antes nada a lo que pudiera pertenecer: `.One`.
+fn is_case(line: str, at: u64) -> bool {
+    if at == 0 || line.byte(at - 1) != '.' { return false }
+    if at == 1 { return true }
+    let c = line.byte(at - 2)
+    !(is_word(c) || c == ')' || c == ']' || c == '}' || c == '?')
+}
+
+/// El primer sitio de una palabra en una línea, ella sola.
+fn spot_of(line: str, word: str) -> Option<u64> {
+    let i: u64 = 0
+    while next_match(line, word, true, i) is .Some(at) {
+        i = at + word.len()
+        if (at == 0 || !is_word(line.byte(at - 1))) && (i >= line.len() || !is_word(line.byte(i))) { return .Some(at) }
+    }
+    .None
+}
+
+fn is_priv(line: str, at: u64) -> bool { spot_of(line[0..at], "priv") is .Some(_) }
+
+/// Qué es algo que tiene cuerpo: `enum`, y dónde empieza y termina su nombre en su línea.
+struct Head { sort: str = "", line: u64, from: u64 = 0, to: u64 = 0 }
+
+/// Lo que hay alrededor de una línea: lo que empieza en el margen, en ella o antes.
+fn around(lines: Vec<str>, line: u64) -> Head {
+    let i = line
+    while i > 0 && (lines[i].is_empty() || !std.text.is_ascii_alpha(lines[i].byte(0))) { i -= 1 }
+    let l = lines[i]
+    let at: u64 = 0
+    while at < l.len() && (is_word(l.byte(at)) || blank(l.byte(at))) {
+        if blank(l.byte(at)) { at += 1; continue }
+        let end = word_end(l, at)
+        let sort = l[at..end].clone()
+        if sort == "impl" { return Head { sort: move sort, line: i, from: end, to: end } }
+        if sort == "fn" || (kin_of(sort) is .Some(.Type) && end < l.len() && blank(l.byte(end))) {
+            while end < l.len() && blank(l.byte(end)) { end += 1 }
+            return Head { sort: move sort, line: i, from: end, to: name_end(l, end) }
+        }
+        at = end
+    }
+    Head { line: i }
+}
+
+/// Un sitio está en el cuerpo de lo que tiene alrededor, o entre lo que se le da: no en su nombre.
+fn Head.has(h: Head, at: Pos) -> bool { !h.sort.is_empty() && (at.line > h.line || at.col > h.to) }
+
+/// En el cuerpo de un enum, el nombre de uno de sus casos.
+fn names_case(line: str, at: u64, end: u64) -> bool {
+    let depth: i64 = 0
+    for i in 0..at {
+        if line.byte(i) == '(' { depth += 1 }
+        if line.byte(i) == ')' { depth -= 1 }
+    }
+    let before = sign_before(line, at)
+    depth == 0 && (before == 0 || before == '{' || before == ',' || before == ')') && !is_label(line, end) && (end >= line.len() || line.byte(end) != '.')
+}
+
+/// Uno de los tipos que algo deja abiertos se llama así: la `T` de `fn side<T>(x: T)`.
+fn leaves_open(line: str, h: Head, name: str) -> bool {
+    if h.to >= line.len() || line.byte(h.to) != '<' { return false }
+    let depth: u64 = 0
+    for i in h.to..line.len() {
+        let c = line.byte(i)
+        if c == '<' || c == ',' {
+            if c == '<' { depth += 1 }
+            let from = i + 1
+            while from < line.len() && blank(line.byte(from)) { from += 1 }
+            if depth == 1 && from < line.len() && word_end(line, from) == from + name.len() && same_at(line, from, name) { return true }
+        }
+        if c == '>' { depth -= 1; if depth == 0 { return false } }
+    }
+    false
+}
+
+/// Un nombre entre los paréntesis de lo que se le da a una función, donde se declara.
+fn is_given(line: str, at: u64, end: u64) -> bool {
+    if !is_label(line, end) { return false }
+    let depth: u64 = 0
+    let i = at
+    while i > 0 {
+        i -= 1
+        let c = line.byte(i)
+        if c == ')' || c == '}' || c == ']' { depth += 1 }
+        if c == '(' || c == '{' || c == '[' {
+            if depth > 0 { depth -= 1; continue }
+            if c != '(' { return false }
+            let word = word_before(line, i)
+            return word == "fn" || word == "layer" || (line.byte(i.saturating_sub(1)) == '>' && spot_of(line[0..i], "fn") is .Some(_))
+        }
+    }
+    false
+}
+
+fn namespace_of(lines: Vec<str>) -> str {
+    for l in lines { if l.starts_with("namespace ") { return l[10..l.len()].trim().clone() } }
+    ""
+}
+
+/// Dos rutas de un mismo archivo, como están escritas. En Windows las mayúsculas dan igual, y sus dos separadores también.
+fn same_path(a: str, b: str, windows: bool = std.os.windows()) -> bool {
+    if !windows { return a == b }
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let (x, y) = (a.byte(i), b.byte(i))
+        if (x == '/' || x == '\\') && (y == '/' || y == '\\') { continue }
+        if std.text.ascii_lower(x) != std.text.ascii_lower(y) { return false }
+    }
+    true
+}
+
+// ---- Los paquetes del proyecto ----
+
+/// El nombre de un paquete y los que necesita, como dice su manifiesto.
+fn pack_of(dir: str, manifest: str) -> Pack {
+    let names: Vec<str> = []
+    let from: u64 = 0
+    while next_match(manifest, "name:", true, from) is .Some(at) {
+        from = at + 5
+        while from < manifest.len() && blank(manifest.byte(from)) { from += 1 }
+        if from >= manifest.len() || manifest.byte(from) != '"' { continue }
+        let end = std.text.find_from(manifest, "\"", from + 1) catch { NotFound {} => break }
+        names.push(manifest[from + 1..end].clone())
+        from = end + 1
+    }
+    let name = if names.len() > 0 { names.remove(0) ?? "" } else { "" }
+    Pack { dir: dir.clone(), name: move name, needs: move names }
+}
+
+/// El paquete en el que está un archivo: el de la carpeta más cercana.
+fn pack_at(packs: Vec<Pack>, path: str) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..packs.len() {
+        if !within(path, packs[i].dir) { continue }
+        if best is .Some(b) { if packs[b].dir.len() >= packs[i].dir.len() { continue } }
+        best = .Some(i)
+    }
+    best
+}
+
+/// Los paquetes que pueden usar lo que hay en uno: él mismo, y los que lo necesitan, o necesitan uno que lo hace.
+fn reach_of(packs: Vec<Pack>, home: u64) -> Vec<bool> {
+    let out = Vec.filled(packs.len(), false)
+    out[home] = true
+    let more = true
+    while more {
+        more = false
+        for i in 0..packs.len() {
+            if out[i] { continue }
+            for need in packs[i].needs {
+                for k in 0..packs.len() {
+                    if out[k] && packs[k].name == need && !out[i] { out[i] = true; more = true }
+                }
+            }
+        }
+    }
+    out
+}
+
+// ---- Mirar ----
+
+/// La primera línea que empieza por una de las palabras del lenguaje, que no sea la que dice el
+/// espacio de nombres: ahí se declara algo.
+fn first_thing(lines: Vec<str>) -> Option<Pos> {
+    let painter = Painter.new("blood")
+    let spans: Vec<syntax.Span> = []
+    let parts: Vec<Part> = []
+    for i in 0..lines.len() {
+        painter.line(lines[i], mut spans, mut parts)
+        if parts.is_empty() || parts[0].from != 0 || !(parts[0].role is .Keyword) { continue }
+        if lines[i][0..parts[0].to] != "namespace" { return .Some(Pos { line: i, col: 0 }) }
+    }
+    .None
+}
+
+fn page_of(path: str, text: str, what: str) -> Page {
+    // Las líneas y las columnas son las que le daría el editor.
+    let b = Buffer.new(text)
+    let words = words_like(b.lines, what)
+    let heads: Vec<Word> = []
+    let last: Option<u64> = .None
+    for w in words {
+        if word_before(b.lines[w.at.line], w.at.col) != "fn" { continue }
+        let h = around(b.lines, w.at.line)
+        if !(h.sort == "impl" || h.sort == "layer") || !h.has(w.at) || last == .Some(h.line) { continue }
+        last = .Some(h.line)
+        // Cada nombre hasta su cuerpo: `impl p.Drawn for Point {`.
+        let line = b.lines[h.line]
+        let at = h.from
+        while at < line.len() && line.byte(at) != '{' {
+            if !is_word(line.byte(at)) { at += 1; continue }
+            let end = name_end(line, at)
+            let name = end
+            while name > at && is_word(line.byte(name - 1)) { name -= 1 }
+            heads.push(Word { at: Pos { line: h.line, col: name } })
+            at = end
+        }
+    }
+    Page { path: path.clone(), text: text.clone(), words: move words, heads: move heads, touch: first_thing(b.lines), returns: b.returns(), lines: b.lines.clone() }
+}
+
+/// Empieza a buscar dónde se usa el nombre que hay en un sitio de un documento.
+pub fn Uses.new(docs: Vec<Doc>, active: u64, at: Pos, what: str, root: str, also: str = "") -> Uses {
+    let u = Uses { what: what.clone(), also: also.clone(), root: root.clone(), first: docs[active].path.clone(), from: at }
+    let d = docs[active]
+    u.pages.push(page_of(d.path, d.buf.text(), what))
+    for i in 0..docs.len() {
+        if docs[i].buf.dirty() && checked(docs[i].path, root) { u.own.push((docs[i].path.clone(), docs[i].buf.text())) }
+    }
+    u
+}
+
+/// El texto de un archivo del proyecto, como lo tiene el servidor.
+fn Uses.read(u: Uses, path: str) -> Option<str> needs { std.sys.Fs } {
+    for (p, text) in u.own { if same_path(p, path) { return .Some(text.clone()) } }
+    let st = std.sys.Fs.lstat(path) catch { std.sys.IoError { .. } => return .None }
+    if st.len > MAX_FILE { return .None }
+    .Some(std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } => return .None, std.Malformed { .. } => return .None })
+}
+
+fn Uses.is_own(u: Uses, path: str) -> bool {
+    for (p, _) in u.own { if same_path(p, path) { return true } }
+    false
+}
+
+/// Los textos por los que se le está preguntando al servidor.
+fn Uses.asked(u: Uses, path: str) -> Option<u64> {
+    for i in 0..std.num.min<u64>(u.held, u.pages.len()) { if same_path(u.pages[i].path, path) { return .Some(i) } }
+    .None
+}
+
+/// Lo que ha dicho el servidor de una palabra.
+fn Uses.answer(mut u: Uses, p: Place) {
+    let .Some(i) = u.asked(p.path) else { return }
+    for w in mut u.pages[i].words { if w.at == p.at { w.to = p.to.clone() } }
+    for w in mut u.pages[i].heads { if w.at == p.at { w.to = p.to.clone() } }
+}
+
+/// Lo que sabe el servidor de una palabra: algo, o nada en absoluto.
+fn Uses.tells(mut u: Uses, h: Hover) {
+    let .Some(i) = u.asked(h.path) else { return }
+    if h.text.is_empty() { return }
+    if u.pages[i].touch == .Some(h.at) { u.pages[i].alive = true }
+    for w in mut u.pages[i].words { if w.at == h.at { w.known = true } }
+}
+
+/// Lo que ha dicho el servidor de un texto: de uno de los que se le pregunta, o de los que conserva, que otros
+/// cambian. Que no pudo leer el que iba estropeado no es ninguna noticia.
+fn Uses.judge(mut u: Uses, c: Check) {
+    if c.rev != ONLY { return }
+    let flaws: Vec<Flaw> = []
+    for m in c.marks { if !m.advice { flaws.push(Flaw { line: m.from.line, col: m.from.col, text: m.text.clone() }) } }
+    u.flaws.retain { it => !same_path(it.0, c.path) }
+    if !flaws.is_empty() { u.flaws.push((c.path.clone(), move flaws)) }
+}
+
+/// Lo que hay en un sitio que ha dicho el servidor: el nombre, con sus puntos, y la palabra de antes.
+struct There { lines: Vec<str>, line: str, col: u64, name: str, word: str, space: str }
+
+/// El espacio de nombres al que pertenece uno de los nombres entre puntos, por su orden: los que tiene antes o, si no
+/// tiene ninguno, el del archivo.
+fn There.space_of(t: There, i: u64) -> str { if i == 0 { t.space.clone() } else { std.text.join(t.name.split(".")[0..i].to_vec(), ".") } }
+
+fn Uses.there(u: Uses, path: str, at: Pos) -> Option<There> needs { std.sys.Fs } {
+    let text = if same_path(path, u.pages[0].path) { u.pages[0].text.clone() } else { u.read(path)? }
+    let b = Buffer.new(text)
+    let p = b.clamp(from_server(b.returns(), at))
+    let line = b.lines[p.line].clone()
+    .Some(There { name: line[p.col..name_end(line, p.col)].clone(), word: word_before(line, p.col), col: p.col, space: namespace_of(b.lines), lines: b.lines.clone(), line: move line })
+}
+
+/// Adónde lleva el nombre.
+enum Led {
+    To(Home)
+    /// Un tipo de ese espacio de nombres. Aún no se sabe cuál de sus archivos lo tiene.
+    Type(str)
+    /// Blood no lo dice.
+    Nowhere
+}
+
+/// Lo que pide un rasgo o un servicio, desde donde el servidor dice que está.
+fn Uses.part_of(u: Uses, path: str, at: Pos) -> Option<Home> needs { std.sys.Fs } {
+    let t = u.there(path, at)?
+    if t.word != "trait" && t.word != "service" { return .None }
+    .Some(Home { path: path.clone(), at, kin: .Part, owner: t.name.clone(), space: t.space.clone(), hidden: is_priv(t.line, t.col) })
+}
+
+/// Averigua dónde se define el nombre, por lo que ha dicho el servidor de la palabra en la que se pidió.
+fn Uses.settle(u: Uses) -> Led needs { std.sys.Fs } {
+    let page = u.pages[0]
+    let line = page.lines[u.from.line]
+    let end = u.from.col + u.what.len()
+    let dot = end < line.len() && line.byte(end) == '.'
+    let to: Option<(str, Pos)> = .None
+    for w in page.words { if w.at == u.from { to = w.to.clone() } }
+    let .Some((path, at)) = to else { return u.settle_here() }
+    let .Some(t) = u.there(path, at) else { return .Nowhere }
+    let parts = t.name.split(".")
+    let last = parts.len() - 1
+    if parts[last] == u.what {
+        // `north.north(p)`, en el primero: es un espacio de nombres.
+        if dot && same_at(line, end + 1, u.what) && word_end(line, end + 1) == end + 1 + u.what.len() { return .Nowhere }
+        return .To(Home { path: move path, at, kin: kin_of(t.word) ?? .Local, owner: before_dot(t.line, t.col + t.name.len() - u.what.len()), space: t.space.clone(), hidden: is_priv(t.line, t.col) })
+    }
+    // `Point.up(p)`, en `Point`: el servidor dice dónde está `up`, y ahí dice de quién es.
+    for i in 0..last { if parts[i] == u.what { return .Type(t.space_of(i)) } }
+    // De un enum o un rasgo, dice dónde está; también de su espacio de nombres, y de lo que tiene una estructura.
+    if is_label(line, end) || dot { return .Nowhere }
+    if t.word == "trait" || t.word == "service" { return if u.part_of(path, at) is .Some(home) { .To(home) } else { .Nowhere } }
+    if t.word != "enum" { return .Nowhere }
+    .To(Home { path: move path, at, kin: .Case, owner: t.name.clone(), space: t.space.clone(), hidden: is_priv(t.line, t.col) })
+}
+
+/// Lo mismo cuando el servidor no dice nada: no lo dice de un nombre que está donde se declara.
+fn Uses.settle_here(u: Uses) -> Led needs { std.sys.Fs } {
+    let page = u.pages[0]
+    let line = page.lines[u.from.line]
+    let end = u.from.col + u.what.len()
+    let space = namespace_of(page.lines)
+    let word = word_before(line, u.from.col)
+    let start = name_start(line, u.from.col)
+    let here = Home { path: page.path.clone(), at: to_server(page.returns, Pos { line: u.from.line, col: start }), kin: .Local, space: space.clone(), hidden: is_priv(line, start) }
+    let h = around(page.lines, u.from.line)
+    let head = page.lines[h.line]
+    let around_it = Home { path: page.path.clone(), at: to_server(page.returns, Pos { line: h.line, col: h.from }), kin: .Local, owner: head[h.from..h.to].clone(), space: space.clone(), hidden: is_priv(head, h.from) }
+    if kin_of(word) is .Some(kin) {
+        // `fn Point.up`, en `Point`: el tipo está en otro sitio.
+        if end < line.len() && line.byte(end) == '.' {
+            let of = before_dot(line, u.from.col)
+            return .Type(if of.is_empty() { space } else { of })
+        }
+        if h.has(u.from) && word == "fn" {
+            if h.sort == "trait" || h.sort == "service" { around_it.kin = .Part; return .To(around_it) }
+            for w in page.heads { if w.at.line == h.line && w.to is .Some((path, at)) { if u.part_of(path, at) is .Some(home) { return .To(home) } } }
+            return .Nowhere
+        }
+        if !h.has(u.from) { here.kin = kin }
+        here.owner = before_dot(line, u.from.col)
+        return .To(here)
+    }
+    if leaves_open(head, h, u.what) { around_it.kin = .Open; return .To(around_it) }
+    if h.sort == "enum" && h.has(u.from) { return if names_case(line, u.from.col, end) { around_it.kin = .Case; .To(around_it) } else { .Nowhere } }
+    if start != u.from.col { return .Nowhere }
+    // Uno que se vuelve a decir, del que el servidor no dice nada: es el de antes.
+    let code = bare(page.lines)
+    let lent = is_lent(line, start)
+    for w in page.words {
+        if !w.at.before(u.from) { break }
+        let after = Pos { line: w.at.line, col: w.at.col + u.what.len() }
+        let its = if lent { around(page.lines, w.at.line).line == h.line && is_label(page.lines[w.at.line], after.col) } else { is_other(code, after, u.from) }
+        if its { here.at = to_server(page.returns, w.at); return .To(here) }
+    }
+    // Una variable donde se declara, a la que llevan otras, o que no se usa.
+    if word == "let" || word == "for" || is_given(line, start, end) { return .To(here) }
+    for w in page.words { if w.to is .Some((path, at)) { if at == here.at && same_path(path, page.path) { return .To(here) } } }
+    .Nowhere
+}
+
+/// Dónde se declara el tipo de un espacio de nombres que tiene el nombre, entre los textos que tienen el nombre.
+fn Uses.declared(u: Uses, space: str) -> Option<Home> {
+    for page in u.pages {
+        if namespace_of(page.lines) != space { continue }
+        for w in page.words {
+            let line = page.lines[w.at.line]
+            if !(kin_of(word_before(line, w.at.col)) is .Some(.Type)) || name_start(line, w.at.col) != w.at.col || name_end(line, w.at.col) != w.at.col + u.what.len() { continue }
+            return .Some(Home { path: page.path.clone(), at: to_server(page.returns, w.at), kin: .Type, space: space.clone(), hidden: is_priv(line, w.at.col) })
+        }
+    }
+    .None
+}
+
+/// Si lo que ha dicho el servidor de una palabra significa que es el nombre que se busca. Nada
+/// si no se puede saber.
+fn Uses.is_use(mut u: Uses, home: Home, k: u64) -> Option<bool> needs { std.sys.Fs } {
+    let page = u.pages[0]
+    let w = page.words[k]
+    let line = page.lines[w.at.line].clone()
+    let end = w.at.col + u.what.len()
+    let dot = end < line.len() && line.byte(end) == '.'
+    let start = name_start(line, w.at.col)
+    let word = word_before(line, w.at.col)
+    let space = namespace_of(page.lines)
+    let at_home = same_path(page.path, home.path)
+    let h = around(page.lines, w.at.line)
+    let of_home = at_home && to_server(page.returns, Pos { line: h.line, col: h.from }) == home.at
+    if home.kin is .Open { return .Some(of_home && start == w.at.col) }
+    if w.to.clone() is .Some((path, at)) {
+        if at == home.at && same_path(path, home.path) {
+            return .Some(match home.kin {
+                .Local | .Open => true
+                // `north.north(p)`: el primero es el espacio de nombres.
+                .Thing => !(dot && same_at(line, end + 1, u.what) && word_end(line, end + 1) == end + 1 + u.what.len())
+                // `One.One`: el segundo es un caso, que se llama como su enum.
+                .Type => !is_case(line, w.at.col) && !is_label(line, end) && before_dot(line, w.at.col) != u.what
+                .Case => !is_label(line, end) && (home.owner != u.what || start != w.at.col || is_case(line, w.at.col))
+                .Part => !dot
+            })
+        }
+        // `Point.up(p)`: el servidor dice dónde está el método, y ahí dice de quién es.
+        return .Some(home.kin is .Type && dot && u.belongs(path, at, home))
+    }
+    if home.kin is .Local && at_home && u.is_same(home, w.at) { return .Some(true) }
+    let sure: Option<bool> = match home.kin {
+        .Local | .Thing | .Type | .Open => {
+            if at_home && !dot && to_server(page.returns, Pos { line: w.at.line, col: start }) == home.at { return .Some(true) }
+            if home.kin is .Type && dot && (word == "fn" || word == "layer") {
+                let of = before_dot(line, w.at.col)
+                return .Some((if of.is_empty() { space } else { of }) == home.space)
+            }
+            .Some(false)
+        }
+        .Case => .Some(of_home && h.has(w.at) && names_case(line, w.at.col, end))
+        .Part => {
+            // Donde se pide, y donde se da.
+            if word != "fn" || !h.has(w.at) { .Some(false) } else if h.sort == "trait" || h.sort == "service" { .Some(of_home) } else {
+                let led = false
+                for t in page.heads {
+                    if t.at.line != h.line { continue }
+                    if t.to is .Some((path, at)) { led = true; if at == home.at && same_path(path, home.path) { return .Some(true) } }
+                }
+                if led { .Some(false) } else { .None }
+            }
+        }
+    }
+    // Hay sitios, como dentro de una función sin nombre, donde no sabe qué hay antes del punto.
+    if sure == .Some(false) && w.called && !w.known && (home.kin is .Part || (home.kin is .Thing && !home.owner.is_empty())) { return .None }
+    // El servidor tampoco dice nada de lo que es un campo, ni de lo que no está bien. De un archivo con errores,
+    // lo que está escrito como lo estaría puede que lo sea.
+    if sure != .Some(false) || !page.wrong || is_label(line, end) || kin_of(word) is .Some(_) || word == "let" || word == "for" { return sure }
+    let alone = start == w.at.col || before_dot(line, w.at.col) == home.space
+    let may = match home.kin {
+        .Local | .Open => false
+        .Type => alone
+        .Thing => if home.owner.is_empty() { alone } else { start != w.at.col }
+        .Case | .Part => start != w.at.col || is_case(line, w.at.col)
+    }
+    if may { .None } else { .Some(false) }
+}
+
+/// El servidor no dice nada de una variable que se declara una vez más, en otro de los casos de un `match` que hacen lo
+/// mismo, ni de lo que una función dice que le prestan: `from { act }`.
+fn Uses.is_same(u: Uses, home: Home, at: Pos) -> bool {
+    let page = u.pages[0]
+    let from = from_server(page.returns, home.at)
+    if !from.before(at) { return false }
+    if is_lent(page.lines[at.line], at.col) { return around(page.lines, from.line).line == around(page.lines, at.line).line }
+    is_other(page.code, Pos { line: from.line, col: from.col + u.what.len() }, at)
+}
+
+/// Si lo que hay en un sitio es algo del tipo que se busca.
+fn Uses.belongs(mut u: Uses, path: str, at: Pos, home: Home) -> bool needs { std.sys.Fs } {
+    let key = "${path}:${at.line}:${at.col}"
+    if u.kept.get_cloned(key) is .Some(yes) { return yes }
+    let yes = if u.there(path, at) is .Some(t) {
+        // El espacio del nombre, si lo dice, o el de su archivo.
+        let parts = t.name.split(".")
+        let yes = false
+        for i in 0..parts.len() - 1 { if parts[i] == u.what && t.space_of(i) == home.space { yes = true } }
+        yes
+    } else { false }
+    u.kept.insert(move key, yes)
+    yes
+}
+
+/// Recorre lo que queda del proyecto mientras dure `budget`, contado en bytes leídos, y
+/// se queda con los textos que tienen la palabra. No entran los archivos ocultos, los enlaces ni lo que no es texto.
+fn Uses.walk(mut u: Uses, budget: u64) needs { std.sys.Fs } {
+    let left = budget
+    while left > 0 {
+        let next = u.todo.pop() catch { NotFound {} => return }
+        left = left.saturating_sub(ENTRY_COST)
+        if next.dir {
+            for t in entries_of(next.path) { u.todo.push(t.clone()) }
+            continue
+        }
+        let manifest = named(next.path, "package.blood")
+        // El de donde se pidió va primero, y no vuelve a salir.
+        if (!manifest && !checked(next.path, u.root)) || same_path(next.path, u.first) { continue }
+        let .Some(text) = u.read(next.path) else { continue }
+        left = left.saturating_sub(text.len())
+        if manifest { u.packs.push(pack_of(parent(next.path) ?? next.path.clone(), text)); continue }
+        let other = !u.also.is_empty() && text.contains(u.also)
+        if !(text.contains(u.what) || other) || text.contains("\0") { continue }
+        let page = page_of(next.path, text, u.what)
+        if page.words.len() > 0 || (other && words_like(page.lines, u.also).len() > 0) { u.pages.push(move page) }
+    }
+}
+
+/// Deja fuera los archivos que no pueden usar el nombre, y pone primero los de su propio paquete.
+fn Uses.sort(mut u: Uses) {
+    u.sorted = true
+    let .Some(home) = u.home else { return }
+    let mine = pack_at(u.packs, home.path)
+    let reach = if mine is .Some(i) { reach_of(u.packs, i) } else { [] }
+    let near: Vec<Page> = []
+    let far: Vec<Page> = []
+    let pages = std.mem.take(mut u.pages)
+    for p in move pages {
+        if home.hidden && namespace_of(p.lines) != home.space { continue }
+        let its = pack_at(u.packs, p.path)
+        if its == mine { near.push(move p); continue }
+        if its is .Some(k) { if !reach.is_empty() && !reach[k] { continue } }
+        far.push(move p)
+    }
+    near.append_move(move far)
+    u.pages = move near
+}
+
+/// Una de las palabras de un texto, como se enseña.
+fn found_at(page: Page, k: u64) -> Hit {
+    let at = page.words[k].at
+    hit(page.path, page.lines[at.line], 0, page.lines[at.line].len(), at.col, at.line)
+}
+
+/// Deja entre lo encontrado las palabras del texto por el que se acaba de preguntar al servidor. Si el nombre va a ser
+/// otro, también lo que va en cada una.
+fn Uses.reap(mut u: Uses, mut s: Search) needs { std.sys.Fs } {
+    let .Some(home) = u.home.clone() else { return }
+    let with = if u.recast is .Some(r) { if u.again { "" } else { r.with.clone() } } else { "" }
+    if u.pages[0].code.is_empty() && (!with.is_empty() || home.kin is .Local) { u.pages[0].code = bare(u.pages[0].lines) }
+    let puts: Vec<Put> = []
+    let before = s.hits.len()
+    for k in 0..u.pages[0].words.len() {
+        let sure = u.is_use(home, k)
+        if sure == .Some(false) || s.full { continue }
+        let h = found_at(u.pages[0], k)
+        h.sure = sure is .Some(_)
+        if !with.is_empty() {
+            let at = u.pages[0].words[k].at
+            if !h.sure { u.doubts.push((u.pages[0].path.clone(), at)) }
+                else { puts.push(Put { at, with: if home.kin is .Local | .Thing && is_both(u.pages[0].code, at, u.what.len()) { "${u.what}: ${with}" } else { with.clone() } }) }
+        }
+        if !h.sure { s.unsure += 1 }
+        s.hits.push(move h)
+        s.full = s.hits.len() >= MOST_FOUND
+    }
+    if s.hits.len() > before { s.files += 1 }
+    if !puts.is_empty() { u.puts.push((u.pages[0].path.clone(), move puts)) }
+}
+
+/// Lo mismo con todas las palabras del texto, cuando Blood no dice de quién son.
+fn Uses.gather(u: Uses, mut s: Search) {
+    let page = u.pages[0]
+    let before = s.hits.len()
+    for k in 0..page.words.len() {
+        if s.full { break }
+        s.hits.push(found_at(page, k))
+        s.full = s.hits.len() >= MOST_FOUND
+    }
+    if s.hits.len() > before { s.files += 1 }
+}
+
+/// Lo que viene después de un paso de la búsqueda.
+enum Pace {
+    /// Nada hasta que el servidor diga algo, o hasta entonces.
+    Wait(Option<u64>)
+    /// Más, enseguida. Dice si hay algo nuevo que enseñar.
+    On(bool)
+    Done
+    /// No puede seguir, y por qué.
+    Stopped(str)
+}
+
+/// Hace lo siguiente que haya que hacer, algo corto.
+fn Uses.step(mut u: Uses, mut s: Search, mut scout: Server, l: Lang, now: u64) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    if u.alike { return u.step_alike(mut s) }
+    if !u.begun {
+        // Lo que dejó en él otra búsqueda se va con él.
+        scout.aim(.None)
+        scout.aim(.Some(u.root.clone()))
+        u.begun = true
+    }
+    for e in scout.poll(now) {
+        match e {
+            .Marks(c) => u.judge(c)
+            .Place(p) => u.answer(p)
+            .Hover(h) => u.tells(h)
+        }
+    }
+    let state = scout.state()
+    if state is .Off(why) { return .Stopped(no_answer(l, why, scout.note)) }
+    if scout.blind { return .Stopped(unread(l)) }
+    if state is .Starting {
+        // Otro, si había uno antes: a este aún no se le ha dado nada.
+        u.has_own = false
+        u.give = []
+        u.load = 0
+        u.sent = false
+        if !u.said { u.held = 0 }
+    }
+    if !scout.client.roomy() { return .Wait(scout.wake()) }
+    if u.sent {
+        // Ha contestado todo lo que había que preguntar de estos textos.
+        u.sent = false
+        u.said = true
+        for i in 0..u.held {
+            let wrong = u.pages[i].mute() || u.flaws.any({ it => same_path(it.0, u.pages[i].path) })
+            u.pages[i].wrong = wrong
+        }
+        if u.home is .None {
+            if u.pages[0].mute() {
+                u.todo.push(Todo { path: u.root.clone(), dir: true })
+                return u.settle_for(.Blind, mut s, mut scout)
+            }
+            match u.settle() {
+                .To(home) => {
+                    // Lo que está en una función, o un tipo que algo deja abierto, solo se usa en su archivo.
+                    if home.kin is .Local | .Open { u.sorted = true } else { u.todo.push(Todo { path: u.root.clone(), dir: true }) }
+                    u.home = .Some(move home)
+                }
+                .Type(space) => {
+                    u.lost = .Some(move space)
+                    u.todo.push(Todo { path: u.root.clone(), dir: true })
+                }
+                .Nowhere => {
+                    u.todo.push(Todo { path: u.root.clone(), dir: true })
+                    return u.settle_for(.Alike, mut s, mut scout)
+                }
+            }
+        }
+    }
+    if u.said && u.home is .Some(_) {
+        u.reap(mut s)
+        u.next_page()
+        u.held -= 1
+        u.said = u.held > 0
+        u.past += 1
+        s.looked = std.num.max<u64>(s.looked, u.past)
+        s.of = u.past + u.pages.len()
+        return .On(true)
+    }
+    if !u.sorted && (u.home is .Some(_) || u.lost is .Some(_)) {
+        if u.todo.len() > 0 { u.walk(WALK) } else if u.home is .Some(_) { u.sort() } else {
+            u.home = u.declared(u.lost.clone() ?? "")
+            if u.home is .None { return u.settle_for(.Alike, mut s, mut scout) }
+        }
+        s.of = u.past + u.pages.len()
+        return .On(false)
+    }
+    if u.pages.is_empty() { return .Done }
+    if u.held == 0 {
+        if !u.is_own(u.pages[0].path) && u.load > 0 && u.load + cost_of(u.pages[0]) > u.most {
+            scout.aim(.None)
+            scout.aim(.Some(u.root.clone()))
+            u.load = 0
+            return .On(false)
+        }
+        u.handful()
+    }
+    if u.give.len() > 0 {
+        let (path, text, rev) = u.give.pop() catch { NotFound {} => return .Done }
+        scout.tell(path, text, rev)
+        s.looked = std.num.max<u64>(s.looked, u.past + u.held.saturating_sub(std.num.max<u64>(u.give.len(), 1)))
+        if u.give.len() > 0 { return .On(true) }
+    }
+    u.has_own = true
+    for i in 0..u.held {
+        let page = u.pages[i]
+        for w in page.words { if w.called { scout.ask(Query { hover: true, each: true, path: page.path.clone(), at: w.at, rev: ONLY, theirs: .Some(to_server(page.returns, w.at)) }) } }
+        if page.touch is .Some(at) { scout.ask(Query { hover: true, each: true, path: page.path.clone(), at, rev: ONLY, theirs: .Some(to_server(page.returns, at)) }) }
+        let places = [w.at for w in page.words]
+        for w in page.heads { places.push(w.at) }
+        for at in places { scout.ask(Query { hover: false, each: true, path: page.path.clone(), at, rev: ONLY, theirs: .Some(to_server(page.returns, at)) }) }
+    }
+    u.sent = true
+    .On(false)
+}
+
+/// No se sabe nada de lo que hay en él, ni siquiera de lo que seguro que es algo.
+fn Page.mute(p: Page) -> bool { !p.alive && p.touch is .Some(_) && !p.words.any({ w => w.known || w.to is .Some(_) }) }
+
+fn cost_of(p: Page) -> u64 { p.text.len() + FILE_COST }
+
+/// Elige los siguientes textos por los que preguntar, y lo que hay que darle al servidor para eso. Es solo uno hasta que
+/// se sabe dónde se define el nombre.
+fn Uses.handful(mut u: Uses) {
+    let texts: Vec<(str, str, u64)> = []
+    if !u.has_own { for (path, text) in u.own { texts.push((path.clone(), text.clone(), ONLY)) } }
+    let only = u.home is .None
+    while u.held < u.pages.len() && !(only && u.held > 0) {
+        let p = u.pages[u.held]
+        if !u.is_own(p.path) {
+            if u.held > 0 && u.load + cost_of(p) > u.most { break }
+            u.load += cost_of(p)
+            texts.push((p.path.clone(), p.text.clone(), ONLY))
+        }
+        u.held += 1
+    }
+    // El primero va al final, como es, y antes que todos, estropeado.
+    if texts.is_empty() { return }
+    u.give.push(texts[0].clone())
+    let i = texts.len()
+    while i > 1 {
+        i -= 1
+        u.give.push(texts[i].clone())
+    }
+    if texts.len() > 1 { u.give.push((texts[0].0.clone(), SPOIL, SPOILED)) }
+}
+
+/// Blood no dice de quién es la palabra, o no dice nada: lo único que se puede dar son todas las que son iguales.
+fn Uses.settle_for(mut u: Uses, how: Sought, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    s.sought = how
+    // Todas las que son iguales no sirven para cambiarlo.
+    if u.recast is .Some(_) { return .Done }
+    u.alike = true
+    scout.aim(.None)
+    .On(true)
+}
+
+/// Lo mismo cuando Blood no dice de quién es la palabra: todas las que son iguales, y nadie a quien preguntar.
+fn Uses.step_alike(mut u: Uses, mut s: Search) -> Pace needs { std.sys.Fs } {
+    if u.pages.len() > 0 {
+        u.gather(mut s)
+        u.next_page()
+        return .On(true)
+    }
+    if u.todo.is_empty() || s.full { return .Done }
+    u.walk(WALK)
+    .On(false)
+}
+
+/// Termina con el primer texto de los que quedan.
+fn Uses.next_page(mut u: Uses) {
+    let _ = u.pages.remove(0) catch { NotFound {} => return }
+}
+
+/// Sigue con el nombre que se está buscando, si hay alguno. Devuelve si hay algo
+/// nuevo que enseñar. `scout` es un servidor solo para esto, que está en marcha únicamente mientras hay uno.
+pub fn seek_uses(mut app: App, mut scout: Server, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    app.uses_wake = .None
+    let .Some(u) = std.mem.take(mut app.uses) else {
+        scout.aim(.None)
+        return false
+    }
+    let .Some(s) = std.mem.take(mut app.search) else {
+        scout.aim(.None)
+        return false
+    }
+    let pace: Pace = .Done
+    if u.again {
+        // Lo que está a la vista es lo que se encontró la primera vez.
+        let seen = std.mem.replace(mut u.seen, Search { what: "" })
+        pace = u.step(mut seen, mut scout, app.lang, now)
+        s.looked = seen.looked
+        s.of = seen.of
+        u.seen = move seen
+    } else { pace = u.step(mut s, mut scout, app.lang, now) }
+    let news = match move pace {
+        .Wait(until) => {
+            app.uses_wake = until
+            app.uses = .Some(move u)
+            false
+        }
+        .On(new) => {
+            app.uses_wake = .Some(now)
+            app.uses = .Some(move u)
+            new
+        }
+        .Done => {
+            s.pending = false
+            if u.recast is .Some(_) { recast_on(mut app, move u, move s, now); return true }
+            true
+        }
+        .Stopped(why) => {
+            s.pending = false
+            app.notice = move why
+            true
+        }
+    }
+    // Sin nada encontrado solo queda el motivo.
+    if s.pending || !s.hits.is_empty() { app.search = .Some(move s) } else { app.show_hits = false }
+    news
+}
+
+/// El nombre que hay en el cursor se busca en todo el proyecto.
+fn look_for_uses(mut app: App) {
+    app.notice = ""
+    if app.docs.is_empty() { return }
+    let d = app.active
+    let at = app.docs[d].buf.caret
+    let line = app.docs[d].buf.lines[at.line].clone()
+    let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
+    let .Some((from, to)) = word_at(line, col) else { return }
+    if !app.docs[d].is_code(at.line, from, to) { return }
+    let root = app.insight.root ?? ""
+    if !checked(app.docs[d].path, root) {
+        app.notice = app.lang.say("Where a name is used is only known in the code of a Blood project.", "Solo se sabe dónde se usa un nombre en el código de un proyecto de Blood.")
+        return
+    }
+    let what = line[from..to].clone()
+    app.uses = .Some(Uses.new(app.docs, d, Pos { line: at.line, col: from }, what, root))
+    app.search = .Some(Search { what: move what, exact: true, sought: .Uses, pending: true })
+    app.hit = .None
+    app.hits_top = 0
+    app.show_hits = true
+}
+
+/// Cómo va, o qué ha salido de ello.
+fn told_of(s: Search, l: Lang) -> str {
+    if s.sought is .Swept { return s.told.clone() }
+    let n = s.hits.len()
+    if s.pending {
+        let at = std.num.min<u64>(s.looked + 1, s.of)
+        if !s.told.is_empty() { return if s.of > 1 { l.say("${s.told}: file ${at} of ${s.of}…", "${s.told}: archivo ${at} de ${s.of}…") } else { "${s.told}…" } }
+        if s.sought is .Uses && s.of > 1 { return l.say("Where `${s.what}` is used: file ${at} of ${s.of}…", "Dónde se usa `${s.what}`: archivo ${at} de ${s.of}…") }
+        return l.say("Where `${s.what}` is used…", "Dónde se usa `${s.what}`…")
+    }
+    let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
+    if s.sought is .Alike { return l.say("Blood does not say whose `${s.what}` is: every one in ${files}", "Blood no dice de quién es `${s.what}`: todos los que hay en ${files}") }
+    if s.sought is .Blind { return l.say("There are errors that keep Blood from reading the project, and F7 shows them. Every `${s.what}`, in ${files}", "Hay errores que no dejan a Blood leer el proyecto, y F7 los enseña. Todos los `${s.what}`, en ${files}") }
+    let out = if n == 1 { l.say("`${s.what}` is only here", "`${s.what}` solo está aquí") } else { l.say("`${s.what}`, in ${files}", "`${s.what}`, en ${files}") }
+    if s.unsure == 1 { out.push(l.say(". Of one, Blood does not say", ". De uno, Blood no lo dice")) }
+    if s.unsure > 1 { out.push(l.say(". Of ${s.unsure}, Blood does not say", ". De ${s.unsure}, Blood no lo dice")) }
+    out
+}

@@ -472,8 +472,7 @@ fn with_thread(move d: Debugger, body: (mut Debugger) -> str from { body }) -> s
 /// Desde un punto de parada a toda clase de valores, un paso y el final, con un depurador.
 fn whole_session(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
-    let plan = plan_for(path) catch { Trouble { en, .. } => return en }
-    let (dir, program) = (plan.dir.clone(), plan.program.clone())
+    let (dir, program) = (d.plan.dir.clone(), d.plan.program.clone())
     w.unless("it builds first", d.phase == .Building)
     let got: Vec<Report> = []
     let longest = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
@@ -1559,6 +1558,8 @@ fn untouched(speaks: Speaks, root: str) -> str needs { std.sys.Clock, std.sys.Fs
     let dir = parent(path) ?? ""
     plant(dir, marks, "project")?
     let plan = plan_in(dir, move with)?
+    // En una carpeta que se conoce de antemano.
+    plan.berths = ""
     let (beside, program) = (plan.dir.clone(), plan.program.clone())
     // Junto al programa, también lo que `gdb` carga para un programa por su nombre.
     plant(beside, marks, "beside")?
@@ -1684,15 +1685,15 @@ test "debugger: si no hay ningún depurador, se dice cuál instalar y cómo" {
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("none")?, PROBE)?
-        let plan = plan_for(path)?
         let d = session_with(parent(path) ?? "", [], [], 0)?
+        let dir = d.plan.dir.clone()
         defer Debugger.stop(move d)
         let got: Vec<Report> = []
         let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
         let how = if std.os.windows() { "Open Prepare.cmd once" } else if std.os.macos() { "xcode-select --install" } else { "sudo apt install gdb" }
         assert last_word(got).starts_with("failed No debugger was found") && last_word(got).contains(how)
         // El programa no llegó a ejecutarse, y no queda nada.
-        assert !in_words(got).contains("running\n") && d.phase == .Idle && stamp(plan.dir) is .None && d.wake() is .None
+        assert !in_words(got).contains("running\n") && d.phase == .Idle && stamp(dir) is .None && d.wake() is .None
     }
 }
 
@@ -1742,6 +1743,32 @@ test "debugger: a uno que no contesta nunca se le termina, y se dice" {
         let pid = std.sys.Fs.read_text(note)?.trim().clone()
         wait_until(5000) { is_over(pid) }
         assert std.num.parse_u64(pid)? > 1 && is_over(pid) && d.phase == .Idle && d.wake() is .None
+    }
+}
+
+/// Algo que tiene que decir un depurador, como él lo dice.
+fn frame(text: str) -> str { "Content-Length: ${text.len()}\r\n\r\n${text}" }
+
+test "debugger: de uno que saluda y nunca arranca el programa se avisa, una vez, y la sesión se puede terminar" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("never starts")?, PROBE)?
+        let said = t.join("greeting")?
+        let hello = frame(r#"{"seq":1,"type":"response","request_seq":1,"command":"initialize","success":true,"body":{}}"#)
+        std.sys.write_text(said, "${hello}${frame(r#"{"seq":2,"type":"event","event":"initialized"}"#)}")?
+        let d = session_with(parent(path) ?? "", [not_one(.Gdb, "cat '${said}'; exec sleep 600")], [], 1500)?
+        defer Debugger.stop(move d)
+        let got: Vec<Report> = []
+        let _ = pump(mut d, 60000, mut got) { g => g.any({ r => r is .Mute }) || is_done(g) }
+        assert last_word(got) == "mute" && d.phase == .Starting
+        got.clear()
+        let _ = pump(mut d, 3000, mut got) { g => is_done(g) }
+        assert in_words(got) == ""
+        d.halt(std.sys.Clock.now())
+        let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+        assert last_word(got) == "ended -" && d.phase == .Idle
     }
 }
 
@@ -1846,6 +1873,12 @@ test "debugger: que no contesta queda a la vista hasta que lo hace, y no se quit
                 bug.reports.push(last.clone())
                 let _ = debug(mut app, mut bug, 4)
                 assert app.notice == "something else"
+                // Avisado mientras el programa arrancaba, basta con que se ponga en marcha.
+                app.watch.phase = .Starting
+                app.notice = mute_text(lang)
+                bug.reports.push(.Running)
+                let _ = debug(mut app, mut bug, 5)
+                assert app.notice.is_empty()
             }
         }
     }
@@ -1856,10 +1889,10 @@ test "debugger: un programa que no compila no se depura, y se enseña lo que el 
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("broken")?, "namespace probe\n\npub fn main() {\n    let n: u64 = \"not a number\"\n}\n")?
-        let plan = plan_for(path)?
         let real = on_hand(.Gdb)
         real.append_move(on_hand(.Lldb))
         let d = session_with(parent(path) ?? "", move real, [], 0)?
+        let dir = d.plan.dir.clone()
         defer Debugger.stop(move d)
         let got: Vec<Report> = []
         let _ = pump(mut d, 180000, mut got) { g => is_done(g) }
@@ -1867,7 +1900,7 @@ test "debugger: un programa que no compila no se depura, y se enseña lo que el 
         assert last_word(got) == "failed The program could not be built, so there is nothing to debug."
         // Las propias palabras del compilador, con la línea, y no se llegó a pedir ningún depurador.
         assert words.contains("say ") && words.contains("main.blood:4") && !words.contains("running\n")
-        assert d.phase == .Idle && d.pid() == 0 && stamp(plan.dir) is .None && d.wake() is .None
+        assert d.phase == .Idle && d.pid() == 0 && stamp(dir) is .None && d.wake() is .None
     }
 }
 
@@ -1952,10 +1985,10 @@ test "debugger: si se termina mientras compila, no se arranca nada y no queda na
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("early")?, PROBE)?
-        let plan = plan_for(path)?
         let real = on_hand(.Gdb)
         real.append_move(on_hand(.Lldb))
         let d = session_with(parent(path) ?? "", move real, [Stops { path: path.clone(), lines: [47] }], 0)?
+        let dir = d.plan.dir.clone()
         defer Debugger.stop(move d)
         assert d.phase == .Building
         let got: Vec<Report> = []
@@ -1967,7 +2000,7 @@ test "debugger: si se termina mientras compila, no se arranca nada y no queda na
         d.halt(std.sys.Clock.now())
         let _ = pump(mut d, 30000, mut got) { g => is_done(g) }
         assert last_word(got) == "ended -" && !in_words(got).contains("running\n") && !in_words(got).contains("stopped")
-        assert d.phase == .Idle && d.pid() == 0 && stamp(plan.dir) is .None && d.wake() is .None
+        assert d.phase == .Idle && d.pid() == 0 && stamp(dir) is .None && d.wake() is .None
         // El compilador se fue antes de que la sesión dijera que había terminado, y no llegó a acabar solo.
         assert std.os.windows() || !lives(compiler)
     }
@@ -1984,8 +2017,8 @@ fn thrown_away(speaks: Speaks, root: str, how: Caught) -> str needs { std.sys.Cl
     if std.os.target() is .Windows { return "" }
     let w = Wrong {}
     let path = project(join(root, "slow"), SLOW)?
-    let plan = plan_for(path)?
     let .Some(d) = session(speaks, parent(path) ?? "", [], false)? else { return "" }
+    let dir = d.plan.dir.clone()
     let got: Vec<Report> = []
     let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
     let pid = d.pid()
@@ -2008,7 +2041,7 @@ fn thrown_away(speaks: Speaks, root: str, how: Caught) -> str needs { std.sys.Cl
     wait_until(2000) { is_over("${pid}") && is_over("${debugger}") }
     w.unless("the program is gone", is_over("${pid}"))
     w.unless("the debugger is gone", is_over("${debugger}"))
-    w.unless("the folder is gone", stamp(plan.dir) is .None)
+    w.unless("the folder is gone", stamp(dir) is .None)
     w.all
 }
 
@@ -2094,5 +2127,65 @@ test "debugger: lo que el programa arrancó y dejó en su grupo termina con la s
                 assert with_child(speaks, t.path(), how)? == ""
             }
         }
+    }
+}
+
+test "debugger: que no hay nada que depurar se ve en cuanto se pide" {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.write_text(t.join("package.blood")?, "Package { name: \"lib\" }\n")?
+        std.sys.write_text(t.join("a.blood")?, "namespace lib\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        let _ = send(mut app, .Open(t.join("a.blood")?))
+        let bug = Debugger.new(.En)
+        defer Debugger.stop(move bug)
+        let _ = debug(mut app, mut bug, 1)
+        assert !debug(mut app, mut bug, 2)
+        let _ = send(mut app, .Bug(.Debug))
+        // Nada más haría que la ventana se dibujara otra vez.
+        assert debug(mut app, mut bug, 3) && app.notice.starts_with("The package has no `entry`") && !app.running
+    }
+}
+
+/// Dos ventanas que depuran a la vez el mismo proyecto: la que termina no le quita nada a la otra. Devuelve qué salió mal.
+fn at_once(speaks: Speaks, root: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError } {
+    let w = Wrong {}
+    let path = project(join(root, "both"), PROBE)?
+    let .Some(one) = session(speaks, parent(path) ?? "", [Stops { path: path.clone(), lines: [47] }], false)? else { return "" }
+    defer Debugger.stop(move one)
+    let got: Vec<Report> = []
+    let _ = pump(mut one, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.unless("the first one stops: ${in_words(got)}", one.phase == .Stopped)
+    let .Some(two) = session(speaks, parent(path) ?? "", [], false)? else { return "" }
+    let other: Vec<Report> = []
+    let _ = pump(mut two, 180000, mut other) { g => is_done(g) }
+    let beside = two.plan.dir.clone()
+    Debugger.stop(move two)
+    w.has("the second one ends", in_words(other), "ended 0\n")
+    w.unless("each has its folder: ${beside}", beside != one.plan.dir && stamp(beside) is .None)
+    w.unless("what the first one runs is still there", stamp(one.plan.program) is .Some(_) && lives("${one.pid()}"))
+    got.clear()
+    one.go()
+    let _ = pump(mut one, 20000, mut got) { g => is_done(g) }
+    w.has("and it goes on to its end", in_words(got), "ended 0\n")
+    w.unless("nothing is left", stamp(one.plan.dir) is .None)
+    w.all
+}
+
+test "debugger: con gdb, el mismo proyecto se puede depurar en dos ventanas a la vez" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert at_once(.Gdb, t.path())? == ""
+    }
+}
+
+test "debugger: con lldb, el mismo proyecto se puede depurar en dos ventanas a la vez" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert at_once(.Lldb, t.path())? == ""
     }
 }
