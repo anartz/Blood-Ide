@@ -7,6 +7,7 @@
 - **F5 no longer gives up when something else is being built.** If Blood was building another program at that same moment, one of the two could stop with `object changed under the build`, with nothing wrong in your code. Fleam now says so and builds it again.
 - **A step no longer ends halfway.** With LLDB, on Windows above all, putting or taking away a breakpoint just when a step was about to end could leave it on the same line, as if it had not moved. Now it ends where it has to.
 - **If the debugger stops answering, Fleam says so.** Until now a debugger that got stuck looked like a program that never came back. Now, some ten seconds after asking it for a pause in vain, Fleam tells you, and that the way out is to end the session.
+- **On a Mac, stopping a program stops all of it.** Once in a thousand times or so, something it had left working in the background could go on by itself.
 - **The same Macs as before.** Blood 0.0.23 and later ask for macOS 14.4 or newer. Fleam still opens on macOS 10.15 with an Intel processor and on macOS 11 with Apple Silicon, and the compiler for Intel Macs still builds programs for them.
 - **Blood's compiler on its own,** for Intel Macs and PCs without AVX2, is 0.0.25 too. They are the files that start with `Blood-`. It is not an official build: if your computer can use [theirs](https://github.com/anomalyco/blood), use theirs. You do not need these files for Fleam.
 
@@ -50,6 +51,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **F5 ya no se rinde si se está compilando otra cosa.** Si Blood compilaba otro programa en ese mismo momento, uno de los dos podía pararse con `object changed under the build`, sin nada malo en tu código. Ahora Fleam lo dice y lo compila otra vez.
 - **Un paso ya no se queda a la mitad.** Con LLDB, sobre todo en Windows, poner o quitar un punto de parada justo cuando un paso iba a terminar podía dejarlo en la misma línea, como si no se hubiera movido. Ahora termina donde tiene que terminar.
 - **Si el depurador deja de contestar, Fleam lo dice.** Hasta ahora, un depurador atascado parecía un programa que no volvía nunca. Ahora, unos diez segundos después de pedirle una pausa en vano, Fleam te avisa, y te dice que la salida es terminar la sesión.
+- **En un Mac, al parar un programa se para entero.** Más o menos una de cada mil veces, algo que hubiera dejado trabajando por detrás podía seguir por su cuenta.
 - **Los mismos Mac que antes.** Blood 0.0.23 y las siguientes piden macOS 14.4 o posterior. Fleam se sigue abriendo en macOS 10.15 con procesador Intel y en macOS 11 con Apple Silicon, y el compilador para los Mac con Intel sigue construyendo programas para ellos.
 - **El compilador de Blood, por separado,** para los Mac con Intel y los PC sin AVX2, también es el 0.0.25. Son los archivos que empiezan por `Blood-`. No es una versión oficial: si tu equipo puede usar [la suya](https://github.com/anomalyco/blood), usa la suya. Para Fleam no te hacen falta estos archivos.
 
