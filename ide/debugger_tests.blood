@@ -152,6 +152,26 @@ pub fn right(p: Point) -> i64 {
 }
 "#
 
+/// Uno en el que hay tipos de un mismo nombre dentro de otros: dos tuplas sin nada en común en una estructura,
+/// una tupla dentro de una tupla dentro de una tupla, y un `Point` dentro de un `Point`.
+const ALIKE: str = r#"namespace probe
+
+pub struct Both { first: (u8, u8), second: (str, i64, bool) }
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let built = std.text.repeat("ab", 20)
+    let both = Both { first: (1, 2), second: (built.clone(), -7, true) }
+    let deep: ((u8, (i64, i64)), bool) = ((5, (60, 70)), true)
+    let outer = probe.ui.Point { x: 3, from: probe.geo.Point { lat: 43.25, lon: -2.5 }, y: 4 }
+    std.sys.Stdio.write_out("${both.first.0} ${both.second.1} ${deep.0.1.1} ${outer.x} ${outer.from.lat} ${outer.y}\n")?
+}
+"#
+
+const ALIKE_UI: str = r#"namespace probe.ui
+
+pub struct Point { x: i64, from: probe.geo.Point, y: i64 }
+"#
+
 /// Uno que pregunta, escribe lo que no es texto, escribe mucho y luego se pasa del final de una lista.
 const ODD: str = r#"namespace probe
 
@@ -921,6 +941,56 @@ fn namesakes(mut d: Debugger, apart: bool) -> str needs { std.sys.Clock, std.sys
     got.clear()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
     w.all
+}
+
+fn taken_for_one(name: str) -> str { "(this program has more than one type called ${name}, and this debugger takes them for one)?:${name}" }
+
+/// Lo que hay dentro de algo que se llama igual se enseña como lo que es, o se dice que este depurador
+/// no los distingue.
+fn one_in_another(mut d: Debugger, apart: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    let here = inside(mut d, call_named(got, "probe.main"))
+    if here.is_empty() { return "there is nothing to look at: ${in_words(got)}" }
+    let both = by_name(inside(mut d, var_named(here, "both").ref))
+    if apart {
+        w.same("two tuples in a structure", listed_as(both), "first=:tuple+ second=:tuple+ ")
+        w.same("one of them", listed_as(inside(mut d, var_named(both, "first").ref)), "0=1:u8 1=2:u8 ")
+        w.same("the other", listed_as(by_name(inside(mut d, var_named(both, "second").ref))), "0=\"${std.text.repeat("ab", 20)}\":str 1=-7:i64 2=true:bool ")
+        let deep = by_name(inside(mut d, var_named(here, "deep").ref))
+        w.same("a tuple", listed_as(deep), "0=:tuple+ 1=true:bool ")
+        let next = by_name(inside(mut d, var_named(deep, "0").ref))
+        w.same("a tuple in it", listed_as(next), "0=5:u8 1=:tuple+ ")
+        w.same("a tuple in that one", listed_as(by_name(inside(mut d, var_named(next, "1").ref))), "0=60:i64 1=70:i64 ")
+        let outer = by_name(inside(mut d, var_named(here, "outer").ref))
+        w.same("a structure", listed_as(outer), "from=:Point+ x=3:i64 y=4:i64 ")
+        w.same("one of its name in it", listed_as(by_name(inside(mut d, var_named(outer, "from").ref))), "lat=43.25:f64 lon=-2.5:f64 ")
+    } else {
+        w.same("two tuples in a structure", listed_as(both), "first=${taken_for_one("tuple")} second=${taken_for_one("tuple")} ")
+        w.same("a tuple and a structure", "${show_var(var_named(here, "deep"))} ${show_var(var_named(here, "outer"))}", "deep=${taken_for_one("tuple")} outer=${taken_for_one("Point")}")
+    }
+    d.halt(std.sys.Clock.now())
+    got.clear()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.all
+}
+
+test "debugger: lo que hay dentro de algo que se llama igual nunca se enseña como otra cosa" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        for speaks in [Speaks.Gdb, Speaks.Lldb] {
+            if speaks is .Gdb && std.os.windows() { continue }
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let path = project(t.join("alike")?, ALIKE)?
+            std.sys.Fs.write(join(parent(path) ?? "", "geo.blood"), std.bytes.of_str(TWINS_GEO))?
+            std.sys.Fs.write(join(parent(path) ?? "", "ui.blood"), std.bytes.of_str(ALIKE_UI))?
+            let .Some(d) = session(speaks, parent(path) ?? "", [Stops { path: path.clone(), lines: [9] }], false)? else { continue }
+            if std.os.windows() { assert with_thread(move d) { mut d => one_in_another(mut d, true) } == ""; continue }
+            defer Debugger.stop(move d)
+            assert one_in_another(mut d, speaks is .Gdb) == ""
+        }
+    }
 }
 
 /// El programa con dos tipos de un mismo nombre, en una carpeta.
@@ -1726,7 +1796,7 @@ fn thrown_away(speaks: Speaks, root: str, how: Caught) -> str needs { std.sys.Cl
     let from = std.sys.Clock.now()
     Debugger.stop(move d)
     let took = (std.sys.Clock.now() - from) / 1000000
-    w.unless("there was a program under a debugger: ${pid} ${debugger}", there)
+    w.unless("there was a program under a debugger: ${pid} ${debugger}; ${in_words(got)}", there)
     // Conteste o no su depurador, cerrar nunca se retiene mucho tiempo: como mucho, el segundo que se
     // le da a un depurador para contestar y el medio que se le da a un programa para irse con él.
     w.unless("it takes a moment and no more: ${took} ms", took < 4000)
