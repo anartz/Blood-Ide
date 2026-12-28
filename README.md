@@ -188,7 +188,7 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 
 «Asistente», o Ctrl+Mayús+A, abre una columna para trabajar con un asistente de IA: preguntarle por el
 código, o pedirle que lo escriba. Fleam no trae ninguno. Habla [ACP](https://agentclientprotocol.com), el
-protocolo que comparten editores y asistentes, con el que tengas instalado: Gemini CLI, GitHub Copilot,
+protocolo que comparten editores y asistentes, con el que tengas instalado: Claude Agent, Gemini CLI, GitHub Copilot,
 OpenCode, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie, Cline, o cualquier otro que lo hable,
 escribiendo lo que lo arranca. Codex no lo habla, así que Fleam tiene su propio puente con él, escrito en
 Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso queda entre él y tú.
@@ -198,6 +198,8 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - **Es un programa con tus permisos, como cualquier otro que ejecutes.** Puede leer tus archivos, ejecutar
   órdenes y enviar a su empresa lo que lee. Fleam no lo encierra: enseña lo que dice que hace, y te pasa sus
   preguntas con la orden o el archivo entero.
+- Algunos hacen cosas sin preguntar, si no se les dice otra cosa en sus propios ajustes. Si él dice en qué modo
+  trabaja, Fleam lo enseña antes de que le digas nada.
 - Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
   hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
   todos. En los archivos abiertos también vale Ctrl+Z.

@@ -1,7 +1,7 @@
 **Fleam Code Editor, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
 **Fleam 1.0.0: an assistant next to your code, and the code in two halves**
-- **Work with an AI assistant.** Ctrl+Shift+A opens a column to ask about the code or have it written. Fleam brings none: it talks to the one you have installed, with your own account. Gemini CLI, GitHub Copilot, OpenCode, Codex, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie and Cline have their button, and any other that speaks [ACP](https://agentclientprotocol.com) starts with a line that you write.
+- **Work with an AI assistant.** Ctrl+Shift+A opens a column to ask about the code or have it written. Fleam brings none: it talks to the one you have installed, with your own account. Claude Agent, Gemini CLI, GitHub Copilot, OpenCode, Codex, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie and Cline have their button, and any other that speaks [ACP](https://agentclientprotocol.com) starts with a line that you write.
   - What it does is told as it does it, with the lines that come and go in each file. When it asks for permission, you see the command or the change whole before answering.
   - What it writes through Fleam stays inside your folder, and can be put back, one file or all of them.
   - It never starts by itself, Fleam keeps no password or key, and all of it is written in Blood, the bridge to Codex too.
@@ -14,7 +14,7 @@
 
 On a Mac it is ⌘ instead of Ctrl.
 
-An assistant is a program with your permissions, like any other that you run: it can read your files, run commands and send what it reads to its company. What each one asks before doing depends on its own settings.
+An assistant is a program with your permissions, like any other that you run: it can read your files, run commands and send what it reads to its company. What each one asks before doing depends on its own settings, and some start without asking: if it says in which mode it works, Fleam shows it before you tell it anything.
 
 If you come from 0.8.0 or earlier, see also [what 0.8.1 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md) and [what 0.9.0 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.9.0.md).
 
@@ -36,7 +36,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Linux:** the packages that the included `.sh` file installs. If the last one you used came with 0.6.0 or earlier, run the new one once: the window needs others now.
 
 **Limits**
-- Codex, Gemini CLI and OpenCode have been tried with their own programs, but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Blood-Ide/issues).
+- Claude Agent has been tried with a real account, on Linux. Codex, Gemini CLI and OpenCode, with their own programs but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Blood-Ide/issues).
 - On a Mac, debugging needs Xcode 16 or its command line tools, version 16 or later.
 - The debugger does not show the variable of a `for` that goes through texts or structures, nor what is inside an `Option` or an `enum`: Blood does not describe them to debuggers yet.
 - On Windows, a list of your own structures only says how many it has. Lists of numbers and of texts open.
@@ -49,7 +49,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 ## Español
 
 **Fleam 1.0.0: un asistente junto a tu código, y el código en dos mitades**
-- **Trabaja con un asistente de IA.** Ctrl+Mayús+A abre una columna para preguntarle por el código o pedirle que lo escriba. Fleam no trae ninguno: habla con el que tengas instalado, con tu propia cuenta. Gemini CLI, GitHub Copilot, OpenCode, Codex, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie y Cline tienen su botón, y cualquier otro que hable [ACP](https://agentclientprotocol.com) arranca con una línea que escribes tú.
+- **Trabaja con un asistente de IA.** Ctrl+Mayús+A abre una columna para preguntarle por el código o pedirle que lo escriba. Fleam no trae ninguno: habla con el que tengas instalado, con tu propia cuenta. Claude Agent, Gemini CLI, GitHub Copilot, OpenCode, Codex, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie y Cline tienen su botón, y cualquier otro que hable [ACP](https://agentclientprotocol.com) arranca con una línea que escribes tú.
   - Lo que hace se cuenta según lo hace, con las líneas que entran y salen de cada archivo. Cuando pide permiso, ves la orden o el cambio entero antes de contestar.
   - Lo que escribe a través de Fleam no sale de tu carpeta, y se puede devolver, un archivo o todos.
   - Nunca arranca solo, Fleam no guarda ninguna contraseña ni clave, y todo está escrito en Blood, también el puente con Codex.
@@ -62,7 +62,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 
 En un Mac es ⌘ en vez de Ctrl.
 
-Un asistente es un programa con tus permisos, como cualquier otro que ejecutes: puede leer tus archivos, ejecutar órdenes y enviar a su empresa lo que lee. Lo que cada uno pregunta antes de hacer algo depende de sus propios ajustes.
+Un asistente es un programa con tus permisos, como cualquier otro que ejecutes: puede leer tus archivos, ejecutar órdenes y enviar a su empresa lo que lee. Lo que cada uno pregunta antes de hacer algo depende de sus propios ajustes, y algunos arrancan sin preguntar: si dice en qué modo trabaja, Fleam lo enseña antes de que le digas nada.
 
 Si vienes de la 0.8.0 o una anterior, mira también [lo que trajo la 0.8.1](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md) y [lo que trajo la 0.9.0](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.9.0.md).
 
@@ -84,7 +84,7 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital,
 - **Linux:** los paquetes que instala el archivo `.sh` incluido. Si el último que usaste venía con la 0.6.0 o una anterior, ejecuta el nuevo una vez: la ventana necesita ahora otros.
 
 **Límites**
-- Codex, Gemini CLI y OpenCode se han probado con sus propios programas, pero sin cuenta; los demás, solo con el protocolo. Si el tuyo hace algo raro, [cuéntalo](https://github.com/anartz/Blood-Ide/issues), por favor.
+- Claude Agent se ha probado con una cuenta de verdad, en Linux. Codex, Gemini CLI y OpenCode, con sus propios programas pero sin cuenta; los demás, solo con el protocolo. Si el tuyo hace algo raro, [cuéntalo](https://github.com/anartz/Blood-Ide/issues), por favor.
 - En un Mac, depurar necesita Xcode 16 o sus herramientas de línea de comandos, versión 16 o posterior.
 - El depurador no enseña la variable de un `for` que recorre textos o estructuras, ni lo que hay dentro de un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
 - En Windows, una lista de estructuras tuyas solo dice cuántas tiene. Las de números y textos sí se abren.
