@@ -345,6 +345,7 @@ fn in_words(reports: Vec<Report>) -> str {
             }
             .Ended { code } => out.push("ended ${if code is .Some(c) { "${c}" } else { "-" }}")
             .Failed { why } => out.push("failed ${why.en}")
+            .Mute => out.push("mute")
         }
         out.push("\n")
     }
@@ -1725,6 +1726,100 @@ test "debugger: one that never answers is ended, and it is said" {
         let pid = std.sys.Fs.read_text(note)?.trim().clone()
         wait_until(5000) { is_over(pid) }
         assert std.num.parse_u64(pid)? > 1 && is_over(pid) && d.phase == .Idle && d.wake() is .None
+    }
+}
+
+/// Sends a signal to a process, with the system's own command.
+fn signals(name: str, pid: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("kill")
+    for a in ["-${name}", pid.clone()] { std.sys.arg(mut cmd, a) }
+    let o = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return false }
+    o.status is .Code { code } && code == 0
+}
+
+/// A session with a debugger that, once the program has stopped and been sent on, no longer moves: the system
+/// holds it. Returns what was wrong: that is to be told, once, and to be of no matter when it comes back.
+fn stuck(speaks: Speaks, dir: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } fails { Trouble, std.sys.IoError, std.Malformed } {
+    let real = on_hand(speaks)
+    if real.is_empty() { return "" }
+    let w = Wrong {}
+    let path = project(join(dir, "stuck"), SLOW)?
+    let note = join(dir, "its-number")
+    // It says its number and becomes the debugger.
+    let words = std.text.join(["'${a}'" for a in real[0].args], " ")
+    let d = session_with(parent(path) ?? "", [Adapter { env: real[0].env.clone(), ..not_one(speaks, "echo $$$$ > '${note}'; exec '${real[0].program}' ${words}") }], [Stops { path: path.clone(), lines: [11] }], 0)?
+    defer Debugger.stop(move d)
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("it stops", in_words(got), "stopped breakpoint at main.blood:11 in probe.main")
+    d.mark([])
+    d.go()
+    got.clear()
+    let _ = pump(mut d, 1000, mut got) { g => is_done(g) }
+    w.same("and goes on", in_words(got).replace("marked main.blood:\n", ""), "running\n")
+    let pid = std.sys.Fs.read_text(note)?.trim().clone()
+    if !signals("STOP", pid) { return "it cannot be held" }
+    got.clear()
+    d.pause()
+    let begun = std.sys.Clock.now()
+    let _ = pump(mut d, 30000, mut got) { g => g.any { r => r is .Mute } || is_done(g) }
+    let took = (std.sys.Clock.now() - begun) / 1000000
+    w.same("it is said", in_words(got), "mute\n")
+    if took < 5000 || took > 20000 { w.all.push("it was said after ${took} ms\n") }
+    // Not again.
+    got.clear()
+    let _ = pump(mut d, 3000, mut got) { g => is_done(g) }
+    w.same("and only once", in_words(got), "")
+    if !signals("CONT", pid) { return "it cannot be let go" }
+    let _ = pump(mut d, 30000, mut got) { g => has_stopped(g) || is_done(g) }
+    w.has("back, it has paused the program", in_words(got), "stopped pause at main.blood:")
+    got.clear()
+    d.halt(std.sys.Clock.now())
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    w.has("and it can be ended", in_words(got), "ended")
+    w.all
+}
+
+test "debugger: one that no longer answers is told of, and what it does if it comes back is taken" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        assert stuck(if std.os.macos() { .Lldb } else { .Gdb }, t.join("one")?)? == ""
+        if !std.os.macos() { assert stuck(.Lldb, t.join("two")?)? == "" }
+    }
+}
+
+/// A system with no windows of its own, for what only needs there to be one.
+layer Windowless: Native {
+    fn old_cpu() -> bool { false }
+    fn language() -> str { "en" }
+    fn exe_path() -> Option<str> { .None }
+    fn pick_folder(spanish: bool) -> Option<str> { let _ = spanish; .None }
+    fn alert(text: str) { let _ = text }
+}
+
+test "debugger: that it does not answer stays in sight until it does, and nothing else is taken away" {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys, Windowless } {
+        for lang in [Lang.En, Lang.Es] {
+            for last in [Report.Stopped { why: .Pause, calls: [], at: .None }, Report.Ended { code: .None }] {
+                let app = App { tree: Tree { root: "/none" }, lang }
+                let bug = Debugger.new(lang)
+                defer Debugger.stop(move bug)
+                bug.reports.push(.Mute)
+                assert debug(mut app, mut bug, 1) && app.notice.contains("F5)")
+                bug.reports.push(.Running)
+                let _ = debug(mut app, mut bug, 2)
+                assert app.notice == mute_text(lang)
+                bug.reports.push(last.clone())
+                let _ = debug(mut app, mut bug, 3)
+                assert app.notice.is_empty()
+                app.notice = "something else"
+                bug.reports.push(last.clone())
+                let _ = debug(mut app, mut bug, 4)
+                assert app.notice == "something else"
+            }
+        }
     }
 }
 

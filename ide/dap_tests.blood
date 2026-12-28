@@ -1133,7 +1133,7 @@ test "dap: a message that is too big is let through without keeping it, and nons
 
 /// Something a debugger might say, right or wrong, about anything at all.
 fn any_message(mut t: std.Tape, seq: u64) -> str {
-    let texts = ["", "x", "str", "struct str", "0x10", "0x", "-1", "18446744073709551616", "__blood_trap_x", "blood$$a_a.b$$1385efe1c06c9d7bc6fb87440245ecbe", "\\\"", "ñ€", "str @ 0x10", "ptr", "len", "cap", "items", "struct buf", "u8 *", "[0]", "0", "notStopped", "AAAA", "breakpoint", "pause", "step", "stdout", "/p/main.blood", "a b", "struct Point *", "u8 [3]", "'\\\\xc8'", "200 'x'"]
+    let texts = ["", "x", "str", "struct str", "0x10", "0x", "-1", "18446744073709551616", "__blood_trap_x", "blood$$a_a.b$$1385efe1c06c9d7bc6fb87440245ecbe", "\\\"", "ñ€", "str @ 0x10", "ptr", "len", "cap", "items", "struct buf", "u8 *", "[0]", "0", "notStopped", "AAAA", "breakpoint", "breakpoint 0.0", "breakpoint -5.1", "breakpoint ", "trace", "pause", "step", "stdout", "/p/main.blood", "a b", "struct Point *", "u8 [3]", "'\\\\xc8'", "200 'x'"]
     let numbers = ["0", "1", "7", "24", "100", "101", "5000", "4294967296", "18446744073709551615", "-1", "1.5", "true", "null", "\"7\"", "[]", "{}"]
     let keys = ["reason", "description", "text", "threadId", "stackFrames", "id", "name", "line", "source", "path", "instructionPointerReference", "scopes", "presentationHint", "variablesReference", "variables", "value", "type", "namedVariables", "indexedVariables", "memoryReference", "result", "data", "category", "output", "exitCode", "systemProcessId", "breakpoints", "breakpoint", "verified", "threads", "supportsReadMemoryRequest", "supportsFunctionBreakpoints", "supportsConfigurationDoneRequest"]
     let body = "{"
@@ -1726,6 +1726,85 @@ test "dap: a step cut short by a pause goes on, and is not taken for one that ha
         // Nor does it if it is told of when the window already knows.
         assert dap_event(mut t, "stopped", trace).len() == 0 && t.status is .Stopped
         assert dap_out(mut t).is_empty()
+    }
+}
+
+test "dap: a step that a pause stops at a breakpoint of the debugger's own is still a step" {
+    // Word for word as `lldb` tells it on Windows, and as it would were the breakpoint still there: it puts
+    // some where a step has to come by, with no number of the window's, or with none any more.
+    for said in ["breakpoint 0.0", "breakpoint -5.1", "breakpoint 18446744073709551611.1"] {
+        let own = "{\"allThreadsStopped\":true,\"description\":\"${said}\",\"hitBreakpointIds\":[0],\"preserveFocusHint\":false,\"reason\":\"breakpoint\",\"threadCausedFocus\":true,\"threadId\":7}"
+        // It had come to the next line: it has ended, and as a step.
+        let (l, _) = halted(.Lldb)
+        let _ = dap_out(mut l)
+        l.step(.Over)
+        let stepped = dap_out(mut l)
+        let _ = dap_ok(mut l, stepped[0].seq, "{}")
+        l.stops([Stops { path: "/p/a.blood", lines: [4] }])
+        assert [w.command.clone() for w in dap_out(mut l)] == ["pause"]
+        assert dap_event(mut l, "stopped", own).len() == 0
+        let asked = dap_out(mut l)
+        assert [w.command.clone() for w in asked] == ["setBreakpoints", "stackTrace"]
+        assert in_words(dap_ok(mut l, asked[1].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 49, "0x1010")}]}")) == "stopped step at main.blood:48 in probe.main\n"
+        assert dap_out(mut l).is_empty()
+
+        // Still on its line, or in something the line calls, it goes on, as the step it is.
+        for (how, word) in [(Step.Over, "next"), (Step.Into, "stepIn"), (Step.Out, "stepOut")] {
+            let (m, _) = halted(.Lldb)
+            let _ = dap_out(mut m)
+            m.step(how)
+            let on = dap_out(mut m)
+            let _ = dap_ok(mut m, on[0].seq, "{}")
+            m.stops([Stops { path: "/p/a.blood", lines: [4] }])
+            let _ = dap_out(mut m)
+            let _ = dap_event(mut m, "stopped", own)
+            let looks = dap_out(mut m)
+            assert in_words(dap_ok(mut m, looks[1].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 48, "0x1008")}]}")) == ""
+            assert dap_lines(mut m) == "${word} {\"threadId\":7}\n" && m.status is .Running
+            // And then it ends like any other.
+            let _ = dap_event(mut m, "stopped", "{\"reason\":\"step\",\"description\":\"step over\",\"threadId\":7}")
+            let end = dap_out(mut m)
+            assert in_words(dap_ok(mut m, end[0].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 49, "0x1010")}]}")) == "stopped step at main.blood:48 in probe.main\n"
+        }
+
+        // A pause the window wants stays one, wherever it comes.
+        let (p, _) = halted(.Lldb)
+        let _ = dap_out(mut p)
+        p.step(.Over)
+        let on = dap_out(mut p)
+        let _ = dap_ok(mut p, on[0].seq, "{}")
+        p.pause()
+        let _ = dap_out(mut p)
+        let _ = dap_event(mut p, "stopped", own)
+        let looks = dap_out(mut p)
+        assert in_words(dap_ok(mut p, looks[0].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 48, "0x1008")}]}")) == "stopped pause at main.blood:47 in probe.main\n"
+
+        // With no step under way there is nothing to tell of: the program goes on.
+        let (g, _) = halted(.Lldb)
+        let _ = dap_out(mut g)
+        g.go()
+        let gone = dap_out(mut g)
+        let _ = dap_ok(mut g, gone[0].seq, "{}")
+        let _ = dap_event(mut g, "stopped", own)
+        let seen = dap_out(mut g)
+        assert in_words(dap_ok(mut g, seen[0].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 50, "0x1020")}]}")) == ""
+        assert dap_lines(mut g) == "continue {\"threadId\":7}\n" && g.status is .Running
+        // Nor does it take anything from a stop at one of the window's.
+        let _ = dap_event(mut g, "stopped", "{\"reason\":\"breakpoint\",\"description\":\"breakpoint 2.1\",\"threadId\":9}")
+        assert dap_event(mut g, "stopped", own).len() == 0
+        let last = dap_out(mut g)
+        assert last.len() == 1 && in_words(dap_ok(mut g, last[0].seq, "{\"stackFrames\":[${a_call(1000, "probe.other", "/p/main.blood", 30, "0x2000")}]}")) == "stopped breakpoint at main.blood:29 in probe.other\n"
+    }
+    // Those of the window have a number, and `gdb` tells no others.
+    for (speaks, said) in [(Speaks.Lldb, "breakpoint 1.1"), (Speaks.Lldb, "breakpoint 23.1"), (Speaks.Gdb, "breakpoint 0.0")] {
+        let (t, _) = halted(speaks)
+        let _ = dap_out(mut t)
+        t.step(.Over)
+        let on = dap_out(mut t)
+        let _ = dap_ok(mut t, on[0].seq, "{}")
+        let _ = dap_event(mut t, "stopped", "{\"reason\":\"breakpoint\",\"description\":\"${said}\",\"threadId\":7}")
+        let looks = dap_out(mut t)
+        assert in_words(dap_ok(mut t, looks[0].seq, "{\"stackFrames\":[${a_call(1000, "probe.main", "/p/main.blood", 49, "0x1010")}]}")) == "stopped breakpoint at main.blood:48 in probe.main\n"
     }
 }
 
