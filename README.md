@@ -53,7 +53,7 @@ blood build ide.main -o fleam            # setup.sh prints the exact command at 
 ./fleam path/to/your/project
 ```
 
-`setup.sh` installs system packages with `apt`, and Blood 0.0.22 in `~/.blood`. That official compiler
+`setup.sh` installs system packages with `apt`, and Blood 0.0.25 in `~/.blood`. That official compiler
 needs a processor from 2013 or later; for an older one, use the ready-made package, which has its own.
 
 ## Using it
@@ -154,9 +154,10 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Send text to a program started with F5. With F6 you can.
 - Debug the tests, give the program arguments, change a variable, or stop only when something is true.
-- Show the variable of a `for` in the debugger, or what is inside an `Option` or a tuple: Blood does not
-  describe them to debuggers yet.
-- Tell apart, in the debugger of Mac, two types with the same name. It says so.
+- Show in the debugger the variable of a `for` that goes through texts or structures, or what is inside an
+  `Option` or an `enum`: Blood does not describe them to debuggers yet.
+- Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
+  It says so.
 - Open a list of your own structures in the debugger of Windows: it says how many it has.
 
 ## Development

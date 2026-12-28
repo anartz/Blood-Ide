@@ -1,4 +1,4 @@
-Blood 0.0.22 for older computers. Unofficial build.
+Blood 0.0.25 for older computers. Unofficial build.
 
 This is the compiler of the Blood language, made by its authors: https://github.com/anomalyco/blood
 anartz has built it for computers that have no official download:

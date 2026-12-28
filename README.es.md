@@ -53,7 +53,7 @@ blood build ide.main -o fleam            # la orden exacta la dice setup.sh al t
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.22 en `~/.blood`. Ese compilador oficial
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.25 en `~/.blood`. Ese compilador oficial
 necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
 lleva el suyo.
 
@@ -157,9 +157,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Enviar texto a un programa lanzado con F5. Con F6 sí se puede.
 - Depurar las pruebas, pasarle argumentos al programa, cambiar una variable o parar solo cuando se
   cumpla algo.
-- Enseñar en el depurador la variable de un `for`, o lo que hay dentro de un `Option` o de una tupla:
-  Blood aún no se lo describe a los depuradores.
-- Distinguir, en el depurador del Mac, dos tipos con el mismo nombre. Lo dice.
+- Enseñar en el depurador la variable de un `for` que recorre textos o estructuras, o lo que hay dentro de
+  un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
+- Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
+  igual. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
 
 ## Desarrollo

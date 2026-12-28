@@ -1,8 +1,78 @@
+diff --git a/compiler/emit/cc.blood b/compiler/emit/cc.blood
+index 8316f69..e749667 100644
+--- a/compiler/emit/cc.blood
++++ b/compiler/emit/cc.blood
+@@ -149,15 +149,15 @@ pub struct NativeLinkSpec {
+ 
+ /// Environment variable overriding the default macOS `15.0` deployment pin (`--target=*-apple-macosx<ver>`).
+ priv const MACOS_DEPLOYMENT_TARGET_ENV: str = "MACOSX_DEPLOYMENT_TARGET"
+-priv const MACOS_VERSION_MAJOR_MIN: u16 = 14u16
+-priv const MACOS_VERSION_MINOR_MIN: u16 = 4u16
++priv const MACOS_VERSION_MAJOR_MIN: u16 = 10u16
++priv const MACOS_VERSION_MINOR_MIN: u16 = 15u16
+ priv const MACOS_VERSION_MAJOR_MAX: u16 = 999u16
+ priv const MACOS_VERSION_MINOR_MAX: u16 = 99u16
+ priv const MACOS_VERSION_PATCH_MAX: u16 = 99u16
+ 
+ /// Validated macOS deployment target parsed from `MACOSX_DEPLOYMENT_TARGET` (`major`,
+-/// `major.minor`, or `major.minor.patch`). The lower bound (`14.4`) matches
+-/// `os_sync_wait_on_address` availability; the upper bounds (`999`, `99`, `99`) match
++/// `major.minor`, or `major.minor.patch`). The lower bound is that of x86_64; arm64 keeps `14.4`, for
++/// `os_sync_wait_on_address` availability. The upper bounds (`999`, `99`, `99`) match
+ /// Apple/LLVM Clang's `Darwin::AddDeploymentTarget` limits (avoiding Clang's invalid-version
+ /// error and the silent `0.0` promotion to the host SDK) and fit strictly inside Mach-O
+ /// `LC_BUILD_VERSION` `XXXX.YY.ZZ` packing (`(major << 16) | (minor << 8) | patch`, max
+@@ -179,6 +179,7 @@ priv fn cc_macos_triple_prefix(target: blood.drive_core.Target) -> Option<str> {
+ priv fn cc_effective_target_flag_with(target: blood.drive_core.Target, macos_deployment_target: str) -> str {
+     if cc_macos_triple_prefix(target) is Option.Some { value: prefix }
+         && cc_parse_macos_deployment_target(macos_deployment_target) is Option.Some { value: ver }
++        && (target.llvm_target() is .X86_64MacOs || ver.major > 14 || (ver.major == 14 && ver.minor >= 4))
+     {
+         return "${prefix}${cc_macos_deployment_target_text(ver)}"
+     }
+diff --git a/compiler/emit/cc/probe.blood b/compiler/emit/cc/probe.blood
+index cb50f09..2bfa4e5 100644
+--- a/compiler/emit/cc/probe.blood
++++ b/compiler/emit/cc/probe.blood
+@@ -602,7 +602,7 @@ priv fn cc_parse_macos_version_part(part: str, max_val: u16) -> Option<u16> {
+ 
+ /// Strictly parse `MACOSX_DEPLOYMENT_TARGET`. Trims surrounding whitespace; accepts `major`,
+ /// `major.minor`, or `major.minor.patch` of non-empty ASCII digit segments within
+-/// `[[MacOsVersion]]` bounds (`14.4` minimum). Unset, empty, malformed, or below-floor values
++/// `[[MacOsVersion]]` bounds (`10.15` minimum). Unset, empty, malformed, or below-floor values
+ /// return `None` so callers keep the default `15.0` pin (matching
+ /// `cc_resolve_cpu_override_for_host`).
+ priv fn cc_parse_macos_deployment_target(raw: str) -> Option<MacOsVersion> {
+diff --git a/compiler/llvm/ir.blood b/compiler/llvm/ir.blood
+index 708eb42..57ea90b 100644
+--- a/compiler/llvm/ir.blood
++++ b/compiler/llvm/ir.blood
+@@ -964,6 +964,20 @@ pub fn shard_finish(assembly: ShardAssembly, cfg: ShardConfig) -> str fails { Bo
+         out.push("}\n")
+     }
+     if module_flags_line.len() > 0 { out.push(module_flags_line) }
++    if target is .X86_64MacOs && out.contains("\ndeclare i32 @os_sync_") { return older_macos_waits(out) }
++    out
++}
++
++/// Puts what macOS 14.4 brought to wait on an address in terms of what the system has had since 10.12:
++/// x86_64 macOS goes back to 10.15. Each declaration becomes a definition the linker merges.
++priv fn older_macos_waits(ir: str) -> str {
++    let out = ir.replace("declare i32 @os_sync_wait_on_address(ptr, i64, i64, i32) nounwind\n", "define linkonce_odr hidden i32 @os_sync_wait_on_address(ptr %at, i64 %was, i64 %size, i32 %flags) {\n  %r = call i32 @__ulock_wait(i32 16777217, ptr %at, i64 %was, i32 0)\n  ret i32 %r\n}\n")
++    out = out.replace("declare i32 @os_sync_wake_by_address_any(ptr, i64, i32) nounwind\n", "define linkonce_odr hidden i32 @os_sync_wake_by_address_any(ptr %at, i64 %size, i32 %flags) {\n  %r = call i32 @__ulock_wake(i32 16777217, ptr %at, i64 0)\n  ret i32 %r\n}\n")
++    out = out.replace("declare i32 @os_sync_wake_by_address_all(ptr, i64, i32) nounwind\n", "define linkonce_odr hidden i32 @os_sync_wake_by_address_all(ptr %at, i64 %size, i32 %flags) {\n  %r = call i32 @__ulock_wake(i32 16777473, ptr %at, i64 0)\n  ret i32 %r\n}\n")
++    // This one leaves in `errno` why it came back. Its time is in microseconds of 32 bits: what does not
++    // fit is waited for in part and answered as a wake, after which the caller looks again and goes on.
++    out = out.replace("declare i32 @os_sync_wait_on_address_with_timeout(i64, i64, i64, i32, i32, i64)\n", "define linkonce_odr hidden i32 @os_sync_wait_on_address_with_timeout(i64 %at, i64 %was, i64 %size, i32 %flags, i32 %clock, i64 %ns) {\n  %p = inttoptr i64 %at to ptr\n  %up = add i64 %ns, 999\n  %us = udiv i64 %up, 1000\n  %long = icmp ugt i64 %us, 4294967295\n  %fits = select i1 %long, i64 4294967295, i64 %us\n  %for = trunc i64 %fits to i32\n  %r = call i32 @__ulock_wait(i32 1, ptr %p, i64 %was, i32 %for)\n  %said = select i1 %long, i32 0, i32 %r\n  ret i32 %said\n}\n")
++    out.push("declare i32 @__ulock_wait(i32, ptr, i64, i32)\ndeclare i32 @__ulock_wake(i32, ptr, i64)\n")
+     out
+ }
+ 
 diff --git a/compiler/llvm/llvm_unit.blood b/compiler/llvm/llvm_unit.blood
-index 017a165..b91750b 100644
+index f64db4b..935c2ec 100644
 --- a/compiler/llvm/llvm_unit.blood
 +++ b/compiler/llvm/llvm_unit.blood
-@@ -699,19 +699,19 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
+@@ -816,19 +816,19 @@ priv fn finish_fn_unit_in(input: UnitInput, m: BirModule, mut e: Emit, mut parts
      }
      if !(unit_locate_mode(input) is LocateMode.Strip) {
          let self_blame = memo_blame_symbol(m, e.memo, input.function.def)?
@@ -28,10 +98,10 @@ index 017a165..b91750b 100644
          }
      }
 diff --git a/compiler/llvm/llvm_unit/decls.blood b/compiler/llvm/llvm_unit/decls.blood
-index e48d2a9..3c46659 100644
+index 0f8a363..cbb232f 100644
 --- a/compiler/llvm/llvm_unit/decls.blood
 +++ b/compiler/llvm/llvm_unit/decls.blood
-@@ -521,21 +521,30 @@ priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut mem
+@@ -589,21 +589,30 @@ priv fn push_unit_callee_decl_rows(mut rows: Vec<EmitRow>, m: BirModule, mut mem
      }
  }
  
@@ -66,48 +136,3 @@ index e48d2a9..3c46659 100644
              let _ = declared.insert(move b)
          }
      }
-diff --git a/compiler/llvm/runtime/libc.blood b/compiler/llvm/runtime/libc.blood
-index 5baebad..49adec7 100644
---- a/compiler/llvm/runtime/libc.blood
-+++ b/compiler/llvm/runtime/libc.blood
-@@ -42,6 +42,11 @@ pub fn target_c_symbol_alias(t: LlvmTarget, symbol: str) -> Option<str> {
-     if t is LlvmTarget.Aarch64Android && symbol == "__errno_location" {
-         return Option.Some("__errno")
-     }
-+    // On x86_64 macOS the bare names still fill the legacy 32-bit-inode `struct stat`.
-+    if t is LlvmTarget.X86_64MacOs
-+        && (symbol == "stat" || symbol == "fstat" || symbol == "lstat" || symbol == "fstatat") {
-+        return Option.Some("${symbol}\u{24}INODE64")
-+    }
-     Option.None
- }
- 
-diff --git a/std/rt/term_exit/state.blood b/std/rt/term_exit/state.blood
-index c934b14..b2bcfd1 100644
---- a/std/rt/term_exit/state.blood
-+++ b/std/rt/term_exit/state.blood
-@@ -578,22 +578,13 @@ priv fn te_has_peer_tty_ops(st: u64, me: u64) -> bool {
- // ---- fd_stat_id capture & seqlock-protected owned fd identities (normal context only) ----
- 
- /// Decodes `(dev, ino, rdev, fmt)` from the raw 18-word buffer populated by bare `fstat(2)` for
--/// `(target_os, arch)`. On `x86_64-apple-darwin`, bare `_fstat` writes the legacy 120-byte
--/// `_DARWIN_NO_64_BIT_INODE` `struct stat` (`st_dev` i32 @ 0, `st_ino` u32 @ 4, `st_mode` u16 @ 8,
--/// `st_rdev` i32 @ 20); `aarch64-apple-darwin` writes the 144-byte 64-bit-inode `struct stat`
-+/// `(target_os, arch)`. Both Darwin CPUs write the 144-byte 64-bit-inode `struct stat`
- /// (`st_dev` i32 @ 0, `st_mode` u16 @ 4, `st_ino` u64 @ 8, `st_rdev` i32 @ 24).
- @overflow(wrap)
- priv fn te_decode_stat_id(target_os: u8, arch: u32, words: [i64; 18]) -> TeFdStatId {
-     let w0: u64 = words[0].to_u64()
-     if target_os == 1u8 {
--        if arch == TE_ARCH_X86_64 {
--            let dev: u64 = w0 & 0xffff_ffffu64
--            let ino: u64 = (w0 >> 32u64) & 0xffff_ffffu64
--            let mode: u16 = (words[1].to_u64() & 0xffffu64).to_u16()
--            let rdev: u64 = (words[2].to_u64() >> 32u64) & 0xffff_ffffu64
--            return TeFdStatId { dev, ino, rdev, fmt: (mode & TE_S_IFMT).to_u64(), ptyno: 0u32, has_ptyno: 0u32, ok: 1u32 }
--        }
--        if arch == TE_ARCH_AARCH64 {
-+        if arch == TE_ARCH_AARCH64 || arch == TE_ARCH_X86_64 {
-             let dev: u64 = w0 & 0xffff_ffffu64
-             let mode: u16 = ((w0 >> 32u64) & 0xffffu64).to_u16()
-             let ino: u64 = words[1].to_u64()
