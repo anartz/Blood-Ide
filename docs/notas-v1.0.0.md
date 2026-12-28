@@ -16,6 +16,8 @@ On a Mac it is ⌘ instead of Ctrl.
 
 An assistant is a program with your permissions, like any other that you run: it can read your files, run commands and send what it reads to its company. What each one asks before doing depends on its own settings, and some start without asking: if it says in which mode it works, Fleam shows it before you tell it anything.
 
+**Fleam comes with Blood 0.0.25,** the latest one. The packages for Windows, Linux and Intel Macs have it inside, and Fleam itself is built with it. On a Mac with Apple Silicon you install the official one.
+
 If you come from 0.8.0 or earlier, see also [what 0.8.1 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md) and [what 0.9.0 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.9.0.md).
 
 The debugger is GDB on Linux and LLDB on Windows and Mac: Fleam talks to them, it does not include them.
@@ -63,6 +65,8 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 En un Mac es ⌘ en vez de Ctrl.
 
 Un asistente es un programa con tus permisos, como cualquier otro que ejecutes: puede leer tus archivos, ejecutar órdenes y enviar a su empresa lo que lee. Lo que cada uno pregunta antes de hacer algo depende de sus propios ajustes, y algunos arrancan sin preguntar: si dice en qué modo trabaja, Fleam lo enseña antes de que le digas nada.
+
+**Fleam trae Blood 0.0.25,** la última. Los paquetes de Windows, Linux y los Mac con Intel la llevan dentro, y el propio Fleam está construido con ella. En un Mac con Apple Silicon instalas la oficial.
 
 Si vienes de la 0.8.0 o una anterior, mira también [lo que trajo la 0.8.1](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md) y [lo que trajo la 0.9.0](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.9.0.md).
 
