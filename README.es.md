@@ -151,7 +151,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   el depurador. Se para en tus puntos de parada, cuando lo pones en pausa y donde iba a fallar. La
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
-  ratón sobre una para leerla entera.
+  ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
+  en esa carpeta una que se cortó se va al volver a abrir Fleam.
 - Mientras un programa está en marcha, con F5 o con F6, puedes escribirle debajo de la salida: Intro manda
   la línea, y Ctrl+D dice que ya no hay nada más que leer.
 - Los argumentos del programa (Mayús+F6) se escriben como irían detrás de su nombre: separados por
@@ -215,6 +216,7 @@ El código del IDE está en `ide/`:
 | `pipes.blood` | El proceso del servidor de lenguaje, y quién le escribe y lo lee |
 | `cards.blood` | El recuadro sobre lo que hay bajo el puntero |
 | `debugger.blood` | Una sesión con el depurador: compilar, arrancar, parar, terminar |
+| `berths.blood` | Dónde compila cada sesión su programa, y quitar lo que dejó una que se cortó |
 | `dap.blood` | La conversación con `gdb` o `lldb` |
 | `values.blood` | Lo que un depurador dice de un valor, como lo escribe Blood |
 | `dwarf.blood` | Una corrección a los símbolos del programa, para que `lldb` enseñe sus variables |

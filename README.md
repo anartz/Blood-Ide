@@ -149,7 +149,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   it under the debugger. It stops at your breakpoints, when you pause it, and where it was about to
   fail. The column on the left then shows the functions it is in and their variables: click a function
   to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
-  read all of it.
+  read all of it. Two windows can debug the same project at once, and what one that was cut off leaves in
+  that folder goes when Fleam is opened again.
 - While a program runs, with F5 or with F6, you can type for it under the output: Enter sends the line,
   and Ctrl+D says that there is nothing more to read.
 - The arguments of the program (Shift+F6) are written as they would be after its name: with spaces
@@ -210,6 +211,7 @@ The IDE's code is in `ide/`:
 | `pipes.blood` | The language server's process, and who writes to it and reads from it |
 | `cards.blood` | The card about what is under the pointer |
 | `debugger.blood` | A session with the debugger: building, starting, stopping, ending |
+| `berths.blood` | Where each session builds its program, and taking away what one that was cut off left |
 | `dap.blood` | The conversation with `gdb` or `lldb` |
 | `values.blood` | What a debugger says of a value, the way Blood writes it |
 | `dwarf.blood` | A correction to the program's symbols, for `lldb` to show its variables |

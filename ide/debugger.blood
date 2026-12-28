@@ -216,7 +216,9 @@ pub struct Plan {
     at: str = ""
     args: Vec<str> = []
     entry: str
-    /// The folder the program is built in, which is made for it and removed afterwards, and the program.
+    /// The folder the program is built in, which is made for it and removed afterwards, and the program. With
+    /// `berths`, that is a folder of the berth the session takes there.
+    berths: str = ""
     dir: str
     program: str
     /// The compilers to try, in order, with what is laid over the editor's surroundings for them.
@@ -255,11 +257,11 @@ pub fn plan_for(path: str) -> Plan needs { std.sys.Fs, std.sys.Env } fails { Tro
             es: "No hay ninguna carpeta tuya donde compilar el programa (no se conoce tu carpeta personal)."
         }
     }
-    // One folder for each project, used again each time.
+    // Of each project, the same one each time.
     let mark = hex(std.hash.fnv1a(cwd))
     let dir = join(base, "${plain_name(short(cwd))}-${mark[2..mark.len()]}")
     let name = "${plain_name(entry.replace(".", "-"))}${if std.os.windows() { ".exe" } else { "" }}"
-    Plan { cwd: move cwd, at: move pkg, entry: move entry, program: join(dir, name), dir: move dir, files: std.os.windows() }
+    Plan { cwd: move cwd, at: move pkg, entry: move entry, program: join(dir, name), dir: move dir, berths: move base, files: std.os.windows() }
 }
 
 /// The editor's surroundings for a tool that works in the project's folder: it is not to look
@@ -381,6 +383,7 @@ pub struct Debugger {
     /// When what is being ended is ended outright, and what is said once all is cleared away.
     priv until: u64 = 0
     priv last: Option<Report> = .None
+    priv berth: Option<Berth> = .None
     /// The folder was made for this session, and goes with it.
     priv made: bool = false
     priv reports: Vec<Report> = []
@@ -484,6 +487,11 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.until = now
     d.next = .Some(now)
     if d.plan.adapters.is_empty() { d.fail(no_adapter()); return }
+    if !d.plan.berths.is_empty() && take_berth(d.plan.berths) is .Some(b) {
+        d.plan.program = join(join(b.dir, short(d.plan.dir)), short(d.plan.program))
+        d.plan.dir = join(b.dir, short(d.plan.dir))
+        d.hold_berth(move b)
+    }
     std.sys.Fs.make_dir_all(d.plan.dir) catch {
         std.sys.IoError { kind, .. } => {
             d.fail(Trouble { en: "The folder to build the program in could not be made (${d.plan.dir}): ${io_text(kind, .En)}.", es: "No se ha podido crear la carpeta donde compilar el programa (${d.plan.dir}): ${io_text(kind, .Es)}." })
@@ -537,6 +545,10 @@ fn Debugger.hold_tty(mut d: Debugger, move t: Terminal) needs { std.os.Libc } {
 
 fn Debugger.hold_outputs(mut d: Debugger, move f: Outputs) needs { UnixSys } {
     if std.mem.replace(mut d.outputs, .Some(move f)) is .Some(old) { Outputs.close(move old) }
+}
+
+fn Debugger.hold_berth(mut d: Debugger, move b: Berth) needs { std.sys.Fs } {
+    if std.mem.replace(mut d.berth, .Some(move b)) is .Some(old) { Berth.leave(move old) }
 }
 
 /// Takes what a process has written, to show it: a part of it each time. Returns whether there was any.
@@ -1044,10 +1056,10 @@ fn Debugger.ending(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
     d.reports.push(std.mem.take(mut d.last) ?? .Ended { code: .None })
 }
 
-/// Removes the folder the program was built in, if this session made it.
+/// Removes the folder the program was built in, if this session made it, and gives its berth back.
 fn Debugger.clear(mut d: Debugger) needs { std.sys.Fs } {
-    if !std.mem.take(mut d.made) { return }
-    std.sys.Fs.remove_tree(d.plan.dir) ?? ()
+    if std.mem.take(mut d.made) { std.sys.Fs.remove_tree(d.plan.dir) ?? () }
+    if std.mem.take(mut d.berth) is .Some(b) { Berth.leave(move b) }
 }
 
 /// Ends the session: the window asked for it. What it says when it is over is that it has ended.
@@ -1117,7 +1129,8 @@ pub fn Debugger.stop(move d: Debugger) needs { std.sys.Clock, std.sys.Fs, std.sy
     if std.mem.take(mut d.outputs) is .Some(f) { Outputs.close(move f) }
     if std.mem.take(mut d.relabel) is .Some(r) { Relabel.close(move r) }
     d.clear()
-    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, .. } = move d
+    let Debugger { line, porter, minded, build, tool, relabel, tty, outputs, berth, .. } = move d
+    if move berth is .Some(b) { Berth.leave(move b) }
     if move build is .Some(c) { std.sys.IoChild.abort(move c) }
     if move tool is .Some(c) { std.sys.IoChild.abort(move c) }
     if move relabel is .Some(r) { Relabel.close(move r) }
@@ -1292,10 +1305,12 @@ pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, 
         app.stop = false
         app.watch.orders.push(.Halt)
     }
+    let news = false
     let orders = std.mem.take(mut app.watch.orders)
     for order in move orders {
         match move order {
-            .Start => begin(mut app, mut bug, now)
+            // Also when it says why it cannot.
+            .Start => { begin(mut app, mut bug, now); news = true }
             .Go => bug.go()
             .Pause => bug.pause()
             .Step(how) => bug.step(how)
@@ -1304,7 +1319,6 @@ pub fn debug(mut app: App, mut bug: Debugger, now: u64) -> bool needs { Native, 
             .Type(text) => { let _ = bug.type(text) }
         }
     }
-    let news = false
     let reports = bug.poll(now)
     for r in move reports {
         news = true
