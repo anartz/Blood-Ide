@@ -226,3 +226,196 @@ test "errands: what stands out in a text that had to be read again is where it i
         assert app.docs[0].buf.text() == "none of it, for a while" && app.find.hits.is_empty()
     }
 }
+
+/// A change as the assistants tell it: the lines that change, with some more around them.
+fn swap(path: str, old: Option<str>, new: str) -> Swap { Swap { path: path.clone(), old: old.clone(), new: new.clone() } }
+
+/// The changes from one text to another, each with three lines more around it, without the end of the last line.
+fn swaps_between(old: str, new: str) -> Vec<Swap> {
+    let (a, b) = (lines_in(old), lines_in(new))
+    let out: Vec<Swap> = []
+    let all = compare(a, b)
+    let i: u64 = 0
+    while i < all.len() {
+        // Those that are close go together, as in any patch.
+        let last = i
+        while last + 1 < all.len() && all[last + 1].was - (all[last].was + all[last].lost) <= 6 { last += 1 }
+        let (was, now) = (all[i].was.saturating_sub(3), all[i].now.saturating_sub(3))
+        let was_end = std.num.min<u64>(all[last].was + all[last].lost + 3, a.len())
+        let now_end = std.num.min<u64>(all[last].now + all[last].made + 3, b.len())
+        out.push(Swap { path: "", old: .Some(std.text.join(a.slice(was, was_end), "\n")), new: std.text.join(b.slice(now, now_end), "\n") })
+        i = last + 1
+    }
+    out
+}
+
+test "errands: what there was before a change is found out of what there is now" {
+    let s: Vec<Swap> = [swap("", .Some("two"), "TWO")]
+    assert back_from("one\nTWO\nthree", s) == .Some(.Some("one\ntwo\nthree"))
+    // Only whole lines count, and only if there is one place where it can be.
+    assert back_from("one\nTWOS\nthree", s) is .None && back_from("one\naTWO\nthree", s) is .None
+    assert back_from("TWO\none\nTWO", s) is .None && back_from("one", s) is .None && back_from("", s) is .None
+    assert back_from("aTWO TWO\nTWO\nTWOb", s) == .Some(.Some("aTWO TWO\ntwo\nTWOb"))
+    // The ends of its lines are its own, and one that has them mixed is let be.
+    assert back_from("one\r\nTWO\r\nthree\r\n", s) == .Some(.Some("one\r\ntwo\r\nthree\r\n"))
+    assert back_from("one\r\nTWO\nthree\n", s) is .None
+    // The last one is undone first.
+    assert back_from("c", [swap("", .Some("a"), "b"), swap("", .Some("b"), "c")]) == .Some(.Some("a"))
+    assert back_from("c", [swap("", .Some("b"), "c"), swap("", .Some("a"), "b")]) is .None
+    // One that is new was not there, if it is known for sure and it is as it was left.
+    let n: Vec<Swap> = [swap("", .None, "hello\n")]
+    let unsure: Vec<Swap> = [Swap { sure: false, ..swap("", .None, "hello\n") }]
+    assert back_from("hello\n", n) == .Some(.None) && back_from("hello\n", unsure) is .None && back_from("hello\nyou\n", n) is .None
+    assert back_from("bye\n", [swap("", .None, "hello\n"), swap("", .Some("hello"), "bye")]) == .Some(.None)
+    assert back_from("hello\n", [swap("", .Some("a"), "b"), swap("", .None, "hello\n")]) is .None
+    // Whole files, with nothing before or after.
+    assert back_from("new\n", [swap("", .Some("old\nthing\n"), "new\n")]) == .Some(.Some("old\nthing\n"))
+    assert back_from("", [swap("", .Some("old\n"), "")]) == .Some(.Some("old\n")) && back_from("x\n", [swap("", .Some("old\n"), "")]) is .None
+    assert back_from("a\nb\n", [swap("", .Some(""), "a\nb")]) == .Some(.Some(""))
+}
+
+test "errands: whatever the changes are, what there was is found as it was, or not at all" {
+    let rng = std.rand.seeded(20261228)
+    let words = ["", "", "}", "}", "    n += 1", "let a = 1", "ñu", "fn f() {", "x"]
+    let (found, not) = (0u64, 0u64)
+    for _ in 0..3000 {
+        let lines: Vec<str> = []
+        for i in 0..rng.below(30) + 1 { lines.push(if rng.below(3) == 0 { "line ${i}" } else { words[rng.below(words.len())].clone() }) }
+        let first = std.text.join(lines, "\n")
+        let now = first.clone()
+        let swaps: Vec<Swap> = []
+        // Some changes, one after another, each in a few places.
+        for by in 0..rng.below(3) + 1 {
+            let next = lines_in(now)
+            for _ in 0..rng.below(3) + 1 {
+                let at = rng.below(next.len() + 1)
+                if rng.below(3) == 0 && next.len() > 1 && at < next.len() { let _ = next.remove(at) catch { NotFound {} => "" } }
+                    else if rng.below(2) == 0 && at < next.len() { next[at] = "changed ${rng.below(9)}" } else { next.insert(at, words[rng.below(words.len())].clone())? }
+            }
+            let text = std.text.join(next, "\n")
+            for s in swaps_between(now, text) { swaps.push(Swap { by, ..s.clone() }) }
+            now = move text
+        }
+        match back_from(now, swaps) {
+            .Some(.Some(was)) => { assert was == first; found += 1 }
+            .Some(.None) => assert false
+            .None => not += 1
+        }
+    }
+    // If it gave up always, it would never be wrong either.
+    assert found > 1500 && found + not == 3000
+}
+
+/// Tells it has changed a file, once it has: `left` is what it leaves in it.
+fn by_itself(mut e: Errands, root: str, feat: u64, path: str, old: Option<str>, new: str, left: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    e.near(root, path)
+    std.sys.write_text(path, left)?
+    e.told(root, feat, [swap(path, old, new)])
+}
+
+test "errands: what it changes by itself is put back too, and nothing else is" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let root = app.tree.root.clone()
+        let (a, w, n) = (in_it(t.path(), "p/a.blood"), in_it(t.path(), "p/w.txt"), in_it(t.path(), "p/n.txt"))
+        by_itself(mut e, root, 1, a, .Some("two"), "2", "one\n2\nthree")?
+        by_itself(mut e, root, 2, a, .Some("one"), "1", "1\n2\nthree")?
+        by_itself(mut e, root, 3, w, .Some("b"), "c\nd", "a\r\nc\r\nd\r\n")?
+        by_itself(mut e, root, 4, n, .None, "new\n", "new\n")?
+        assert e.changes.len() == 3 && e.absent == [n.clone()]
+        assert e.changes[0].came == 2 && e.changes[0].gone == 2 && !e.changes[0].fresh() && e.changes[1].came == 2 && e.changes[1].gone == 1
+        assert e.changes[2].fresh() && e.changes[2].came == 1 && e.changes[0].can_go_back() && e.changes[2].can_go_back()
+        // What somebody else has written in another place stays.
+        std.sys.write_text(a, "1\n2\nthree\nfour, mine")?
+        assert put_it_back(mut app, mut e, a) == "done" && text_in(a) == "one\ntwo\nthree\nfour, mine"
+        assert put_it_back(mut app, mut e, w) == "done" && text_in(w) == "a\r\nb\r\n"
+        assert put_it_back(mut app, mut e, n) == "done" && !taken(n) && e.changes.is_empty()
+        // Outside of the folder it is none of the editor's business.
+        by_itself(mut e, root, 5, in_it(t.path(), "secret.txt"), .Some("mine"), "gone", "gone\n")?
+        assert e.changes.is_empty() && e.absent.len() == 1
+    }
+}
+
+test "errands: a file that was there is never taken for a new one, whatever it says" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let root = app.tree.root.clone()
+        let a = in_it(t.path(), "p/a.blood")
+        // Some say that a file is new when they write over the whole of it.
+        by_itself(mut e, root, 6, a, .None, "over\n", "over\n")?
+        assert e.changes.len() == 1 && !e.changes[0].can_go_back()
+        assert put_it_back(mut app, mut e, a).contains("has not been put back") && text_in(a) == "over\n"
+        // And one that nobody looked at in time is not known either.
+        let late = in_it(t.path(), "p/late.txt")
+        std.sys.write_text(late, "here\n")?
+        e.told(root, 90, [swap(late, .None, "here\n")])
+        assert e.changes.len() == 2 && !e.changes[1].can_go_back() && put_it_back(mut app, mut e, late).starts_with("no: ") && taken(late)
+        // New, but somebody has gone on with it: it is not taken away.
+        let n = in_it(t.path(), "p/n.txt")
+        by_itself(mut e, root, 7, n, .None, "new\n", "new\n")?
+        std.sys.write_text(n, "new\nand mine\n")?
+        assert e.changes[2].can_go_back() && put_it_back(mut app, mut e, n).contains("has changed since") && text_in(n) == "new\nand mine\n"
+    }
+}
+
+test "errands: with something not saved in the window, what it changed by itself is not put back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let root = app.tree.root.clone()
+        let a = in_it(t.path(), "p/a.blood")
+        assert open_file(mut app, a)
+        by_itself(mut e, root, 8, a, .Some("two"), "2", "one\n2\nthree")?
+        resync(mut app)
+        app.docs[0].buf.insert("0")
+        assert put_it_back(mut app, mut e, a) == "no: a.blood has changes that are not saved: it has not been put back." && app.docs[0].buf.text() == "0one\n2\nthree"
+        app.docs[0].buf.undo()
+        assert put_it_back(mut app, mut e, a) == "done" && app.docs[0].buf.text() == "one\ntwo\nthree" && !app.docs[0].buf.dirty() && text_in(a) == "one\ntwo\nthree"
+        app.docs[0].buf.undo()
+        assert app.docs[0].buf.text() == "one\n2\nthree"
+    }
+}
+
+test "errands: what it writes through the editor and by itself in the same file is one change" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let root = app.tree.root.clone()
+        let a = in_it(t.path(), "p/a.blood")
+        // Many write through the editor and tell it as well: it is not counted twice.
+        assert left_there(mut app, mut e, a, "one\n2\nthree") == "done"
+        e.told(root, 90, [swap(a, .Some("two"), "2")])
+        assert e.changes.len() == 1 && e.changes[0].swaps.is_empty() && e.changes[0].came == 1
+        by_itself(mut e, root, 9, a, .Some("one"), "1", "1\n2\nthree")?
+        assert e.changes.len() == 1 && e.changes[0].after == "1\n2\nthree" && e.changes[0].came == 2
+        assert put_it_back(mut app, mut e, a) == "done" && text_in(a) == "one\ntwo\nthree"
+        // First by itself, and then through it.
+        by_itself(mut e, root, 10, a, .Some("two"), "2", "one\n2\nthree")?
+        assert left_there(mut app, mut e, a, "one\n2\n3") == "done"
+        assert e.changes.len() == 1 && e.changes[0].before == .Some("one\ntwo\nthree") && put_it_back(mut app, mut e, a) == "done" && text_in(a) == "one\ntwo\nthree"
+    }
+}
+
+test "errands: what somebody writes between two changes of its is not lost when they are put back" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let a = in_it(t.path(), "p/a.blood")
+        assert left_there(mut app, mut e, a, "one\n2\nthree") == "done"
+        std.sys.write_text(a, "one\n2\nthree\nmine")?
+        assert told_of_it(app, mut e, a) == "one\n2\nthree\nmine" && left_there(mut app, mut e, a, "1\n2\nthree\nmine") == "done"
+        assert put_it_back(mut app, mut e, a) == "done" && text_in(a) == "one\n2\nthree\nmine"
+    }
+}
