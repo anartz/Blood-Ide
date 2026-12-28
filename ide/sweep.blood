@@ -1,0 +1,305 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// A change in many files at once: a text or a name, by another. It is done in all of them or in none
+/// of them, and undone and done again in the same way.
+namespace ide
+
+/// The most text that is kept to undo one, in bytes: what the files were and what they became.
+const MOST_SWEPT: u64 = 134217728
+
+/// What goes in a place of a text, instead of what is there.
+struct Put { at: Pos, with: str }
+
+/// A file that changes: what it was and what it became, where it did, and where that is now. If it is open, the
+/// step of its history that did it, and the path it is open under, which may be another.
+struct Swept { path: str, before: str, after: str, was: Vec<Pos>, places: Vec<Pos>, step: u64 = 0, open: str = "" }
+
+/// In each place there was `what`, and there is `with`.
+pub struct Sweep { what: str, with: str, files: Vec<Swept> = [], undone: bool = false }
+
+/// How many places it changes.
+fn Sweep.count(s: Sweep) -> u64 {
+    let n: u64 = 0
+    for f in s.files { n += f.places.len() }
+    n
+}
+
+/// A text with other things in some places, in order, each instead of `long` bytes; and where they are then.
+fn put_in(text: str, puts: Vec<Put>, long: u64) -> (str, Vec<Pos>) {
+    let b = Buffer.new(text)
+    let places: Vec<Pos> = []
+    let i: u64 = 0
+    while i < puts.len() {
+        let n = puts[i].at.line
+        let line = ""
+        let from: u64 = 0
+        while i < puts.len() && puts[i].at.line == n {
+            line.push(b.lines[n][from..puts[i].at.col])
+            places.push(Pos { line: n, col: line.len() })
+            line.push(puts[i].with)
+            from = puts[i].at.col + long
+            i += 1
+        }
+        line.push(b.lines[n][from..b.lines[n].len()])
+        b.lines[n] = move line
+    }
+    (b.text(), move places)
+}
+
+/// Leaves another text in one step that can be undone. Only the lines that are not the same change, and
+/// the cursor stays by what it was by.
+fn Buffer.become(mut b: Buffer, text: str) {
+    // By its own line endings: a text by itself may look as if it had others.
+    let next = if b.crlf { text.replace("\r\n", "\n").split("\n") } else { text.split("\n") }
+    let (old, new) = (b.lines.len(), next.len())
+    let top: u64 = 0
+    while top < old && top < new && b.lines[top] == next[top] { top += 1 }
+    if top == old && top == new { return }
+    let same: u64 = 0
+    while same + top < old && same + top < new && b.lines[old - 1 - same] == next[new - 1 - same] { same += 1 }
+    let (caret, anchor) = (by_the_same(b.caret, b.lines, next), by_the_same(b.anchor, b.lines, next))
+    // Some whole lines more, or fewer, take with them the end of the one before, or of the one after.
+    if top == old - same || top == new - same { if top > 0 { top -= 1 } else { same -= 1 } }
+    let last = old - 1 - same
+    b.edit(Pos { line: top, col: 0 }, Pos { line: last, col: b.lines[last].len() }, std.text.join(next[top..new - same].to_vec(), "\n"), .Single)
+    b.settle(b.clamp(caret), b.clamp(anchor))
+}
+
+/// Where a place of some lines is in others that have something else in the middle.
+fn by_the_same(p: Pos, old: Vec<str>, new: Vec<str>) -> Pos {
+    if p.line >= old.len() || p.line >= new.len() { return p }
+    let a = old[p.line]
+    let z = new[p.line]
+    let head: u64 = 0
+    while head < a.len() && head < z.len() && a.byte(head) == z.byte(head) { head += 1 }
+    if p.col <= head { return p }
+    let tail: u64 = 0
+    while tail + head < a.len() && tail + head < z.len() && a.byte(a.len() - 1 - tail) == z.byte(z.len() - 1 - tail) { tail += 1 }
+    if a.len() - p.col <= tail { return Pos { line: p.line, col: z.len() - (a.len() - p.col) } }
+    Pos { line: p.line, col: z.floor_char_boundary(std.num.min<u64>(p.col, z.len() - tail)) }
+}
+
+/// The document of a file, if it is open, under this path or another that leads to it.
+fn doc_of(app: App, path: str) -> Option<u64> needs { std.sys.Fs } {
+    if find_doc(app, path) is .Some(i) { return .Some(i) }
+    for i in 0..app.docs.len() { if same_file(app.docs[i].path, path) { return .Some(i) } }
+    .None
+}
+
+fn changed_since(path: str) -> Trouble {
+    let name = short(path)
+    Trouble { en: "${name} has changed meanwhile. Nothing has been changed.", es: "${name} ha cambiado mientras tanto. No se ha cambiado nada." }
+}
+
+/// Gets a change ready, without doing it: in each file, where. `long` bytes go away in each place, and
+/// `is_it` says whether what there is in one is still what was found.
+fn ready(app: App, what: str, with: str, all: Vec<(str, Vec<Put>)>, is_it: (str, u64) -> bool from { is_it }) -> Sweep needs { std.sys.Fs } fails { Trouble } {
+    let out = Sweep { what: what.clone(), with: with.clone() }
+    let size: u64 = 0
+    for (path, puts) in all {
+        let before = if doc_of(app, path) is .Some(i) { app.docs[i].buf.text() } else { load(path)? }
+        let b = Buffer.new(before)
+        for p in puts { if p.at.line >= b.lines.len() || !is_it(b.lines[p.at.line], p.at.col) { fail changed_since(path) } }
+        let was: Vec<Pos> = puts.map { p => p.at }
+        let (after, places) = put_in(before, puts, what.len())
+        size += before.len() + after.len()
+        if size > MOST_SWEPT { fail Trouble { en: "That is too much text to change at once. Nothing has been changed.", es: "Es demasiado texto para cambiarlo de una vez. No se ha cambiado nada." } }
+        out.files.push(Swept { path: path.clone(), before: move before, after: move after, was: move was, places: move places })
+    }
+    out
+}
+
+/// Does it, or undoes it: in all the files or, if something goes wrong, in none. What had nothing left to
+/// be saved is saved, and what had goes on without being saved.
+fn sweep(mut app: App, mut s: Sweep, back: bool) needs { std.sys.Fs } fails { Trouble } {
+    // First, everything has to be as it was left.
+    let clean: Vec<bool> = []
+    for f in s.files {
+        let was = if back { f.after.clone() } else { f.before.clone() }
+        let now = if doc_of(app, f.path) is .Some(i) {
+            let d = app.docs[i]
+            clean.push(!d.buf.dirty())
+            if !d.buf.dirty() && stamp(d.path) != d.stamp { fail changed_since(f.path) }
+            d.buf.text()
+        } else {
+            clean.push(true)
+            load(f.path)?
+        }
+        if now != was { fail changed_since(f.path) }
+    }
+    // Then the disk, which is what may fail: if it does, what was already written goes back.
+    for k in 0..s.files.len() {
+        if !clean[k] { continue }
+        let f = s.files[k]
+        store(f.path, if back { f.before } else { f.after }) catch {
+            Trouble { en, es } => {
+                let left: Vec<str> = []
+                for j in 0..k {
+                    if !clean[j] { continue }
+                    let g = s.files[j]
+                    store(g.path, if back { g.after } else { g.before }) catch { Trouble { .. } => left.push(short(g.path)) }
+                    // It is as it was, but no longer the same for the system: it must not look like another program's doing.
+                    if doc_of(app, g.path) is .Some(i) { app.docs[i].stamp = stamp(app.docs[i].path) }
+                }
+                let names = std.text.join(left, ", ")
+                fail if left.is_empty() { Trouble { en: "${en} Nothing has been changed.", es: "${es} No se ha cambiado nada." } }
+                    else { Trouble { en: "${en} These were already changed and could not be put back: ${names}.", es: "${es} Estos ya estaban cambiados y no se han podido devolver: ${names}." } }
+            }
+        }
+    }
+    // And what is open, which cannot.
+    for k in 0..s.files.len() {
+        let to = if back { s.files[k].before.clone() } else { s.files[k].after.clone() }
+        let path = s.files[k].path.clone()
+        if doc_of(app, path) is .Some(i) {
+            let step = s.files[k].step
+            let own = app.docs[i].buf.next_is(step, back)
+            if own { let _ = if back { app.docs[i].buf.undo() } else { app.docs[i].buf.redo() } } else {
+                let had = top_id(app.docs[i].buf)
+                app.docs[i].buf.become(to)
+                // The same text is no step of its history: the last one there is something else.
+                let last = top_id(app.docs[i].buf)
+                s.files[k].step = if back || last == had { 0 } else { last }
+                s.files[k].open = app.docs[i].path.clone()
+            }
+            if clean[k] {
+                app.docs[i].buf.mark_saved()
+                app.docs[i].stamp = stamp(path)
+            }
+        }
+        if extension(path) == "blood" { app.index.put(path, to) }
+        if named(path, "package.blood") || named(path, "workspace.blood") { app.insight.reread = true }
+        drop_faults(mut app, path)
+    }
+    s.undone = back
+    app.insight.reread = true
+    app.find.stale = true
+    look_again(mut app)
+}
+
+/// Whether a change is the next thing to be undone in the open document, or done again.
+fn App.sweep_is_next(app: App, s: Sweep, back: bool) -> bool {
+    let d = app.docs[app.active]
+    if s.undone == back { return false }
+    for f in s.files { if f.open == d.path && d.buf.next_is(f.step, back) { return d.buf.text() == (if back { f.after } else { f.before }) } }
+    false
+}
+
+/// A document is another from now on, though its file is the same: the steps of its history start again.
+fn App.new_history(mut app: App, path: str) {
+    let .Some(s) = std.mem.take(mut app.sweep) else { return }
+    for i in 0..s.files.len() { if s.files[i].open == path { s.files[i].step = 0 } }
+    app.sweep = .Some(move s)
+}
+
+/// Where the last change in many files is the last thing that was done, or undone, in the open document, it
+/// goes back, or again, in all of them. False if it is only up to the document.
+fn sweep_back(mut app: App, back: bool) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return false }
+    let .Some(s) = std.mem.take(mut app.sweep) else { return false }
+    if !app.sweep_is_next(s, back) { app.sweep = .Some(move s); return false }
+    sweep(mut app, mut s, back) catch {
+        // From now on, it is up to each document.
+        Trouble { en, es } => {
+            app.notice = app.lang.say("${en} Once more does it only in this file.", "${es} Otra vez más lo hace solo en este archivo.")
+            return true
+        }
+    }
+    app.show_sweep(s)
+    app.sweep = .Some(move s)
+    true
+}
+
+/// The same, asked for by itself, whatever is open.
+fn turn_sweep(mut app: App) needs { std.sys.Fs } {
+    let .Some(s) = std.mem.take(mut app.sweep) else { return }
+    let back = !s.undone
+    try {
+        sweep(mut app, mut s, back)?
+        app.show_sweep(s)
+    } catch { Trouble { en, es } => { app.notice = app.lang.say(en, es) } }
+    app.sweep = .Some(move s)
+}
+
+/// Lists the places it changed, as they are now.
+fn App.show_sweep(mut app: App, s: Sweep) {
+    let list = Search { what: if s.undone { s.what.clone() } else { s.with.clone() }, exact: true, sought: .Swept, files: s.files.len(), told: said_of(s, app.lang) }
+    for f in s.files {
+        let text = if s.undone { f.before.clone() } else { f.after.clone() }
+        let start: u64 = 0
+        let line: u64 = 0
+        for p in if s.undone { f.was.clone() } else { f.places.clone() } {
+            while line < p.line { start = line_end(text, start) + 1; line += 1 }
+            let end = line_end(text, start)
+            if end > start + p.col && text.byte(end - 1) == '\r' { end -= 1 }
+            list.hits.push(hit(f.path, text, start, end, start + p.col, line))
+        }
+    }
+    app.uses = .None
+    app.search = .Some(move list)
+    app.hit = .None
+    app.hits_top = 0
+    app.show_hits = true
+    app.find.swapped = .None
+}
+
+fn said_of(s: Sweep, l: Lang) -> str {
+    let (n, m) = (s.count(), s.files.len())
+    let places = if n == 1 { l.say("1 place", "1 sitio") } else { l.say("${n} places", "${n} sitios") }
+    let files = if m == 1 { l.say("1 file", "1 archivo") } else { l.say("${m} files", "${m} archivos") }
+    let (a, z) = (shorten(s.what), shorten(s.with))
+    if s.undone { l.say("`${a}` is back in ${places}, in ${files}", "`${a}` vuelve a estar en ${places}, en ${files}") }
+        else if z.is_empty() { l.say("`${a}` is gone from ${places}, in ${files}", "`${a}` ya no está en ${places}, en ${files}") }
+        else { l.say("`${a}` is now `${z}` in ${places}, in ${files}", "`${a}` es ahora `${z}` en ${places}, en ${files}") }
+}
+
+/// The beginning of a long text, to name it.
+fn shorten(text: str) -> str { if text.len() <= 40 { text.clone() } else { "${text[..text.floor_char_boundary(38)]}…" } }
+
+/// Asks for a new search in the whole folder and, once it is over, whether to replace all it found.
+fn ask_sweep(mut app: App) {
+    app.find.swapped = .None
+    search_folder(mut app, true)
+    app.sweeping = app.search is .Some(_)
+}
+
+/// The search is over: now there is something to ask.
+fn found_all(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    app.sweeping = false
+    let .Some(s) = app.search else { return }
+    if !(s.sought is .Text) { return }
+    let (none, many) = (s.hits.is_empty(), s.full)
+    if none || app.busy() { return }
+    if many {
+        app.notice = app.lang.say("There are more than ${MOST_FOUND}: too many to replace at once.", "Hay más de ${MOST_FOUND}: son demasiados para reemplazarlos de una vez.")
+        return
+    }
+    app.ask = .Sweep
+    // Enter answers that yes, as it asked for it.
+    cmds.focus(yes_button())
+}
+
+/// Replaces all that was found in the folder.
+fn sweep_found(mut app: App) needs { std.sys.Fs } {
+    let .Some(s) = std.mem.take(mut app.search) else { return }
+    let with = app.find.with.value.clone()
+    let all: Vec<(str, Vec<Put>)> = []
+    for h in s.hits {
+        let put = Put { at: Pos { line: h.line, col: h.col }, with: with.clone() }
+        let n = all.len()
+        if n > 0 && all[n - 1].0 == h.path { all[n - 1].1.push(move put) } else { all.push((h.path.clone(), [move put])) }
+    }
+    let (what, exact) = (s.what.clone(), s.exact)
+    try {
+        let it = ready(app, what, with, all) { line, col => matches_at(line, col, what, exact) }?
+        sweep(mut app, mut it, false)?
+        app.show_sweep(it)
+        app.find.swapped = .Some(it.count())
+        app.sweep = .Some(move it)
+    } catch {
+        Trouble { en, es } => {
+            app.notice = app.lang.say(en, es)
+            app.search = .Some(move s)
+        }
+    }
+}

@@ -77,6 +77,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+F | Buscar |
 | Ctrl+H | Buscar y reemplazar (⌥⌘F en un Mac) |
 | Ctrl+Mayús+F | Buscar en toda la carpeta |
+| Ctrl+Mayús+H | Buscar y reemplazar en toda la carpeta. Pregunta antes, y Ctrl+Z lo deshace en todos los archivos |
 | F3, Mayús+F3 | Resultado siguiente, resultado anterior |
 | Ctrl+P | Ir a un archivo de la carpeta escribiendo parte de su nombre |
 | Ctrl+G | Ir a una línea, o a una línea y un carácter: `120` o `120:9` (⌘L en un Mac) |
@@ -193,6 +194,7 @@ El código del IDE está en `ide/`:
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
 | `uses.blood` | Dónde se usa un nombre, que se lo pregunta a un servidor de lenguaje propio |
+| `sweep.blood` | Un cambio en muchos archivos a la vez, hecho y deshecho en todos o en ninguno |
 | `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |

@@ -23,7 +23,7 @@ const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
 
 /// A question that waits for an answer and blocks everything else.
 @derive(Copy, Eq)
-pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64) }
+pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep }
 
 @derive(Copy, Eq)
 pub enum Answer { Cancel, Save, Discard }
@@ -106,8 +106,10 @@ pub enum Msg {
     FindStep { down: bool, area: Area }
     Swap { all: bool, area: Area }
     /// Looks in the whole folder, or only in the open file again.
-    FindIn { everywhere: bool }
+    FindIn { everywhere: bool, swap: bool }
     SearchTick
+    /// Undoes the last change in many files, or does it again.
+    TurnSweep
     HitPick { i: u64, area: Area }
     HitScroll(u64)
     /// Shows what the search found, or the output of the commands.
@@ -157,6 +159,10 @@ pub struct App {
     /// The search in the whole folder, with what it has found so far.
     search: Option<Search> = .None
     /// The name that is being looked for in the project, and when the loop has to come back for it.
+    /// The last change in many files at once.
+    sweep: Option<Sweep> = .None
+    /// All that is found is about to be replaced, once the search is over.
+    sweeping: bool = false
     uses: Option<Uses> = .None
     uses_wake: Option<u64> = .None
     /// The panel below shows it, instead of the output.
@@ -203,9 +209,12 @@ fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
     cmds.focus(ui.key("root").child("app").child("body").child("main").child("editor"))
 }
 
-fn find_field(name: str) -> ui.Id { ui.key("root").child("app").child("body").child("main").child("find").child(if name == "with" { "second" } else { "first" }).child(name) }
+fn find_field(name: str) -> ui.Id { ui.key("root").child("app").child("body").child("main").child("find").child("fields").child(if name == "with" { "second" } else { "first" }).child(name) }
 
 fn name_field() -> ui.Id { ui.key("root").child("name").child("center").child("middle").child("panel").child("field") }
+
+/// The first of what can be answered in the panel that asks.
+fn yes_button() -> ui.Id { ui.key("root").child("ask").child("center").child("middle").child("panel").child("buttons").child("yes") }
 
 /// Changes the folder on the left. Open files stay open.
 pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -214,6 +223,8 @@ pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std
     app.picked = ""
     app.search = .None
     app.uses = .None
+    app.sweep = .None
+    app.sweeping = false
     app.show_hits = false
     app.tree.refresh()
     app.index.read_folder(path)
@@ -525,6 +536,7 @@ fn drop_doc(mut app: App, i: u64) {
     // With its tab closed, it is no longer what the buttons over the list work on.
     if app.picked == gone.path { app.picked = "" }
     app.insight.gone.push(gone.path.clone())
+    app.new_history(gone.path)
     if !gone.buf.stops.is_empty() { app.stops.push(Stops { path: gone.path.clone(), lines: gone.buf.stops.clone() }) }
     if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
 }
@@ -551,6 +563,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     put_stops(mut d.buf, app.docs[i].buf.stops)
     d.prime()
     app.docs[i] = move d
+    app.new_history(path)
     app.find.stale = true
     drop_faults(mut app, path)
 }
@@ -666,6 +679,13 @@ fn follow_rename(mut app: App, from: str, to: str) {
     }
     for i in 0..app.faults.len() { if moved(app.faults[i].path, from, to) is .Some(next) { app.faults[i].path = move next } }
     for i in 0..app.trail.len() { if moved(app.trail[i].path, from, to) is .Some(next) { app.trail[i].path = move next } }
+    if std.mem.take(mut app.sweep) is .Some(s) {
+        for i in 0..s.files.len() {
+            if moved(s.files[i].path, from, to) is .Some(next) { s.files[i].path = move next }
+            if moved(s.files[i].open, from, to) is .Some(next) { s.files[i].open = move next }
+        }
+        app.sweep = .Some(move s)
+    }
     for i in 0..app.stops.len() { if moved(app.stops[i].path, from, to) is .Some(next) { app.stops[i].path = move next } }
     app.tree.renamed(from, to)
     app.index.renamed(from, .Some(to.clone()))
@@ -719,6 +739,7 @@ fn open_find(mut app: App, swap: bool, mut cmds: ui.Cmds<Msg>) {
 fn search_folder(mut app: App, asked: bool) {
     let what = app.find.what.value.clone()
     app.uses = .None
+    app.sweeping = false
     app.hit = .None
     app.hits_top = 0
     if what.is_empty() || (!asked && std.text.char_count(what) < 2) {
@@ -775,7 +796,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // While a question is showing, the window's keyboard shortcuts do nothing.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Nor does anything behind it change.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
@@ -904,7 +925,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if !open { return }
             let listed = app.docs[now].menu is .Some(_)
             if !app.docs[now].menu_key(cmd) {
-                let done = app.docs[now].run(cmd, app.host)
+                // What was done in many files at once is undone in all of them.
+                let swept = (cmd == .Undo || cmd == .Redo) && sweep_back(mut app, cmd == .Undo)
+                let done = swept || app.docs[now].run(cmd, app.host)
                 if cmd is .Copy | .Cut { app.copied(done) }
                 if cmd is .Escape { app.find.open = false }
                 if cmd is .Comment {
@@ -999,10 +1022,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.find.everywhere = false
             open_find(mut app, swap, mut cmds)
         }
-        .FindIn { everywhere } => {
+        .FindIn { everywhere, swap } => {
             if !everywhere && !open { return }
             app.find.everywhere = everywhere
-            open_find(mut app, false, mut cmds)
+            open_find(mut app, swap, mut cmds)
             if everywhere { search_folder(mut app, false) }
         }
         .SearchTick => {
@@ -1010,10 +1033,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let begun = ui.WindowHost.now_ns()
             while !s.done() && ui.WindowHost.now_ns() - begun < SEARCH_NS { s.advance(app.docs, 131072) }
             app.search = .Some(move s)
+            if app.sweeping && !app.searching() { found_all(mut app, mut cmds) }
         }
         .HitPick { i, area } => { if go_to_hit(mut app, i, area) { focus_editor(mut app, mut cmds) } }
         .HitScroll(top) => { app.hits_top = top }
         .Panel { hits } => { app.show_hits = hits && app.search is .Some(_) }
+        .TurnSweep => turn_sweep(mut app)
         .FindClose => { app.find.open = false }
         .FindWhat { change, area } => {
             let before = app.find.what.value.clone()
@@ -1027,6 +1052,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .FindExact { area } => {
             app.find.exact = !app.find.exact
             app.find.stale = true
+            app.find.swapped = .None
             if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
         .FindStep { down, area } => {
@@ -1045,9 +1071,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             } else if open && app.find.open { app.find.step(mut app.docs[now], down, area) }
         }
         .Swap { all, area } => {
-            if !open || app.find.everywhere { return }
-            app.find.swapped = if all { .Some(app.find.swap_all(mut app.docs[now])) } else { .None }
-            if !all { app.find.swap_one(mut app.docs[now], area) }
+            if app.find.everywhere { if all { ask_sweep(mut app) } } else if open {
+                app.find.swapped = if all { .Some(app.find.swap_all(mut app.docs[now])) } else { .None }
+                if !all { app.find.swap_one(mut app.docs[now], area) }
+            }
         }
         .Bug(what) => on_bug(mut app, move what)
         .Quit => {
@@ -1076,6 +1103,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                     .Save => { let _ = save_doc(mut app, i, true) }
                     .Discard => reload(mut app, i)
                 }
+                .Sweep => { if answer is .Save { sweep_found(mut app) } }
             }
         }
     }
@@ -1163,7 +1191,7 @@ fn App.resize_letter(mut app: App, size: f32, area: Area) {
 
 /// How tall the code is in a window that tall. The bar to find takes some of it.
 pub fn App.code_height(app: App, window: f32) -> f32 {
-    let find_h = if !app.find.open || (app.docs.is_empty() && !app.find.everywhere) { 0.0 } else if app.find.swap && !app.find.everywhere { FIND * 2.0 } else { FIND }
+    let find_h = if !app.find.open || (app.docs.is_empty() && !app.find.everywhere) { 0.0 } else if app.find.swap { FIND * 2.0 } else { FIND }
     std.f32.max(window - TITLE - BAR - STATUS - TABS - OUT_HEAD - OUT_BODY - 4.0 - find_h, LINE * 2.0)
 }
 
@@ -1226,42 +1254,54 @@ fn input_style(mut v: ui.View<Msg>, id: ui.Id, empty: bool) -> ui.StyleId {
     })
 }
 
-/// The bar to find and, under it, the one to replace.
+/// The bar to find and, under it, the one to replace. What is written goes on one side and the buttons on the
+/// other: the keyboard goes from what is looked for to what takes its place, and then to them.
 fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
     let f = app.find
     let l = app.lang
-    let row = ui.Box { w: .Fill, h: .Fixed { pt: FIND }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }
-    let swap = f.swap && !f.everywhere
+    let swap = f.swap
     let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
-    v.col("find", ui.Box { w: .Fill, h: .Fixed { pt: if swap { FIND * 2.0 } else { FIND } } }) { mut v =>
-        v.row("first", row) { mut v =>
-            let st = input_style(mut v, v.scope_id().child("what"), f.what.value.is_empty())
-            v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
-            v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
-            v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
-            v.on_key(.Escape, ui.Mods {}, .FindClose)
-            let count = if f.everywhere { tally(app) }
-                else if f.swapped is .Some(n) { l.say("${n} replaced", "${n} cambiados") }
-                else if f.what.value.is_empty() { "" }
-                else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
-                else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
-                else { "${f.hits.len()}" }
-            v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
-            tool(mut v, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere })
-            tool(mut v, "exact", "Aa", f.exact, .FindExact { area })
-            tool(mut v, "up", "↑", false, .FindStep { down: false, area })
-            tool(mut v, "down", "↓", false, .FindStep { down: true, area })
-            if !swap && !f.everywhere { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, .FindOpen { swap: true }) }
-            tool(mut v, "close", "×", false, .FindClose)
-        }
-        if swap {
-            v.row("second", row) { mut v =>
-                let st = input_style(mut v, v.scope_id().child("with"), f.with.value.is_empty())
-                v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
-                v.on_key(.Enter, ui.Mods {}, .Swap { all: false, area })
+    v.row("find", ui.Box { w: .Fill, h: .Fixed { pt: if swap { FIND * 2.0 } else { FIND } }, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.col("fields", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let row = ui.Box { w: .Fill, h: .Fixed { pt: FIND }, align: .Center }
+            v.row("first", row) { mut v =>
+                let st = input_style(mut v, v.scope_id().child("what"), f.what.value.is_empty())
+                v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
+                v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
+                v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
                 v.on_key(.Escape, ui.Mods {}, .FindClose)
-                tool(mut v, "one", l.say("Replace", "Reemplazar"), false, .Swap { all: false, area })
-                tool(mut v, "all", l.say("Replace all", "Reemplazar todo"), false, .Swap { all: true, area })
+            }
+            if swap {
+                v.row("second", row) { mut v =>
+                    let st = input_style(mut v, v.scope_id().child("with"), f.with.value.is_empty())
+                    v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
+                    v.on_key(.Enter, ui.Mods {}, .Swap { all: f.everywhere, area })
+                    v.on_key(.Escape, ui.Mods {}, .FindClose)
+                }
+            }
+        }
+        v.col("tools", ui.Box { w: .Hug, h: .Fill }) { mut v =>
+            let row = ui.Box { w: .Hug, h: .Fixed { pt: FIND }, align: .Center, gap: 6.0 }
+            v.row("first", row) { mut v =>
+                let count = if f.swapped is .Some(n) { l.say("${n} replaced", "${n} cambiados") }
+                    else if f.everywhere { tally(app) }
+                    else if f.what.value.is_empty() { "" }
+                    else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
+                    else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
+                    else { "${f.hits.len()}" }
+                v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
+                tool(mut v, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere, swap: f.swap })
+                tool(mut v, "exact", "Aa", f.exact, .FindExact { area })
+                tool(mut v, "up", "↑", false, .FindStep { down: false, area })
+                tool(mut v, "down", "↓", false, .FindStep { down: true, area })
+                if !swap { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, if f.everywhere { .FindIn { everywhere: true, swap: true } } else { .FindOpen { swap: true } }) }
+                tool(mut v, "close", "×", false, .FindClose)
+            }
+            if swap {
+                v.row("second", row) { mut v =>
+                    if !f.everywhere { tool(mut v, "one", l.say("Replace", "Reemplazar"), false, .Swap { all: false, area }) }
+                    tool(mut v, "all", l.say("Replace all", "Reemplazar todo"), false, .Swap { all: true, area })
+                }
             }
         }
     }
@@ -1497,6 +1537,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
             tool(mut v, "output", title, !app.show_hits, .Panel { hits: false })
             tool(mut v, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
             if app.show_hits && !(s.sought is .Text) { v.text("told", told_of(s, app.lang), v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) }
+            if app.show_hits && s.sought is .Swept && app.sweep is .Some(done) { tool(mut v, "turn", if done.undone { app.lang.say("Do it again", "Volver a hacerlo") } else { app.lang.say("Undo", "Deshacer") }, false, .TurnSweep) }
         } else { v.text("t", title, head) }
         v.space()
         ui.kit.button(mut v, "copy", app.lang.say("Copy", "Copiar"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OutCopy)
@@ -1615,6 +1656,18 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             l.say("Save my version", "Guardar mi versión"),
             l.say("Use the one on disk", "Usar la del disco"),
         )
+        .Sweep => {
+            let .Some(s) = app.search else { return }
+            let (what, with) = (shorten(s.what), shorten(app.find.with.value))
+            let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
+            let places = if s.hits.len() == 1 { l.say("1 place", "1 sitio") } else { l.say("${s.hits.len()} places", "${s.hits.len()} sitios") }
+            (
+                if with.is_empty() { l.say("Delete `${what}` in the whole folder?", "¿Quitar `${what}` en toda la carpeta?") } else { l.say("Replace `${what}` with `${with}` in the whole folder?", "¿Reemplazar `${what}` por `${with}` en toda la carpeta?") },
+                l.say("It is in ${places}, in ${files}. They are saved, except those that had changes still to be saved. It can be undone.", "Está en ${places}, en ${files}. Se guardan, menos los que ya tenían cambios sin guardar. Se puede deshacer."),
+                if with.is_empty() { l.say("Delete all", "Quitar todos") } else { l.say("Replace all", "Reemplazar todo") },
+                "",
+            )
+        }
     }
     ui.kit.dialog(mut v, "ask", true, title, .Dark, .Reply(.Cancel)) { mut v => draw_choices(mut v, text, yes, no, l) }
 }
@@ -1624,7 +1677,7 @@ fn draw_choices(mut v: ui.View<Msg>, text: str, yes: str, no: str, l: Lang) {
     v.text("text", text, st)
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
         ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Reply(.Save))
-        ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Reply(.Discard))
+        if !no.is_empty() { ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Reply(.Discard)) }
         ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Reply(.Cancel))
     }
 }

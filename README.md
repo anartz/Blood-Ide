@@ -76,6 +76,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+F | Find |
 | Ctrl+H | Find and replace (⌥⌘F on a Mac) |
 | Ctrl+Shift+F | Find in the whole folder |
+| Ctrl+Shift+H | Find and replace in the whole folder. It asks first, and Ctrl+Z undoes it in every file |
 | F3, Shift+F3 | Next match, previous match |
 | Ctrl+P | Go to a file of the folder by writing part of its name |
 | Ctrl+G | Go to a line, or to a line and a character: `120` or `120:9` (⌘L on a Mac) |
@@ -190,6 +191,7 @@ The IDE's code is in `ide/`:
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
 | `uses.blood` | Where a name is used, which it asks of a language server of its own |
+| `sweep.blood` | A change in many files at once, done and undone in all of them or in none |
 | `commands.blood` | The list of everything that can be done, and the keys of each |
 | `errors.blood` | The errors in the output, to mark them on the code |
 | `server.blood` | The conversation with Blood's language server |
