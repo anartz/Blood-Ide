@@ -1,0 +1,380 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The conversation with an assistant, with no assistant: what it is told and in which order, what is
+/// made of what it says, and that nothing it says, however wrong, does any harm.
+namespace ide
+
+/// A message as it goes out.
+@derive(std.Json)
+struct Posted {
+    jsonrpc: str = ""
+    @std.Json(raw: true, omit_empty: true) id: str
+    @std.Json(omit_empty: true) method: str = ""
+    @std.Json(raw: true, omit_empty: true) params: str
+    @std.Json(raw: true, omit_empty: true) result: str
+    @std.Json(raw: true, omit_empty: true) error: str
+}
+
+/// What the conversation has ready to send, taken out of it: one line each.
+fn posted(mut c: Chat) -> str {
+    let out = ""
+    let text = std.text.from_utf8_lossy(c.pending(c.out.len()))
+    c.wrote(c.out.len())
+    assert text.is_empty() || text.ends_with("\n")
+    for line in text.split("\n") {
+        if line.is_empty() { continue }
+        let p = (try std.json.decode<Posted>(line)).ok() ?? Posted { id: "", method: "NOT JSON: ${line}", params: "", result: "", error: "" }
+        assert p.jsonrpc == "2.0"
+        out.push("${p.id} ${p.method}${p.params}${p.result}${p.error}\n")
+    }
+    out
+}
+
+/// The assistant says this, and here is what it asks for.
+fn hears(mut c: Chat, line: str) -> Vec<Wish> {
+    c.back.push_str(line)
+    c.back.push_str("\n")
+    c.read()
+}
+
+fn news_of(mut c: Chat, body: str) -> Vec<Wish> { hears(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":${body}}}") }
+
+fn asks(mut c: Chat, id: str, method: str, params: str) -> Vec<Wish> { hears(mut c, "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":${params}}") }
+
+const GREETED: str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"embeddedContext":true}},"authMethods":[{"id":"web","name":"Sign in","description":"In the browser"},{"id":"term","name":"Terminal","type":"terminal"}]}}"#
+
+/// One that has said hello and has begun a conversation about `/p`.
+fn begun() -> Chat {
+    let c = Chat.new("/p", .En, "1.0.0")
+    hears(mut c, GREETED)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+    posted(mut c)
+    c
+}
+
+/// And has been told something.
+fn working() -> Chat {
+    let c = begun()
+    assert c.say("do it")
+    posted(mut c)
+    c
+}
+
+/// The conversation as a text, a line for each part.
+fn told_so_far(c: Chat) -> str {
+    let out = ""
+    for p in c.parts {
+        match p {
+            .Mine(t) => out.push("mine: ${t}\n")
+            .Said(t) => out.push("said: ${t}\n")
+            .Thought(t) => out.push("thought: ${t}\n")
+            .Did(i) => out.push("did: ${c.feats[i].title} ${c.feats[i].aim} ${c.feats[i].course}\n")
+            .Intents(all) => { out.push("means:"); for i in all { out.push(" ${i.text}=${i.course}") }; out.push("\n") }
+            .Remark(t) => out.push("remark: ${t}\n")
+        }
+    }
+    out
+}
+
+fn wished(all: Vec<Wish>) -> str {
+    let out = ""
+    for w in all {
+        match w {
+            .Leave { id, feat, choices } => { out.push("leave ${id} ${feat}:"); for c in choices { out.push(" ${c.id}=${c.name}/${c.means}") } }
+            .Read { id, path, from, lines } => out.push("read ${id} ${path} ${from} ${lines}")
+            .Write { id, path, text } => out.push("write ${id} ${path} ${text}")
+            .Never { id } => out.push("never ${id}")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+test "agent: it is greeted, and then asked for a conversation about the folder" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    assert posted(mut c) == "0 initialize{\"protocolVersion\":1,\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},\"clientInfo\":{\"name\":\"fleam\",\"title\":\"Fleam Code Editor\",\"version\":\"1.0.0\"}}\n"
+    assert c.mood is .Greeting
+    assert !c.say("too soon")
+    assert hears(mut c, GREETED).is_empty()
+    assert posted(mut c) == "1 session/new{\"cwd\":\"/p\",\"mcpServers\":[]}\n"
+    assert c.mood is .Opening
+    // The one that needs a terminal is not offered.
+    assert c.doors.len() == 1
+    assert c.doors[0].id == "web"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+    assert c.mood is .Ready
+    assert posted(mut c) == ""
+}
+
+test "agent: one of another version is left, and it says why" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    hears(mut c, r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":2}}"#)
+    assert c.mood is .Over
+    assert c.note == "The assistant speaks version 2 of the protocol, and Fleam speaks 1."
+    posted(mut c)
+    // Nothing it says after that counts.
+    hears(mut c, GREETED)
+    assert posted(mut c) == ""
+}
+
+test "agent: one that wants to know who uses it is let in, or not" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    hears(mut c, GREETED)
+    posted(mut c)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"Authentication required"}}"#)
+    assert c.mood is .Locked
+    assert c.note == "Authentication required"
+    // Only by one of its doors.
+    c.enter("other")
+    assert posted(mut c) == ""
+    c.enter("web")
+    assert posted(mut c) == "2 authenticate{\"methodId\":\"web\"}\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-1,"message":"it was closed"}}"#)
+    assert c.mood is .Locked
+    assert c.note == "it was closed"
+    c.enter("web")
+    assert posted(mut c) == "3 authenticate{\"methodId\":\"web\"}\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)
+    assert posted(mut c) == "4 session/new{\"cwd\":\"/p\",\"mcpServers\":[]}\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":4,"result":{"sessionId":"s1"}}"#)
+    assert c.mood is .Ready
+}
+
+test "agent: one that cannot begin says why" {
+    let c = Chat.new("/p", .Es, "1.0.0")
+    hears(mut c, GREETED)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"no\nmodel"}}"#)
+    assert c.mood is .Over
+    assert c.note == "El asistente no ha podido empezar la conversación: no model"
+}
+
+test "agent: what goes with what it is told" {
+    let c = begun()
+    let lines = About { path: "/p/a b.blood", text: .Some("fn a()\n"), from: 2, to: 3 }
+    assert c.say("  look \"here\"\n", [About { path: "/p/c.blood" }, move lines])
+    let out = posted(mut c)
+    assert out.starts_with("2 session/prompt{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"  look \\\"here\\\"\\n\"},")
+    assert out.contains("\"name\":\"c.blood\"}")
+    assert out.contains("{\"type\":\"resource_link\",\"uri\":\"${uri_of("/p/c.blood")}\"")
+    assert out.contains("{\"type\":\"resource\",\"resource\":{\"uri\":\"${uri_of("/p/a b.blood")}#L3-L4\",\"text\":\"fn a()\\n\"}}")
+    assert c.mood is .Busy
+    // One thing at a time, and never nothing.
+    assert !c.say("more")
+    assert told_so_far(c) == "mine: look \"here\"\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert c.mood is .Ready
+    assert !c.say(" \n ")
+    // One that does not take texts gets them as words.
+    c.takes_text = false
+    assert c.say("x", [About { path: "/p/a.blood", text: .Some("fn"), from: 0, to: 0 }])
+    assert posted(mut c).contains("{\"type\":\"text\",\"text\":\"${uri_of("/p/a.blood")}#L1-L1\\nfn\"}")
+}
+
+test "agent: what it says comes in pieces, and what it does changes where it is" {
+    let c = working()
+    news_of(mut c, r#"{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hm"}}"#)
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"I am "}}"#)
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"on it"}}"#)
+    news_of(mut c, r#"{"sessionUpdate":"plan","entries":[{"content":"one","priority":"high","status":"in_progress"},{"content":"two","priority":"low","status":"pending"}]}"#)
+    news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Read a.blood","kind":"read","status":"pending","locations":[{"path":"/p/a.blood","line":3}]}"#)
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","messageId":"m2","content":{"type":"text","text":"now"}}"#)
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","messageId":"m3","content":{"type":"text","text":"then"}}"#)
+    news_of(mut c, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"fn a()"}}]}"#)
+    news_of(mut c, r#"{"sessionUpdate":"plan","entries":[{"content":"one","priority":"high","status":"completed"},{"content":"two","priority":"low","status":"in_progress"}]}"#)
+    assert told_so_far(c) == "mine: do it\nthought: hm\nsaid: I am on it\nmeans: one=Course.Done two=Course.Doing\ndid: Read a.blood Aim.Read Course.Done\nsaid: now\nsaid: then\n"
+    assert c.feats[0].said == "fn a()"
+    assert c.feats[0].places == [("/p/a.blood", .Some(2u64))]
+    // What a message does not say stays: it said nothing of the places the second time.
+    news_of(mut c, r#"{"sessionUpdate":"tool_call_update","toolCallId":"t1","title":null,"content":[{"type":"diff","path":"/p/a.blood","oldText":"a","newText":"b"},{"type":"diff","path":"/p/n.blood","newText":"n"}]}"#)
+    assert c.feats[0].title == "Read a.blood"
+    assert c.feats[0].said == ""
+    assert c.feats[0].rewrites.len() == 2
+    assert c.feats[0].rewrites[0].before == .Some("a")
+    assert c.feats[0].rewrites[1].before is .None
+    assert c.feats[0].rewrites[1].after == "n"
+    assert posted(mut c) == ""
+}
+
+test "agent: it asks for leave, and gets the answer that is given" {
+    let c = working()
+    let got = asks(mut c, "\"q-7\"", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Run it","kind":"execute","rawInput":{"command":"rm -r build"}},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"},{"optionId":"a","name":"Always","kind":"allow_always"},{"optionId":"n","name":"No","kind":"reject_once"},{"optionId":"z","name":"Odd","kind":"later"}]}"#)
+    assert wished(got) == "leave \"q-7\" 0: y=Yes/Means.Once a=Always/Means.Always n=No/Means.No z=Odd/Means.Other\n"
+    assert c.feats[0].command == "rm -r build"
+    assert c.waits_for("\"q-7\"")
+    assert posted(mut c) == ""
+    c.choose("\"q-7\"", "n")
+    assert posted(mut c) == "\"q-7\" {\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"n\"}}\n"
+    // Answered once is answered.
+    c.choose("\"q-7\"", "y")
+    assert posted(mut c) == ""
+    assert !c.waits_for("\"q-7\"")
+}
+
+test "agent: a command in pieces is shown with each piece apart" {
+    let c = working()
+    news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"x","kind":"execute","rawInput":{"command":["bash","-c","rm -r /p; echo","a\"b"]}}"#)
+    assert c.feats[0].command == r#"bash -c "rm -r /p; echo" "a\"b""#
+}
+
+test "agent: what cannot be seen is told in what has to be decided on, and goes from the rest" {
+    assert plain_words("a\u{202e}b", true) == "a<U+202E>b"
+    assert plain_words("a\u{202e}b\u{200b}c") == "abc"
+    assert plain_words("\u{1b}[31mred\u{1b}[0m\tand\nmore") == "red\tand\nmore"
+    assert plain_words("\u{1b}[31mred", true) == "<U+001B>[31mred"
+    assert plain_words("\u{e0041}x", true) == "<U+0E0041>x"
+    assert plain_words("ñandú 日本 😀") == "ñandú 日本 😀"
+    assert plain_words("\u{1b}[") == ""
+    assert plain_words("") == ""
+    let c = working()
+    news_of(mut c, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t\",\"title\":\"see \\u202egnp.exe\",\"rawInput\":{\"command\":\"ls \\u200b-l\"}}")
+    assert c.feats[0].title == "see <U+202E>gnp.exe"
+    assert c.feats[0].command == "ls <U+200B>-l"
+}
+
+test "agent: told to leave it, what waited for leave is not done, and it says when it has left it" {
+    let c = working()
+    asks(mut c, "5", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Run"},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}"#)
+    c.hush()
+    assert c.mood is .Stopping
+    assert posted(mut c) == " session/cancel{\"sessionId\":\"s1\"}\n5 {\"outcome\":{\"outcome\":\"cancelled\"}}\n"
+    // The window has to take the question away.
+    assert wished(c.read()) == "never 5\n"
+    // Asked again before it knows, it gets the same answer.
+    assert asks(mut c, "6", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t1"},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}"#).is_empty()
+    assert posted(mut c) == "6 {\"outcome\":{\"outcome\":\"cancelled\"}}\n"
+    // It may still tell something of what it did.
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"half"}}"#)
+    c.hush()
+    assert posted(mut c) == ""
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"cancelled"}}"#)
+    assert c.mood is .Ready
+    assert told_so_far(c) == "mine: do it\ndid: Run Aim.Other Course.Stopped\nsaid: half\nremark: Stopped.\n"
+}
+
+test "agent: it reads and writes files through the editor" {
+    let c = working()
+    let root = if std.os.windows() { "C:/p" } else { "/p" }
+    assert wished(asks(mut c, "1", "fs/read_text_file", "{\"sessionId\":\"s1\",\"path\":\"${root}/a\"}")) == "read 1 ${root}/a 0 Option.None\n"
+    assert wished(asks(mut c, "2", "fs/read_text_file", "{\"sessionId\":\"s1\",\"path\":\"${root}/a\",\"line\":10,\"limit\":5}")) == "read 2 ${root}/a 9 Option.Some { value: 5 }\n"
+    assert wished(asks(mut c, "3", "fs/write_text_file", "{\"sessionId\":\"s1\",\"path\":\"${root}/a\",\"content\":\"x\\ny\"}")) == "write 3 ${root}/a x\ny\n"
+    c.give("1", "one\n\"two\"")
+    c.refuse("2", "it is outside of the folder")
+    c.written("3")
+    assert posted(mut c) == "1 {\"content\":\"one\\n\\\"two\\\"\"}\n2 {\"code\":-32603,\"message\":\"it is outside of the folder\"}\n3 {}\n"
+}
+
+test "agent: what cannot be done is refused at once, and nothing is left waiting" {
+    let c = working()
+    assert asks(mut c, "1", "terminal/create", r#"{"sessionId":"s1","command":"ls"}"#).is_empty()
+    assert asks(mut c, "2", "fs/read_text_file", r#"{"sessionId":"s1","path":"a/b"}"#).is_empty()
+    assert asks(mut c, "3", "fs/read_text_file", r#"{"sessionId":"other","path":"/p/a"}"#).is_empty()
+    assert asks(mut c, "4", "fs/write_text_file", r#"{"sessionId":"s1","path":7}"#).is_empty()
+    assert asks(mut c, "5", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[]}"#).is_empty()
+    assert asks(mut c, "6", "session/request_permission", r#"{"sessionId":"s1","options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}"#).is_empty()
+    assert hears(mut c, r#"{"jsonrpc":"2.0","id":7,"method":"fs/read_text_file"}"#).is_empty()
+    let codes = ""
+    for line in posted(mut c).split("\n") { if (try line.find("\"code\":")).ok() is .Some(at) { codes.push("${line[0..1]}${line[at + 7..at + 13]} ") } }
+    assert codes == "1-32601 2-32602 3-32602 4-32602 5-32602 6-32602 7-32602 "
+    assert c.owed.is_empty()
+}
+
+test "agent: it can take back what it asked for" {
+    let c = working()
+    asks(mut c, "\"a\"", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t"},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}"#)
+    assert wished(hears(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":\"a\"}}")) == "never \"a\"\n"
+    assert posted(mut c) == "\"a\" {\"code\":-32800,\"message\":\"cancelled\"}\n"
+    assert hears(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":\"a\"}}").is_empty()
+}
+
+test "agent: how a turn ends is told when it did not end well" {
+    let c = working()
+    news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Try","status":"in_progress"}"#)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"no network"}}"#)
+    assert c.mood is .Ready
+    assert told_so_far(c) == "mine: do it\ndid: Try Aim.Other Course.Stopped\nremark: The assistant could not go on: no network\n"
+    assert c.say("again")
+    posted(mut c)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"max_tokens"}}"#)
+    assert told_so_far(c).ends_with("mine: again\nremark: The assistant stopped because its answer was too long. Tell it to go on.\n")
+    assert c.say("go on")
+    hears(mut c, r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32000,"message":"who are you?"}}"#)
+    assert c.mood is .Locked
+    c.enter("web")
+    assert c.mood is .Opening
+}
+
+test "agent: over, whatever was waiting is let go" {
+    let c = working()
+    asks(mut c, "1", "session/request_permission", r#"{"sessionId":"s1","toolCall":{"toolCallId":"t","title":"Run"},"options":[{"optionId":"y","name":"Yes","kind":"allow_once"}]}"#)
+    c.end("It has ended.", "Ha acabado.")
+    assert wished(c.read()) == "never 1\n"
+    assert c.mood is .Over
+    assert c.note == "It has ended."
+    c.choose("1", "y")
+    c.end("Again.", "Otra vez.")
+    assert c.note == "It has ended."
+    assert posted(mut c) == ""
+}
+
+test "agent: what is not a message does no harm, and the last of it is kept while it has not begun" {
+    let c = Chat.new("/p", .En, "1.0.0")
+    posted(mut c)
+    for line in ["", "Loading…", "\u{1b}[31mno key\u{1b}[0m", "[]", "7", "{", "{\"id\":0}x"] { assert hears(mut c, line).is_empty() }
+    assert c.mood is .Greeting
+    assert c.note == "{\"id\":0}x"
+    hears(mut c, "no key")
+    assert c.note == "no key"
+    // Answers to nothing, and of another conversation.
+    let d = working()
+    hears(mut d, r#"{"jsonrpc":"2.0","id":99,"result":{"stopReason":"end_turn"}}"#)
+    hears(mut d, r#"{"jsonrpc":"2.0","id":"2","result":{"stopReason":"end_turn"}}"#)
+    hears(mut d, r#"{"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"?"}}"#)
+    hears(mut d, r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s2","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"not mine"}}}}"#)
+    assert d.mood is .Busy
+    assert told_so_far(d) == "mine: do it\n"
+}
+
+test "agent: a message too big is let through, and the one after it is read" {
+    let c = working()
+    let piece = std.bytes.Bytes.new()
+    for _ in 0..65536 { piece.push_str("0123456789abcdef") }
+    // 33 MiB with no end of a line in it.
+    for _ in 0..33 {
+        c.back.push_bytes(piece.view_of())
+        assert c.read().is_empty()
+        assert c.back.len() <= MOST_MESSAGE
+    }
+    assert c.back.len() == 0
+    c.back.push_str("tail\n")
+    news_of(mut c, r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"here"}}"#)
+    assert told_so_far(c) == "mine: do it\nsaid: here\n"
+}
+
+test "agent: a conversation that never ends is kept up to a point" {
+    let c = working()
+    for i in 0..MOST_PARTS + 50 { news_of(mut c, "{\"sessionUpdate\":\"tool_call\",\"toolCallId\":\"t${i}\",\"title\":\"n${i}\"}") }
+    assert c.parts.len() <= MOST_PARTS
+    assert told_so_far(c).ends_with("did: n${MOST_PARTS + 49} Aim.Other Course.Waiting\n")
+}
+
+test "agent: it does not matter how what it says is cut" {
+    let whole = ""
+    whole.push("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"s1\",\"update\":{\"sessionUpdate\":\"agent_message_chunk\",\"content\":{\"type\":\"text\",\"text\":\"ñ 日 \\n end\"}}}}\n")
+    whole.push("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"nothing\",\"params\":{}}\r\n")
+    whole.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}\n")
+    let bytes = std.bytes.of_str(whole)
+    for cut in 1..40u64 {
+        let c = working()
+        let at: u64 = 0
+        while at < bytes.len() {
+            let to = std.num.min<u64>(at + cut, bytes.len())
+            c.back.push_bytes(bytes[at..to])
+            c.read()
+            at = to
+        }
+        assert told_so_far(c) == "mine: do it\nsaid: ñ 日 \n end\n"
+        assert c.mood is .Ready
+        assert posted(mut c) == "4 {\"code\":-32601,\"message\":\"this editor does not do that\"}\n"
+        assert c.back.len() == 0
+    }
+}
