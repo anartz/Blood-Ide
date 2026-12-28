@@ -1,0 +1,178 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El código en dos mitades, una al lado de la otra. Cada una tiene sus pestañas. Un archivo puede tener una en
+/// las dos: es un solo texto, con una sola historia, visto desde dos sitios.
+namespace ide
+
+/// `right` es la mitad donde está la escritura, de la que habla `App.active`, y `other` es el documento
+/// que enseña la otra. La de la izquierda se lleva `share` del ancho.
+@derive(Copy, Eq)
+pub struct Split { right: bool, other: u64, share: f32 = 0.5 }
+
+/// Lo más estrecha que queda una mitad, si hay sitio para las dos.
+const NARROW: f32 = 180.0
+/// Lo que hay entre ellas, para arrastrarlo.
+pub const SEAM: f32 = 5.0
+
+/// Si el documento tiene una pestaña en esa mitad.
+pub fn Doc.on(d: Doc, right: bool) -> bool { d.buf.other is .Some(_) || d.right == right }
+
+pub fn Doc.eye(d: Doc) -> Eye { Eye { top: d.top, left: d.left, caret: d.buf.caret, anchor: d.buf.anchor } }
+
+fn Doc.look_from(mut d: Doc, e: Eye) {
+    d.buf.place(e.anchor, false)
+    d.buf.place(e.caret, true)
+    d.top = e.top
+    d.left = e.left
+}
+
+/// La mitad donde está la escritura. Si solo hay una, cuenta como la izquierda.
+pub fn App.right(app: App) -> bool { if app.split is .Some(s) { s.right } else { false } }
+
+/// El documento que enseña una mitad.
+pub fn App.shown(app: App, right: bool) -> u64 { if app.split is .Some(s) && s.right != right { s.other } else { app.active } }
+
+/// Desde dónde enseña una mitad su documento.
+pub fn App.eye(app: App, right: bool) -> Eye {
+    let d = app.docs[app.shown(right)]
+    if right != app.right() && d.buf.other is .Some(e) { e } else { d.eye() }
+}
+
+/// Qué ancho tiene cada mitad, cuando entre las dos tienen `w`.
+pub fn App.widths(app: App, w: f32) -> (f32, f32) {
+    let .Some(s) = app.split else { return (w, 0.0) }
+    let room = std.f32.max(w - SEAM, 0.0)
+    let least = std.f32.min(NARROW, room / 2.0)
+    let left = std.f32.round(std.f32.clamp(room * s.share, least, room - least))
+    (left, room - left)
+}
+
+/// Lleva la escritura a la otra mitad.
+fn turn_half(mut app: App) {
+    let .Some(s) = app.split else { return }
+    app.docs[app.active].menu = .None
+    for d in mut app.docs {
+        let .Some(there) = d.buf.other else { continue }
+        d.buf.other = .Some(d.eye())
+        d.look_from(there)
+    }
+    app.split = .Some(Split { right: !s.right, other: app.active, ..s })
+    app.active = s.other
+    app.dragging = false
+    app.find.stale = true
+}
+
+/// Enseña un documento en la mitad donde está la escritura, que le pone una pestaña si no la tiene.
+fn bring(mut app: App, i: u64) {
+    if !app.docs[i].on(app.right()) { app.docs[i].buf.other = .Some(app.docs[i].eye()) }
+    app.active = i
+}
+
+/// Enseña un documento donde esté su pestaña.
+fn turn_to(mut app: App, i: u64) {
+    if !app.docs[i].on(app.right()) { turn_half(mut app) }
+    app.active = i
+}
+
+/// Enseña un documento al que lleva algo: si ya está a la vista en la otra mitad, es ahí a donde hay que ir.
+fn lead_to(mut app: App, i: u64) {
+    if i != app.active && app.split is .Some(s) && s.other == i { turn_half(mut app) } else { bring(mut app, i) }
+}
+
+/// La pestaña de una mitad que está junto a donde estaba el documento `i`: la de después o, si no hay, la de antes.
+fn App.beside(app: App, i: u64, right: bool) -> Option<u64> {
+    for k in i..app.docs.len() { if app.docs[k].on(right) { return .Some(k) } }
+    let k = std.num.min<u64>(i, app.docs.len())
+    while k > 0 {
+        k -= 1
+        if app.docs[k].on(right) { return .Some(k) }
+    }
+    .None
+}
+
+/// Olvida que había dos mitades. Los documentos se quedan como los tiene aquella donde está la escritura.
+fn one_half(mut app: App) {
+    for d in mut app.docs {
+        d.buf.other = .None
+        d.right = false
+    }
+    app.split = .None
+}
+
+/// Quita la pestaña que tiene una mitad de un documento que tiene una en las dos.
+fn drop_tab(mut app: App, i: u64, right: bool) {
+    let .Some(there) = app.docs[i].buf.other else { return }
+    let own = right == app.right()
+    let was = app.shown(right) == i
+    if own { app.docs[i].look_from(there) }
+    app.docs[i].buf.other = .None
+    app.docs[i].right = !right
+    if !was { return }
+    let .Some(s) = app.split else { return }
+    let next = app.beside(i, right)
+    if next is .Some(k) {
+        if own { app.active = k } else { app.split = .Some(Split { other: k, ..s }) }
+        return
+    }
+    // Era la única que tenía: la otra mitad se queda todo el ancho.
+    if own { app.active = s.other }
+    one_half(mut app)
+}
+
+/// Cierra una pestaña. El documento se va con ella salvo que tenga otra en la otra mitad.
+fn close_tab(mut app: App, i: u64, right: bool) { if app.docs[i].buf.other is .Some(_) { drop_tab(mut app, i, right) } else { close_doc(mut app, i) } }
+
+/// Lo que enseña cada mitad cuando el documento `i` ya no está en la lista, donde los de detrás han subido.
+fn settle_halves(mut app: App, i: u64) {
+    let of = app.split ?? Split { right: false, other: i }
+    let mine: Option<u64> = if app.active == i { app.beside(i, of.right) } else { .Some(if app.active > i { app.active - 1 } else { app.active }) }
+    let theirs: Option<u64> = if of.other == i { app.beside(i, !of.right) } else { .Some(if of.other > i { of.other - 1 } else { of.other }) }
+    app.active = mine ?? theirs ?? 0
+    if app.split is .None { return }
+    if mine is .Some(_) && theirs is .Some(other) { app.split = .Some(Split { other, ..of }) } else { one_half(mut app) }
+}
+
+/// Parte la ventana en dos, las dos con el documento a la vista.
+fn split(mut app: App) {
+    if app.split is .Some(_) || app.docs.is_empty() { return }
+    let i = app.active
+    app.docs[i].menu = .None
+    app.docs[i].buf.other = .Some(app.docs[i].eye())
+    app.split = .Some(Split { right: true, other: i })
+}
+
+/// Pasa la pestaña a la vista a la otra mitad, tal como está, y la escritura con ella.
+fn pass_tab(mut app: App) {
+    if app.docs.is_empty() { return }
+    let i = app.active
+    let from = app.right()
+    if app.split is .Some(s) {
+        app.docs[i].buf.other = .Some(app.docs[i].eye())
+        app.split = .Some(Split { other: i, ..s })
+        turn_half(mut app)
+    } else { split(mut app) }
+    // Con una sola pestaña en total no hay nada que dejar en su lugar: se queda en las dos.
+    if app.docs.len() > 1 { drop_tab(mut app, i, from) }
+}
+
+/// Abre un archivo en la otra mitad, que aparece si solo había una.
+fn open_beside(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+    if app.docs.is_empty() { return open_file(mut app, path, true) }
+    let i = app.active
+    let new = app.split is .None
+    if new { split(mut app) } else { turn_half(mut app) }
+    let done = open_file(mut app, path, true)
+    // La mitad ha aparecido para este archivo, y no para ver dos veces el que había.
+    if new { if !done || app.active != i { drop_tab(mut app, i, true) } } else if !done { turn_half(mut app) }
+    done
+}
+
+/// La mitad en la que se hace algo, si se hace en una en particular. Lo que se teclea va a donde esté la
+/// escritura, y la rueda solo mueve lo que hay bajo el puntero.
+fn half_of(msg: Msg) -> Option<bool> {
+    match msg {
+        .Press { area, .. } | .PastAt { area, .. } | .Drag { area, .. } | .Follow { area, .. } => .Some(area.right)
+        .Breakpoint { down: .Some(_), right } | .TestAt { down: .Some(_), right } | .Pick { right, .. } | .Half(right) => .Some(right)
+        _ => .None
+    }
+}

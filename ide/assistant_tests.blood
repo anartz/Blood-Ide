@@ -1,0 +1,277 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El programa de un asistente: dónde se encuentra y cómo se arranca. Los de aquí no son asistentes, sino
+/// archivos de la propia prueba.
+namespace ide
+
+/// Deja un programa con este texto, o solo un archivo que no lo es.
+fn put_program(path: str, text: str, can: bool = true) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent(path) ?? "")?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, if can { 0o755u32 } else { 0o644u32 })?
+    let wrote = try std.sys.Fs.write_all(fd, std.bytes.of_str(text).view_of())
+    std.sys.Fs.close_quiet(move fd)
+    wrote?
+}
+
+/// Lo que dice un archivo de una prueba, o nada.
+fn text_in(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+/// Lo que arranca una línea, o por qué no arranca nada.
+fn starts_it(command: str, folders: Vec<str>) -> str needs { std.sys.Fs } {
+    let s = start_for(command, folders) catch { Trouble { en, .. } => return "no: ${en}" }
+    "${s.program} [${std.text.join(s.args, "|")}] in ${std.text.join(s.folders, " ")}"
+}
+
+test "asistente: cada uno de los conocidos se puede escribir como una línea" {
+    for k in known_ones() {
+        let words = arguments_in(k.command) ?? []
+        assert words.len() >= 1 && bad_name(words[0], true) is .None && !words[0].contains(".")
+        assert helper_name(k.command) == k.name && !k.get.is_empty()
+    }
+    assert helper_name("/opt/my agent") == "my" && helper_name("\"/opt/my agent\" --acp") == "my agent" && helper_name("") == ""
+}
+
+test "asistente: la versión más nueva va primero" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for v in ["v8.17.0", "v22.4.1", "v22.10.0", "v9.0.0", "other"] { std.sys.Fs.make_dir_all(join(t.path(), v))? }
+        let all = node_folders(t.path())
+        assert all.len() == 5 && all[0] == join(join(t.path(), "v22.10.0"), "bin") && all[1] == join(join(t.path(), "v22.4.1"), "bin") && all[2] == join(join(t.path(), "v9.0.0"), "bin")
+        assert node_folders(join(t.path(), "nothing")).is_empty()
+    }
+}
+
+test "asistente: un programa se busca en las carpetas que cuentan y nunca desde la abierta" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (join(t.path(), "a"), join(t.path(), "b"))
+        put_program(join(b, "helper"), "#!/bin/sh\n")?
+        // Uno que no se puede ejecutar, o que es una carpeta, no es ninguno.
+        put_program(join(a, "helper"), "text", false)?
+        std.sys.Fs.make_dir_all(join(a, "other"))?
+        let where_: Vec<str> = [a.clone(), b.clone()]
+        assert starts_it("helper --acp 'x y'", where_) == "${b}/helper [--acp|x y] in ${b} ${a}"
+        assert starts_it("${b}/helper", where_) == "${b}/helper [] in ${b} ${a}"
+        assert starts_it("other", where_) == "no: `other` is not on this computer, or Fleam cannot find it."
+        for wrong in ["./helper", "b/helper", "../b/helper"] { assert starts_it(wrong, where_) == "no: Write only the name of the program, or its whole path." }
+        assert starts_it("", where_).starts_with("no: Write what") && starts_it("helper 'x", where_).starts_with("no: There is a quote")
+    }
+}
+
+const SHIM: str = r#"@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+
+IF EXIST "%dp0%\node.exe" (
+  SET "_prog=%dp0%\node.exe"
+) ELSE (
+  SET "_prog=node"
+  SET PATHEXT=%PATHEXT:;.JS;=;%
+)
+
+endLocal & goto #_undefined_# 2>NUL || title %COMSPEC% & "%_prog%" --no-warnings "%dp0%\node_modules\@google\gemini-cli\bundle\gemini.js" %*
+"#
+
+const OWN_SHIM: str = r#"@ECHO off
+GOTO start
+:find_dp0
+SET dp0=%~dp0
+EXIT /b
+:start
+SETLOCAL
+CALL :find_dp0
+"%dp0%\node_modules\opencode-ai\bin\opencode.exe"   %*
+"#
+
+const PNPM_SHIM: str = r#"@SETLOCAL
+@IF NOT DEFINED NODE_PATH (
+  @SET "NODE_PATH=C:\x"
+) ELSE (
+  @SET "NODE_PATH=C:\x;%NODE_PATH%"
+)
+@IF EXIST "%~dp0\node.exe" (
+  "%~dp0\node.exe"  "%~dp0\global\5\node_modules\cline\cli.js" %*
+) ELSE (
+  @SET PATHEXT=%PATHEXT:;.JS;=;%
+  node  "%~dp0\global\5\node_modules\cline\cli.js" %*
+)
+"#
+
+/// Lo que hay detrás de un guion, como una línea.
+fn behind_it(script: str) -> str {
+    let .Some((program, args)) = behind(script, "C:\\npm") else { return "nothing" }
+    "${program} [${std.text.join(args, "|")}]"
+}
+
+test "asistente: lo que ejecutan los guiones de npm y pnpm se sabe sin ejecutarlos" {
+    for text in [SHIM.clone(), SHIM.replace("\n", "\r\n")] { assert behind_it(text) == "node [--no-warnings|C:\\npm\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js]" }
+    assert behind_it(OWN_SHIM) == "C:\\npm\\node_modules\\opencode-ai\\bin\\opencode.exe []"
+    assert behind_it(PNPM_SHIM) == "node [C:\\npm\\global\\5\\node_modules\\cline\\cli.js]"
+    // Cualquier otra cosa no se entiende, y por eso no se ejecuta.
+    for text in ["", "%*", "@echo off\r\nnode x.js", "\"%NODE_EXE%\" \"%NPX_CLI_JS%\" %*", "\"%_prog%\" x %*", "node \"x %*"] { assert behind_it(text) == "nothing" }
+}
+
+test "asistente: en Windows lo que se arranca es el programa que hay detrás del guion" {
+    if !std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (normalize(join(t.path(), "a")), normalize(join(t.path(), "b")))
+        for dir in [a.clone(), b.clone()] { std.sys.Fs.make_dir_all(dir)? }
+        std.sys.write_text(join(a, "gemini.cmd"), SHIM)?
+        std.sys.write_text(join(a, "gemini"), "#!/bin/sh\n")?
+        let where_: Vec<str> = [a.clone(), b.clone()]
+        // Sin ningún `node` en ninguna parte no se puede arrancar.
+        assert starts_it("gemini --acp", where_).starts_with("no: ")
+        std.sys.write_text(join(b, "node.exe"), "x")?
+        assert starts_it("gemini --acp", where_) == "${b}\\node.exe [--no-warnings|${a}\\node_modules\\@google\\gemini-cli\\bundle\\gemini.js|--acp] in ${a} ${b}"
+        assert starts_it("\"${a}\\gemini.cmd\"", where_).starts_with("${b}\\node.exe [")
+        std.sys.write_text(join(a, "node.exe"), "x")?
+        assert starts_it("gemini", where_).starts_with("${a}\\node.exe [")
+        std.sys.write_text(join(a, "own.exe"), "x")?
+        assert starts_it("own acp", where_) == "${a}\\own.exe [acp] in ${a} ${b}"
+        std.sys.write_text(join(b, "opencode.cmd"), OWN_SHIM)?
+        assert starts_it("opencode acp", where_).starts_with("no: ")
+        std.sys.Fs.make_dir_all(join(b, "node_modules\\opencode-ai\\bin"))?
+        std.sys.write_text(join(b, "node_modules\\opencode-ai\\bin\\opencode.exe"), "x")?
+        assert starts_it("opencode acp", where_) == "${b}\\node_modules\\opencode-ai\\bin\\opencode.exe [acp] in ${b} ${a}"
+        for wrong in [".\\gemini", "b\\gemini"] { assert starts_it(wrong, where_).starts_with("no: Write only") }
+    }
+}
+
+/// Un asistente escrito en el lenguaje de la consola: lo que contesta a cada línea que se le dice.
+fn put_aide(dir: str, script: str) -> Start needs { std.sys.Fs } fails { std.sys.IoError, Trouble } {
+    put_program(join(dir, "bin/aide"), "#!/bin/sh\n${script}")?
+    std.sys.Fs.make_dir_all(join(dir, "work"))?
+    start_for("aide --acp", [join(dir, "bin"), "/usr/bin", "/bin"])?
+}
+
+/// Cuida de él como lo hace la ventana hasta que `done` diga que ya, como mucho diez segundos.
+fn attend_to(mut a: Aide, mut c: Chat, done: Chat -> bool from { done }) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let begun = std.sys.Clock.now()
+    loop {
+        let alive = a.carry(mut c, std.sys.Clock.now())
+        c.read()
+        if done(c) { return true }
+        if !alive || std.sys.Clock.now() - begun > 10000000000 { return false }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+}
+
+/// Se despide de él hasta que se va, como mucho diez segundos.
+fn seen_off(mut a: Aide) -> bool needs { std.sys.Clock, std.sys.Process, std.sys.Fs } {
+    let begun = std.sys.Clock.now()
+    while a.running && std.sys.Clock.now() - begun < 10000000000 {
+        a.see_off(std.sys.Clock.now())
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    !a.running
+}
+
+/// Si un proceso que se ha terminado ya no está, en diez segundos como mucho.
+fn dies(pid: str) -> bool needs { std.sys.Clock, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    while lives(pid) && std.sys.Clock.now() - begun < 10000000000 { std.sys.Clock.sleep(std.time.millis(2)) }
+    !lives(pid)
+}
+
+test "asistente: arranca donde tiene que estar, se le dicen cosas y se le oye" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let hello = "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}"
+        let session = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"sessionId\":\"s1\"}}"
+        let s = put_aide(t.path(), "pwd > where\necho \"$$1\" >> where\necho \"$$PATH\" >> where\nread a\necho 'getting ready' >&2\necho '${hello}'\nread b\necho '${session}'\nread c\necho 'gone' > end\n")?
+        let a = Aide.new()
+        defer Aide.stop(move a)
+        let c = Chat.new(join(t.path(), "work"), .En, "1")
+        assert !a.carry(mut c, 0) && a.wake() is .None
+        a.start(s, join(t.path(), "work"), std.sys.Clock.now())?
+        assert a.running && a.wake() is .Some(_)
+        assert attend_to(mut a, mut c) { c => c.mood is .Ready }
+        let where_ = lines_of(join(t.path(), "work/where"))
+        assert where_.len() == 3 && where_[0].ends_with("/work") && where_[1] == "--acp" && where_[2].starts_with("${t.path()}/bin:")
+        // Al decirle que no hay nada más, termina solo.
+        a.leave(std.sys.Clock.now())
+        assert seen_off(mut a)
+        assert !a.running && text_in(join(t.path(), "work/end")) == "gone\n"
+    }
+}
+
+test "asistente: Codex arranca como los demás, y se le habla a su manera" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let work = join(t.path(), "work")
+        std.sys.Fs.make_dir_all(work)?
+        // Apunta lo que se le dice, y contesta lo que contestaría Codex.
+        let turn = CODEX_TURN.clone()
+        let says = std.text.join(["read a\nprintf '%s\\n' \"$$a\" >> heard\nprintf '%s\\n' '${line}'\n" for line in [CODEX_HELLO, "{}", CODEX_NO_NEED, CODEX_THREAD, turn, CODEX_DONE]], "")
+        put_program(join(t.path(), "bin/codex"), "#!/bin/sh\n${says}read a\n")?
+        let s = start_for("codex app-server", [join(t.path(), "bin"), "/usr/bin", "/bin"])?
+        assert s.codex && s.args == ["app-server"]
+        let a = Aide.new()
+        defer Aide.stop(move a)
+        let c = Chat.new(work, .En, "1")
+        a.start(s, work, std.sys.Clock.now())?
+        assert attend_to(mut a, mut c) { c => c.mood is .Ready }
+        assert c.say("hello")
+        let heard = join(work, "heard")
+        assert attend_to(mut a, mut c) { _ => lines_of(heard).len() >= 5 }
+        let all = lines_of(heard)
+        assert all[0].contains("\"method\":\"initialize\"") && all[1].contains("\"initialized\"") && all[2].contains("account/read") && all[3].contains("thread/start") && all[4].contains("turn/start") && all[4].contains("hello")
+        a.leave(std.sys.Clock.now())
+        assert seen_off(mut a)
+    }
+}
+
+test "asistente: el que no termina cuando se le dice se termina, y también los que él arrancó" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let s = put_aide(t.path(), "sleep 100 &\necho $$! > number\necho '{}'\nwait\n")?
+        let a = Aide.new()
+        defer Aide.stop(move a)
+        let c = Chat.new(join(t.path(), "work"), .En, "1")
+        a.start(s, join(t.path(), "work"), std.sys.Clock.now())?
+        let number = join(t.path(), "work/number")
+        assert attend_to(mut a, mut c) { _ => !text_in(number).trim().is_empty() }
+        let child = text_in(number).trim().clone()
+        assert lives(child)
+        a.leave(1000)
+        a.see_off(1000)
+        assert a.running && lives(child)
+        a.see_off(1000 + FAREWELL_NS)
+        assert !a.running
+        assert dies(child)
+    }
+}
+
+test "asistente: del que termina solo, o no se puede arrancar, se avisa" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let s = put_aide(t.path(), "echo 'the key is missing' >&2\nexit 3\n")?
+        let a = Aide.new()
+        defer Aide.stop(move a)
+        let c = Chat.new(join(t.path(), "work"), .En, "1")
+        a.start(s, join(t.path(), "work"), std.sys.Clock.now())?
+        assert !attend_to(mut a, mut c) { _c => false }
+        assert !a.running && c.note == "the key is missing"
+        assert a.exit is .Some(.Code { code: 3 })
+        let failed = (try a.start(s, join(t.path(), "no-such-folder"), 0)) is .Err(_)
+        assert failed && !a.running && a.wake() is .None
+    }
+}

@@ -17,6 +17,8 @@ const STATUS: f32 = 26.0
 const OUT_HEAD: f32 = 34.0
 const OUT_BODY: f32 = 190.0
 const SIDE: f32 = 268.0
+/// El botón que parte el código en dos.
+const PARTER: f32 = 58.0
 const OUT_LINE: f32 = 18.0
 const CTRL: str = if std.os.macos() { "⌘" } else { "Ctrl+" }
 const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
@@ -46,8 +48,9 @@ pub struct Bookmark { path: str, at: Pos }
 pub enum Msg {
     Open(str)
     Fold(str)
-    Pick(u64)
-    Close(u64)
+    /// La pestaña de una mitad, para enseñarla o cerrarla.
+    Pick { tab: u64, right: bool }
+    Close { tab: u64, right: bool }
     CloseActive
     Save
     Start(Action)
@@ -66,8 +69,16 @@ pub enum Msg {
     Uses
     Follow { x: f32, y: f32, area: Area }
     GoBack { area: Area }
-    /// Pone o quita un punto de parada: a esa altura del margen, o en la línea del cursor.
-    Breakpoint { down: Option<f32> }
+    /// Pone o quita un punto de parada: a esa altura del margen de una mitad, o en la línea del cursor.
+    Breakpoint { down: Option<f32>, right: bool }
+    /// Un clic en el borde del margen, donde se marcan los cambios desde el último commit.
+    PastAt { y: f32, area: Area }
+    /// Ejecuta una sola prueba: la que empieza a esa altura del margen de una mitad, o aquella en la que está el cursor.
+    TestAt { down: Option<f32>, right: bool }
+    /// Va al siguiente cambio desde el último commit, o al anterior.
+    PastStep { down: bool, area: Area }
+    /// Devuelve lo que había donde está el cursor.
+    PastBack
     Press { x: f32, y: f32, clicks: u32, extend: bool, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
@@ -78,6 +89,17 @@ pub enum Msg {
     Do { cmd: Cmd, area: Area }
     Type { text: str, area: Area }
     Typing(bool)
+    /// Parte la ventana en dos mitades, o deja una.
+    Split
+    Whole
+    /// Lleva la escritura a una mitad.
+    Half(bool)
+    /// Pasa la pestaña a la vista a la otra mitad.
+    Across
+    /// Abre un archivo en la otra mitad.
+    Beside(str)
+    /// Mueve lo que hay entre las dos.
+    Seam { share: f32 }
     OutScroll { top: u64, follow: bool }
     OutPick(u64)
     OutCopy
@@ -118,6 +140,10 @@ pub enum Msg {
     HitScroll(u64)
     /// Enseña lo que encontró la búsqueda, o la salida de las órdenes.
     Panel { hits: bool }
+    /// Algo del asistente.
+    Aid(Helper)
+    /// Los ajustes: abrirlos y elegir en ellos.
+    Tune(Tuning)
     /// Algo del depurador.
     Bug(Bug)
 }
@@ -127,6 +153,8 @@ pub struct App {
     lang: Lang = .En
     docs: Vec<Doc> = []
     active: u64 = 0
+    /// Las dos mitades de la ventana, cuando está partida.
+    split: Option<Split> = .None
     console: Console = Console {}
     out_top: u64 = 0
     out_follow: bool = true
@@ -205,6 +233,18 @@ pub struct App {
     /// El depurador, hasta donde sabe la ventana.
     watch: Watch = Watch {}
     sight: Sight = Sight {}
+    /// El asistente, hasta donde sabe la ventana.
+    parley: Parley = Parley {}
+    trials: Trials = Trials {}
+    /// Si la ventana es oscura o clara.
+    shade: Shade = .Dark
+    /// El idioma que se ha elegido, y el del sistema.
+    tongue: Option<Lang> = .None
+    home: Lang = .En
+    /// Si se sugiere lo que se puede escribir sin pedirlo.
+    hints: bool = true
+    /// Con los ajustes abiertos, el que está elegido.
+    tuning: Option<u64> = .None
 }
 
 /// La lista del panel es de dónde se usa un nombre.
@@ -214,12 +254,13 @@ fn App.of_name(app: App) -> bool { if app.search is .Some(s) { app.show_hits && 
 pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
 /// Hay una pregunta esperando respuesta.
-fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) }
+fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) || app.tuning is .Some(_) }
 
 /// El aviso de foco no llega si el editor acaba de aparecer, así que se da por hecho al pedirlo.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
     app.typing = true
-    cmds.focus(ui.key("root").child("app").child("body").child("main").child("editor"))
+    let main = ui.key("root").child("app").child("body").child("main")
+    cmds.focus((if app.split is .Some(s) { main.child("halves").child(if s.right { "right" } else { "left" }) } else { main }).child("editor"))
 }
 
 fn find_field(name: str) -> ui.Id { ui.key("root").child("app").child("body").child("main").child("find").child("fields").child(if name == "with" { "second" } else { "first" }).child(name) }
@@ -242,6 +283,7 @@ pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std
     app.show_hits = false
     app.tree.refresh()
     app.index.read_folder(path)
+    app.new_folder()
 }
 
 /// Aprende los nombres que sugerir: los de la biblioteca de Blood y los de la carpeta.
@@ -252,6 +294,8 @@ pub fn learn(mut app: App) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Cloc
 
 /// Enseña lo que se puede escribir donde está el cursor, o quita la lista si no hay nada.
 fn offer(mut app: App, forced: bool) {
+    // Quien no las quiere las pide; a partir de ahí siguen a lo que se escribe.
+    if !forced && !app.hints && app.docs[app.active].menu is .None { return }
     let i = app.active
     app.docs[i].prime()
     let menu = suggest(app.index, app.docs, i, forced)
@@ -263,22 +307,26 @@ fn find_doc(app: App, path: str) -> Option<u64> {
     .None
 }
 
-pub fn open_file(mut app: App, path: str) -> bool needs { std.sys.Fs } {
+/// Enseña un archivo, abriéndolo si no lo está. El que está a la vista en la otra mitad se enseña ahí, salvo que
+/// se quiera aquí (`here`).
+pub fn open_file(mut app: App, path: str, here: bool = false) -> bool needs { std.sys.Fs } {
     if find_doc(app, path) is .Some(i) {
-        app.active = i
+        if here { bring(mut app, i) } else { lead_to(mut app, i) }
         return true
     }
     // Un archivo puede tener varias rutas, por enlaces o por las mayúsculas: tiene una sola pestaña.
     for i in 0..app.docs.len() {
         if same_file(app.docs[i].path, path) {
-            app.active = i
+            if here { bring(mut app, i) } else { lead_to(mut app, i) }
             return true
         }
     }
     // La marca se toma antes de leer: si el archivo cambia entre medias, se notará después.
     let at = stamp(path)
     let text = load(path) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return false } }
-    app.docs.push(Doc.new(path, text, at))
+    let d = Doc.new(path, text, at)
+    d.right = app.right()
+    app.docs.push(move d)
     app.active = app.docs.len() - 1
     flag_doc(mut app, app.active)
     take_stops(mut app, app.active)
@@ -388,7 +436,7 @@ fn forget_card(mut app: App) {
 
 /// Pregunta al servidor por un sitio del documento que se ve, si hay un nombre ahí.
 fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
-    let i = app.active
+    let i = app.shown(area.right)
     let .Some((from, to)) = word_at(app.docs[i].buf.lines[at.line], at.col) else { return false }
     // De `fn` o `needs` el servidor hablaría de la función en la que están.
     if !app.docs[i].is_code(at.line, from, to) { return false }
@@ -403,9 +451,9 @@ fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
 /// Muestra la ficha de un sitio: lo que dice su error y, después, lo que conteste el servidor. Pasado
 /// el final de la línea está el texto del error, que puede haberse cortado.
 fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
-    let i = app.active
+    let i = app.shown(area.right)
     let text = app.docs[i].buf.lines[line].clone()
-    let card = Card { line, from: text.len(), to: text.len() }
+    let card = Card { line, from: text.len(), to: text.len(), right: area.right }
     if col is .Some(c) && word_at(text, c) is .Some((from, to)) { card.from = from; card.to = to }
     for f in app.docs[i].buf.flags {
         if f.line != line { continue }
@@ -426,26 +474,29 @@ fn define(mut app: App, area: Area) {
     let at = app.docs[app.active].buf.caret
     let line = app.docs[app.active].buf.lines[at.line].clone()
     let col = if word_at(line, at.col) is .None && at.col > 0 { at.col - 1 } else { at.col }
-    if !ask_about(mut app, Pos { line: at.line, col }, false, area) && !app.insight.reaches(app.docs[app.active].path) {
+    if !ask_about(mut app, Pos { line: at.line, col }, false, Area { right: app.right(), ..area }) && !app.insight.reaches(app.docs[app.active].path) {
         app.notice = app.lang.say("Definitions are only known in the code of a Blood project.", "Solo se conocen las definiciones en el código de un proyecto de Blood.")
     }
 }
 
-/// Una respuesta es de lo último que se preguntó, sobre el documento que se ve y con el mismo texto.
-fn answers(app: App, asked: Option<Query>, path: str, rev: u64, at: Pos) -> bool {
+/// Una respuesta es a lo último que se preguntó, sobre el documento a la vista en una mitad con el mismo texto.
+fn answers(app: App, asked: Option<Query>, right: bool, path: str, rev: u64, at: Pos) -> bool {
     let .Some(q) = asked else { return false }
-    q.path == path && q.rev == rev && q.at == at && app.docs.len() > 0 && app.docs[app.active].path == path
-        && app.docs[app.active].buf.rev == rev && at.line < app.docs[app.active].buf.lines.len()
+    if app.docs.is_empty() { return false }
+    let d = app.docs[app.shown(right)]
+    q.path == path && q.rev == rev && q.at == at && d.path == path && d.buf.rev == rev && at.line < d.buf.lines.len()
 }
 
 /// Añade a la ficha lo que dice el servidor de un nombre. Devuelve si había algo que añadir.
 pub fn explained(mut app: App, h: Hover) -> bool {
-    if !answers(app, app.about, h.path, h.rev, h.at) { return false }
+    // Preguntado por el puntero, esté donde esté; o con las teclas, donde está la escritura.
+    let right = if app.over is .Some(o) && o.frame is .Some(f) { f.area.right } else { app.right() }
+    if !answers(app, app.about, right, h.path, h.rev, h.at) { return false }
     app.about = .None
     let .Some(o) = app.over else { return false }
-    let line = app.docs[app.active].buf.lines[h.at.line].clone()
+    let line = app.docs[app.shown(right)].buf.lines[h.at.line].clone()
     let .Some((from, to)) = word_at(line, h.at.col) else { return false }
-    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to } }
+    let card = if std.mem.take(mut app.card) is .Some(c) { c } else { Card { line: h.at.line, from, to, right } }
     // De lo que no conoce, habla de la función que lo rodea.
     if has_word(h.text, line[from..to].clone()) {
         if !card.lines.is_empty() { card.lines.push(CardLine { text: "", look: .Plain }) }
@@ -460,7 +511,7 @@ pub fn explained(mut app: App, h: Hover) -> bool {
 /// Va a la definición que ha encontrado el servidor y recuerda de dónde salió.
 /// Devuelve si eso aún hacía falta.
 pub fn defined(mut app: App, p: Place) -> bool needs { std.sys.Fs } {
-    if !answers(app, app.seeking, p.path, p.rev, p.at) { return false }
+    if !answers(app, app.seeking, app.right(), p.path, p.rev, p.at) { return false }
     app.seeking = .None
     if app.busy() { return true }
     let .Some((path, at)) = p.to else {
@@ -506,7 +557,7 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
     let path = app.docs[i].path.clone()
     let now = stamp(path)
     if !force && now is .Some(_) && now != app.docs[i].stamp {
-        app.active = i
+        turn_to(mut app, i)
         app.ask = .Overwrite(i)
         return false
     }
@@ -552,13 +603,13 @@ fn drop_doc(mut app: App, i: u64) {
     app.insight.gone.push(gone.path.clone())
     app.new_history(gone.path)
     if !gone.buf.stops.is_empty() { app.stops.push(Stops { path: gone.path.clone(), lines: gone.buf.stops.clone() }) }
-    if app.active > i || app.active == app.docs.len() { app.active = app.active.saturating_sub(1) }
+    settle_halves(mut app, i)
 }
 
 /// Cierra un documento, o pregunta antes si tiene cambios sin guardar.
 fn close_doc(mut app: App, i: u64) {
     if app.docs[i].buf.dirty() {
-        app.active = i
+        turn_to(mut app, i)
         app.ask = .Close(i)
     } else { drop_doc(mut app, i) }
 }
@@ -580,6 +631,8 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
         d.top = app.docs[i].top
         d.left = app.docs[i].left
         put_stops(mut d.buf, app.docs[i].buf.stops)
+        d.right = app.docs[i].right
+        if app.docs[i].buf.other is .Some(e) { d.buf.other = .Some(Eye { top: std.f32.min(e.top, (d.buf.lines.len() - 1).to_f32()), caret: d.buf.clamp(e.caret), anchor: d.buf.clamp(e.anchor), ..e }) }
         app.docs[i] = move d
         app.new_history(path)
     } else { app.docs[i].buf.renew(text) }
@@ -603,6 +656,7 @@ pub fn resync(mut app: App) needs { std.sys.Fs } {
     for i in 0..app.docs.len() {
         let now = stamp(app.docs[i].path)
         if now is .Some(_) && now != app.docs[i].stamp && !app.docs[i].buf.dirty() { reload(mut app, i) }
+        app.docs[i].past.due = true
     }
     look_again(mut app)
 }
@@ -617,6 +671,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
     app.sight.typed = ui.TextField {}
     resync(mut app)
     mark_faults(mut app)
+    app.tried()
     if std.mem.take(mut app.kept) is .Some(kept) { app.mended(kept) }
     app.insight.reread = true
 }
@@ -626,6 +681,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
 fn look_again(mut app: App) {
     if app.docs.is_empty() { return }
     app.docs[app.active].prime()
+    if app.split is .Some(s) { app.docs[s.other].prime() }
     app.docs[app.active].match_up()
     app.find.update(app.docs[app.active])
 }
@@ -806,7 +862,7 @@ fn go_to_hit(mut app: App, i: u64, area: Area) -> bool needs { std.sys.Fs } {
 /// Lo que está a la vista, que dice qué se comprueba, se prueba o se ejecuta: el archivo abierto o, sin ninguno, la carpeta.
 fn App.here(app: App) -> str { if app.docs.len() > 0 { app.docs[app.active].path.clone() } else { app.tree.root.clone() } }
 
-fn start(mut app: App, action: Action) needs { std.sys.Fs } {
+fn start(mut app: App, action: Action, only: Option<str> = .None) needs { std.sys.Fs } {
     if app.running || !save_all(mut app, false) { return }
     for d in app.docs { if d.buf.dirty() { app.notice = app.lang.say("${d.name} is no longer on disk and has not been saved.", "${d.name} ya no está en el disco y no se ha guardado.") } }
     // Lo que se ve al lanzar la orden es lo que se compila.
@@ -823,6 +879,12 @@ fn start(mut app: App, action: Action) needs { std.sys.Fs } {
     app.console = Console {}
     app.show_hits = false
     let line = "$$ blood ${std.text.join(job.args, " ")}"
+    if only is .Some(name) {
+        for a in ["-k", name.clone(), "--exact"] { job.args.push(a.clone()) }
+        // Como se escribiría en una terminal.
+        line.push(" -k '${name.replace("'", "'\\''")}' --exact")
+    }
+    if action is .Test { app.try_out(job.at, only) }
     if action is .Run {
         let text = app.given_to(job.at)
         if !text.is_empty() {
@@ -847,21 +909,28 @@ fn App.copied(mut app: App, done: bool) {
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close(_) | .CloseActive | .PickFolder | .Name(_) | .Jump(_) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) { return }
     // Tampoco cambia nada de lo que hay detrás.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick(_) | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    // Lo que se hace en una mitad lleva la escritura a ella.
+    if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
+        turn_half(mut app)
+        look_again(mut app)
+    }
     let open = app.docs.len() > 0
     let now = app.active
     let had = app.docs.len()
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
-    let resume = msg is .Save | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close(_) | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Erase(_) | .FindClose
+    let resume = msg is .Save | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
     // Mirar lo que tiene el programa no es ponerse con otra cosa.
-    let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_))
+    let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_)) | .Aid(.Scroll { .. })
     // Las sugerencias solo siguen mientras se escribe. Que pase el ratón no lo interrumpe.
-    if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
-    if !looking && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
+    if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .Seam { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
+    // En una tarjeta que hace algo, el clic es para ella, y no para el texto que tapa.
+    let used = msg is .Press { x, y, area, .. } && click_card(mut app, x, y, area)
+    if !looking && !used && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // La respuesta puede tardar: a nadie se le lleva a otro sitio si ya está con otra cosa.
-    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
+    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
     match move msg {
         .Point { frame, x, y } => {
             app.over = .Some(Over { frame: .Some(frame) })
@@ -871,21 +940,19 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let .Some(o) = app.over else { return }
             if !open || o.told { return }
             app.over = .Some(Over { told: true, ..o })
-            if o.at is .Some((line, cell)) && o.frame is .Some(f) && line < app.docs[now].buf.lines.len() && app.docs[now].menu is .None {
-                look_at(mut app, line, byte_under(app.docs[now].buf.lines[line], cell), f.area)
+            let .Some(f) = o.frame else { return }
+            let .Some((line, cell)) = o.at else { return }
+            let d = app.docs[app.shown(f.area.right)]
+            if line < d.buf.lines.len() && (f.area.right != app.right() || d.menu is .None) {
+                let col = byte_under(d.buf.lines[line], cell)
+                look_at(mut app, line, col, f.area)
             }
         }
         .Away => ()
         .Live => {
             app.notice = ""
             // El que no pudo seguir se intenta otra vez; el que funciona se desactiva.
-            if app.insight.wanted && app.insight.state is .Off(_) { app.insight.retry = true } else { app.insight.wanted = !app.insight.wanted }
-            if !app.insight.wanted {
-                for d in mut app.docs {
-                    d.judged = .None
-                    d.buf.flags.retain { f => !f.live }
-                }
-            }
+            if app.insight.wanted && app.insight.state is .Off(_) { app.insight.retry = true } else { let on = !app.insight.wanted; app.show_live(on) }
         }
         .Explain { area } => {
             if !open { return }
@@ -895,7 +962,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             // Justo después de una palabra también cuenta como estar en ella.
             let col = if word_at(line, at.col) is .None && at.col > 0 && word_at(line, at.col - 1) is .Some(_) { at.col - 1 } else { at.col }
             app.over = .Some(Over { told: true })
-            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, area)
+            look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, Area { right: app.right(), ..area })
         }
         .Define { area } => { if open { define(mut app, area) } }
         .Uses => { look_for_uses(mut app) }
@@ -914,7 +981,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.notice = ""
             app.first = .None
             // Puede que la pestaña ya lo tenga por otra ruta, y con esa trabajan los botones.
-            if open_file(mut app, path) {
+            if open_file(mut app, path, true) {
                 app.picked = app.docs[app.active].path.clone()
                 focus_editor(mut app, mut cmds)
             } else { app.picked = move path }
@@ -923,13 +990,28 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.tree.toggle(path)
             app.picked = move path
         }
-        .Pick(i) => {
+        .Pick { tab: i, right } => {
+            if i >= app.docs.len() || !app.docs[i].on(right) { return }
             app.active = i
             app.picked = app.docs[i].path.clone()
             focus_editor(mut app, mut cmds)
         }
-        .Close(i) => close_doc(mut app, i)
-        .CloseActive => { if open { close_doc(mut app, now) } }
+        .Close { tab, right } => { if tab < app.docs.len() && app.docs[tab].on(right) { close_tab(mut app, tab, right) } }
+        .CloseActive => { if open { close_tab(mut app, now, app.right()) } }
+        .Split => split(mut app)
+        .Whole => one_half(mut app)
+        // El teclado llegó ahí, o tiene que llegar.
+        .Half(right) => { if app.split is .Some(_) && app.right() == right { app.typing = true } }
+        .Across => pass_tab(mut app)
+        .Beside(path) => {
+            app.notice = ""
+            app.first = .None
+            if open_beside(mut app, path) {
+                app.picked = app.docs[app.active].path.clone()
+                focus_editor(mut app, mut cmds)
+            } else { app.picked = move path }
+        }
+        .Seam { share } => { if app.split is .Some(s) { app.split = .Some(Split { share: std.f32.clamp(share, 0.05, 0.95), ..s }) } }
         .Save => {
             app.notice = ""
             if open { let _ = save_doc(mut app, now, false) }
@@ -939,7 +1021,22 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             start(mut app, action)
         }
         .Stop => { app.stop = app.running }
-        .Breakpoint { down } => {
+        .TestAt { down, .. } => {
+            if !open { return }
+            let line = app.docs[now].buf.caret.line
+            if down is .Some(at) {
+                app.typing = true
+                let .Some(under) = app.docs[now].line_under(at) else { return }
+                line = under
+            }
+            if extension(app.docs[now].path) != "blood" { return }
+            let there: Option<u64> = if down is .Some(_) { .Some(line) } else { app.docs[now].test_around(line) }
+            if there is .Some(k) && app.docs[now].test_at(k) is .Some(name) {
+                app.notice = ""
+                start(mut app, .Test, .Some(name))
+            } else if down is .Some(_) { app.docs[now].buf.toggle_stop(line) } else { app.notice = app.lang.say("The cursor is not in a test.", "El cursor no está en ningún test.") }
+        }
+        .Breakpoint { down, .. } => {
             // Solo el código de un programa de Blood puede pararse.
             if !open || extension(app.docs[now].path) != "blood" { return }
             let line = app.docs[now].buf.caret.line
@@ -951,6 +1048,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.docs[now].buf.toggle_stop(line)
         }
         .Press { x, y, clicks, extend, area } => {
+            if used { return look_again(mut app) }
             if !open { return }
             let p = app.docs[now].hit(x, y, area)
             app.typing = true
@@ -966,7 +1064,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.docs[now].reveal(area)
         }
         .Release => { app.dragging = false }
-        .Scroll { dx, dy, area } => { if open { app.docs[now].scroll(dx, dy, area) } }
+        .Scroll { dx, dy, area } => {
+            if !open { return }
+            // La rueda mueve lo que hay bajo el puntero, y la escritura se queda donde está.
+            let i = app.shown(area.right)
+            if area.right != app.right() && app.docs[i].buf.other is .Some(_) { app.docs[i].scroll_other(dx, dy, area) } else { app.docs[i].scroll(dx, dy, area) }
+        }
         .Zoom { by, area } => {
             app.turned = if app.turned * by < 0.0 { by } else { app.turned + by }
             let whole = std.f32.trunc(app.turned)
@@ -1113,6 +1216,18 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
         .Flaw { down, area } => { if go_to_flaw(mut app, down, area) { focus_editor(mut app, mut cmds) } }
+        .PastStep { down, area } => { if go_to_past(mut app, down, area) { focus_editor(mut app, mut cmds) } }
+        .PastBack => { if put_past_here(mut app) { focus_editor(mut app, mut cmds) } }
+        .PastAt { y, area } => {
+            if !open { return }
+            app.typing = true
+            let at = y / area.line
+            // Entre dos líneas puede estar la marca de algunas que se han ido.
+            let near = 4.0 / area.line
+            let marked = false
+            for there in [at, at + near, at - near] { if !marked && app.docs[now].line_under(there) is .Some(line) { marked = click_past(mut app, line, area) } }
+            if !marked && extension(app.docs[now].path) == "blood" { if app.docs[now].line_under(at) is .Some(line) { app.docs[now].buf.toggle_stop(line) } }
+        }
         .FindStep { down, area } => {
             app.find.swapped = .None
             if app.find.everywhere || app.of_name() {
@@ -1135,7 +1250,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             }
         }
         .Bug(what) => on_bug(mut app, move what)
+        .Aid(what) => on_helper(mut app, move what, mut cmds)
+        .Tune(what) => on_tuning(mut app, move what, mut cmds)
         .Quit => {
+            app.tuning = .None
             app.naming = .None
             app.doomed = .None
             close_jump(mut app)
@@ -1177,48 +1295,84 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
     let open = app.docs.len() > 0
     let finding = app.find.open && (open || app.find.everywhere)
     let edit_h = app.code_height(v.height())
-    let main_w = std.f32.max(w - SIDE - 1.0, 100.0)
+    let talk_w = app.talk_width(w)
+    let main_w = std.f32.max(w - SIDE - 1.0 - if talk_w > 0.0 { talk_w + 1.0 } else { 0.0 }, 100.0)
     let letter = if app.letter == USUAL { cell } else { v.measure_text("0000000000", code_font(app.letter)) / 10.0 }
-    let area = Area {
-        w: main_w - (if open { gutter_width(app.docs[app.active].buf.lines.len(), letter) } else { 0.0 })
-        h: edit_h, cell: letter, line: line_of(app.letter), size: app.letter
-    }
+    // Lo que hacen las teclas se hace en la mitad donde está la escritura.
+    let (left, right) = app.widths(main_w)
+    let area = app.area_of(app.right(), if app.right() { right } else { left }, edit_h, letter)
     v.stack("root", ui.Box.fill()) { mut v =>
-        let bg = v.style(ui.Style { bg: .Some(rgb(0x18181bu32)) })
+        let bg = v.style(ui.Style { bg: .Some(app.shade.rgb(0x18181bu32)) })
         v.col("app", ui.Box { w: .Fill, h: .Fill, style: bg }) { mut v =>
             deed_keys(app, mut v, area)
             more_keys(app, mut v, area)
             if TITLE > 0.0 { v.spacer("title", .Fill, .Fixed { pt: TITLE }) }
             draw_bar(app, mut v)
-            ui.kit.divider_h(mut v, "d1", .Dark)
+            ui.kit.divider_h(mut v, "d1", app.shade.kit())
             v.row("body", ui.Box { w: .Fill, h: .Fill }) { mut v =>
                 draw_side(app, mut v, cell)
-                ui.kit.divider_v(mut v, "d2", .Dark)
+                ui.kit.divider_v(mut v, "d2", app.shade.kit())
                 v.col("main", ui.Box { w: .Fill, h: .Fill }) { mut v =>
-                    draw_tabs(app, mut v)
-                    ui.kit.divider_h(mut v, "d3", .Dark)
+                    draw_tabs(app, mut v, main_w)
+                    ui.kit.divider_h(mut v, "d3", app.shade.kit())
                     if finding { draw_find(app, mut v, area) }
-                    if open {
-                        draw_doc(mut v, app.docs[app.active], app.find, app.card, main_w, area, Mode {
-                            typing: app.typing && app.focused
-                            dragging: app.dragging
-                            blocked: app.busy()
-                            over: if app.over is .Some(o) { o.frame } else { .None }
-                        }, app.signs(app.active), app.lang)
-                    } else { draw_empty(mut v, edit_h, app.lang) }
-                    ui.kit.divider_h(mut v, "d4", .Dark)
+                    if !open { draw_empty(mut v, app.shade, edit_h, app.lang) } else if app.split is .None { draw_half(app, mut v, false, main_w, area, area.w) } else {
+                        v.row("halves", ui.Box { w: .Fill, h: .Fixed { pt: edit_h } }) { mut v =>
+                            v.stack("left", ui.Box { w: .Fixed { pt: left }, h: .Fill }) { mut v => draw_half(app, mut v, false, left, app.area_of(false, left, edit_h, letter), area.w) }
+                            draw_seam(mut v, app.shade, main_w)
+                            v.stack("right", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_half(app, mut v, true, right, app.area_of(true, right, edit_h, letter), area.w) }
+                        }
+                    }
+                    ui.kit.divider_h(mut v, "d4", app.shade.kit())
                     draw_console(app, mut v, main_w, area)
                 }
+                if talk_w > 0.0 {
+                    ui.kit.divider_v(mut v, "d6", app.shade.kit())
+                    draw_talk(app, mut v, talk_w, cell, area)
+                }
             }
-            ui.kit.divider_h(mut v, "d5", .Dark)
+            ui.kit.divider_h(mut v, "d5", app.shade.kit())
             draw_status(app, mut v)
         }
         draw_ask(app, mut v)
-        if app.naming is .Some(n) { draw_naming(mut v, n, app.tree.root, app.lang) }
+        if app.naming is .Some(n) { draw_naming(mut v, app.shade, n, app.tree.root, app.lang) }
         draw_jump(app, mut v, area)
-        if app.doomed is .Some(it) { draw_doomed(mut v, it, app.tree.root, app.lang) }
+        draw_tuning(app, mut v, area)
+        if app.doomed is .Some(it) { draw_doomed(mut v, app.shade, it, app.tree.root, app.lang) }
         draw_tip(app, mut v, cell)
     }
+}
+
+/// Lo que tiene para su código una mitad de ancho `w`.
+fn App.area_of(app: App, right: bool, w: f32, h: f32, letter: f32) -> Area {
+    let margin = if app.docs.is_empty() { 0.0 } else { gutter_width(app.docs[app.shown(right)].buf.lines.len(), letter) }
+    Area { w: w - margin, h, cell: letter, line: line_of(app.letter), size: app.letter, right }
+}
+
+/// El documento de una mitad, en `w` de ancho. `typed` es el ancho del código donde está la escritura.
+fn draw_half(app: App, mut v: ui.View<Msg>, right: bool, w: f32, area: Area, typed: f32) {
+    let i = app.shown(right)
+    let aside = right != app.right()
+    let over: Option<Frame> = if app.over is .Some(o) && o.frame is .Some(f) && f.area.right == right { .Some(f) } else { .None }
+    let card: Option<Card> = if app.card is .Some(c) && c.right == right { .Some(c.clone()) } else { .None }
+    // Lo que se encuentra es del documento donde está la escritura, que puede estar en las dos.
+    let nothing = Find {}
+    let signs = app.signs(i)
+    let top = app.eye(right).top.to_u64()
+    signs.tests = app.tests_in(i, top, top + (area.h / area.line).to_u64() + 2)
+    draw_doc(mut v, app.shade, app.docs[i], app.eye(right), if i == app.active { app.find } else { nothing }, card, w, area, Mode {
+        typing: app.typing && app.focused && !aside
+        dragging: app.dragging && !aside
+        blocked: app.busy()
+        over, parted: app.split is .Some(_), theirs: if aside { .Some(typed) } else { .None }
+    }, signs, app.lang)
+}
+
+/// Lo que hay entre las dos mitades: arrastrarlo ensancha una y estrecha la otra.
+fn draw_seam(mut v: ui.View<Msg>, hue: Shade, main_w: f32) {
+    v.rect("seam", ui.Box { w: .Fixed { pt: SEAM }, h: .Fill, style: v.style(ui.Style { bg: .Some(hue.rgb(0x27272au32)), hover_bg: .Some(hue.rgb(0x4a4a55u32)) }) })
+    // Dónde estaba cuando se cogió, y cuánto se ha movido desde entonces. El código empieza después de la columna de archivos.
+    v.on_drag { ev => if ev.kind is .Move { .Some(.Seam { share: (ev.rect.x + ev.dx - SIDE - 1.0) / std.f32.max(main_w - SEAM, 1.0) }) } else { .None } }
 }
 
 /// Las teclas que hacen lo mismo que otras. El más puede necesitar Mayús, o estar en la tecla del `=`; el cero
@@ -1230,6 +1384,11 @@ fn more_keys(app: App, mut v: ui.View<Msg>, area: Area) {
     for (ch, mods) in [(61u32, ctrl), (61u32, both), (43u32, both)] { v.key(.Char { ch }, mods, .Zoom { by: 1.0, area }) }
     v.key(typed('-'), both, .Zoom { by: -1.0, area })
     v.key(typed('0'), both, .ZoomBack { area })
+    if !std.os.macos() {
+        // Donde los números están sobre otros signos.
+        v.key(typed('1'), both, .Half(false))
+        v.key(typed('2'), both, if app.split is .Some(_) { .Half(true) } else { .Split })
+    }
     v.key(typed('g'), both, .FindStep { down: false, area })
     if !std.os.macos() { return }
     v.key(typed('g'), ctrl, .FindStep { down: true, area })
@@ -1244,7 +1403,8 @@ fn more_keys(app: App, mut v: ui.View<Msg>, area: Area) {
 /// termine ahora antes.
 fn App.resize_letter(mut app: App, size: f32, area: Area) {
     app.letter = std.f32.clamp(size, SMALL, BIG)
-    for d in mut app.docs { d.scroll(0.0, 0.0, Area { line: line_of(app.letter), ..area }) }
+    let now = Area { line: line_of(app.letter), ..area }
+    for d in mut app.docs { d.scroll(0.0, 0.0, now); d.scroll_other(0.0, 0.0, now) }
 }
 
 /// El alto del código en una ventana de ese alto. La barra de buscar se lleva una parte.
@@ -1260,55 +1420,66 @@ fn draw_side(app: App, mut v: ui.View<Msg>, cell: f32) {
     let h = v.height() - TITLE - BAR - STATUS - 2.0 - TABS
     v.col("side", ui.Box { w: .Fixed { pt: SIDE }, h: .Fill }) { mut v =>
         v.row("side-head", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, style: v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) }) { mut v =>
-            let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
+            let head = v.style(ui.Style { color: .Some(app.shade.rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
             v.text_box("name", short(app.tree.root), .Fill, .Fill, head)
             if app.debugging() {
-                tool(mut v, "files", l.say("Files", "Archivos"), !watching, .Bug(.Side { shown: false }))
-                tool(mut v, "watch", l.say("Debug", "Depurar"), watching, .Bug(.Side { shown: true }))
+                tool(mut v, app.shade, "files", l.say("Files", "Archivos"), !watching, .Bug(.Side { shown: false }))
+                tool(mut v, app.shade, "watch", l.say("Debug", "Depurar"), watching, .Bug(.Side { shown: true }))
             }
         }
         if watching { draw_watch(app, mut v, h, cell) } else { draw_tree(app, mut v) }
     }
 }
 
-fn label_style(mut v: ui.View<Msg>, color: u32, size: f32) -> ui.StyleId {
-    v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+fn label_style(mut v: ui.View<Msg>, hue: Shade, color: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hue.rgb(color)), font: ui.Font.sized(size, ui.FACE_REGULAR) })
 }
+
+/// Desde este ancho de la ventana caben las teclas en los botones de arriba, en cualquier idioma y sistema.
+const ROOMY: f32 = 1100.0
+
+/// Lo que dice un botón: lo que hace y, si cabe, sus teclas.
+fn with_keys(name: str, keys: str, roomy: bool) -> str { if roomy { "${name}  ${keys}" } else { name.clone() } }
 
 fn draw_bar(app: App, mut v: ui.View<Msg>) {
     let idle = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.running }
     let dirty = app.docs.len() > 0 && app.docs[app.active].buf.dirty()
     let l = app.lang
     let shift = if std.os.macos() { "⇧" } else { l.say("Shift+", "Mayús+") }
+    let roomy = v.width() >= ROOMY
     v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        if PICKER { ui.kit.button(mut v, "folder", "${l.say("Open folder", "Abrir carpeta")}  ${CTRL}O", idle, .Dark, .PickFolder) }
-        ui.kit.button(mut v, "save", "${l.say("Save", "Guardar")}  ${CTRL}S", ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, .Dark, .Save)
+        if PICKER { ui.kit.button(mut v, "folder", with_keys(l.say("Open folder", "Abrir carpeta"), "${CTRL}O", roomy), idle, app.shade.kit(), .PickFolder) }
+        ui.kit.button(mut v, "save", with_keys(l.say("Save", "Guardar"), "${CTRL}S", roomy), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, app.shade.kit(), .Save)
         v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
-        if app.debugging() { draw_drive(app, mut v) } else {
-            ui.kit.button(mut v, "check", l.say("Check  F7", "Comprobar  F7"), idle, .Dark, .Start(.Check))
-            ui.kit.button(mut v, "test", l.say("Test  F8", "Probar  F8"), idle, .Dark, .Start(.Test))
-            ui.kit.button(mut v, "run", l.say("Run  F5", "Ejecutar  F5"), ui.kit.ButtonStyle { kind: .Primary, ..idle }, .Dark, .Start(.Run))
-            ui.kit.button(mut v, "debug", l.say("Debug  F6", "Depurar  F6"), idle, .Dark, .Bug(.Debug))
+        if app.debugging() { draw_drive(app, mut v, roomy) } else {
+            ui.kit.button(mut v, "check", with_keys(l.say("Check", "Comprobar"), "F7", roomy), idle, app.shade.kit(), .Start(.Check))
+            ui.kit.button(mut v, "test", with_keys(l.say("Test", "Probar"), "F8", roomy), idle, app.shade.kit(), .Start(.Test))
+            ui.kit.button(mut v, "run", with_keys(l.say("Run", "Ejecutar"), "F5", roomy), ui.kit.ButtonStyle { kind: .Primary, ..idle }, app.shade.kit(), .Start(.Run))
+            ui.kit.button(mut v, "debug", with_keys(l.say("Debug", "Depurar"), "F6", roomy), idle, app.shade.kit(), .Bug(.Debug))
         }
-        ui.kit.button(mut v, "stop", "${l.say("Stop", "Detener")}  ${shift}F5", ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !app.running }, .Dark, .Stop)
+        ui.kit.button(mut v, "stop", with_keys(l.say("Stop", "Detener"), "${shift}F5", roomy), ui.kit.ButtonStyle { kind: .Danger, size: .Sm, disabled: !app.running }, app.shade.kit(), .Stop)
         v.space()
+        // Cerrado, no se vería lo que está esperando.
+        let asks = !app.parley.open && app.parley.pleas.len() > 0
+        ui.kit.button(mut v, "talk", if asks { l.say("The assistant asks", "El asistente pregunta") } else { l.say("Assistant", "Asistente") }, ui.kit.ButtonStyle { kind: if asks { .Primary } else { .Secondary }, size: .Sm }, app.shade.kit(), .Aid(.Toggle))
+        ui.kit.button(mut v, "settings", l.say("Settings", "Ajustes"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.busy() }, app.shade.kit(), .Tune(.Open))
     }
 }
 
 /// Un botón pequeño, solo con su texto.
-fn tool(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+fn tool(mut v: ui.View<Msg>, hue: Shade, key: str, label: str, on: bool, move msg: Msg) {
     let st = v.style(ui.Style {
-        pad: ui.Insets.xy(5.0, 4.0), radius: 4.0, bg: .Some(if on { rgb(0x3f3f46u32) } else { ui.Color.clear() }), hover_bg: .Some(rgb(0x3f3f46u32))
-        color: .Some(rgb(0xc8c8ceu32)), font: ui.Font.sized(11.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(5.0, 4.0), radius: 4.0, bg: .Some(if on { hue.rgb(0x3f3f46u32) } else { ui.Color.clear() }), hover_bg: .Some(hue.rgb(0x3f3f46u32))
+        color: .Some(hue.rgb(0xc8c8ceu32)), font: ui.Font.sized(11.5, ui.FACE_REGULAR)
     })
     v.button_styled(key, label, st, move msg)
 }
 
 /// El aspecto de un campo donde escribir. Uno vacío dice dentro para qué es, más apagado que lo escrito.
-fn input_style(mut v: ui.View<Msg>, id: ui.Id, empty: bool) -> ui.StyleId {
+fn input_style(mut v: ui.View<Msg>, hue: Shade, id: ui.Id, empty: bool) -> ui.StyleId {
     v.style(ui.Style {
-        pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, focus_for: id, bg: .Some(rgb(0x111113u32)), color: .Some(rgb(if empty { 0x77777fu32 } else { 0xe4e4e7u32 }))
-        border_w: 1.0, border: .Some(rgb(0x3f3f46u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        pad: ui.Insets.xy(8.0, 5.0), radius: 5.0, focus_for: id, bg: .Some(hue.rgb(0x111113u32)), color: .Some(hue.rgb(if empty { 0x77777fu32 } else { 0xe4e4e7u32 }))
+        border_w: 1.0, border: .Some(hue.rgb(0x3f3f46u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR)
     })
 }
 
@@ -1318,12 +1489,12 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
     let f = app.find
     let l = app.lang
     let swap = f.swap
-    let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+    let quiet = label_style(mut v, app.shade, 0x8b8b95u32, 11.5)
     v.row("find", ui.Box { w: .Fill, h: .Fixed { pt: if swap { FIND * 2.0 } else { FIND } }, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
         v.col("fields", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             let row = ui.Box { w: .Fill, h: .Fixed { pt: FIND }, align: .Center }
             v.row("first", row) { mut v =>
-                let st = input_style(mut v, v.scope_id().child("what"), f.what.value.is_empty())
+                let st = input_style(mut v, app.shade, v.scope_id().child("what"), f.what.value.is_empty())
                 v.text_field("what", l.say("Find", "Buscar"), f.what, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWhat { change: move change, area } }
                 v.on_key(.Enter, ui.Mods {}, .FindStep { down: true, area })
                 v.on_key(.Enter, ui.Mods { shift: true }, .FindStep { down: false, area })
@@ -1331,7 +1502,7 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
             }
             if swap {
                 v.row("second", row) { mut v =>
-                    let st = input_style(mut v, v.scope_id().child("with"), f.with.value.is_empty())
+                    let st = input_style(mut v, app.shade, v.scope_id().child("with"), f.with.value.is_empty())
                     v.text_field("with", l.say("Replace with", "Reemplazar por"), f.with, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .FindWith(move change) }
                     v.on_key(.Enter, ui.Mods {}, .Swap { all: f.everywhere, area })
                     v.on_key(.Escape, ui.Mods {}, .FindClose)
@@ -1348,24 +1519,24 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
                     else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
                     else { "${f.hits.len()}" }
                 v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
-                tool(mut v, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere, swap: f.swap })
-                tool(mut v, "exact", "Aa", f.exact, .FindExact { area })
-                tool(mut v, "up", "↑", false, .FindStep { down: false, area })
-                tool(mut v, "down", "↓", false, .FindStep { down: true, area })
-                if !swap { tool(mut v, "more", l.say("Replace…", "Reemplazar…"), false, if f.everywhere { .FindIn { everywhere: true, swap: true } } else { .FindOpen { swap: true } }) }
-                tool(mut v, "close", "×", false, .FindClose)
+                tool(mut v, app.shade, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere, swap: f.swap })
+                tool(mut v, app.shade, "exact", "Aa", f.exact, .FindExact { area })
+                tool(mut v, app.shade, "up", "↑", false, .FindStep { down: false, area })
+                tool(mut v, app.shade, "down", "↓", false, .FindStep { down: true, area })
+                if !swap { tool(mut v, app.shade, "more", l.say("Replace…", "Reemplazar…"), false, if f.everywhere { .FindIn { everywhere: true, swap: true } } else { .FindOpen { swap: true } }) }
+                tool(mut v, app.shade, "close", "×", false, .FindClose)
             }
             if swap {
                 v.row("second", row) { mut v =>
-                    if !f.everywhere { tool(mut v, "one", l.say("Replace", "Reemplazar"), false, .Swap { all: false, area }) }
-                    tool(mut v, "all", l.say("Replace all", "Reemplazar todo"), false, .Swap { all: true, area })
+                    if !f.everywhere { tool(mut v, app.shade, "one", l.say("Replace", "Reemplazar"), false, .Swap { all: false, area }) }
+                    tool(mut v, app.shade, "all", l.say("Replace all", "Reemplazar todo"), false, .Swap { all: true, area })
                 }
             }
         }
     }
 }
 
-fn draw_naming(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
+fn draw_naming(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
     let title = match n.act {
         .File => l.say("New file", "Archivo nuevo")
         .Folder => l.say("New folder", "Carpeta nueva")
@@ -1373,48 +1544,48 @@ fn draw_naming(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
         .Word => l.say("Change `${n.at}` in the whole project", "Cambiar `${n.at}` en todo el proyecto")
         .Given => l.say("Arguments of ${n.name}", "Argumentos de ${n.name}")
     }
-    ui.kit.dialog(mut v, "name", true, title, .Dark, .NameCancel) { mut v => draw_name(mut v, n, root, l) }
+    ui.kit.dialog(mut v, "name", true, title, hue.kit(), .NameCancel) { mut v => draw_name(mut v, hue, n, root, l) }
 }
 
-fn draw_name(mut v: ui.View<Msg>, n: Naming, root: str, l: Lang) {
+fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
     if n.act is .File | .Folder {
         let where = if n.at == root { short(root) } else { join(short(root), relative(root, n.at)) }
-        let st = label_style(mut v, 0x8b8b95u32, 12.0)
+        let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("where", l.say("In ${where}", "En ${where}"), st)
     }
     if n.act is .Given {
-        let st = label_style(mut v, 0x8b8b95u32, 12.0)
+        let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("how", l.say("With spaces between them. What has spaces inside goes between quotes.", "Separados por espacios. Lo que lleve espacios dentro va entre comillas."), st)
     }
-    let st = input_style(mut v, v.scope_id().child("field"), n.field.value.is_empty())
+    let st = input_style(mut v, hue, v.scope_id().child("field"), n.field.value.is_empty())
     v.text_field("field", if n.act is .Given { l.say("Arguments", "Argumentos") } else { l.say("Name", "Nombre") }, n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
     v.on_key(.Enter, ui.Mods {}, .NameDone)
     if !n.trouble.is_empty() {
-        let st = label_style(mut v, 0xf47067u32, 12.0)
+        let st = label_style(mut v, hue, 0xf47067u32, 12.0)
         v.text("trouble", n.trouble, st)
     }
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .NameDone)
-        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .NameCancel)
+        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .NameDone)
+        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .NameCancel)
     }
 }
 
-fn draw_doomed(mut v: ui.View<Msg>, it: Doomed, root: str, l: Lang) {
+fn draw_doomed(mut v: ui.View<Msg>, hue: Shade, it: Doomed, root: str, l: Lang) {
     // Con su carpeta: puede haber varios archivos con el mismo nombre.
     let name = relative(root, it.path)
-    ui.kit.dialog(mut v, "doomed", true, l.say("Delete ${name}?", "¿Borrar ${name}?"), .Dark, .Erase(false)) { mut v => draw_warning(mut v, it, l) }
+    ui.kit.dialog(mut v, "doomed", true, l.say("Delete ${name}?", "¿Borrar ${name}?"), hue.kit(), .Erase(false)) { mut v => draw_warning(mut v, hue, it, l) }
 }
 
-fn draw_warning(mut v: ui.View<Msg>, it: Doomed, l: Lang) {
-    let st = label_style(mut v, 0xc8c8ceu32, 13.0)
+fn draw_warning(mut v: ui.View<Msg>, hue: Shade, it: Doomed, l: Lang) {
+    let st = label_style(mut v, hue, 0xc8c8ceu32, 13.0)
     if it.files is .Some(n) {
         let many = if n >= 1000 { l.say("1000 files or more", "1000 archivos o más") } else if n == 1 { l.say("1 file", "1 archivo") } else { l.say("${n} files", "${n} archivos") }
         v.text("inside", l.say("It is a folder with ${many} inside.", "Es una carpeta con ${many} dentro."), st)
     }
     v.text("text", l.say("It is deleted from the disk, not sent to the trash. This cannot be undone.", "Se borra del disco, sin pasar por la papelera. No se puede deshacer."), st)
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", l.say("Delete", "Borrar"), ui.kit.ButtonStyle { kind: .Danger }, .Dark, .Erase(true))
-        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Erase(false))
+        ui.kit.button(mut v, "yes", l.say("Delete", "Borrar"), ui.kit.ButtonStyle { kind: .Danger }, hue.kit(), .Erase(true))
+        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .Erase(false))
     }
 }
 
@@ -1438,12 +1609,12 @@ fn draw_tree(app: App, mut v: ui.View<Msg>) {
     let l = app.lang
     v.col("files", ui.Box { w: .Fill, h: .Fill }) { mut v =>
         v.row("tools", ui.Box { w: .Fill, h: .Fixed { pt: TOOLS }, align: .Center, gap: 1.0, pad: ui.Insets.xy(5.0, 0.0) }) { mut v =>
-            tool(mut v, "file", l.say("+ File", "+ Archivo"), false, .Name(.File))
-            tool(mut v, "folder", l.say("+ Folder", "+ Carpeta"), false, .Name(.Folder))
-            tool(mut v, "rename", l.say("Rename", "Renombrar"), false, .Name(.Rename))
-            tool(mut v, "erase", l.say("Delete", "Borrar"), false, .Doom)
+            tool(mut v, app.shade, "file", l.say("+ File", "+ Archivo"), false, .Name(.File))
+            tool(mut v, app.shade, "folder", l.say("+ Folder", "+ Carpeta"), false, .Name(.Folder))
+            tool(mut v, app.shade, "rename", l.say("Rename", "Renombrar"), false, .Name(.Rename))
+            tool(mut v, app.shade, "erase", l.say("Delete", "Borrar"), false, .Doom)
         }
-        ui.kit.divider_h(mut v, "d", .Dark)
+        ui.kit.divider_h(mut v, "d", app.shade.kit())
         v.scroll("tree", ui.Box { w: .Fill, h: .Fill }) { mut v =>
             v.stack("rows", ui.Box { w: .Fill }) { mut v =>
                 v.col("names", ui.Box { w: .Fill }) { mut v =>
@@ -1451,13 +1622,15 @@ fn draw_tree(app: App, mut v: ui.View<Msg>) {
                         let current = r.path == on
                         let st = v.style(ui.Style {
                             pad: ui.Insets { left: FILE_NAME + r.depth.to_f32() * 14.0, top: 3.0, right: 8.0, bottom: 3.0 }
-                            bg: .Some(if current { rgb(0x2f4870u32) } else if r.path == here { rgb(0x2b2b31u32) } else { ui.Color.clear() })
-                            hover_bg: .Some(rgb(if current { 0x365280u32 } else { 0x27272au32 }))
-                            color: .Some(rgb(if r.dir { 0xf4f4f5u32 } else { 0xc8c8ceu32 }))
+                            bg: .Some(if current { app.shade.rgb(0x2f4870u32) } else if r.path == here { app.shade.rgb(0x2b2b31u32) } else { ui.Color.clear() })
+                            hover_bg: .Some(app.shade.rgb(if current { 0x365280u32 } else { 0x27272au32 }))
+                            color: .Some(app.shade.rgb(if r.dir { 0xf4f4f5u32 } else { 0xc8c8ceu32 }))
                             font: ui.Font.sized(12.5, ui.FACE_REGULAR)
                             text_align: .Some(.Left)
                         })
                         v.button_box(r.path, r.name, .Fill, .Fixed { pt: FILE_ROW }, st, if r.dir { .Fold(r.path.clone()) } else { .Open(r.path.clone()) })
+                        // Con Ctrl, en la otra mitad.
+                        if !r.dir { v.on_input { move e => if e.mods.cmd && e.kind is .Down { button: .Left, .. } { .Send(.Beside(r.path.clone())) } else { .Pass } } }
                         // Lo que el icono dice a la vista, para un lector de pantalla.
                         if r.dir { v.describe(if r.open { ui.EXPANDED } else { 0u8 }, if r.open { l.say("open folder", "carpeta abierta") } else { l.say("closed folder", "carpeta cerrada") }) }
                     }
@@ -1489,35 +1662,67 @@ fn tab_name(app: App, i: u64) -> str {
     d.name.clone()
 }
 
-fn draw_tabs(app: App, mut v: ui.View<Msg>) {
+/// Lo que ocupa una pestaña además de su nombre: lo que hay a sus lados, y la cruz para cerrarla.
+const TAB_MORE: f32 = 42.0
+
+/// Las pestañas de cada mitad encima de ella, y el botón para tener dos o solo una.
+fn draw_tabs(app: App, mut v: ui.View<Msg>, w: f32) {
+    let l = app.lang
+    let room = w - PARTER
     v.row("tabs", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
-        for i in 0..app.docs.len() {
-            let current = i == app.active
-            let st = v.style(ui.Style { bg: .Some(if current { rgb(0x111113u32) } else { ui.Color.clear() }) })
-            v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
-                let name = v.style(ui.Style {
-                    pad: ui.Insets { left: 14.0, top: 8.0, right: 6.0, bottom: 8.0 }
-                    bg: .Some(ui.Color.clear())
-                    color: .Some(rgb(if current { 0xf4f4f5u32 } else { 0xa1a1aau32 }))
-                    font: ui.Font.sized(12.5, ui.FACE_REGULAR)
-                })
-                let dot = if app.docs[i].buf.dirty() { "● " } else { "" }
-                v.button_styled("pick", "${dot}${tab_name(app, i)}", name, .Pick(i))
-                let close = v.style(ui.Style {
-                    pad: ui.Insets.xy(7.0, 3.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(rgb(0x3f3f46u32))
-                    color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
-                })
-                v.button_styled("close", "×", close, .Close(i))
-                v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        if app.split is .Some(_) {
+            let (left, _) = app.widths(w)
+            v.row("left", ui.Box { w: .Fixed { pt: left + SEAM }, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, false, left) }
+            v.row("right", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, true, room - left - SEAM) }
+        } else { v.row("one", ui.Box { w: .Fill, h: .Fill, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v => half_tabs(app, mut v, false, room) } }
+        if app.docs.len() > 0 {
+            v.row("part", ui.Box { w: .Fixed { pt: PARTER }, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                if app.split is .Some(_) { tool(mut v, app.shade, "whole", l.say("Join", "Juntar"), true, .Whole) } else { tool(mut v, app.shade, "split", l.say("Split", "Partir"), false, .Split) }
             }
         }
     }
 }
 
-fn draw_empty(mut v: ui.View<Msg>, h: f32, l: Lang) {
+/// Las pestañas de una mitad que tiene `room` para ellas. Si no caben, las primeras se dejan fuera hasta que
+/// quepa la que está a la vista.
+fn half_tabs(app: App, mut v: ui.View<Msg>, right: bool, room: f32) {
+    if app.docs.is_empty() { return }
+    let shown = app.shown(right)
+    let font = ui.Font.sized(12.5, ui.FACE_REGULAR)
+    let names: Vec<str> = []
+    let used: f32 = 0.0
+    let from = shown + 1
+    for i in 0..app.docs.len() { names.push(if app.docs[i].on(right) { "${if app.docs[i].buf.dirty() { "● " } else { "" }}${tab_name(app, i)}" } else { "" }) }
+    while from > 0 {
+        if app.docs[from - 1].on(right) {
+            used += v.measure_text(names[from - 1], font) + TAB_MORE
+            if used > room && from <= shown { break }
+        }
+        from -= 1
+    }
+    for i in from..app.docs.len() {
+        if !app.docs[i].on(right) { continue }
+        let current = i == shown
+        // Donde está la escritura, el nombre a la vista es el que más brilla.
+        let color = if !current { 0xa1a1aau32 } else if right == app.right() { 0xf4f4f5u32 } else { 0xc8c8ceu32 }
+        let st = v.style(ui.Style { bg: .Some(if current { app.shade.rgb(0x111113u32) } else { ui.Color.clear() }) })
+        v.row_ix(i, ui.Box { w: .Hug, h: .Fill, align: .Center, style: st }) { mut v =>
+            let name = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 8.0, right: 6.0, bottom: 8.0 }, bg: .Some(ui.Color.clear()), color: .Some(app.shade.rgb(color)), font })
+            v.button_styled("pick", names[i], name, .Pick { tab: i, right })
+            let close = v.style(ui.Style {
+                pad: ui.Insets.xy(7.0, 3.0), radius: 4.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(app.shade.rgb(0x3f3f46u32))
+                color: .Some(app.shade.rgb(0x8b8b95u32)), font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+            })
+            v.button_styled("close", "×", close, .Close { tab: i, right })
+            v.spacer("gap", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        }
+    }
+}
+
+fn draw_empty(mut v: ui.View<Msg>, hue: Shade, h: f32, l: Lang) {
     v.col("empty", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
-        let title = label_style(mut v, 0xd4d4d8u32, 15.0)
-        let text = label_style(mut v, 0x8b8b95u32, 13.0)
+        let title = label_style(mut v, hue, 0xd4d4d8u32, 15.0)
+        let text = label_style(mut v, hue, 0x8b8b95u32, 13.0)
         v.text("a", l.say("No file is open", "No hay ningún archivo abierto"), title)
         v.text("b", l.say("Pick one from the list on the left.", "Elige uno en la lista de la izquierda."), text)
     }
@@ -1553,22 +1758,22 @@ fn draw_hits(app: App, s: Search, mut v: ui.View<Msg>, w: f32, area: Area) {
     let count = s.hits.len()
     let max = count.saturating_sub(fit_rows())
     let top = std.num.min<u64>(app.hits_top, max)
-    let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x111113u32)) })
     v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: OUT_BODY } }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             let slot = Slot { y: 0.0, left: 0.0, first: 0, last: (w / cell).to_u64() + 1, cell }
             for i in top..std.num.min<u64>(top + fit_rows() + 1, count) {
                 let h = s.hits[i]
                 let y = (i - top).to_f32() * OUT_LINE + 4.0
-                if app.hit == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, OUT_LINE), fill: rgb(0x26262cu32) }) }
+                if app.hit == .Some(i) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, OUT_LINE), fill: app.shade.rgb(0x26262cu32) }) }
                 let place = "${relative(app.tree.root, h.path)}:${h.line + 1}"
                 let from = visual(place, place.len()) + 2
                 let a = visual_from(h.text, 0, h.at, from)
                 let z = visual_from(h.text, h.at, std.num.min<u64>(h.at + s.what.len(), h.text.len()), a)
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + a.to_f32() * cell, y + 1.0, (z - a).to_f32() * cell, OUT_LINE - 2.0), fill: rgb(if h.sure { 0x5a4a1cu32 } else { 0x33333bu32 }), radius: 2.0 })
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + a.to_f32() * cell, y + 1.0, (z - a).to_f32() * cell, OUT_LINE - 2.0), fill: app.shade.rgb(if h.sure { 0x5a4a1cu32 } else { 0x33333bu32 }), radius: 2.0 })
                 let line = Slot { y: y - (LINE - OUT_LINE) / 2.0, ..slot }
-                let _ = paint_span(mut v, place, 0, place.len(), 0, line, rgb(if h.sure { 0x6cb6ffu32 } else { 0x8b8b95u32 }))
-                let _ = paint_span(mut v, h.text, 0, h.text.len(), from, line, rgb(if h.sure { 0xd4d4d8u32 } else { 0x8b8b95u32 }))
+                let _ = paint_span(mut v, place, 0, place.len(), 0, line, app.shade.rgb(if h.sure { 0x6cb6ffu32 } else { 0x8b8b95u32 }))
+                let _ = paint_span(mut v, h.text, 0, h.text.len(), from, line, app.shade.rgb(if h.sure { 0xd4d4d8u32 } else { 0x8b8b95u32 }))
             }
         }
     }
@@ -1595,16 +1800,16 @@ fn wheel_to(top: u64, dy: f32, max: u64) -> u64 {
 fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
     let cell = area.cell
     v.row("out-bar", ui.Box { w: .Fill, h: .Fixed { pt: OUT_HEAD }, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        let head = v.style(ui.Style { color: .Some(rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
+        let head = v.style(ui.Style { color: .Some(app.shade.rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD) })
         let title = if app.watch.phase is .Stopped { app.lang.say("Output — the program is stopped", "Salida — el programa está detenido") } else if app.running { app.lang.say("Output — running…", "Salida — en marcha…") } else { app.lang.say("Output", "Salida") }
         if app.search is .Some(s) {
-            tool(mut v, "output", title, !app.show_hits, .Panel { hits: false })
-            tool(mut v, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
-            if app.show_hits && !(s.sought is .Text) { v.text("told", told_of(s, app.lang), v.style(ui.Style { color: .Some(rgb(0x8b8b95u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) }
-            if app.show_hits && s.sought is .Swept && app.sweep is .Some(done) { tool(mut v, "turn", if done.undone { app.lang.say("Do it again", "Volver a hacerlo") } else { app.lang.say("Undo", "Deshacer") }, false, .TurnSweep) }
+            tool(mut v, app.shade, "output", title, !app.show_hits, .Panel { hits: false })
+            tool(mut v, app.shade, "hits", "${app.lang.say("Found", "Encontrado")}  ${s.hits.len()}", app.show_hits, .Panel { hits: true })
+            if app.show_hits && !(s.sought is .Text) { v.text("told", told_of(s, app.lang), v.style(ui.Style { color: .Some(app.shade.rgb(0x8b8b95u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) })) }
+            if app.show_hits && s.sought is .Swept && app.sweep is .Some(done) { tool(mut v, app.shade, "turn", if done.undone { app.lang.say("Do it again", "Volver a hacerlo") } else { app.lang.say("Undo", "Deshacer") }, false, .TurnSweep) }
         } else { v.text("t", title, head) }
         v.space()
-        ui.kit.button(mut v, "copy", app.lang.say("Copy", "Copiar"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, .OutCopy)
+        ui.kit.button(mut v, "copy", app.lang.say("Copy", "Copiar"), ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, app.shade.kit(), .OutCopy)
     }
     if app.show_hits && app.search is .Some(s) {
         draw_hits(app, s, mut v, w, area)
@@ -1620,14 +1825,14 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, area: Area) {
     let fit = ((body - 6.0) / OUT_LINE).to_u64()
     let max = count.saturating_sub(fit)
     let top = if app.out_follow { max } else { std.num.min<u64>(app.out_top, max) }
-    let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x111113u32)) })
     v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: body } }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             for i in top..std.num.min<u64>(top + fit + 1, count) {
                 let p = rows[i]
                 let line = app.console.lines[p.line]
                 let s = Slot { y: 0.0, left: 0.0, first: 0, last: 100000, cell }
-                let _ = paint_row(mut v, line, p, (i - top).to_f32() * OUT_LINE + 4.0, s, rgb(line_color(line)))
+                let _ = paint_row(mut v, line, p, (i - top).to_f32() * OUT_LINE + 4.0, s, app.shade.rgb(line_color(line)))
             }
         }
     }
@@ -1655,8 +1860,8 @@ fn paint_row(mut v: ui.View<Msg>, line: str, p: Piece, y: f32, s: Slot, color: u
 
 fn draw_status(app: App, mut v: ui.View<Msg>) {
     v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: STATUS }, align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
-        let loud = label_style(mut v, 0xf47067u32, 11.5)
+        let quiet = label_style(mut v, app.shade, 0x8b8b95u32, 11.5)
+        let loud = label_style(mut v, app.shade, 0xf47067u32, 11.5)
         if app.docs.len() > 0 {
             let d = app.docs[app.active]
             let col = std.text.char_count(d.buf.lines[d.buf.caret.line][0..d.buf.caret.col]) + 1
@@ -1668,14 +1873,14 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
         if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
-            else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, 0xe6c66cu32, 11.5) }) }
+            else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, app.shade, 0xe6c66cu32, 11.5) }) }
             else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
             else if flag is .Some(i) {
                 let f = app.docs[app.active].buf.flags[i]
-                v.text("fault", brief_to(f.text, 110), if f.advice { label_style(mut v, 0xe6c66cu32, 11.5) } else { loud })
+                v.text("fault", brief_to(f.text, 110), if f.advice { label_style(mut v, app.shade, 0xe6c66cu32, 11.5) } else { loud })
             }
             else { v.text("credit", CREDIT, quiet) }
-        if app.insight.root is .Some(_) { draw_live(mut v, app.lang, app.insight, app.busy()) }
+        if app.insight.root is .Some(_) { draw_live(mut v, app.shade, app.lang, app.insight, app.busy()) }
     }
 }
 
@@ -1692,10 +1897,10 @@ fn live_state(l: Lang, n: Insight) -> str {
 }
 
 /// Si los errores salen al escribir. Al pulsarlo se activan o se desactivan.
-fn draw_live(mut v: ui.View<Msg>, l: Lang, n: Insight, blocked: bool) {
+fn draw_live(mut v: ui.View<Msg>, hue: Shade, l: Lang, n: Insight, blocked: bool) {
     let state = live_state(l, n)
     v.row("live", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
-        let quiet = label_style(mut v, 0x8b8b95u32, 11.5)
+        let quiet = label_style(mut v, hue, 0x8b8b95u32, 11.5)
         v.text("state", "${l.say("Live errors:", "Errores al momento:")} ${state}", quiet)
         v.on_input { move e => if !blocked && e.kind is .Down { button: .Left, .. } { .Send(.Live) } else { .Pass } }
     }
@@ -1736,15 +1941,15 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             )
         }
     }
-    ui.kit.dialog(mut v, "ask", true, title, .Dark, .Reply(.Cancel)) { mut v => draw_choices(mut v, text, yes, no, l) }
+    ui.kit.dialog(mut v, "ask", true, title, app.shade.kit(), .Reply(.Cancel)) { mut v => draw_choices(mut v, app.shade, text, yes, no, l) }
 }
 
-fn draw_choices(mut v: ui.View<Msg>, text: str, yes: str, no: str, l: Lang) {
-    let st = label_style(mut v, 0xc8c8ceu32, 13.0)
+fn draw_choices(mut v: ui.View<Msg>, hue: Shade, text: str, yes: str, no: str, l: Lang) {
+    let st = label_style(mut v, hue, 0xc8c8ceu32, 13.0)
     v.text("text", text, st)
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, .Dark, .Reply(.Save))
-        if !no.is_empty() { ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, .Dark, .Reply(.Discard)) }
-        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, .Dark, .Reply(.Cancel))
+        ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .Reply(.Save))
+        if !no.is_empty() { ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, hue.kit(), .Reply(.Discard)) }
+        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .Reply(.Cancel))
     }
 }

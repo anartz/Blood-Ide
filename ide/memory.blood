@@ -12,16 +12,23 @@ const MOST_TABS: u64 = 40
 /// Un archivo más largo que esto no lo ha escrito Fleam.
 const MOST_MEMORY: u64 = 1000000
 
-/// La última carpeta que se abrió es la primera.
-pub struct Memory { letter: f32 = USUAL, folders: Vec<Past> = [] }
+/// La última carpeta que estuvo abierta es la primera. `tastes` es lo que se ha elegido en los ajustes, y `helper` la
+/// línea del último asistente que se arrancó.
+pub struct Memory { tastes: Tastes = Tastes {}, helper: str = "", folders: Vec<Past> = [] }
 
-/// Una carpeta como se dejó. `active` es la pestaña a la vista, y `given` los argumentos de sus programas.
+/// Una carpeta como se dejó. `active` es la pestaña a la vista, y `given` los argumentos de sus programas. Con dos
+/// mitades, `active` es donde estaba la escritura, y `split.other` la pestaña a la vista en la otra.
 @derive(Eq)
-pub struct Past { root: str, tabs: Vec<Tab> = [], active: u64 = 0, given: Vec<Given> = [] }
+pub struct Past { root: str, tabs: Vec<Tab> = [], active: u64 = 0, given: Vec<Given> = [], split: Option<Split> = .None }
 
-/// Un archivo abierto: dónde estaba el cursor, y la primera línea que se veía entera.
+/// Un sitio de un archivo: dónde estaba el cursor, y la primera línea que se veía entera.
+@derive(Copy, Eq)
+pub struct Spotted { line: u64, col: u64, top: u64 }
+
+/// Un archivo abierto y su sitio. Está en la mitad de la derecha o, si está en las dos, `there` es su sitio en
+/// la que no tenía la escritura.
 @derive(Eq)
-pub struct Tab { path: str, line: u64, col: u64, top: u64 }
+pub struct Tab { path: str, line: u64, col: u64, top: u64, right: bool = false, there: Option<Spotted> = .None }
 
 /// Dónde se guarda, si hay dónde.
 pub fn memory_file() -> Option<str> needs { std.sys.Env } {
@@ -41,14 +48,25 @@ pub fn memory_file() -> Option<str> needs { std.sys.Env } {
 /// Una ruta que cabe en una línea del archivo.
 fn keepable(path: str) -> bool { is_abs(path) && !path.contains("\n") && !path.contains("\r") }
 
+/// Una línea que arranca un asistente y cabe en una del archivo.
+fn fits_line(line: str) -> bool { !line.trim().is_empty() && line.len() <= MOST_GIVEN && !line.contains("\n") && !line.contains("\r") }
+
 pub fn Memory.text(m: Memory) -> str {
-    let out = "${MEMORY_HEAD}\nletter ${m.letter.to_u64()}\n"
+    let out = "${MEMORY_HEAD}\nletter ${m.tastes.letter.to_u64()}\n"
+    if m.tastes.shade is .Light { out.push("colours light\n") }
+    if m.tastes.tongue is .Some(l) { out.push("language ${if l is .Es { "es" } else { "en" }}\n") }
+    if !m.tastes.live { out.push("live off\n") }
+    if !m.tastes.hints { out.push("suggestions off\n") }
+    if !m.helper.is_empty() { out.push("assistant ${m.helper}\n") }
     for f in m.folders {
         out.push("folder ${f.root}\n")
         for g in f.given { out.push("program ${g.at}\ngiven ${g.text}\n") }
+        if f.split is .Some(s) { out.push("split ${if s.right { "right" } else { "left" }} ${(s.share * 1000.0 + 0.5).to_u64()}\n") }
         for i in 0..f.tabs.len() {
             let t = f.tabs[i]
             out.push("${if i == f.active { "active" } else { "tab" }} ${t.line + 1} ${t.col} ${t.top + 1} ${t.path}\n")
+            if t.there is .Some(p) { out.push("both ${p.line + 1} ${p.col} ${p.top + 1}\n") } else if t.right { out.push("on right\n") }
+            if f.split is .Some(s) && s.other == i { out.push("shown there\n") }
         }
     }
     out
@@ -69,7 +87,17 @@ pub fn Memory.read(text: str) -> Memory {
         let at = line.find(" ") catch { std.NotFound { .. } => continue }
         let (word, rest) = (line[0..at].clone(), line[at + 1..line.len()].clone())
         if word == "letter" {
-            if count_in(rest) is .Some(n) { m.letter = std.f32.clamp(n.to_f32(), SMALL, BIG) }
+            if count_in(rest) is .Some(n) { m.tastes.letter = std.f32.clamp(n.to_f32(), SMALL, BIG) }
+        } else if word == "colours" {
+            m.tastes.shade = if rest == "light" { .Light } else { .Dark }
+        } else if word == "language" {
+            m.tastes.tongue = if rest == "es" { .Some(.Es) } else if rest == "en" { .Some(.En) } else { .None }
+        } else if word == "live" {
+            m.tastes.live = rest != "off"
+        } else if word == "suggestions" {
+            m.tastes.hints = rest != "off"
+        } else if word == "assistant" {
+            if m.folders.is_empty() && fits_line(rest) { m.helper = move rest }
         } else if word == "folder" {
             if m.folders.len() == MOST_FOLDERS { break }
             if keepable(rest) { m.folders.push(Past { root: move rest }) }
@@ -81,6 +109,14 @@ pub fn Memory.read(text: str) -> Memory {
             if m.folders.is_empty() || at.is_empty() || rest.trim().is_empty() || rest.len() > MOST_GIVEN || arguments_in(rest) is .None { continue }
             let k = m.folders.len() - 1
             if m.folders[k].given.len() < MOST_PROGRAMS && !m.folders[k].given.any({ g => g.at == at }) { m.folders[k].given.push(Given { at: move at, text: move rest }) }
+        } else if m.folders.len() > 0 && word == "split" && (rest.starts_with("left ") || rest.starts_with("right ")) {
+            let k = m.folders.len() - 1
+            let right = rest.starts_with("right ")
+            let from: u64 = if right { 6 } else { 5 }
+            // La otra pestaña no se sabe hasta que llega su línea.
+            if count_in(rest[from..rest.len()]) is .Some(n) && n <= 1000 { m.folders[k].split = .Some(Split { right, other: MOST_TABS, share: n.to_f32() / 1000.0 }) }
+        } else if m.folders.len() > 0 && (word == "on" || word == "both" || word == "shown") {
+            m.folders[m.folders.len() - 1].read_half(word, rest)
         } else if (word == "tab" || word == "active") && m.folders.len() > 0 {
             let .Some(t) = read_tab(rest) else { continue }
             let k = m.folders.len() - 1
@@ -89,23 +125,57 @@ pub fn Memory.read(text: str) -> Memory {
             m.folders[k].tabs.push(move t)
         }
     }
+    for f in mut m.folders { f.halve() }
     m
 }
 
 /// Una pestaña: tres números y una ruta, que puede llevar espacios.
 fn read_tab(text: str) -> Option<Tab> {
+    let (p, at) = read_spotted(text)?
+    if at >= text.len() { return .None }
+    let path = text[at..text.len()].clone()
+    if !keepable(path) { return .None }
+    .Some(Tab { path: move path, line: p.line, col: p.col, top: p.top })
+}
+
+/// Tres números y dónde empieza lo que viene detrás de ellos.
+fn read_spotted(text: str) -> Option<(Spotted, u64)> {
     let n: [u64; 3] = [0; 3]
     let at: u64 = 0
     for i in 0..3u64 {
+        if at > text.len() { return .None }
         let end = at
         while end < text.len() && text.byte(end) != ' ' { end += 1 }
-        if end == text.len() { return .None }
         n[i] = count_in(text[at..end])?
         at = end + 1
     }
-    let path = text[at..text.len()].clone()
-    if n[0] == 0 || n[2] == 0 || !keepable(path) { return .None }
-    .Some(Tab { path: move path, line: n[0] - 1, col: n[1], top: n[2] - 1 })
+    if n[0] == 0 || n[2] == 0 { return .None }
+    .Some((Spotted { line: n[0] - 1, col: n[1], top: n[2] - 1 }, at))
+}
+
+/// Lo que dice una línea de las mitades en las que está la última pestaña.
+fn Past.read_half(mut f: Past, word: str, rest: str) {
+    let n = f.tabs.len()
+    if n == 0 { return }
+    if word == "on" { f.tabs[n - 1].right = rest == "right" }
+        else if word == "both" { if read_spotted(rest) is .Some((p, _)) { f.tabs[n - 1].there = .Some(p) } }
+        else if f.split is .Some(s) { f.split = .Some(Split { other: n - 1, ..s }) }
+}
+
+/// Si esa pestaña está en esa mitad.
+fn Past.has(f: Past, i: u64, right: bool) -> bool { i < f.tabs.len() && (f.tabs[i].there is .Some(_) || f.tabs[i].right == right) }
+
+/// Dos mitades necesitan una pestaña a la vista en cada una. Si no es eso lo que hay, hay una sola mitad.
+fn Past.halve(mut f: Past) {
+    if f.split is .Some(s) {
+        if f.has(f.active, s.right) && f.has(s.other, !s.right) {
+            // En cuál está solo se dice de las que están en una sola.
+            for t in mut f.tabs { if t.there is .Some(_) { t.right = false } }
+            return
+        }
+    }
+    f.split = .None
+    for t in mut f.tabs { t.right = false; t.there = .None }
 }
 
 /// Cómo está ahora la carpeta. Solo cuentan los archivos que están en ella: los de otra, abiertos desde
@@ -117,8 +187,11 @@ fn App.past(app: App) -> Past {
         let d = app.docs[i]
         if !within(d.path, app.tree.root) || !keepable(d.path) || p.tabs.len() == MOST_TABS { continue }
         if i == app.active { p.active = p.tabs.len() }
-        p.tabs.push(Tab { path: d.path.clone(), line: d.buf.caret.line, col: d.buf.caret.col, top: std.f32.ceil(d.top).to_u64() })
+        if app.split is .Some(s) && i == s.other { p.split = .Some(Split { other: p.tabs.len(), ..s }) }
+        let there: Option<Spotted> = if d.buf.other is .Some(e) { .Some(Spotted { line: e.caret.line, col: e.caret.col, top: std.f32.ceil(e.top).to_u64() }) } else { .None }
+        p.tabs.push(Tab { path: d.path.clone(), line: d.buf.caret.line, col: d.buf.caret.col, top: std.f32.ceil(d.top).to_u64(), right: d.right, there })
     }
+    p.halve()
     p
 }
 
@@ -129,11 +202,13 @@ pub fn recall(file: str) -> Memory needs { std.sys.Fs } {
 }
 
 /// Apunta cómo está todo, y dice si ha podido. Antes se vuelve a leer el archivo: puede haber escrito en él
-/// otra ventana. Quien abre un archivo suelto no ha abierto su carpeta: solo se guarda el tamaño de la
+/// puede haber escrito en él, y de lo que se elige en los ajustes solo se escribe lo que ha cambiado en esta desde
+/// `had`. Quien abre un archivo suelto no ha abierto su carpeta: solo se escribe lo que es de todas ellas
 /// letra.
-pub fn remember(app: App, file: str) -> bool needs { std.sys.Fs } {
+pub fn remember(app: App, file: str, had: Option<Tastes> = .None) -> bool needs { std.sys.Fs } {
     let m = recall(file)
-    m.letter = app.letter
+    m.tastes = if had is .Some(h) { app.tastes().over(m.tastes, h) } else { app.tastes() }
+    if fits_line(app.parley.command) { m.helper = app.parley.command.clone() }
     if app.settled && keepable(app.tree.root) {
         let others = std.mem.take(mut m.folders)
         m.folders.push(app.past())
@@ -147,7 +222,7 @@ pub fn remember(app: App, file: str) -> bool needs { std.sys.Fs } {
         text = m.text()
     }
     if parent(file) is .Some(dir) { std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false } }
-    try { store(file, text)? } catch { Trouble { .. } => return false }
+    try { store(file, text, true)? } catch { Trouble { .. } => return false }
     true
 }
 
@@ -155,16 +230,24 @@ pub fn remember(app: App, file: str) -> bool needs { std.sys.Fs } {
 /// Devuelve el que se veía.
 pub fn bring_back(mut app: App, m: Memory) -> Option<str> needs { std.sys.Fs } {
     let shown: Option<str> = .None
+    // Las mitades son solo para lo que eran.
+    let alone = app.docs.is_empty()
     for f in m.folders {
         if f.root != app.tree.root { continue }
         app.given = f.given.clone()
+        let places: Vec<Option<u64>> = []
         for i in 0..f.tabs.len() {
             let t = f.tabs[i]
-            if find_doc(app, t.path) is .Some(_) || stamp(t.path) is .None || !open_file(mut app, t.path) { continue }
+            if find_doc(app, t.path) is .Some(_) || stamp(t.path) is .None || !open_file(mut app, t.path) { places.push(.None); continue }
             let d = app.active
+            places.push(.Some(d))
             app.docs[d].buf.place(Pos { line: t.line, col: t.col }, false)
             app.docs[d].top = std.num.min<u64>(t.top, app.docs[d].buf.lines.len() - 1).to_f32()
             if i == f.active { shown = .Some(app.docs[d].path.clone()) }
+        }
+        if alone && f.split is .Some(s) {
+            part_again(mut app, f, s, places)
+            if app.split is .Some(_) { shown = .Some(app.docs[app.active].path.clone()) }
         }
     }
     // Lo que había sobre el texto, o destacaba en él, era de otro.
@@ -177,20 +260,39 @@ pub fn bring_back(mut app: App, m: Memory) -> Option<str> needs { std.sys.Fs } {
     shown
 }
 
+/// Parte la ventana como estaba. `places` es en qué sitio de la lista de documentos está ahora cada pestaña:
+/// algunos archivos pueden haberse ido.
+fn part_again(mut app: App, f: Past, s: Split, places: Vec<Option<u64>>) {
+    for i in 0..f.tabs.len() {
+        let .Some(d) = places[i] else { continue }
+        app.docs[d].right = f.tabs[i].right
+        let .Some(p) = f.tabs[i].there else { continue }
+        let at = app.docs[d].buf.clamp(Pos { line: p.line, col: p.col })
+        app.docs[d].buf.other = .Some(Eye { top: std.num.min<u64>(p.top, app.docs[d].buf.lines.len() - 1).to_f32(), caret: at, anchor: at })
+    }
+    let mine: Option<u64> = if places[f.active] is .Some(d) { .Some(d) } else { app.beside(0, s.right) }
+    let theirs: Option<u64> = if places[s.other] is .Some(d) { .Some(d) } else { app.beside(0, !s.right) }
+    if mine is .Some(a) && theirs is .Some(other) {
+        app.active = a
+        app.split = .Some(Split { other, ..s })
+    } else { one_half(mut app) }
+}
+
 /// Lo que tiene que cambiar para que merezca apuntarse antes del final.
 @derive(Eq)
-struct Outline { root: str, tabs: u64, active: u64, gave: u64 }
+struct Outline { tastes: Tastes, helper: str, root: str, tabs: u64, active: u64, gave: u64, split: Option<Split> }
 
-fn App.outline(app: App) -> Outline { Outline { root: app.tree.root.clone(), tabs: app.docs.len(), active: app.active, gave: app.gave } }
+fn App.outline(app: App) -> Outline { Outline { tastes: app.tastes(), helper: app.parley.command.clone(), root: app.tree.root.clone(), tabs: app.docs.len(), active: app.active, gave: app.gave, split: app.split } }
 
 /// Cuánto tienen que seguir igual las pestañas antes de eso, en nanosegundos: abrir varias es un solo cambio.
 const SETTLE_NS: u64 = 2000000000
 
 /// Quien lo apunta: cuando la ventana se cierra y, por si no llega a hacerlo, un poco después de que se abra
 /// se abre o se cierra, o cambian los argumentos de un programa.
-pub struct Keeper { file: Option<str>, seen: Outline, due: Option<u64> = .None }
+/// `had` es lo que había elegido la última vez que se escribió, o al abrirse la ventana.
+pub struct Keeper { file: Option<str>, seen: Outline, due: Option<u64> = .None, had: Option<Tastes> = .None }
 
-pub fn Keeper.new(app: App) -> Keeper needs { std.sys.Env } { Keeper { file: memory_file(), seen: app.outline() } }
+pub fn Keeper.new(app: App) -> Keeper needs { std.sys.Env } { Keeper { file: memory_file(), seen: app.outline(), had: .Some(app.tastes()) } }
 
 /// Mira cómo está todo. El bucle principal la llama sin parar.
 pub fn Keeper.look(mut k: Keeper, app: App, now: u64) needs { std.sys.Fs } {
@@ -205,7 +307,7 @@ pub fn Keeper.look(mut k: Keeper, app: App, now: u64) needs { std.sys.Fs } {
 pub fn Keeper.keep(mut k: Keeper, app: App) needs { std.sys.Fs } {
     k.due = .None
     // No poder no es motivo para molestar: la próxima vez empieza de cero.
-    if k.file is .Some(file) { let _ = remember(app, file) }
+    if k.file is .Some(file) { if remember(app, file, k.had) { k.had = .Some(app.tastes()) } }
 }
 
 /// Cambia a otra carpeta: la que había se apunta como está, y la otra recupera sus archivos.

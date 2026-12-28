@@ -9,7 +9,7 @@ de la ventana. Para Linux, Windows y Mac, en español y en inglés.
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
 
-![Fleam con su propio código abierto: la lista de archivos, cada uno con su icono, y lo que puede ir tras un punto](docs/captura.png)
+![Fleam con el código en dos mitades, lo que ha cambiado desde el último commit marcado en el margen, las pruebas en verde, y un asistente de mentira que pregunta si puede ejecutar algo](docs/captura.png)
 
 ## En qué equipos funciona
 
@@ -60,9 +60,10 @@ lleva el suyo.
 ## Usarlo
 
 La ventana sale en el idioma del sistema: español, también si está en catalán, euskera o gallego, e
-inglés en los demás casos. Para elegirlo tú, da a la variable `FLEAM_LANG` el valor `es` o `en`.
+inglés en los demás casos. Para elegirlo tú, usa los ajustes (Ctrl+,), o da a la variable `FLEAM_LANG` el
+valor `es` o `en`, que va antes que ellos.
 
-Fleam recuerda el tamaño de la letra y, de cada carpeta, los archivos que tenías abiertos y por dónde
+Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos y por dónde
 ibas en ellos. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
 Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
 `~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
@@ -86,8 +87,10 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Mayús+P | Todo lo que se puede hacer, escribiendo parte de cómo se llama. Cada cosa con sus teclas |
 | F7 | Comprobar (`blood check`) |
 | F8 | Probar (`blood test`) |
+| Mayús+F8, o un clic en su triángulo del margen | Probar solo aquella en la que está el cursor |
 | Mayús+F7 | Buscar lo que se puede mejorar (`blood lint`) |
 | F4, Mayús+F4 | Ir al siguiente error o consejo, esté en el archivo que esté, o al anterior |
+| Alt+F3, Mayús+Alt+F3 | Ir al siguiente cambio desde el último commit, o al anterior |
 | F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
 | Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
@@ -110,6 +113,9 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
+| Ctrl+2, Ctrl+1 | Ir a la mitad derecha del código, partiéndolo si está entero, o a la izquierda |
+| Ctrl+Mayús+A | Abrir el asistente, o ir a él |
+| Ctrl+, | Ajustes |
 | Ctrl+Q | Salir |
 
 Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca. No le hace falta ni el compilador ni que el código esté sin errores.
@@ -167,6 +173,36 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
+- Los ajustes (Ctrl+,) tienen los colores claros y oscuros, el tamaño de la letra, el idioma, y si los
+  errores y las sugerencias salen solos. Fleam los recuerda.
+- «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
+  estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
+  ellas para darle más sitio a una.
+- En una carpeta que lleva git, una marca junto al número de una línea dice que ha cambiado desde el último
+  commit. Púlsala para ver qué había antes y, si quieres, devolverlo, que Ctrl+Z lo deshace. Fleam lo lee de
+  los archivos del propio git y nunca lo arranca, así que da igual si está instalado.
+- Cada prueba tiene un triángulo en el margen, y un clic ejecuta esa sola. Se pone verde o rojo según salga
+  la prueba, también con F8, hasta que cambies el código.
+
+### Con un asistente
+
+«Asistente», o Ctrl+Mayús+A, abre una columna para trabajar con un asistente de IA: preguntarle por el
+código, o pedirle que lo escriba. Fleam no trae ninguno. Habla [ACP](https://agentclientprotocol.com), el
+protocolo que comparten editores y asistentes, con el que tengas instalado: Gemini CLI, GitHub Copilot,
+OpenCode, Qwen Code, goose, Mistral Vibe, Cursor, Junie, Auggie, Cline, o cualquier otro que lo hable,
+escribiendo lo que lo arranca. Codex no lo habla, así que Fleam tiene su propio puente con él, escrito en
+Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso queda entre él y tú.
+
+- Solo arranca cuando pulsas su botón, nunca al abrir una carpeta, y Fleam no guarda ninguna contraseña ni
+  clave.
+- **Es un programa con tus permisos, como cualquier otro que ejecutes.** Puede leer tus archivos, ejecutar
+  órdenes y enviar a su empresa lo que lee. Fleam no lo encierra: enseña lo que dice que hace, y te pasa sus
+  preguntas con la orden o el archivo entero.
+- Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
+  hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
+  todos. En los archivos abiertos también vale Ctrl+Z.
+- Algunos asistentes escriben en el disco por su cuenta. Eso no está en «Cambios»: Fleam recarga el archivo, y
+  git tiene lo demás.
 
 ## Lo que aún no hace
 
@@ -219,10 +255,23 @@ El código del IDE está en `ide/`:
 | `berths.blood` | Dónde compila cada sesión su programa, y quitar lo que dejó una que se cortó |
 | `dap.blood` | La conversación con `gdb` o `lldb` |
 | `values.blood` | Lo que un depurador dice de un valor, como lo escribe Blood |
+| `types.blood` | Lo que dicen los símbolos del programa de sus tipos, para comprobar lo que hace `lldb` con ellos |
 | `dwarf.blood` | Una corrección a los símbolos del programa, para que `lldb` enseñe sus variables |
 | `given.blood` | Los argumentos del programa, y lo que se le escribe |
 | `terminal.blood` | La terminal del programa que se depura |
 | `watching.blood` | El depurador en la ventana |
+| `halves.blood` | El código en dos mitades |
+| `settings.blood` | Los ajustes, y lo que cambia cada uno |
+| `shades.blood` | Los colores oscuros y los claros |
+| `trials.blood` | La marca de cada prueba, y ejecutar una sola |
+| `commits.blood` | Lo que era un archivo en el último commit, leído de los archivos del propio git |
+| `compare.blood` | Qué líneas cambian de un texto a otro |
+| `past.blood` | Las marcas de lo que ha cambiado desde el último commit |
+| `agent.blood` | La conversación con un asistente, en ACP |
+| `codex.blood` | El puente con Codex, que tiene su propio idioma |
+| `assistant.blood` | El programa de un asistente: encontrarlo, arrancarlo, terminarlo |
+| `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
+| `parley.blood`, `parley_view.blood` | El asistente en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
@@ -240,6 +289,7 @@ para terminarlo:
 | `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
 | `forge package` | Junta el IDE y el compilador |
 | `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia y pide permiso |
 | `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
 
 En el lenguaje de cada sistema queda solo lo que se ejecuta antes de que haya un Blood allí:

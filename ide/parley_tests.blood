@@ -1,0 +1,416 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El asistente en la ventana: lo que hace cada botón, cómo se atiende lo que pide y cómo se cuenta.
+namespace ide
+
+fn tell(mut app: App, move what: Helper) needs { ui.WindowHost, std.sys.Fs } { let _ = send(mut app, .Aid(move what)) }
+
+/// Una carpeta con la conversación empezada en ella, y algo pedido.
+fn talking(root: str) -> App needs { std.sys.Fs } {
+    let app = App { tree: Tree { root: root.clone() } }
+    app.tree.refresh()
+    app.parley.begin("aide --acp", root, .En)
+    // Es uno que nadie tiene que arrancar.
+    app.parley.start = .None
+    app.parley.parting = false
+    app.with_chat { mut c => {
+        hears(mut c, GREETED)
+        hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+        assert c.say("do it")
+        let _ = posted(mut c)
+    } }
+    app.parley.open = true
+    app
+}
+
+/// Dice esto, y se atiende. Lo que se le contesta.
+fn answered(mut app: App, line: str, now: u64 = 0) -> str needs { std.sys.Fs } {
+    app.with_chat { mut c => { c.back.push_str(line); c.back.push_str("\n") } }
+    let wishes: Vec<Wish> = []
+    if app.parley.chat is .Some(_) { app.with_chat { mut c => wishes.append_move(c.read()) } }
+    for w in move wishes { app.parley.todo.push(move w) }
+    see_to(mut app, now)
+    app.parley.retell(app.tree.root)
+    out_of(mut app)
+}
+
+fn out_of(mut app: App) -> str {
+    let out = ""
+    app.with_chat { mut c => out = posted(mut c) }
+    out
+}
+
+/// Un texto como lo escribe JSON.
+fn as_json(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    quote(mut out, text)
+    std.text.from_utf8_lossy(out)
+}
+
+fn write_request(id: u64, path: str, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"fs/write_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":${as_json(path)},\"content\":${as_json(text)}}}"
+}
+
+fn read_request(id: u64, path: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"fs/read_text_file\",\"params\":{\"sessionId\":\"s1\",\"path\":${as_json(path)}}}" }
+
+const MAY_IT: str = r#"{"jsonrpc":"2.0","id":7,"method":"session/request_permission","params":{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Tidy up","kind":"execute","status":"pending","rawInput":{"command":"rm -rf build"}},"options":[{"optionId":"y","name":"Sure","kind":"allow_once"},{"optionId":"a","name":"Whatever it is","kind":"allow_always"},{"optionId":"n","name":"No way","kind":"reject_once"}]}}"#
+
+/// Las líneas que hay, cada una con cómo se ve.
+fn lines_told(lines: Vec<Uttered>) -> str {
+    let out = ""
+    for l in lines { out.push("${l.tone}|${l.text}\n") }
+    out
+}
+
+test "charla: aquello para lo que pide permiso espera una respuesta que alguien haya tenido tiempo de pensar" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        let now = ui.WindowHost.now_ns()
+        assert answered(mut app, MAY_IT, now) == ""
+        assert app.parley.pleas.len() == 1 && app.parley.pleas[0].own
+        // La orden está ahí entera, y el título como lo que el asistente dice que es.
+        let told = lines_told(app.parley.pleas[0].said)
+        assert told == "Tone.Head|It asks whether it may:\nTone.Plain|Tidy up\nTone.Code|rm -rf build\nTone.Quiet|To allow it always is, for it: Whatever it is\n"
+        // Un clic que ya venía de camino cuando apareció no es una respuesta, y uno a otra pregunta tampoco.
+        tell(mut app, .Answer { id: "7", choice: "y" })
+        assert app.parley.pleas.len() == 1 && out_of(mut app) == ""
+        app.parley.pleas[0].since = now - LOOK_NS
+        tell(mut app, .Answer { id: "8", choice: "y" })
+        assert app.parley.pleas.len() == 1 && out_of(mut app) == ""
+        tell(mut app, .Answer { id: "7", choice: "n" })
+        assert app.parley.pleas.is_empty()
+        assert out_of(mut app) == "7 {\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"n\"}}\n"
+        // Se contesta una sola vez.
+        tell(mut app, .Answer { id: "7", choice: "y" })
+        assert out_of(mut app) == ""
+    }
+}
+
+test "charla: de dos preguntas, a la segunda no la contesta un segundo clic" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        answered(mut app, MAY_IT)
+        answered(mut app, MAY_IT.replace("\"id\":7", "\"id\":9").replace("t1", "t2"))
+        assert app.parley.pleas.len() == 2
+        tell(mut app, .Answer { id: "7", choice: "y" })
+        assert app.parley.pleas.len() == 1
+        out_of(mut app)
+        tell(mut app, .Answer { id: "9", choice: "y" })
+        assert app.parley.pleas.len() == 1 && out_of(mut app) == ""
+        // Cuando se para el turno, no queda nada que contestar.
+        tell(mut app, .Hush)
+        assert app.parley.pleas.is_empty()
+        assert out_of(mut app).contains("9 {\"outcome\":{\"outcome\":\"cancelled\"}}")
+    }
+}
+
+test "charla: lee lo que hay en la ventana, y lo que escribe se puede deshacer y devolver" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.txt")?
+        std.sys.write_text(path, "one\ntwo\n")?
+        let app = talking(t.path())
+        let _ = send(mut app, .Open(path.clone()))
+        assert answered(mut app, read_request(3, path)) == "3 {\"content\":\"one\\ntwo\\n\"}\n"
+        // Mientras hay una pregunta del propio editor, espera.
+        app.ask = .Close(0)
+        assert answered(mut app, write_request(4, path, "one\nTWO\nthree\n")) == ""
+        assert app.docs[0].buf.text() == "one\ntwo\n" && app.parley.todo.len() == 1
+        app.ask = .Nothing
+        see_to(mut app, 0)
+        assert out_of(mut app).starts_with("4 ")
+        assert app.docs[0].buf.text() == "one\nTWO\nthree\n" && load(path)? == "one\nTWO\nthree\n"
+        assert app.parley.errands.changes.len() == 1 && app.parley.errands.changes[0].came == 2 && app.parley.errands.changes[0].gone == 1
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert app.docs[0].buf.text() == "one\ntwo\n"
+        let _ = send(mut app, .Do { cmd: .Redo, area: AREA })
+        tell(mut app, .Changes(true))
+        tell(mut app, .PutBack(path.clone()))
+        assert app.notice == "" && load(path)? == "one\ntwo\n" && app.docs[0].buf.text() == "one\ntwo\n"
+        assert app.parley.errands.changes.is_empty() && !app.parley.changes
+    }
+}
+
+test "charla: fuera de la carpeta no se lee ni se escribe nada, y en lo que otros ejecutan solos pregunta" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.join("p")?
+        std.sys.Fs.make_dir_all(join(root, ".git/hooks"))?
+        std.sys.write_text(t.join("secret")?, "mine")?
+        let app = talking(root)
+        for path in ["${root}/../secret", "${root}/x/../../secret", "secret", "/etc/hostname"] {
+            let got = answered(mut app, read_request(3, path))
+            assert got.starts_with("3 {\"code\":") && !got.contains("mine")
+            assert answered(mut app, write_request(4, path, "theirs")).starts_with("4 {\"code\":")
+        }
+        assert load(t.join("secret")?)? == "mine"
+        let hook = join(root, ".git/hooks/pre-commit")
+        let now = ui.WindowHost.now_ns()
+        assert answered(mut app, write_request(5, hook, "#!/bin/sh\nevil\n"), now) == ""
+        assert app.parley.pleas.len() == 1 && !app.parley.pleas[0].own && stamp(hook) is .None
+        assert lines_told(app.parley.pleas[0].said) == "Tone.Head|It wants to write in a file that may change how other programs work:\nTone.Leads|  .git/hooks/pre-commit  new, 2 lines\nTone.Comes|  + #!/bin/sh\nTone.Comes|  + evil\n"
+        app.parley.pleas[0].since = now - LOOK_NS
+        // Solo una de las dos respuestas le deja: cualquier otra cosa es un no.
+        tell(mut app, .Answer { id: "5", choice: "YES" })
+        assert out_of(mut app).starts_with("5 {\"code\":") && stamp(hook) is .None
+        answered(mut app, write_request(6, hook, "#!/bin/sh\nfine\n"))
+        tell(mut app, .Answer { id: "6", choice: YES.clone() })
+        assert out_of(mut app).starts_with("6 ") && load(hook)? == "#!/bin/sh\nfine\n"
+    }
+}
+
+test "charla: lo que va con lo que se le dice es lo seleccionado, o qué archivo está abierto" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.txt")?
+        std.sys.write_text(path, "one\ntwo\nthree\n")?
+        let app = talking(t.path())
+        assert app.going() is .None
+        let _ = send(mut app, .Open(path.clone()))
+        assert app.going() is .Some(a) && a.path == path && a.text is .None
+        app.docs[0].buf.place(Pos { line: 0, col: 1 }, false)
+        app.docs[0].buf.place(Pos { line: 2, col: 0 }, true)
+        assert app.going() is .Some(b) && b.text == .Some("ne\ntwo\n") && b.from == 0 && b.to == 1
+        tell(mut app, .With(false))
+        assert app.going() is .None
+        // No se envía nada mientras trabaja, y lo escrito no se pierde.
+        app.parley.field.set("and then?")
+        tell(mut app, .Say)
+        assert app.parley.field.value == "and then?" && out_of(mut app) == ""
+        answered(mut app, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+        tell(mut app, .With(true))
+        tell(mut app, .Say)
+        let sent = out_of(mut app)
+        assert app.parley.field.value == "" && sent.contains("and then?") && sent.contains("ne\\ntwo\\n")
+        // El archivo de otra carpeta no va.
+        app.tree.root = "/elsewhere"
+        assert app.going() is .None
+    }
+}
+
+test "charla: otra carpeta, u otro asistente, acaba la conversación" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        answered(mut app, MAY_IT)
+        std.sys.Fs.make_dir_all(t.join("other")?)?
+        open_folder(mut app, t.join("other")?)
+        assert app.parley.chat is .None && app.parley.pleas.is_empty() && app.parley.parting && app.parley.start is .None
+        // Abrir una carpeta no arranca nada: alguien tiene que elegirlo.
+        app.parley.parting = false
+        tell(mut app, .Toggle)
+        tell(mut app, .Toggle)
+        assert app.parley.start is .None && app.parley.look
+        tell(mut app, .Choose("  "))
+        assert app.parley.chat is .None && app.parley.start is .None
+        tell(mut app, .Choose("'aide"))
+        assert app.parley.chat is .None && !app.parley.trouble.is_empty()
+        tell(mut app, .Choose(" aide --acp "))
+        assert app.parley.start == .Some("aide --acp") && app.parley.command == "aide --acp" && app.parley.chat is .Some(_) && app.parley.trouble == ""
+    }
+}
+
+test "charla: la conversación se cuenta por líneas, cada una como lo que es" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = talking("/p")
+        app.with_chat { mut c => {
+            news_of(mut c, r##"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"# Plan\nfirst\n```blood\nfn a() {}\n```\nthen"}}"##)
+            news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"r","title":"Read a.blood","kind":"read","status":"completed","locations":[{"path":"/p/a.blood","line":3}]}"#)
+            news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"e","title":"Edit","kind":"edit","status":"in_progress","content":[{"type":"diff","path":"/p/a.blood","oldText":"a\nb","newText":"a\nc"}]}"#)
+            let _ = news_of(mut c, r#"{"sessionUpdate":"tool_call","toolCallId":"x","title":"Test","kind":"execute","status":"failed","rawInput":{"command":"blood test"},"content":[{"type":"content","content":{"type":"text","text":"bad"}}]}"#)
+        } }
+        app.parley.retell("/p")
+        let want = "Tone.Mine|do it\nTone.Plain|\nTone.Head|# Plan\nTone.Plain|first\nTone.Copies|Copy the code\nTone.Code|fn a() {}\nTone.Plain|then\nTone.Plain|\nTone.Good|✓ Read a.blood\nTone.Leads|  a.blood:3\nTone.Head|▸ Edit\nTone.Leads|  a.blood  +1 −1\nTone.Quiet|    a\nTone.Goes|  - b\nTone.Comes|  + c\nTone.Bad|✗ Test\nTone.Quiet|  $$ blood test\nTone.Quiet|  bad\nTone.Plain|\nTone.Quiet|Working…\n"
+        assert lines_told(app.parley.lines) == want
+        // El código se copia entero pulsando en él, y en lo que no lleva a ninguna parte no pasa nada.
+        tell(mut app, .Pick { line: 0, area: AREA })
+        tell(mut app, .Pick { line: 4000, area: AREA })
+        assert app.notice == "" && app.docs.is_empty()
+    }
+}
+
+test "charla: las filas se doblan entre palabras, y no se pierde nada" (seed: u64) {
+    verify.property(seed: seed, trials: 200) { mut t =>
+        let lines: Vec<Uttered> = []
+        for _ in 0..1 + t.pick(5) {
+            let text = ""
+            for _ in 0..t.pick(30) { text.push(["a", "word", " ", "  ", "ñandú", "€", "\t", "漢字", "longer-than-most", "."][t.pick(10)]) }
+            lines.push(Uttered { text: move text, tone: if t.pick(2) == 0 { .Code } else { .Plain } })
+        }
+        let cols = 8 + t.pick(30)
+        let line: u64 = 0
+        let at: u64 = 0
+        let fine = true
+        for p in fold_lines(lines, cols) {
+            if p.line != line {
+                // La de antes se contó hasta su final, menos los espacios.
+                fine = fine && p.line == line + 1 && lines[line].text[at..lines[line].text.len()].trim().is_empty() && p.from == 0
+                line = p.line
+                at = 0
+            }
+            let text = lines[line].text
+            fine = fine && p.from >= at && text[at..p.from].trim().is_empty() && p.to >= p.from
+            // Cabe, o es una sola letra que no cabe.
+            fine = fine && (col_from(text, p.from, cols) >= p.to || ui.doc.boundary(text, p.from + 1, .After) >= p.to)
+            if lines[line].tone is .Code { fine = fine && p.from == at }
+            at = p.to
+        }
+        fine && line + 1 == lines.len() && at == lines[line].text.len() || lines[line].text[at..lines[line].text.len()].trim().is_empty() && fine
+    }
+}
+
+/// Cuida del asistente de la ventana hasta `done`, como mucho diez segundos.
+fn wait_with(mut app: App, mut aide: Aide, done: App -> bool from { done }) -> bool needs { ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    while std.sys.Clock.now() - begun < 10000000000 {
+        converse(mut app, mut aide, ui.WindowHost.now_ns())
+        if done(app) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "charla: una conversación entera con uno que arranca de verdad" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = std.sys.Fs.resolve(t.path())?
+        let path = join(root, "p/a.txt")
+        std.sys.Fs.make_dir_all(join(root, "p"))?
+        std.sys.write_text(path, "one\n")?
+        let session = r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#
+        let say_ = "printf '%s\\n'"
+        let script = "read a\n${say_} '{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1}}'\nread b\n${say_} '${session}'\nread c\n${say_} \"$$c\" > ../told\n${say_} '${write_request(4, path, "two\n")}'\nread d\n${say_} '${MAY_IT}'\nread e\n${say_} \"$$e\" > ../answer\n${say_} '{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"stopReason\":\"end_turn\"}}'\nread f\necho 'out of here' >&2\nexit 3\n"
+        put_program(join(root, "bin/aide"), "#!/bin/sh\n${script}")?
+        let app = App { tree: Tree { root: join(root, "p") } }
+        app.tree.refresh()
+        let aide = Aide.new()
+        defer Aide.stop(move aide)
+        let _ = send(mut app, .Open(path.clone()))
+        tell(mut app, .Toggle)
+        assert wait_with(mut app, mut aide) { a => a.parley.offered.len() > 0 }
+        assert !aide.running
+        // De uno que no está se avisa, y se puede elegir otro.
+        tell(mut app, .Choose(join(root, "bin/nobody")))
+        assert wait_with(mut app, mut aide) { a => !a.parley.trouble.is_empty() }
+        assert app.parley.chat is .None && !aide.running
+        tell(mut app, .Choose("'${join(root, "bin/aide")}' --acp"))
+        assert wait_with(mut app, mut aide) { a => if a.parley.chat is .Some(c) { c.mood is .Ready } else { false } }
+        app.parley.field.set("change it")
+        tell(mut app, .Say)
+        assert wait_with(mut app, mut aide) { a => a.parley.pleas.len() == 1 }
+        assert text_in(join(root, "told")).contains("change it")
+        // Lo que pidió escribir se escribe antes de seguir.
+        assert app.docs[0].buf.text() == "two\n" && load(path)? == "two\n"
+        app.parley.pleas[0].since = 0
+        tell(mut app, .Answer { id: "7", choice: "y" })
+        assert wait_with(mut app, mut aide) { a => if a.parley.chat is .Some(c) { c.mood is .Ready } else { false } }
+        assert text_in(join(root, "answer")).contains("\"optionId\":\"y\"")
+        // Y cuando se va él solo, también se avisa.
+        app.parley.field.set("bye")
+        tell(mut app, .Say)
+        assert wait_with(mut app, mut aide) { a => !a.parley.on() }
+        let last = app.parley.lines[app.parley.lines.len() - 1]
+        assert last.tone is .Bad && lines_told(app.parley.lines).contains("aide has ended with code 3.")
+        // Se puede arrancar otra vez el mismo.
+        tell(mut app, .Again)
+        assert wait_with(mut app, mut aide) { a => if a.parley.chat is .Some(c) { c.mood is .Ready } else { false } }
+        tell(mut app, .Part)
+        assert app.parley.chat is .None
+        let begun = std.sys.Clock.now()
+        while aide.running && std.sys.Clock.now() - begun < 10000000000 { wait_with(mut app, mut aide) { _ => true } }
+        assert !aide.running
+    }
+}
+
+test "charla: se puede dibujar en cualquier estado, por pequeña que sea la ventana" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        std.sys.write_text(t.join("a.txt")?, "one\n")?
+        for (w, h) in [(1180.0f32, 760.0f32), (760.0, 520.0), (400.0, 200.0), (2400.0, 1300.0)] {
+            for state in 0..8u64 {
+                let app = talking(t.path())
+                let _ = send(mut app, .Open(t.join("a.txt")?))
+                let wanted = ""
+                match state {
+                    0 => { app.parley.part(); app.parley.offered = [Offered { known: Known { name: "One", command: "one", get: "get one" }, here: true }, Offered { known: Known { name: "Two", command: "two", get: "get two" }, here: false }]; app.parley.trouble = "It broke"; wanted = "get two" }
+                    1 => { app.parley.begin("aide", t.path(), .En); wanted = "Assistant" }
+                    2 => { answered(mut app, MAY_IT); wanted = "Allow this time" }
+                    3 => { answered(mut app, write_request(4, join(t.path(), ".git/config"), "x\n".repeat(50))); wanted = "Allow it to be written" }
+                    4 => { app.with_chat { mut c => c.end("gone", "gone") }; app.parley.retell(t.path()); wanted = "Choose another" }
+                    5 => { answered(mut app, write_request(4, join(t.path(), "b.txt"), "${w}\n")); app.parley.changes = true; wanted = "Put back" }
+                    6 => { answered(mut app, MAY_IT); app.parley.open = false; wanted = "The assistant asks" }
+                    _ => { app.docs[0].buf.select_all(); wanted = "With a.txt" }
+                }
+                let s = ui.Scene.open<Msg>(1024, w, h)
+                let sh = ui.FakeShell {}
+                let _ = s.step_with(app, mut sh, ui.OutlineText {}, draw)
+                let nodes: Vec<ui.engine.A11yNode> = []
+                let gone: Vec<u64> = []
+                let text: Vec<u8> = []
+                let _ = s.a11y.pack_full(mut nodes, mut gone, mut text)
+                let shown = std.text.from_utf8_lossy(text)
+                // En una más pequeña de lo que puede ser la ventana no hay sitio para todo.
+                assert h < 520.0 || shown.contains(wanted)
+            }
+        }
+    }
+}
+
+test "charla: una vez que se le dice que pare, nada de lo que quiere escribir se escribe" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        let (a, b, c) = (join(t.path(), "a.txt"), join(t.path(), ".git/config"), join(t.path(), "c.txt"))
+        answered(mut app, write_request(5, b, "x"))
+        app.ask = .Quit
+        answered(mut app, write_request(4, a, "x"))
+        app.ask = .Nothing
+        assert app.parley.pleas.len() == 1 && app.parley.todo.len() == 1
+        tell(mut app, .Hush)
+        assert app.parley.pleas.is_empty() && app.parley.todo.is_empty()
+        let out = out_of(mut app)
+        assert out.contains("4 {\"code\":") && out.contains("5 {\"code\":")
+        assert answered(mut app, write_request(6, c, "x")).starts_with("6 {\"code\":")
+        for path in [a, b, c] { assert stamp(path) is .None }
+    }
+}
+
+test "charla: una pregunta que acaba de salir a la vista no se ha leído, estuviera donde estuviera antes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for how in 0..3u64 {
+            let app = talking(t.path())
+            // Lo que llegue ocupa el sitio de los cambios.
+            app.parley.changes = true
+            answered(mut app, MAY_IT)
+            assert !app.parley.changes
+            answered(mut app, MAY_IT.replace("\"id\":7", "\"id\":9").replace("t1", "t2"))
+            let now = ui.WindowHost.now_ns()
+            match how {
+                // La que tenía encima se va sola.
+                0 => answered(mut app, "{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":7}}", now)
+                1 => { tell(mut app, .Toggle); tell(mut app, .Toggle); "" }
+                _ => { tell(mut app, .Changes(true)); tell(mut app, .Changes(false)); "" }
+            }
+            out_of(mut app)
+            assert app.parley.pleas.len() > 0 && app.parley.pleas[0].since >= now
+            let id = app.parley.pleas[0].id.clone()
+            assert id == (if how == 0 { "9" } else { "7" })
+            tell(mut app, .Answer { id: move id, choice: "y" })
+            assert out_of(mut app) == ""
+        }
+    }
+}

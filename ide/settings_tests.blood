@@ -1,0 +1,149 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Pruebas de los ajustes: lo que cambia con ellos, las teclas del panel, y lo que se guarda para otro día.
+namespace ide
+
+fn tune(mut app: App, move what: Tuning) needs { ui.WindowHost, std.sys.Fs } { let _ = send(mut app, .Tune(move what)) }
+
+test "ajustes: lo que se elige cambia al momento, y solo eso" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, docs: [Doc.new("/p/a.blood", "fn held() { 1 }\nfn helper() { 2 }\n", .None)] }
+        assert app.tastes() == Tastes {}
+        // Con el panel cerrado no se elige nada.
+        tune(mut app, .Set { knob: .Shade, to: 1, area: AREA })
+        tune(mut app, .Shift { more: true, area: AREA })
+        assert app.tastes() == Tastes {} && !app.busy()
+        tune(mut app, .Open)
+        assert app.busy() && app.tuning == .Some(0) && !app.typing
+        tune(mut app, .Set { knob: .Shade, to: 1, area: AREA })
+        tune(mut app, .Set { knob: .Tongue, to: 2, area: AREA })
+        tune(mut app, .Set { knob: .Letter, to: 6, area: AREA })
+        assert app.tastes() == Tastes { shade: .Light, tongue: .Some(.Es), letter: 18.0 } && app.lang is .Es && app.tuning == .Some(1)
+        // El idioma del sistema es el que sea.
+        app.home = .Es
+        tune(mut app, .Set { knob: .Tongue, to: 1, area: AREA })
+        assert app.lang is .En
+        tune(mut app, .Set { knob: .Tongue, to: 0, area: AREA })
+        assert app.lang is .Es && app.tongue is .None
+        // Una opción que no hay.
+        let before = app.tastes()
+        for k in Knob.values() { tune(mut app, .Set { knob: k, to: 9, area: AREA }) }
+        assert app.tastes() == before
+        // Sin errores al momento, los que había se van; los demás se quedan.
+        app.docs[0].buf.flags = [Flag { line: 0, text: "live", advice: false, live: true }, Flag { line: 1, text: "of the last check", advice: false }]
+        tune(mut app, .Set { knob: .Live, to: 1, area: AREA })
+        assert !app.insight.wanted && app.docs[0].buf.flags.len() == 1 && app.docs[0].buf.flags[0].line == 1
+        // No se escribe nada detrás del panel, y el teclado vuelve al código cuando se cierra.
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert !app.docs[0].buf.dirty()
+        tune(mut app, .Close)
+        assert !app.busy() && app.typing
+        // No se abre encima de una pregunta.
+        app.ask = .Quit
+        tune(mut app, .Open)
+        assert app.tuning is .None
+    }
+}
+
+test "ajustes: sin sugerencias no hay ninguna hasta que se piden, y entonces siguen a la escritura" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.blood")?
+        std.sys.write_text(path, "fn held() { 1 }\nfn helper() { 2 }\n")?
+        let app = App { tree: Tree { root: t.path().clone() }, hints: false }
+        app.index.read_folder(t.path())
+        let _ = send(mut app, .Open(path.clone()))
+        let _ = send(mut app, .Do { cmd: .Go { to: .DocEnd, extend: false }, area: AREA })
+        for letter in ["h", "e", "l"] { let _ = send(mut app, .Type { text: letter.clone(), area: AREA }) }
+        assert app.docs[0].menu is .None && app.docs[0].buf.lines[2] == "hel"
+        let _ = send(mut app, .Do { cmd: .Complete, area: AREA })
+        assert app.docs[0].menu is .Some(m) && m.items.len() == 2
+        let _ = send(mut app, .Type { text: "p", area: AREA })
+        assert app.docs[0].menu is .Some(n) && n.items.len() == 1 && n.items[0].name == "helper"
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        let _ = send(mut app, .Type { text: "e", area: AREA })
+        assert app.docs[0].menu is .None
+        app.hints = true
+        let _ = send(mut app, .Type { text: "r", area: AREA })
+        assert app.docs[0].menu is .None
+        let _ = send(mut app, .Type { text: "\nhel", area: AREA })
+        assert app.docs[0].menu is .Some(_)
+    }
+}
+
+fn on_tuned(mut p: Pressed, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let out = cmds
+    match move msg {
+        .Tune(what) => on_tuning(mut p.app, move what, mut out)
+        _ => { p.asked.push("? ") }
+    }
+    out
+}
+
+test "ajustes: las flechas van de una a otra y las cambian, con el teclado en la que hay" {
+    let p = Pressed { app: App { tree: Tree { root: "/p" }, docs: [Doc.new("/p/a.txt", "one", .None)] } }
+    let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    if Deed.Settings.keys() is .Some((key, mods)) { w.input_with(mut p, .Key { key, mods }, draw_whole, on_tuned) }
+    // Los botones tienen el teclado cuando ya están a la vista.
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    assert p.app.tuning == .Some(0) && w.eph.focus == choice_button(0, 0)
+    let press: u64 = 0
+    // Al claro y no más allá, abajo a la letra, dos tamaños más y uno menos; hacia arriba desde la primera está la última.
+    for (key, row, focus, asked) in [
+        (ui.KeyIn.Right, 0u64, 1u64, Tastes { shade: .Light }), (.Right, 0, 1, Tastes { shade: .Light }), (.Down, 1, 2, Tastes { shade: .Light })
+        (.Right, 1, 3, Tastes { shade: .Light, letter: 14.0 }), (.Right, 1, 4, Tastes { shade: .Light, letter: 15.0 }), (.Left, 1, 3, Tastes { shade: .Light, letter: 14.0 })
+        (.Up, 0, 1, Tastes { shade: .Light, letter: 14.0 }), (.Up, 4, 0, Tastes { shade: .Light, letter: 14.0 }), (.Right, 4, 1, Tastes { shade: .Light, letter: 14.0, hints: false })
+        (.Down, 0, 1, Tastes { shade: .Light, letter: 14.0, hints: false }), (.Left, 0, 0, Tastes { letter: 14.0, hints: false }), (.Left, 0, 0, Tastes { letter: 14.0, hints: false })
+    ] {
+        w.input_with(mut p, .Key { key }, draw_whole, on_tuned)
+        assert p.app.tuning == .Some(row) && p.app.tastes() == asked && w.eph.focus == choice_button(row, focus)
+        press += 1
+    }
+    assert press == 12 && p.asked == ""
+    // El que tiene el teclado responde al Tab, y a que se le pulse.
+    w.input_with(mut p, .Key { key: .Tab }, draw_whole, on_tuned)
+    assert w.eph.focus == choice_button(0, 1)
+    w.input_with(mut p, .Key { key: .Enter }, draw_whole, on_tuned)
+    assert p.app.shade is .Light && p.app.tuning == .Some(0)
+    w.input_with(mut p, .Key { key: .Escape }, draw_whole, on_tuned)
+    assert p.app.tuning is .None && p.asked == ""
+}
+
+test "ajustes: desde un tamaño que no está en el panel, cada flecha va al de ese lado" {
+    for (size, less, more) in [(8.0f32, 11.0f32, 11.0f32), (17.0, 16.0, 18.0), (19.0, 18.0, 20.0), (32.0, 24.0, 24.0), (13.0, 12.0, 14.0), (24.0, 20.0, 24.0), (11.0, 11.0, 12.0)] {
+        for (on, wanted) in [(false, less), (true, more)] {
+            let app = App { tree: Tree { root: "/p" }, letter: size }
+            app.set_knob(.Letter, Knob.Letter.next(app.tastes(), on, SIZES.len()), AREA)
+            assert app.letter == wanted
+        }
+    }
+}
+
+test "ajustes: se guardan para otro día, y una ventana no deshace lo que ha elegido otra" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let file = t.join("memory.txt")?
+        let one = App { tree: Tree { root: rooted("one") }, settled: true }
+        let two = App { tree: Tree { root: rooted("two") }, settled: true }
+        let (a, b) = (Keeper { file: .Some(file.clone()), seen: one.outline(), had: .Some(one.tastes()) }, Keeper { file: .Some(file.clone()), seen: two.outline(), had: .Some(two.tastes()) })
+        one.shade = .Light
+        one.hints = false
+        a.look(one, 10)
+        a.look(one, 10 + SETTLE_NS)
+        assert recall(file).tastes == Tastes { shade: .Light, hints: false }
+        // La otra, abierta desde antes, solo ha cambiado la letra.
+        two.letter = 20.0
+        b.keep(two)
+        assert recall(file).tastes == Tastes { shade: .Light, hints: false, letter: 20.0 }
+        // Y lo que se elige es eso, aunque sea lo que había al principio.
+        one.shade = .Dark
+        a.keep(one)
+        assert recall(file).tastes == Tastes { hints: false, letter: 20.0 } && recall(file).folders.len() == 2
+        // Lo que uno más viejo no ha escrito, o no se conoce, es como si no se hubiera elegido nada.
+        assert Memory.read("fleam 1\nletter 14\ncolours pink\nlanguage fr\nlive maybe\nsuggestions\n").tastes == Tastes { letter: 14.0 }
+    }
+}

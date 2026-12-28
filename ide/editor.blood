@@ -20,11 +20,10 @@ pub fn code_font(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
 /// Cuánto mide una línea con una letra de ese tamaño: puntos enteros, para que las líneas se vean iguales.
 pub fn line_of(size: f32) -> f32 { std.f32.round(size * LINE / USUAL) }
 
-pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
-
 /// La zona visible del código; cuánto mide de ancho una letra, de alto una línea, y el tamaño de la letra. En puntos.
+/// Y si es la mitad de la derecha.
 @derive(Copy, Eq)
-pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL }
+pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL, right: bool = false }
 
 pub struct Doc {
     path: str
@@ -43,6 +42,10 @@ pub struct Doc {
     /// El corchete del cursor y el que hace pareja con él, y cómo estaban entonces el texto y el cursor.
     pair: Option<(Pos, Pos)> = .None
     paired: Option<(u64, Pos, Pos)> = .None
+    /// Cómo era en el último commit.
+    past: Since = Since {}
+    /// Su pestaña está en la mitad de la derecha. Con `buf.other`, tiene una en cada una.
+    right: bool = false
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
@@ -52,12 +55,12 @@ pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
     d
 }
 
-/// Prepara el coloreado hasta la primera línea visible.
+/// Prepara los colores hasta la primera línea visible, en la mitad en la que esté más abajo.
 pub fn Doc.prime(mut d: Doc) {
     let keep = d.buf.touched / STRIDE + 1
     if d.marks.len() > keep { d.marks.truncate(keep) }
     d.buf.touched = std.u64.MAX
-    let first = d.top.to_u64()
+    let first = std.f32.max(d.top, if d.buf.other is .Some(e) { e.top } else { 0.0 }).to_u64()
     let spans: Vec<syntax.Span> = []
     let parts: Vec<Part> = []
     while d.marks.len() * STRIDE <= first && d.marks.len() * STRIDE < d.buf.lines.len() {
@@ -72,10 +75,19 @@ fn Doc.bottom(d: Doc, area: Area) -> f32 {
     std.f32.max(d.buf.lines.len().to_f32() - (area.h - PAD) / area.line, 0.0)
 }
 
-pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
-    d.top = std.f32.clamp(d.top + dy / area.line, 0.0, d.bottom(area))
-    d.left = std.f32.max(d.left + dx / area.cell, 0.0)
+/// Por dónde va una vista del documento cuando se mueve tantos puntos.
+fn Doc.scrolled(d: Doc, e: Eye, dx: f32, dy: f32, area: Area) -> Eye {
+    Eye { top: std.f32.clamp(e.top + dy / area.line, 0.0, d.bottom(area)), left: std.f32.max(e.left + dx / area.cell, 0.0), ..e }
 }
+
+pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
+    let e = d.scrolled(d.eye(), dx, dy, area)
+    d.top = e.top
+    d.left = e.left
+}
+
+/// Lo mismo para la vista que tiene de él la otra mitad.
+pub fn Doc.scroll_other(mut d: Doc, dx: f32, dy: f32, area: Area) { if d.buf.other is .Some(e) { d.buf.other = .Some(d.scrolled(e, dx, dy, area)) } }
 
 /// Mueve la vista lo justo para que se vea el cursor.
 pub fn Doc.reveal(mut d: Doc, area: Area) {
@@ -166,7 +178,8 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
         .Char { ch } => {
             if !ctrl { return .None }
             return match ch {
-                97u32 => .Some(.All)
+                // Con Mayús es de la ventana.
+                97u32 => if extend { .None } else { .Some(.All) }
                 99u32 => .Some(.Copy)
                 120u32 => .Some(.Cut)
                 118u32 => .Some(.Paste)
@@ -319,49 +332,54 @@ pub fn gutter_width(lines: u64, cell: f32) -> f32 {
         n /= 10
         digits += 1
     }
-    (std.num.max<u64>(digits, 3) + 2).to_f32() * cell
+    // A la izquierda hay sitio para las marcas de las pruebas, y a la derecha para las de lo que ha cambiado.
+    (std.num.max<u64>(digits, 3) + 3).to_f32() * cell
 }
 
 /// Qué está haciendo el editor: si tiene el teclado, si el ratón está arrastrando, si hay una
 /// pregunta esperando, y dónde estaba el texto cuando el puntero llegó a él.
 @derive(Copy)
-pub struct Mode { typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None }
+pub struct Mode {
+    typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None
+    /// Hay dos mitades; y si la escritura está en la otra, el ancho que esa tiene para el código: lo que se escribe va ahí.
+    parted: bool = false, theirs: Option<f32> = .None
+}
 
 /// Subraya aquello de lo que habla un error y lo cuenta tras el final de la línea.
-fn draw_flag(mut v: ui.View<Msg>, line: str, f: Flag, s: Slot, w: f32) {
+fn draw_flag(mut v: ui.View<Msg>, hue: Shade, line: str, f: Flag, s: Slot, w: f32) {
     let (from, to) = f.reach(line)
     let a = visual(line, from)
     let z = std.num.max<u64>(visual(line, to), a + 1)
     let _ = v.paint_rect(ui.PaintRect {
         at: ui.Rect.new(PAD + a.to_f32() * s.cell - s.left, s.y + s.tall - 2.5, (z - a).to_f32() * s.cell, 2.0)
-        fill: rgb(if f.advice { 0xe6c66cu32 } else { 0xf47067u32 })
+        fill: hue.rgb(if f.advice { 0xe6c66cu32 } else { 0xf47067u32 })
     })
-    draw_after(mut v, line, f.text, s, w, if f.advice { 0x9a8850u32 } else { 0xb8605au32 })
+    draw_after(mut v, hue, line, f.text, s, w, if f.advice { 0x9a8850u32 } else { 0xb8605au32 })
 }
 
 /// Escribe algo detrás del final de una línea de código, si hay sitio.
-fn draw_after(mut v: ui.View<Msg>, line: str, text: str, s: Slot, w: f32, color: u32) {
+fn draw_after(mut v: ui.View<Msg>, hue: Shade, line: str, text: str, s: Slot, w: f32, color: u32) {
     let x = PAD + (visual(line, line.len()) + 3).to_f32() * s.cell - s.left
     let room = ((w - x) / s.cell).to_i64()
     if room < 12 || x < 0.0 { return }
-    let _ = v.paint_text(brief_to(text, room.to_u64()), ui.PaintText { at: ui.Rect.new(x, s.y + s.tall * DROP, w - x, s.tall), color: rgb(color), font: code_font(s.size) })
+    let _ = v.paint_text(brief_to(text, room.to_u64()), ui.PaintText { at: ui.Rect.new(x, s.y + s.tall * DROP, w - x, s.tall), color: hue.rgb(color), font: code_font(s.size) })
 }
 
-/// Dibuja un documento en `w` de ancho, del que al texto le toca lo que dice `area`.
-pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: f32, area: Area, mode: Mode, signs: Signs, l: Lang) {
+/// Dibuja un documento como se ve desde `eye`, en `w` de ancho, del que al texto le toca lo que diga `area`.
+pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, card: Option<Card>, w: f32, area: Area, mode: Mode, signs: Signs, l: Lang) {
     let count = d.buf.lines.len()
     let Area { h, cell, line: tall, size, .. } = area
     let gutter = w - area.w
-    let left = d.left * cell
-    let first = std.num.min<u64>(d.top.to_u64(), count - 1)
+    let left = eye.left * cell
+    let first = std.num.min<u64>(eye.top.to_u64(), count - 1)
     let end = std.num.min<u64>(first + (h / tall).to_u64() + 2, count)
-    let caret = d.buf.caret
+    let caret = eye.caret
     v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
-        let clip = v.style(ui.Style { clip_children: true, bg: .Some(rgb(0x111113u32)) })
+        let clip = v.style(ui.Style { clip_children: true, bg: .Some(hue.rgb(0x111113u32)) })
         v.stack("gutter", ui.Box { w: .Fixed { pt: gutter }, h: .Fill, style: clip }) { mut v =>
             for i in first..end {
                 let n = "${i + 1}"
-                let y = (i.to_f32() - d.top) * tall
+                let y = (i.to_f32() - eye.top) * tall
                 let sign = signs.at(i)
                 let stop = sign == .Some(.Full)
                 let here = signs.here == .Some(i)
@@ -371,27 +389,32 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                 let label = ui.PaintRect { at: ui.Rect.new(gutter - 0.5 * cell - wide, y + 2.5, wide, tall - 3.0), fill: ui.Color.clear(), radius: 5.0 }
                 if sign is .Some(how) {
                     let _ = v.paint_rect(match how {
-                        .Full => ui.PaintRect { fill: rgb(0xc93c37u32), ..label }
-                        .Ring => ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: rgb(0xc93c37u32), ..label }
-                        .Empty => ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: rgb(0x77777fu32), ..label }
+                        .Full => ui.PaintRect { fill: hue.rgb(0xc93c37u32), ..label }
+                        .Ring => ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: hue.rgb(0xc93c37u32), ..label }
+                        .Empty => ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: hue.rgb(0x77777fu32), ..label }
                     })
                 }
                 // Dónde está parado el programa, y la línea de la función a la vista.
-                if here && !stop { let _ = v.paint_rect(ui.PaintRect { fill: rgb(0xd9a441u32), ..label }) }
-                    else if signs.outer == .Some(i) && sign is .None { let _ = v.paint_rect(ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: rgb(0xd9a441u32), ..label }) }
+                if here && !stop { let _ = v.paint_rect(ui.PaintRect { fill: hue.rgb(0xd9a441u32), ..label }) }
+                    else if signs.outer == .Some(i) && sign is .None { let _ = v.paint_rect(ui.PaintRect { fill: ui.Color.clear(), border_w: 1.0, border_color: hue.rgb(0xd9a441u32), ..label }) }
                 let _ = v.paint_text(n, ui.PaintText {
                     at: ui.Rect.new(gutter - (n.len() + 1).to_f32() * cell, y + tall * DROP, gutter, tall)
-                    color: rgb(if stop { 0xffffffu32 } else if here { 0x18181bu32 } else if d.buf.flag_at(i) is .Some(k) { if d.buf.flags[k].advice { 0xe6c66cu32 } else { 0xf47067u32 } } else if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
+                    color: hue.rgb(if stop { 0xffffffu32 } else if here { 0x1b1b1fu32 } else if d.buf.flag_at(i) is .Some(k) { if d.buf.flags[k].advice { 0xe6c66cu32 } else { 0xf47067u32 } } else if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
                     font: code_font(size)
                 })
             }
+            for (i, f) in signs.tests { draw_test(mut v, hue, f, 0.5 * cell, (i.to_f32() - eye.top) * tall, tall) }
+            for h in d.past.hunks {
+                let (from, to) = h.span(count)
+                for i in std.num.max<u64>(from, first)..std.num.min<u64>(to, end) { draw_mark(mut v, hue, h, gutter, (i.to_f32() - eye.top) * tall, tall, h.now >= count) }
+            }
         }
         v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
-            let (from, to) = d.buf.selection()
-            let y = (caret.line.to_f32() - d.top) * tall
-            if from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, tall), fill: rgb(0x1a1a1eu32) }) }
-            if signs.outer is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - d.top) * tall, w, tall), fill: rgb(0x2b2618u32) }) }
-            if signs.here is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - d.top) * tall, w, tall), fill: rgb(0x4a3a14u32) }) }
+            let (from, to) = eye.selection()
+            let y = (caret.line.to_f32() - eye.top) * tall
+            if from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, tall), fill: hue.rgb(0x1a1a1eu32) }) }
+            if signs.outer is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: hue.rgb(0x2b2618u32) }) }
+            if signs.here is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: hue.rgb(0x4a3a14u32) }) }
             if find.open {
                 for at in find.hits {
                     if at.line < first || at.line >= end { continue }
@@ -399,17 +422,17 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                     let a = visual(line, at.col)
                     let z = visual(line, std.num.min<u64>(at.col + find.what.value.len(), line.len()))
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (at.line.to_f32() - d.top) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
-                        fill: rgb(0x5a4a1cu32), radius: 2.0
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (at.line.to_f32() - eye.top) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
+                        fill: hue.rgb(0x5a4a1cu32), radius: 2.0
                     })
                 }
             }
             // El corchete del cursor y el que hace pareja con él.
-            if d.pair is .Some((one, other)) {
+            if mode.theirs is .None && d.pair is .Some((one, other)) {
                 for at in [one, other] {
                     if at.line < first || at.line >= end { continue }
                     let x = PAD + visual(d.buf.lines[at.line], at.col).to_f32() * cell - left
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (at.line.to_f32() - d.top) * tall + 2.5, cell + 1.0, tall - 3.0), fill: rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: rgb(0x6b6b78u32) })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (at.line.to_f32() - eye.top) * tall + 2.5, cell + 1.0, tall - 3.0), fill: hue.rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: hue.rgb(0x6b6b78u32) })
                 }
             }
             if from != to {
@@ -419,15 +442,15 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                     // El salto de línea elegido se ve como una celda más.
                     let z = if i == to.line { visual(line, to.col) } else { visual(line, line.len()) + 1 }
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (i.to_f32() - d.top) * tall, (z - a).to_f32() * cell, tall)
-                        fill: rgb(0x2f4870u32)
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (i.to_f32() - eye.top) * tall, (z - a).to_f32() * cell, tall)
+                        fill: hue.rgb(0x2f4870u32)
                     })
                 }
             }
             let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - left
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, tall - 4.0), fill: rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, tall - 4.0), fill: hue.rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
 
-            let cover = if d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, area) } else { Cover {} }
+            let cover = if mode.theirs is .None && d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, eye, area) } else { Cover {} }
             let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
             let painter = d.marks[mark].clone()
             let spans: Vec<syntax.Span> = []
@@ -436,17 +459,17 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
                 let line = d.buf.lines[i]
                 painter.line(line, mut spans, mut parts)
                 if i < first { continue }
-                let s = Slot { y: (i.to_f32() - d.top) * tall, left, first: d.left.to_u64(), last: (d.left + w / cell).to_u64() + 1, cell, tall, size }
+                let s = Slot { y: (i.to_f32() - eye.top) * tall, left, first: eye.left.to_u64(), last: (eye.left + w / cell).to_u64() + 1, cell, tall, size }
                 let covered = i >= cover.line && i < cover.line + cover.rows
-                if !covered && d.buf.flag_at(i) is .Some(k) { draw_flag(mut v, line, d.buf.flags[k], s, w) }
-                    else if !covered && signs.at(i) == .Some(.Empty) { draw_after(mut v, line, l.say("The program has no code on this line", "El programa no tiene código en esta línea"), s, w, 0x77777fu32) }
+                if !covered && d.buf.flag_at(i) is .Some(k) { draw_flag(mut v, hue, line, d.buf.flags[k], s, w) }
+                    else if !covered && signs.at(i) == .Some(.Empty) { draw_after(mut v, hue, line, l.say("The program has no code on this line", "El programa no tiene código en esta línea"), s, w, 0x77777fu32) }
                 if covered {
                     // La lista tapa parte de esta línea: solo se dibuja lo que queda a sus lados.
-                    if cover.first > s.first { paint_parts(mut v, line, parts, Slot { last: std.num.min<u64>(cover.first - 1, s.last), ..s }) }
-                    if cover.last < s.last { paint_parts(mut v, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
-                } else { paint_parts(mut v, line, parts, s) }
+                    if cover.first > s.first { paint_parts(mut v, hue, line, parts, Slot { last: std.num.min<u64>(cover.first - 1, s.last), ..s }) }
+                    if cover.last < s.last { paint_parts(mut v, hue, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
+                } else { paint_parts(mut v, hue, line, parts, s) }
             }
-            if d.menu is .Some(m) { draw_menu(mut v, m, cover, d.top, area) } else if card is .Some(c) { draw_card(mut v, c, cover, d.top, area) }
+            if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, hue, m, cover, eye.top, area) } else if card is .Some(c) { draw_card(mut v, hue, c, cover, eye.top, area) }
         }
     }
     let code = extension(d.path) == "blood"
@@ -454,11 +477,11 @@ pub fn draw_doc(mut v: ui.View<Msg>, d: Doc, find: Find, card: Option<Card>, w: 
 }
 
 /// Dibuja una línea de código, trozo a trozo, en lo que `s` deja ver.
-fn paint_parts(mut v: ui.View<Msg>, line: str, parts: Vec<Part>, s: Slot) {
+fn paint_parts(mut v: ui.View<Msg>, hue: Shade, line: str, parts: Vec<Part>, s: Slot) {
     let at: u64 = 0
     for p in parts {
         if at > s.last { break }
-        at = paint_span(mut v, line, p.from, p.to, at, s, ink(p.role))
+        at = paint_span(mut v, line, p.from, p.to, at, s, ink(p.role, hue))
     }
 }
 
@@ -494,25 +517,28 @@ fn place_menu(d: Doc, m: Menu, area: Area) -> Cover {
     }
 }
 
-fn draw_menu(mut v: ui.View<Msg>, m: Menu, c: Cover, top: f32, area: Area) {
+fn draw_menu(mut v: ui.View<Msg>, hue: Shade, m: Menu, c: Cover, top: f32, area: Area) {
     let Area { cell, line: tall, size, .. } = area
     let y = (c.line.to_f32() - top) * tall
     // Entra dos puntos en las líneas vecinas, donde no hay letras.
-    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x, y - 2.0, c.w, c.rows.to_f32() * tall + 4.0), fill: rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: rgb(0x3f3f46u32) })
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x, y - 2.0, c.w, c.rows.to_f32() * tall + 4.0), fill: hue.rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: hue.rgb(0x3f3f46u32) })
     for k in 0..c.rows {
         let it = m.items[m.top + k]
         let row = y + k.to_f32() * tall
         if m.top + k == m.pick {
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x + 3.0, row + 1.0, c.w - 6.0, tall - 2.0), fill: rgb(0x2f4870u32), radius: 4.0 })
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x + 3.0, row + 1.0, c.w - 6.0, tall - 2.0), fill: hue.rgb(0x2f4870u32), radius: 4.0 })
         }
         let name = it.name[0..it.name.floor_char_boundary(std.num.min<u64>(it.name.len(), c.names))]
-        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(c.x + cell, row + tall * DROP, (c.names + 1).to_f32() * cell, tall), color: rgb(0xe4e4e7u32), font: code_font(size) })
+        let _ = v.paint_text(name, ui.PaintText { at: ui.Rect.new(c.x + cell, row + tall * DROP, (c.names + 1).to_f32() * cell, tall), color: hue.rgb(0xe4e4e7u32), font: code_font(size) })
         if c.cols > c.names + 2 {
             let note = it.note[0..it.note.floor_char_boundary(std.num.min<u64>(it.note.len(), c.cols - c.names - 2))]
-            let _ = v.paint_text(note, ui.PaintText { at: ui.Rect.new(c.x + (c.names + 3).to_f32() * cell, row + tall * DROP, (c.cols - c.names).to_f32() * cell, tall), color: rgb(0x8b8b95u32), font: code_font(size) })
+            let _ = v.paint_text(note, ui.PaintText { at: ui.Rect.new(c.x + (c.names + 3).to_f32() * cell, row + tall * DROP, (c.cols - c.names).to_f32() * cell, tall), color: hue.rgb(0x8b8b95u32), font: code_font(size) })
         }
     }
 }
+
+/// Lo que hay para el código donde está la escritura, que puede ser la otra mitad.
+fn written_in(area: Area, mode: Mode) -> Area { if mode.theirs is .Some(w) { Area { w, right: !area.right, ..area } } else { area } }
 
 fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: bool) -> ui.Reply<Msg> {
     let area = Area { w: e.rect.w - gutter, h: e.rect.h, ..seen }
@@ -522,8 +548,10 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
     match move e.kind {
         .Down { button, clicks } => {
             if !(button is .Left) { return .Pass }
-            // El margen es para los puntos de parada, donde puede haberlos.
-            if x < 0.0 && code { return .Send(.Breakpoint { down: .Some(y / area.line) }) }
+            // El margen es para los puntos de parada, donde puede haberlos; su borde, para lo que ha cambiado.
+            if x < 0.0 && x >= -MARK_REACH { return .Send(.PastAt { y, area }) }
+            if x < 0.0 && code && e.x < TEST_REACH * area.cell { return .Send(.TestAt { down: .Some(y / area.line), right: area.right }) }
+            if x < 0.0 && code { return .Send(.Breakpoint { down: .Some(y / area.line), right: area.right }) }
             if mods.cmd && !mods.shift && clicks == 1u32 { return .Send(.Follow { x, y, area }) }
             .Send(.Press { x, y, clicks, extend: mods.shift, area })
         }
@@ -548,11 +576,12 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             .Send(.Scroll { dx: dx * k, dy: dy * k, area })
         }
         .Key { key, .. } => {
+            let area = written_in(area, mode)
             let page = std.num.max<u64>((area.h / area.line).to_u64(), 2) - 1
             if command(key, mods, page) is .Some(cmd) { .Send(.Do { cmd, area }) } else { .Pass }
         }
-        .Text { text } => .Send(.Type { text: move text, area })
-        .Focus => .Send(.Typing(true))
+        .Text { text } => .Send(.Type { text: move text, area: written_in(area, mode) })
+        .Focus => .Send(if mode.parted { .Half(area.right) } else { .Typing(true) })
         .Blur => .Send(.Typing(false))
         _ => .Pass
     }

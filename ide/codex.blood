@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El puente con Codex, que no habla el protocolo de `agent.blood` sino uno propio, el de
+/// `codex app-server`. Lo que la conversación escribe para un asistente se le dice a Codex a su manera, y lo que
+/// dice Codex se le cuenta a la conversación como lo haría cualquier otro asistente. Aquí tampoco hay ningún
+/// proceso, y no se espera a nada: las líneas entran por un lado y salen por el otro.
+///
+/// Lo que Codex puede hacer sin preguntar es lo que quien lo usa haya puesto en él. Lo único que se le pide
+/// es que lo que pregunte se lo pregunte a una persona, y no a otro programa.
+namespace ide
+
+/// De qué trata una respuesta de Codex que se espera.
+@derive(Copy, Eq, Show)
+enum Topic { Greets, Knows, Begins, Works, Stops }
+
+/// Una pregunta para Codex: `whose` es la de la conversación que la espera.
+struct Posting { id: u64, topic: Topic, whose: str }
+
+/// Sus dos lados. Lo que es para Codex está en `out`, y lo que viene de él entra en `back`.
+pub struct Bridge {
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuánto de `out` ha salido ya.
+    priv gone: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv reader: Reader = Reader {}
+    /// En qué idioma se dicen las palabras que son del editor.
+    lang: Lang = .En
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv root: str = ""
+    /// La conversación, como la llama Codex, y en qué está trabajando.
+    priv thread: str = ""
+    priv turn: str = ""
+    /// La pregunta de la conversación que se contesta cuando eso acaba; y si hay que dejarlo en cuanto
+    /// se sepa qué es.
+    priv prompt: str = ""
+    priv halt: bool = false
+    priv posted: Vec<Posting> = []
+    /// Para qué ha pedido permiso Codex: cómo lo conoce la conversación, y cómo Codex.
+    priv asks: Vec<(u64, str)> = []
+    priv next_id: u64 = 0
+    /// Los mensajes que han llegado a trozos, y los cambios que se han contado.
+    priv spoken: Vec<str> = []
+    priv edits: Vec<str> = []
+}
+
+/// Si lo que arranca un asistente arranca Codex, para hablarle a través de aquí.
+pub fn is_codex(words: [str]) -> bool {
+    if words.len() < 2 { return false }
+    let name = std.text.ascii_lower_str(short(words[0].replace("\\", "/")))
+    for end in [".exe", ".cmd"] { if name.ends_with(end) { name = name[0..name.len() - end.len()].clone() } }
+    if name != "codex" { return false }
+    for i in 1..words.len() { if words[i] == "app-server" { return true } }
+    false
+}
+
+/// Lo que queda por escribirle a Codex, como mucho `most` bytes.
+pub fn Bridge.pending(b: Bridge, most: u64) -> [u8] { b.out.view_range(b.gone, std.num.min<u64>(b.out.len(), b.gone.saturating_add(most))) }
+
+/// Los primeros `n` bytes de lo pendiente ya se han escrito.
+pub fn Bridge.wrote(mut b: Bridge, n: u64) {
+    b.gone = b.gone.saturating_add(n)
+    if b.gone >= b.out.len() { b.out.clear(); b.gone = 0 }
+}
+
+/// Le pregunta algo a Codex, con lo que hay en `body`.
+fn Bridge.post(mut b: Bridge, method: str, topic: Topic, whose: str) {
+    b.out.push_str("{\"id\":${b.next_id},\"method\":\"${method}\",\"params\":")
+    b.out.push_bytes(b.body.view_of())
+    b.out.push_str("}\n")
+    b.body.clear()
+    b.posted.push(Posting { id: b.next_id, topic, whose: whose.clone() })
+    b.next_id += 1
+}
+
+/// Contesta a la conversación con lo que hay en `body`.
+fn Bridge.reply(mut b: Bridge, mut up: std.bytes.Bytes, whose: str, well: bool = true) {
+    up.push_str("{\"jsonrpc\":\"2.0\",\"id\":${whose},\"${if well { "result" } else { "error" }}\":")
+    up.push_bytes(b.body.view_of())
+    up.push_str("}\n")
+    b.body.clear()
+}
+
+fn Bridge.fail_it(mut b: Bridge, mut up: std.bytes.Bytes, whose: str, why: str, code: i64 = -32603) {
+    b.body.push_str("{\"code\":${code},\"message\":")
+    quote(mut b.body, why)
+    b.body.push_str("}")
+    b.reply(mut up, whose, false)
+}
+
+/// Le cuenta a la conversación algo de lo que pasa: lo que hay en `body`.
+fn Bridge.report(mut b: Bridge, mut up: std.bytes.Bytes) {
+    up.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":")
+    quote(mut up, b.thread)
+    up.push_str(",\"update\":")
+    up.push_bytes(b.body.view_of())
+    up.push_str("}}\n")
+    b.body.clear()
+}
+
+/// Un campo con un texto en `body`, después de otros.
+fn Bridge.field(mut b: Bridge, key: str, text: str) {
+    b.body.push_str(",\"${key}\":")
+    quote(mut b.body, text)
+}
+
+/// Un valor de JSON tal como llegó.
+fn raw_of(c: std.json.Cursor, key: str) -> Option<str> {
+    let inner = part_of(c, key)?
+    let bytes = (try inner.raw()).ok()?
+    .Some(std.text.from_utf8_lossy(bytes))
+}
+
+// ---- De la conversación a Codex ----
+
+/// Coge lo que ha escrito la conversación: mensajes enteros.
+pub fn Bridge.tell(mut b: Bridge, bytes: [u8], mut up: std.bytes.Bytes) {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let end = std.bytes.find(bytes, at, bytes.len(), "\n")
+        b.told(std.json.Cursor.new(bytes[at..end]), mut up)
+        at = end + 1
+    }
+}
+
+fn Bridge.told(mut b: Bridge, m: std.json.Cursor, mut up: std.bytes.Bytes) {
+    let id = raw_of(m, "id") ?? ""
+    let method = text_of(m, "method")
+    if method.is_empty() { b.decided(m, id); return }
+    let .Some(p) = part_of(m, "params") else { return }
+    match method {
+        "initialize" => {
+            b.body.push_str("{\"clientInfo\":${raw_of(p, "clientInfo") ?? "null"},\"capabilities\":null}")
+            b.post("initialize", .Greets, id)
+        }
+        "session/new" => {
+            b.root = text_of(p, "cwd")
+            b.body.push_str("{\"refreshToken\":false}")
+            b.post("account/read", .Knows, id)
+        }
+        "session/prompt" => {
+            b.prompt = id.clone()
+            b.turn = ""
+            b.halt = false
+            b.body.push_str("{\"threadId\":")
+            quote(mut b.body, b.thread)
+            b.body.push_str(",\"input\":[")
+            let first = true
+            each_of(p, "prompt") { piece =>
+                if !first { b.body.push_str(",") }
+                first = false
+                b.body.push_str("{\"type\":\"text\",\"text\":")
+                quote(mut b.body, piece_said(piece))
+                b.body.push_str(",\"text_elements\":[]}")
+            }
+            b.body.push_str("]}")
+            b.post("turn/start", .Works, id)
+        }
+        "session/cancel" => if !b.prompt.is_empty() { if b.turn.is_empty() { b.halt = true } else { b.stop_it() } }
+        _ => if !id.is_empty() { b.fail_it(mut up, id, "Codex is not asked that", -32601) }
+    }
+}
+
+/// Un trozo de lo que se le dice, en palabras: Codex coge los archivos por su nombre, y los textos solo como algo dicho.
+fn piece_said(piece: std.json.Cursor) -> str {
+    match text_of(piece, "type") {
+        "text" => text_of(piece, "text")
+        "resource_link" => "The file ${text_of(piece, "name")}: ${text_of(piece, "uri")}"
+        "resource" => {
+            let .Some(r) = part_of(piece, "resource") else { return "" }
+            let text = text_of(r, "text")
+            // Puede llevar dentro marcas de las suyas.
+            let fence = "```"
+            while text.contains(fence) { fence.push("`") }
+            "From ${text_of(r, "uri")}:\n${fence}\n${text}\n${fence}"
+        }
+        _ => ""
+    }
+}
+
+fn Bridge.stop_it(mut b: Bridge) {
+    b.halt = false
+    b.body.push_str("{\"threadId\":")
+    quote(mut b.body, b.thread)
+    b.field("turnId", b.turn)
+    b.body.push_str("}")
+    b.post("turn/interrupt", .Stops, "")
+}
+
+/// Las opciones que se dan para lo que pregunta: con qué puede contestar la conversación.
+const ACCEPT: str = "accept"
+const ACCEPT_ALL: str = "acceptForSession"
+const DECLINE: str = "decline"
+
+/// Lo que se ha decidido sobre algo para lo que pidió permiso. Todo lo que no es un sí claro es un no.
+fn Bridge.decided(mut b: Bridge, m: std.json.Cursor, id: str) {
+    let at = b.asks.len()
+    for i in 0..b.asks.len() { if "${b.asks[i].0}" == id { at = i } }
+    if at == b.asks.len() { return }
+    let (_, raw) = b.asks.remove(at) catch { NotFound {} => return }
+    let decision = DECLINE.clone()
+    if part_of(m, "result") is .Some(r) { if part_of(r, "outcome") is .Some(o) {
+        let choice = text_of(o, "optionId")
+        if text_of(o, "outcome") == "cancelled" { decision = "cancel" } else if choice == ACCEPT || choice == ACCEPT_ALL { decision = move choice }
+    } }
+    b.out.push_str("{\"id\":${raw},\"result\":{\"decision\":\"${decision}\"}}\n")
+}
+
+// ---- De Codex a la conversación ----
+
+/// Lee los mensajes enteros que hay en `back`, y pone en `up` lo que la conversación tiene que saber.
+pub fn Bridge.read(mut b: Bridge, mut up: std.bytes.Bytes) {
+    let bytes = std.mem.take(mut b.back)
+    let at: u64 = 0
+    while b.reader.next(bytes, mut at) is .Some((from, end)) { b.heard(bytes.view_range(from, end), mut up) }
+    b.back = move bytes
+    b.back.consume(std.num.min<u64>(at, b.back.len()))
+}
+
+fn Bridge.heard(mut b: Bridge, line: [u8], mut up: std.bytes.Bytes) {
+    // Lo que no es un mensaje pasa como está: la conversación sabe qué hacer con ello.
+    if !is_message(line) { up.push_bytes(line); up.push_str("\n"); return }
+    let m = std.json.Cursor.new(line)
+    let method = text_of(m, "method")
+    let id = raw_of(m, "id")
+    if method.is_empty() {
+        let .Some(raw) = id else { return }
+        for i in 0..b.posted.len() {
+            if "${b.posted[i].id}" != raw { continue }
+            let Posting { topic, whose, .. } = b.posted.remove(i) catch { NotFound {} => return }
+            b.answered(topic, whose, part_of(m, "result"), part_of(m, "error"), mut up)
+            return
+        }
+        return
+    }
+    let .Some(p) = part_of(m, "params") else { return }
+    if id is .Some(raw) { b.asked(raw, method, p, mut up) } else { b.goes_on(method, p, mut up) }
+}
+
+fn Bridge.answered(mut b: Bridge, topic: Topic, whose: str, result: Option<std.json.Cursor>, failure: Option<std.json.Cursor>, mut up: std.bytes.Bytes) {
+    if failure is .Some(f) {
+        match topic {
+            // Uno que no sabe de cuentas puede arreglarse sin ella.
+            .Knows => b.begin(whose)
+            .Stops => ()
+            _ => {
+                if topic is .Works { b.over() }
+                b.fail_it(mut up, whose, text_of(f, "message"))
+            }
+        }
+        return
+    }
+    let .Some(r) = result else { return }
+    match topic {
+        .Greets => {
+            b.out.push_str("{\"method\":\"initialized\"}\n")
+            b.body.push_str("{\"protocolVersion\":${ACP},\"agentCapabilities\":{\"promptCapabilities\":{\"embeddedContext\":true}},\"authMethods\":[]}")
+            b.reply(mut up, whose)
+        }
+        .Knows => {
+            let known = part_of(r, "account") is .Some(_)
+            if !known && yes_of(r, "requiresOpenaiAuth") { b.fail_it(mut up, whose, b.lang.say("nobody has signed in. That is done with `codex login`.", "nadie ha iniciado sesión. Se hace con `codex login`."), -32000) } else { b.begin(whose) }
+        }
+        .Begins => {
+            b.thread = if part_of(r, "thread") is .Some(t) { text_of(t, "id") } else { "" }
+            b.body.push_str("{\"sessionId\":")
+            quote(mut b.body, b.thread)
+            b.body.push_str("}")
+            b.reply(mut up, whose)
+        }
+        .Works => if b.prompt == whose { if part_of(r, "turn") is .Some(t) { b.turn_is(text_of(t, "id")) } }
+        .Stops => ()
+    }
+}
+
+/// Pide una conversación sobre la carpeta.
+fn Bridge.begin(mut b: Bridge, whose: str) {
+    b.body.push_str("{\"cwd\":")
+    quote(mut b.body, b.root)
+    b.body.push_str(",\"approvalsReviewer\":\"user\"}")
+    b.post("thread/start", .Begins, whose)
+}
+
+/// Ya se sabe en qué está trabajando. Si había que dejarlo, ahora se puede.
+fn Bridge.turn_is(mut b: Bridge, id: str) {
+    b.turn = id.clone()
+    if b.halt { b.stop_it() }
+}
+
+/// No está trabajando en nada.
+fn Bridge.over(mut b: Bridge) {
+    b.prompt = ""
+    b.turn = ""
+    b.halt = false
+    b.spoken.clear()
+    b.edits.clear()
+}
+
+/// Algo que dice de lo que pasa.
+fn Bridge.goes_on(mut b: Bridge, method: str, p: std.json.Cursor, mut up: std.bytes.Bytes) {
+    // Los que pone a trabajar para él tienen sus propias conversaciones: de esas solo se cuenta lo que hacen.
+    let own = text_of(p, "threadId") == b.thread
+    match method {
+        "turn/started" => if own && !b.prompt.is_empty() && b.turn.is_empty() { if part_of(p, "turn") is .Some(t) { b.turn_is(text_of(t, "id")) } }
+        "turn/completed" => if own { if part_of(p, "turn") is .Some(t) { b.ended(t, mut up) } }
+        "item/started" => b.item(p, false, mut up)
+        "item/completed" => b.item(p, true, mut up)
+        "item/agentMessage/delta" => if own { b.piece(p, false, text_of(p, "delta"), mut up) }
+        "item/reasoning/summaryTextDelta" => if own { b.piece(p, true, text_of(p, "delta"), mut up) }
+        "item/reasoning/summaryPartAdded" => if own && (number_of(p, "summaryIndex") ?? 0) > 0 { b.piece(p, true, "\n\n", mut up) }
+        "item/fileChange/patchUpdated" => {
+            b.body.push_str("{\"sessionUpdate\":\"tool_call_update\"")
+            b.field("toolCallId", text_of(p, "itemId"))
+            b.changes(p)
+            b.body.push_str("}")
+            b.report(mut up)
+        }
+        "turn/plan/updated" => if own {
+            b.body.push_str("{\"sessionUpdate\":\"plan\",\"entries\":[")
+            let first = true
+            each_of(p, "plan") { s =>
+                b.body.push_str(if first { "{\"content\":" } else { ",{\"content\":" })
+                first = false
+                quote(mut b.body, text_of(s, "step"))
+                b.body.push_str(",\"priority\":\"medium\",\"status\":\"${status_told(text_of(s, "status"))}\"}")
+            }
+            b.body.push_str("]}")
+            b.report(mut up)
+        }
+        "serverRequest/resolved" => {
+            // Ya no necesita una respuesta.
+            let raw = raw_of(p, "requestId") ?? ""
+            for i in 0..b.asks.len() {
+                if b.asks[i].1 != raw { continue }
+                let (n, _) = b.asks.remove(i) catch { NotFound {} => return }
+                up.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"$$/cancel_request\",\"params\":{\"requestId\":${n}}}\n")
+                return
+            }
+        }
+        _ => ()
+    }
+}
+
+/// Lo que estaba haciendo ha acabado.
+fn Bridge.ended(mut b: Bridge, t: std.json.Cursor, mut up: std.bytes.Bytes) {
+    if b.prompt.is_empty() || (!b.turn.is_empty() && text_of(t, "id") != b.turn) { return }
+    let whose = b.prompt.clone()
+    b.over()
+    let how = text_of(t, "status")
+    if how == "failed" {
+        let (why, code): (str, i64) = (b.lang.say("it does not say why", "no dice por qué"), -32603)
+        if part_of(t, "error") is .Some(e) {
+            if words_of(e, "message") is .Some(text) { why = move text }
+            if text_of(e, "codexErrorInfo") == "unauthorized" { code = -32000 }
+        }
+        b.fail_it(mut up, whose, why, code)
+        return
+    }
+    b.body.push_str("{\"stopReason\":\"${if how == "interrupted" { "cancelled" } else { "end_turn" }}\"}")
+    b.reply(mut up, whose)
+}
+
+/// Un trozo de lo que dice o piensa.
+fn Bridge.piece(mut b: Bridge, p: std.json.Cursor, thought: bool, text: str, mut up: std.bytes.Bytes) {
+    let id = text_of(p, "itemId")
+    if !b.spoken.contains(id) { b.spoken.push(id.clone()) }
+    b.words(id, thought, text, mut up)
+}
+
+fn Bridge.words(mut b: Bridge, id: str, thought: bool, text: str, mut up: std.bytes.Bytes) {
+    if text.is_empty() { return }
+    b.body.push_str("{\"sessionUpdate\":\"${if thought { "agent_thought_chunk" } else { "agent_message_chunk" }}\"")
+    b.field("messageId", id)
+    b.body.push_str(",\"content\":{\"type\":\"text\"")
+    b.field("text", text)
+    b.body.push_str("}}")
+    b.report(mut up)
+}
+
+fn status_told(word: str) -> str {
+    match word {
+        "inProgress" => "in_progress"
+        "completed" => "completed"
+        "failed" | "declined" => "failed"
+        _ => "pending"
+    }
+}
+
+/// La orden que se le da a una consola para ejecutar, si es una sola sin nada dentro que la consola leyera de
+/// otra manera que como está escrito; o todo tal como llegó.
+fn bare_order(command: str) -> str {
+    for shell in ["/bin/bash -lc ", "/bin/zsh -lc ", "/bin/sh -lc ", "bash -lc ", "/bin/sh -c ", "/usr/bin/bash -lc ", "/usr/bin/zsh -lc "] {
+        if !command.starts_with(shell) { continue }
+        let given = command[shell.len()..command.len()].clone()
+        if given.len() < 2 { return command.clone() }
+        let inside = given[1..given.len() - 1].clone()
+        let whole = given.starts_with("'") && given.ends_with("'") && !inside.contains("'")
+        let plain = given.starts_with("\"") && given.ends_with("\"") && !inside.contains("\"") && !inside.contains("\\") && !inside.contains("$$") && !inside.contains("`")
+        return if whole || plain { inside } else { command.clone() }
+    }
+    command.clone()
+}
+
+/// Lo que decía un archivo y lo que dirá, por las líneas de un cambio: las que se cuentan, que no son todas.
+fn two_sides(diff: str) -> (str, str) {
+    let (old, new) = ("", "")
+    for line in diff.split("\n") {
+        if line.is_empty() || line.starts_with("@@") { continue }
+        let rest = if line.byte(0) < 0x80 { line[1..line.len()].clone() } else { "" }
+        match line.byte(0) {
+            ' ' => { old.push(rest); old.push("\n"); new.push(rest); new.push("\n") }
+            '-' => { old.push(rest); old.push("\n") }
+            '+' => { new.push(rest); new.push("\n") }
+            _ => ()
+        }
+    }
+    (move old, move new)
+}
+
+/// El nombre de un archivo como se cuenta: desde la carpeta, si está en ella.
+fn Bridge.named(b: Bridge, path: str) -> str { if within(path, b.root) { relative(b.root, path) } else { path.clone() } }
+
+/// Pone en `body` qué archivos cambian y cómo, después de otros campos.
+fn Bridge.changes(mut b: Bridge, it: std.json.Cursor) {
+    let (told, places, count): (Vec<str>, Vec<str>, u64) = ([], [], 0)
+    let content = std.bytes.Bytes.new()
+    let all_go = true
+    each_of(it, "changes") { ch =>
+        count += 1
+        let (path, diff) = (text_of(ch, "path"), text_of(ch, "diff"))
+        let (kind, to) = if part_of(ch, "kind") is .Some(k) { (text_of(k, "type"), text_of(k, "move_path")) } else { ("", "") }
+        if kind != "delete" { all_go = false }
+        content.push_str(if count > 1 { ",{\"type\":\"diff\",\"path\":" } else { "{\"type\":\"diff\",\"path\":" })
+        quote(mut content, path)
+        let (old, new) = if kind == "add" { ("", diff.clone()) } else if kind == "delete" { (diff.clone(), "") } else { two_sides(diff) }
+        if kind == "add" { content.push_str(",\"oldText\":null") } else { content.push_str(",\"oldText\":"); quote(mut content, old) }
+        content.push_str(",\"newText\":")
+        quote(mut content, new)
+        content.push_str("}")
+        let name = b.named(path)
+        told.push(match kind {
+            "add" => b.lang.say("Create ${name}", "Crear ${name}")
+            "delete" => b.lang.say("Delete ${name}", "Borrar ${name}")
+            _ => if to.is_empty() { b.lang.say("Edit ${name}", "Cambiar ${name}") } else { b.lang.say("Move ${name} to ${b.named(to)}", "Mover ${name} a ${b.named(to)}") }
+        })
+        if !to.is_empty() { places.push(move to) }
+    }
+    let many = count_told(it)
+    b.field("title", if told.len() == 1 { told[0].clone() } else { if many > told.len() { b.lang.say("${many} files, of which only ${told.len()} are told", "${many} archivos, de los que solo se cuentan ${told.len()}") } else { b.lang.say("${many} files", "${many} archivos") } })
+    b.body.push_str(",\"kind\":\"${if all_go && count > 0 { "delete" } else { "edit" }}\",\"locations\":[")
+    for i in 0..places.len() {
+        b.body.push_str(if i > 0 { ",{\"path\":" } else { "{\"path\":" })
+        quote(mut b.body, places[i])
+        b.body.push_str("}")
+    }
+    b.body.push_str("],\"content\":[")
+    b.body.push_bytes(content.view_of())
+    b.body.push_str("]")
+}
+
+/// Cuántos hay, que pueden ser más que los que se cuentan.
+fn count_told(it: std.json.Cursor) -> u64 {
+    let n: u64 = 0
+    let .Some(list) = part_of(it, "changes") else { return 0 }
+    while ((try list.next_elem()).ok() ?? .None) is .Some(_) { n += 1 }
+    n
+}
+
+/// Algo que hace o dice, cuando empieza o cuando ya está (`done`).
+fn Bridge.item(mut b: Bridge, p: std.json.Cursor, done: bool, mut up: std.bytes.Bytes) {
+    let .Some(it) = part_of(p, "item") else { return }
+    let own = text_of(p, "threadId") == b.thread
+    let id = text_of(it, "id")
+    if id.is_empty() { return }
+    let kind = text_of(it, "type")
+    match kind {
+        "agentMessage" | "plan" => { if own && done && !b.spoken.contains(id) { b.words(id, false, text_of(it, "text"), mut up) }; return }
+        "reasoning" => {
+            if !own || !done || b.spoken.contains(id) { return }
+            let all = ""
+            each_of(it, "summary") { s => if (try s.as_str()).ok() is .Some(text) { if !all.is_empty() { all.push("\n\n") }; all.push(text) } }
+            b.words(id, true, all, mut up)
+            return
+        }
+        "commandExecution" | "fileChange" | "mcpToolCall" | "dynamicToolCall" | "webSearch" | "imageView" | "imageGeneration" | "collabAgentToolCall" => ()
+        _ => return
+    }
+    b.body.push_str("{\"sessionUpdate\":\"${if done { "tool_call_update" } else { "tool_call" }}\"")
+    b.field("toolCallId", id)
+    let status = text_of(it, "status")
+    b.field("status", if status.is_empty() { if done { "completed" } else { "in_progress" } } else { status_told(status) })
+    match kind {
+        "commandExecution" => {
+            let command = bare_order(text_of(it, "command"))
+            if !done { b.field("title", command); b.field("kind", "execute") }
+            b.body.push_str(",\"rawInput\":{\"command\":")
+            quote(mut b.body, command)
+            b.body.push_str("}")
+            b.where_it_runs(it)
+            if words_of(it, "aggregatedOutput") is .Some(said) { b.outcome(said) }
+        }
+        "fileChange" => {
+            if !b.edits.contains(id) { b.edits.push(id.clone()) }
+            b.changes(it)
+        }
+        "mcpToolCall" | "dynamicToolCall" => {
+            let whose = if kind == "mcpToolCall" { text_of(it, "server") } else { text_of(it, "namespace") }
+            b.field("title", if whose.is_empty() { text_of(it, "tool") } else { "${whose}: ${text_of(it, "tool")}" })
+            b.field("kind", "other")
+            if part_of(it, "error") is .Some(e) { b.outcome(text_of(e, "message")) }
+        }
+        "webSearch" => { b.field("title", text_of(it, "query")); b.field("kind", "fetch") }
+        "imageView" => { b.field("title", b.named(text_of(it, "path"))); b.field("kind", "read") }
+        _ => { b.field("title", if kind == "collabAgentToolCall" { text_of(it, "tool") } else { b.lang.say("An image", "Una imagen") }); b.field("kind", "other") }
+    }
+    b.body.push_str("}")
+    b.report(mut up)
+}
+
+/// Lo que ha sido de ello, en palabras.
+fn Bridge.outcome(mut b: Bridge, said: str) {
+    b.body.push_str(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\"")
+    b.field("text", said)
+    b.body.push_str("}}]")
+}
+
+/// Los archivos que lee una orden, por lo que se sabe de ella; y su carpeta, si no es la abierta.
+fn Bridge.where_it_runs(mut b: Bridge, c: std.json.Cursor) {
+    let places: Vec<str> = []
+    let cwd = text_of(c, "cwd")
+    if !cwd.is_empty() && normalize(cwd) != normalize(b.root) { places.push(move cwd) }
+    each_of(c, "commandActions") { a =>
+        let path = text_of(a, "path")
+        if text_of(a, "type") == "read" && is_abs(path) && !places.contains(path) { places.push(move path) }
+    }
+    if places.is_empty() { return }
+    b.body.push_str(",\"locations\":[")
+    for i in 0..places.len() {
+        b.body.push_str(if i > 0 { ",{\"path\":" } else { "{\"path\":" })
+        quote(mut b.body, places[i])
+        b.body.push_str("}")
+    }
+    b.body.push_str("]")
+}
+
+/// Algo que pide Codex. Lo que no se puede hacer se rechaza enseguida, para que no lo espere.
+fn Bridge.asked(mut b: Bridge, raw: str, method: str, p: std.json.Cursor, mut up: std.bytes.Bytes) {
+    let item = text_of(p, "itemId")
+    match method {
+        "item/commandExecution/requestApproval" => b.asks_to_run(raw, item, p, mut up)
+        "item/fileChange/requestApproval" => {
+            // Nadie puede decir que sí a un cambio que no se ha contado.
+            if !b.edits.contains(item) { b.out.push_str("{\"id\":${raw},\"result\":{\"decision\":\"${DECLINE}\"}}\n"); return }
+            let (reason, whole) = (text_of(p, "reason"), text_of(p, "grantRoot"))
+            b.leave(raw, item)
+            if !whole.is_empty() {
+                let all = b.lang.say("It would write from now on in all of ${whole}", "Escribiría de aquí en adelante en todo ${whole}")
+                b.field("title", if reason.is_empty() { move all } else { "${reason}\n${all}" })
+            } else if !reason.is_empty() { b.field("title", reason) }
+            b.field("kind", "edit")
+            b.options(true, mut up)
+        }
+        // Más de lo que tiene se le da en sus propios ajustes, y no desde aquí.
+        "item/permissions/requestApproval" => b.out.push_str("{\"id\":${raw},\"result\":{\"permissions\":{},\"scope\":\"turn\"}}\n")
+        "mcpServer/elicitation/request" => b.out.push_str("{\"id\":${raw},\"result\":{\"action\":\"decline\",\"content\":null,\"_meta\":null}}\n")
+        _ => b.out.push_str("{\"id\":${raw},\"error\":{\"code\":-32601,\"message\":\"this editor does not do that\"}}\n")
+    }
+}
+
+/// Quiere ejecutar algo, escribir a algo que está en marcha, o conectarse a algún sitio.
+fn Bridge.asks_to_run(mut b: Bridge, raw: str, item: str, p: std.json.Cursor, mut up: std.bytes.Bytes) {
+    let title: Vec<str> = []
+    if words_of(p, "reason") is .Some(reason) && !reason.is_empty() { title.push(move reason) }
+    let kind = words_of(p, "kind") ?? "command"
+    if kind == "writeStdin" { title.push(b.lang.say("Write to a program that is running", "Escribir a un programa que está en marcha")) } else if kind != "command" { title.push(move kind) }
+    if part_of(p, "networkApprovalContext") is .Some(net) { let where_ = "${text_of(net, "host")} (${text_of(net, "protocol")})"; title.push(b.lang.say("Connect to ${where_}", "Conectar con ${where_}")) }
+    let command = bare_order(text_of(p, "command"))
+    b.leave(raw, item)
+    if !title.is_empty() { b.field("title", std.text.join(title, "\n")) } else if !command.is_empty() { b.field("title", command) }
+    b.field("kind", "execute")
+    if !command.is_empty() {
+        b.body.push_str(",\"rawInput\":{\"command\":")
+        quote(mut b.body, command)
+        b.body.push_str("}")
+    }
+    b.where_it_runs(p)
+    let all = false
+    each_of(p, "availableDecisions") { d => if (try d.as_str()).ok() == .Some(ACCEPT_ALL) { all = true } }
+    b.options(all, mut up)
+}
+
+/// Empieza a pedirle permiso a la conversación: `options` lo acaba.
+fn Bridge.leave(mut b: Bridge, raw: str, item: str) {
+    b.asks.push((b.next_id, raw.clone()))
+    b.body.push_str("{\"jsonrpc\":\"2.0\",\"id\":${b.next_id},\"method\":\"session/request_permission\",\"params\":{\"sessionId\":")
+    b.next_id += 1
+    quote(mut b.body, b.thread)
+    b.body.push_str(",\"toolCall\":{\"status\":\"pending\"")
+    b.field("toolCallId", item)
+}
+
+fn Bridge.options(mut b: Bridge, all: bool, mut up: std.bytes.Bytes) {
+    b.body.push_str("},\"options\":[{\"optionId\":\"${ACCEPT}\",\"name\":\"Yes\",\"kind\":\"allow_once\"}")
+    if all { b.body.push_str(",{\"optionId\":\"${ACCEPT_ALL}\",\"name\":\"${b.lang.say("while this conversation lasts", "mientras dure esta conversación")}\",\"kind\":\"allow_always\"}") }
+    b.body.push_str(",{\"optionId\":\"${DECLINE}\",\"name\":\"No\",\"kind\":\"reject_once\"}]}}\n")
+    up.push_bytes(b.body.view_of())
+    b.body.clear()
+}

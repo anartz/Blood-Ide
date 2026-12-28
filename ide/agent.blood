@@ -1,0 +1,824 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La conversación con un asistente, en el protocolo que comparten editores y asistentes, ACP: lo que
+/// se le dice y lo que se hace con lo que dice. Aquí no hay ningún proceso ni se espera a nada: lo que
+/// va al asistente sale en `out`, y lo que viene de él entra en `back`.
+///
+/// Un asistente es un programa que quien usa el editor ha instalado y ha elegido. Hace su trabajo por su
+/// cuenta, con los permisos de cualquier otro programa, así que nada de aquí lo retiene: lo que se hace es
+/// enseñar lo que dice que hace, preguntar cuando pregunta y no fiarse de su palabra en nada. Lo que escribe
+/// para leerse se limpia de lo que no se ve, y un mensaje que no tiene sentido se deja pasar.
+namespace ide
+
+/// La versión del protocolo que se habla.
+const ACP: u64 = 1
+/// Un mensaje de más de este tamaño se salta sin guardarlo.
+const MOST_MESSAGE: u64 = 32 * 1024 * 1024
+/// Como mucho se guarda esto de un texto que escribe, y tantas partes de la conversación.
+const MOST_WORDS: u64 = 1024 * 1024
+const MOST_PARTS: u64 = 4000
+/// Como mucho se cogen tantas cosas de cada clase de un mensaje: opciones, archivos, pasos.
+const MOST_EACH: u64 = 200
+/// De un archivo que cambia, como mucho se enseñan tantas líneas, y esto de cada una. Y de lo que dice algo que
+/// ha hecho, se guarda esto.
+const MOST_CHANGED_LINES: u64 = 160
+const MOST_LINE: u64 = 400
+const MOST_TOLD: u64 = 65536
+
+/// Cómo está la conversación.
+@derive(Copy, Eq, Show)
+pub enum Mood {
+    /// Se le ha saludado, y no ha contestado.
+    Greeting
+    /// Quiere saber antes quién lo usa: hay que elegir una de `doors`.
+    Locked
+    /// Se ha pedido una conversación.
+    Opening
+    /// Se le puede decir algo.
+    Ready
+    /// Está trabajando en lo último que se le dijo.
+    Busy
+    /// Se le ha dicho que lo deje, y todavía no ha dicho que lo haya hecho.
+    Stopping
+    /// No hay nada más que decir. `note` cuenta por qué.
+    Over
+}
+
+/// Una forma de decir quién lo usa, de la que se encarga él mismo.
+pub struct Door { id: str, name: str, about: str }
+
+/// Para qué está haciendo algo.
+@derive(Copy, Eq, Show)
+pub enum Aim { Read, Edit, Delete, Move, Search, Run, Think, Fetch, Mode, Other }
+
+@derive(Copy, Eq, Show)
+pub enum Course { Waiting, Doing, Done, Failed, Stopped }
+
+/// Qué es de una línea en un cambio. `Skips` no es ninguna: habla de las que no se enseñan.
+@derive(Copy, Eq, Show)
+pub enum Fate { Stays, Goes, Comes, Skips }
+
+/// Un archivo que cambia: si es nuevo, cuántas líneas entran y salen, y cuáles, con una más alrededor. De un
+/// cambio muy largo, solo las primeras.
+pub struct Rewrite { path: str, fresh: bool, came: u64, gone: u64, lines: Vec<(Fate, str)> }
+
+/// Algo que hace: leer un archivo, cambiarlo, ejecutar un programa. `title` y `said` son sus propias palabras;
+/// `command` es lo que dice que ejecuta, entero.
+pub struct Feat {
+    id: str
+    title: str = ""
+    aim: Aim = .Other
+    course: Course = .Waiting
+    command: str = ""
+    said: str = ""
+    rewrites: Vec<Rewrite> = []
+    /// Los archivos con los que tiene que ver, y en qué línea, desde cero.
+    places: Vec<(str, Option<u64>)> = []
+}
+
+/// Un paso de lo que piensa hacer.
+pub struct Intent { text: str, course: Course }
+
+/// Una parte de la conversación, en el orden en que llegó.
+pub enum Passage {
+    /// Lo que se le dijo.
+    Mine(str)
+    Said(str)
+    Thought(str)
+    /// Algo que hace: cuál de `feats`.
+    Did(u64)
+    Intents(Vec<Intent>)
+    /// Algo que el editor dice de la conversación.
+    Remark(str)
+}
+
+/// Lo que significa una respuesta a una pregunta suya. `Other` es una que el editor no conoce: solo lo cuenta su nombre.
+@derive(Copy, Eq, Show)
+pub enum Means { Once, Always, No, Never, Other }
+
+pub struct Choice { id: str, name: str, means: Means }
+
+/// Algo que le pide al editor. `id` es lo que tiene que llevar la respuesta.
+pub enum Wish {
+    /// Si puede hacer algo: cuál de `feats`.
+    Leave { id: str, feat: u64, choices: Vec<Choice> }
+    /// Lo que dice un archivo, con lo que aún no se ha guardado. Desde una línea, contada desde cero, y tantas.
+    Read { id: str, path: str, from: u64, lines: Option<u64> }
+    /// Dejar esto en un archivo.
+    Write { id: str, path: str, text: str }
+    /// Ya no le hace falta lo que había pedido.
+    Never { id: str }
+}
+
+/// Algo que se le puede decir al asistente por su nombre, `/nombre`.
+pub struct Trick { name: str, about: str }
+
+/// Algo del editor que va con lo que se le dice al asistente: un archivo, o unas líneas suyas con su texto.
+pub struct About { path: str, text: Option<str> = .None, from: u64 = 0, to: u64 = 0 }
+
+/// De qué trata una respuesta que se espera.
+@derive(Copy, Eq, Show)
+enum Matter { Hello, Door, Open, Turn }
+
+@derive(Copy)
+struct Awaited { id: u64, matter: Matter }
+
+/// La conversación con el asistente, sin su proceso.
+pub struct Chat {
+    root: str
+    lang: Lang = .En
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuánto de `out` ha salido ya.
+    priv gone: u64 = 0
+    back: std.bytes.Bytes = std.bytes.Bytes.new()
+    mood: Mood = .Greeting
+    parts: Vec<Passage> = []
+    feats: Vec<Feat> = []
+    doors: Vec<Door> = []
+    tricks: Vec<Trick> = []
+    /// Por qué ha acabado o está cerrado, o la última línea de lo que escribió que no es un mensaje.
+    note: str = ""
+    /// Cuenta lo que cambia en ella, para quien la dibuja.
+    rev: u64 = 0
+    /// Algo que ha hecho puede haber cambiado los archivos, y nadie ha mirado todavía.
+    stirred: bool = false
+    priv session: str = ""
+    /// Coge el texto de un archivo con lo que se le dice, y no solo su nombre.
+    priv takes_text: bool = false
+    /// De qué mensaje suyo es la última parte, si lo dice.
+    priv message: str = ""
+    priv awaited: Vec<Awaited> = []
+    /// Lo que ha pedido y no se ha contestado, y qué de eso es para pedir permiso.
+    priv owed: Vec<(str, bool)> = []
+    priv wishes: Vec<Wish> = []
+    priv next_id: u64 = 0
+    priv body: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv reader: Reader = Reader {}
+}
+
+/// Lo que no se ve y podría engañar: lo que le da la vuelta al texto, lo que no ocupa nada, lo que
+/// maneja una terminal.
+fn unseen(c: u32) -> bool {
+    (c < 32 && c != 9 && c != 10) || (c >= 0x7f && c <= 0x9f) || c == 0xad || c == 0x61c || c == 0x180e || (c >= 0x200b && c <= 0x200f)
+        || (c >= 0x2028 && c <= 0x202e) || (c >= 0x2060 && c <= 0x206f) || c == 0xfeff || (c >= 0xfff9 && c <= 0xfffb) || (c >= 0xe0000 && c <= 0xe0fff)
+}
+
+/// Un texto del asistente como se puede enseñar. Con `reveal`, lo que no se ve se cuenta, `<U+202E>`:
+/// para lo que se va a decidir, una orden o el nombre de un archivo. Sin él se va, y con ello
+/// lo que una terminal habría tomado por un color.
+pub fn plain_words(text: str, reveal: bool = false) -> str {
+    let out = ""
+    // Desde dónde no hay nada malo que no se haya puesto todavía en `out`.
+    let from: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let seen = text.decode_char(at)
+        let c: u32 = seen.c
+        let next = at + seen.len
+        if !unseen(c) { at = next; continue }
+        out.push(text[from..at])
+        if reveal { out.push("<U+${code_name(c)}>") } else if c == 27 && next < text.len() && text.byte(next) == '[' {
+            next += 1
+            while next < text.len() && text.byte(next) >= 0x20 && text.byte(next) < 0x40 { next += 1 }
+            if next < text.len() && text.byte(next) >= 0x40 && text.byte(next) < 0x7f { next += 1 }
+        }
+        from = next
+        at = next
+    }
+    if from == 0 { return text.clone() }
+    out.push(text[from..text.len()])
+    out
+}
+
+fn code_name(c: u32) -> str {
+    let bytes = [((c >> 16) & 0xff).to_u8(), ((c >> 8) & 0xff).to_u8(), (c & 0xff).to_u8()]
+    let hex = std.enc.hex_str_in(bytes, .Upper)
+    if hex.starts_with("00") { hex[2..6].clone() } else { hex }
+}
+
+// Lo que se lee de un mensaje se lee sin confianza: lo que falta o es otra cosa es como si no estuviera.
+
+fn part_of(c: std.json.Cursor, key: str) -> Option<std.json.Cursor> { (try c.opt_field(key)).ok() ?? .None }
+
+fn words_of(c: std.json.Cursor, key: str) -> Option<str> { (try c.opt_str(key)).ok() ?? .None }
+
+fn text_of(c: std.json.Cursor, key: str) -> str { words_of(c, key) ?? "" }
+
+fn number_of(c: std.json.Cursor, key: str) -> Option<u64> { (try c.opt_u64(key)).ok() ?? .None }
+
+fn yes_of(c: std.json.Cursor, key: str) -> bool { (try c.bool_or(key, false)).ok() ?? false }
+
+/// Hace algo con cada cosa de una lista, las primeras si hay demasiadas.
+fn each_of(c: std.json.Cursor, key: str, body: (std.json.Cursor) -> () from { body }) {
+    let .Some(list) = part_of(c, key) else { return }
+    for _ in 0..MOST_EACH {
+        let next = (try list.next_elem()).ok() ?? .None
+        let .Some(one) = next else { return }
+        body(one)
+    }
+}
+
+fn aim_of(word: str) -> Aim {
+    match word {
+        "read" => .Read
+        "edit" => .Edit
+        "delete" => .Delete
+        "move" => .Move
+        "search" => .Search
+        "execute" => .Run
+        "think" => .Think
+        "fetch" => .Fetch
+        "switch_mode" => .Mode
+        _ => .Other
+    }
+}
+
+fn course_of(word: str) -> Option<Course> {
+    match word {
+        "pending" => .Some(.Waiting)
+        "in_progress" => .Some(.Doing)
+        "completed" => .Some(.Done)
+        "failed" => .Some(.Failed)
+        _ => .None
+    }
+}
+
+fn means_of(word: str) -> Means {
+    match word {
+        "allow_once" => .Once
+        "allow_always" => .Always
+        "reject_once" => .No
+        "reject_always" => .Never
+        _ => .Other
+    }
+}
+
+/// Añade a un texto de la conversación, hasta lo que se guarda de uno.
+fn add_words(mut text: str, more: str, most: u64 = MOST_WORDS) {
+    if text.len() >= most { return }
+    text.push(more[0..more.floor_char_boundary(std.num.min<u64>(more.len(), most - text.len()))])
+}
+
+/// Lo que dice un trozo de contenido, si es texto o el nombre de algo.
+fn content_of(c: std.json.Cursor) -> str {
+    match text_of(c, "type") {
+        "text" => plain_words(text_of(c, "text"))
+        "resource_link" => plain_words(text_of(c, "uri"), true)
+        "resource" => if part_of(c, "resource") is .Some(r) { plain_words(words_of(r, "text") ?? text_of(r, "uri")) } else { "" }
+        _ => ""
+    }
+}
+
+/// La orden que hay en lo que se le da a una herramienta: un texto, o una lista con el programa y sus argumentos.
+fn command_in(c: std.json.Cursor) -> str {
+    let .Some(input) = part_of(c, "rawInput") else { return "" }
+    if words_of(input, "command") is .Some(one) { return plain_words(one, true) }
+    let out = ""
+    each_of(input, "command") { word =>
+        if (try word.as_str()).ok() is .Some(w) {
+            if !out.is_empty() { out.push(" ") }
+            // Separados como son: uno con espacios dentro no son dos.
+            let spaced = w.is_empty() || w.contains(" ") || w.contains("\n") || w.contains("\"")
+            if spaced { out.push(std.json.encode<str>(w)) } else { out.push(w) }
+        }
+    }
+    plain_words(out, true)
+}
+
+/// Empieza la conversación sobre una carpeta: con el saludo.
+pub fn Chat.new(root: str, lang: Lang, version: str) -> Chat {
+    let c = Chat { root: root.clone(), lang }
+    c.body.push_str("{\"protocolVersion\":${ACP},\"clientCapabilities\":{\"fs\":{\"readTextFile\":true,\"writeTextFile\":true},\"terminal\":false},")
+    c.body.push_str("\"clientInfo\":{\"name\":\"fleam\",\"title\":\"Fleam Code Editor\",\"version\":")
+    quote(mut c.body, version)
+    c.body.push_str("}}")
+    c.ask("initialize", .Hello)
+    c
+}
+
+/// Envía lo que hay en `body` como lo que va con una pregunta, y recuerda de qué trataba.
+fn Chat.ask(mut c: Chat, method: str, matter: Matter) {
+    c.out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${c.next_id},\"method\":\"${method}\",\"params\":")
+    c.out.push_bytes(c.body.view_of())
+    c.out.push_str("}\n")
+    c.body.clear()
+    c.awaited.push(Awaited { id: c.next_id, matter })
+    c.next_id += 1
+}
+
+/// Contesta algo que pidió con lo que hay en `body`. Cada cosa se contesta una vez.
+fn Chat.reply(mut c: Chat, id: str, well: bool = true) {
+    let at = c.owed.len()
+    for i in 0..c.owed.len() { if c.owed[i].0 == id { at = i } }
+    if at < c.owed.len() {
+        c.owed.remove(at) catch { NotFound {} => ("", false) }
+        c.out.push_str("{\"jsonrpc\":\"2.0\",\"id\":${id},\"${if well { "result" } else { "error" }}\":")
+        c.out.push_bytes(c.body.view_of())
+        c.out.push_str("}\n")
+    }
+    c.body.clear()
+}
+
+/// Lo que queda por escribirle al asistente, como mucho `most` bytes.
+pub fn Chat.pending(c: Chat, most: u64) -> [u8] { c.out.view_range(c.gone, std.num.min<u64>(c.out.len(), c.gone.saturating_add(most))) }
+
+/// Los primeros `n` bytes de lo pendiente ya se han escrito.
+pub fn Chat.wrote(mut c: Chat, n: u64) {
+    c.gone = c.gone.saturating_add(n)
+    if c.gone >= c.out.len() {
+        c.out.clear()
+        c.gone = 0
+    }
+}
+
+/// Está trabajando, o a punto de decir si puede.
+pub fn Chat.at_work(c: Chat) -> bool { c.mood is .Busy || c.mood is .Stopping }
+
+/// Se ha quejado de algo donde no escribe sus mensajes. Mientras trabaja o se le puede decir
+/// algo no tiene interés: muchos cuentan ahí lo que hacen.
+pub fn Chat.heard_aside(mut c: Chat, line: str) {
+    if !(c.mood is .Greeting || c.mood is .Opening) { return }
+    c.note = brief_to(plain_words(line), 200)
+    c.rev += 1
+}
+
+/// Si está esperando una respuesta a esto.
+pub fn Chat.waits_for(c: Chat, id: str) -> bool { c.owed.any { o => o.0 == id } }
+
+/// Pide una conversación sobre la carpeta.
+fn Chat.open(mut c: Chat) {
+    c.body.push_str("{\"cwd\":")
+    quote(mut c.body, c.root)
+    c.body.push_str(",\"mcpServers\":[]}")
+    c.mood = .Opening
+    c.rev += 1
+    c.ask("session/new", .Open)
+}
+
+/// Dice quién lo usa, de una de las formas que ofrece. Lo que haya que hacer entonces, lo hace él.
+pub fn Chat.enter(mut c: Chat, door: str) {
+    if !(c.mood is .Locked) || !(c.doors.any { d => d.id == door }) { return }
+    c.body.push_str("{\"methodId\":")
+    quote(mut c.body, door)
+    c.body.push_str("}")
+    c.mood = .Opening
+    c.note = ""
+    c.rev += 1
+    c.ask("authenticate", .Door)
+}
+
+/// Le dice algo, con lo que va con ello. Devuelve si se le ha podido decir.
+pub fn Chat.say(mut c: Chat, text: str, about: Vec<About> = []) -> bool {
+    if !(c.mood is .Ready) || text.trim().is_empty() { return false }
+    c.body.push_str("{\"sessionId\":")
+    quote(mut c.body, c.session)
+    c.body.push_str(",\"prompt\":[{\"type\":\"text\",\"text\":")
+    quote(mut c.body, text)
+    c.body.push_str("}")
+    for a in about {
+        let uri = uri_of(a.path)
+        if a.text is .Some(words) {
+            // Qué líneas son va en la dirección, como en un enlace a ellas.
+            uri.push("#L${a.from + 1}-L${a.to + 1}")
+            if c.takes_text {
+                c.body.push_str(",{\"type\":\"resource\",\"resource\":{\"uri\":")
+                quote(mut c.body, uri)
+                c.body.push_str(",\"text\":")
+                quote(mut c.body, words)
+                c.body.push_str("}}")
+            } else {
+                c.body.push_str(",{\"type\":\"text\",\"text\":")
+                quote(mut c.body, "${uri}\n${words}")
+                c.body.push_str("}")
+            }
+        } else {
+            c.body.push_str(",{\"type\":\"resource_link\",\"uri\":")
+            quote(mut c.body, uri)
+            c.body.push_str(",\"name\":")
+            quote(mut c.body, short(a.path))
+            c.body.push_str("}")
+        }
+    }
+    c.body.push_str("]}")
+    c.ask("session/prompt", .Turn)
+    c.mood = .Busy
+    c.message = ""
+    c.put(.Mine(text.trim().clone()))
+    true
+}
+
+/// Hace que deje lo que está haciendo. Lo que esperaba permiso para hacerse no se hace.
+pub fn Chat.hush(mut c: Chat) {
+    if !(c.mood is .Busy) { return }
+    c.out.push_str("{\"jsonrpc\":\"2.0\",\"method\":\"session/cancel\",\"params\":{\"sessionId\":")
+    quote(mut c.out, c.session)
+    c.out.push_str("}}\n")
+    c.mood = .Stopping
+    c.rev += 1
+    c.drop_leaves()
+}
+
+/// A lo que esté esperando permiso para hacer se le contesta que se ha dejado.
+fn Chat.drop_leaves(mut c: Chat) {
+    let ids: Vec<str> = []
+    for o in c.owed { if o.1 { ids.push(o.0.clone()) } }
+    for id in ids {
+        c.body.push_str("{\"outcome\":{\"outcome\":\"cancelled\"}}")
+        c.reply(id)
+        c.wishes.push(.Never { id: id.clone() })
+    }
+}
+
+/// Contesta si puede hacer algo, con una de las opciones que dio.
+pub fn Chat.choose(mut c: Chat, id: str, choice: str) {
+    c.body.push_str("{\"outcome\":{\"outcome\":\"selected\",\"optionId\":")
+    quote(mut c.body, choice)
+    c.body.push_str("}}")
+    c.reply(id)
+    c.rev += 1
+}
+
+/// Le da lo que dice un archivo.
+pub fn Chat.give(mut c: Chat, id: str, text: str) {
+    c.body.push_str("{\"content\":")
+    quote(mut c.body, text)
+    c.body.push_str("}")
+    c.reply(id)
+}
+
+/// Le dice que un archivo está escrito.
+pub fn Chat.written(mut c: Chat, id: str) {
+    c.body.push_str("{}")
+    c.reply(id)
+}
+
+/// Le dice que algo que pidió no se hace, y por qué.
+pub fn Chat.refuse(mut c: Chat, id: str, why: str, code: i64 = -32603) {
+    c.body.push_str("{\"code\":${code},\"message\":")
+    quote(mut c.body, why)
+    c.body.push_str("}")
+    c.reply(id, false)
+}
+
+/// Añade una parte a la conversación. De una muy larga, se va el principio.
+fn Chat.put(mut c: Chat, move part: Passage) {
+    if c.parts.len() >= MOST_PARTS {
+        let all = std.mem.take(mut c.parts)
+        let i: u64 = 0
+        for p in move all {
+            if i >= MOST_PARTS / 10 { c.parts.push(move p) } else if p is .Did(d) { c.feats[d] = Feat { id: "" } }
+            i += 1
+        }
+    }
+    c.parts.push(move part)
+    c.rev += 1
+}
+
+/// Algo que el editor dice de la conversación.
+pub fn Chat.remark(mut c: Chat, en: str, es: str) {
+    let text = c.lang.say(en, es)
+    c.put(.Remark(move text))
+}
+
+/// Ha acabado, y por qué. Lo que se le preguntó y lo que pidió ya no sirve de nada.
+pub fn Chat.end(mut c: Chat, en: str, es: str) {
+    if c.mood is .Over { return }
+    c.note = c.lang.say(en, es)
+    c.mood = .Over
+    c.awaited.clear()
+    for o in c.owed { c.wishes.push(.Never { id: o.0.clone() }) }
+    c.owed.clear()
+    c.settle(.Stopped)
+    c.rev += 1
+}
+
+/// Ya no se está haciendo nada: lo que estaba a medias se queda como quedó.
+fn Chat.settle(mut c: Chat, course: Course) { for d in mut c.feats { if d.course is .Waiting || d.course is .Doing { d.course = course } } }
+
+/// Añade a la última parte, si es del mismo mensaje, o empieza otra.
+fn Chat.heard_words(mut c: Chat, up: std.json.Cursor, thought: bool) {
+    let .Some(content) = part_of(up, "content") else { return }
+    let text = content_of(content)
+    if text.is_empty() { return }
+    let message = text_of(up, "messageId")
+    let same = message == c.message
+    c.message = move message
+    let last = c.parts.len()
+    let joins = same && last > 0 && if c.parts[last - 1] is .Said(_) { !thought } else { thought && c.parts[last - 1] is .Thought(_) }
+    if !joins { c.put(if thought { .Thought(move text) } else { .Said(move text) }); return }
+    match move std.mem.replace(mut c.parts[last - 1], .Intents([])) {
+        .Said(words) => { let all = move words; add_words(mut all, text); c.parts[last - 1] = .Said(move all) }
+        .Thought(words) => { let all = move words; add_words(mut all, text); c.parts[last - 1] = .Thought(move all) }
+        other => c.parts[last - 1] = move other
+    }
+    c.rev += 1
+}
+
+/// Encuentra lo que dice que hace por su `id`, o lo añade, y le pone lo que hay en un mensaje. Lo que
+/// el mensaje no dice se queda como estaba. Devuelve cuál es.
+fn Chat.heard_feat(mut c: Chat, up: std.json.Cursor) -> Option<u64> {
+    let id = text_of(up, "toolCallId")
+    if id.is_empty() { return .None }
+    let at = c.feats.len()
+    for i in 0..c.feats.len() { if c.feats[i].id == id { at = i } }
+    if at == c.feats.len() {
+        c.feats.push(Feat { id: move id })
+        c.put(.Did(at))
+    }
+    let before = c.feats[at].course
+    c.feats[at].hear(up)
+    let over = c.feats[at].course is .Done || c.feats[at].course is .Failed
+    // Solo lo que mira, piensa o pregunta a otro no cambia nada con seguridad.
+    if over && before != c.feats[at].course && !(c.feats[at].aim is .Read | .Search | .Think | .Fetch | .Mode) { c.stirred = true }
+    c.rev += 1
+    .Some(at)
+}
+
+/// Una línea de un archivo como se puede enseñar: contando lo que no se ve, y solo el principio de una muy larga.
+fn line_shown(line: str) -> str {
+    let text = plain_words(line, true)
+    if text.len() <= MOST_LINE { text } else { "${text[0..text.floor_char_boundary(MOST_LINE)]}…" }
+}
+
+/// El cambio de un texto a otro, o a un archivo nuevo si no había ninguno.
+fn rewrite_of(path: str, before: Option<str>, after: str) -> Rewrite {
+    let old: Vec<str> = if before is .Some(b) && !b.is_empty() { lines_in(b) } else { [] }
+    let new: Vec<str> = if after.is_empty() { [] } else { lines_in(after) }
+    // Junto a nada, lo que hay después del último final de línea no es una más.
+    if old.is_empty() && new.len() > 1 && new[new.len() - 1].is_empty() { new.truncate(new.len() - 1) }
+    if new.is_empty() && old.len() > 1 && old[old.len() - 1].is_empty() { old.truncate(old.len() - 1) }
+    let r = Rewrite { path: path.clone(), fresh: before is .None, came: 0, gone: 0, lines: [] }
+    // Hasta qué línea del texto viejo se ha contado.
+    let told: u64 = 0
+    let shown: u64 = 0
+    for h in compare(old, new) {
+        r.came += h.made
+        r.gone += h.lost
+        if r.lines.len() >= MOST_CHANGED_LINES { continue }
+        let near = h.was.saturating_sub(1)
+        if near > told && told > 0 { r.lines.push((.Skips, "")) }
+        for i in std.num.max<u64>(near, told)..h.was { r.lines.push((.Stays, line_shown(old[i]))) }
+        for i in h.was..h.was + h.lost { if r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Goes, line_shown(old[i]))); shown += 1 } }
+        for i in h.now..h.now + h.made { if r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Comes, line_shown(new[i]))); shown += 1 } }
+        told = h.was + h.lost
+        if told < old.len() && r.lines.len() < MOST_CHANGED_LINES { r.lines.push((.Stays, line_shown(old[told]))); told += 1 }
+    }
+    if shown < r.came + r.gone { r.lines.push((.Skips, "${r.came + r.gone - shown}")) }
+    r
+}
+
+/// Le pone lo que hay en un mensaje.
+fn Feat.hear(mut d: Feat, up: std.json.Cursor) {
+    if words_of(up, "title") is .Some(title) { d.title = plain_words(title, true) }
+    if words_of(up, "kind") is .Some(kind) { d.aim = aim_of(kind) }
+    if course_of(text_of(up, "status")) is .Some(course) { d.course = course }
+    let command = command_in(up)
+    if !command.is_empty() { d.command = move command }
+    if part_of(up, "locations") is .Some(_) {
+        let places: Vec<(str, Option<u64>)> = []
+        each_of(up, "locations") { l =>
+            let line = number_of(l, "line")
+            places.push((text_of(l, "path"), if line is .Some(n) { .Some(n.saturating_sub(1)) } else { .None }))
+        }
+        d.places = move places
+    }
+    if part_of(up, "content") is .None { return }
+    let said = ""
+    let rewrites: Vec<Rewrite> = []
+    each_of(up, "content") { piece =>
+        let kind = text_of(piece, "type")
+        if kind == "content" {
+            if part_of(piece, "content") is .Some(inner) {
+                if !said.is_empty() { add_words(mut said, "\n", MOST_TOLD) }
+                add_words(mut said, content_of(inner), MOST_TOLD)
+            }
+        } else if kind == "diff" {
+            rewrites.push(rewrite_of(text_of(piece, "path"), words_of(piece, "oldText"), text_of(piece, "newText")))
+        }
+    }
+    d.said = move said
+    d.rewrites = move rewrites
+}
+
+/// Lo que dice de la conversación mientras dura.
+fn Chat.heard(mut c: Chat, params: std.json.Cursor) {
+    // De otra conversación no se sabe nada: una que haya empezado para sí mismo, por ejemplo.
+    if text_of(params, "sessionId") != c.session { return }
+    let .Some(up) = part_of(params, "update") else { return }
+    match text_of(up, "sessionUpdate") {
+        "agent_message_chunk" => c.heard_words(up, false)
+        "agent_thought_chunk" => c.heard_words(up, true)
+        "tool_call" => { c.heard_feat(up); () }
+        "tool_call_update" => { c.heard_feat(up); () }
+        "plan" => {
+            let intents: Vec<Intent> = []
+            each_of(up, "entries") { e => intents.push(Intent { text: plain_words(text_of(e, "content")), course: course_of(text_of(e, "status")) ?? .Waiting }) }
+            // Cada vez lo dice todo: el que hay de este turno se cambia, y no se cuenta de nuevo.
+            let at = c.parts.len()
+            for i in 0..c.parts.len() {
+                if c.parts[i] is .Intents(_) { at = i } else if c.parts[i] is .Mine(_) { at = c.parts.len() }
+            }
+            if at < c.parts.len() {
+                c.parts[at] = .Intents(move intents)
+                c.rev += 1
+            } else { c.put(.Intents(move intents)) }
+        }
+        "available_commands_update" => {
+            c.tricks.clear()
+            each_of(up, "availableCommands") { t => c.tricks.push(Trick { name: plain_words(text_of(t, "name"), true), about: plain_words(text_of(t, "description")) }) }
+            c.rev += 1
+        }
+        _ => ()
+    }
+}
+
+/// Algo que pide. Lo que no se puede hacer se rechaza enseguida, para que no lo espere.
+fn Chat.asked(mut c: Chat, id: str, method: str, params: Option<std.json.Cursor>) {
+    c.owed.push((id.clone(), method == "session/request_permission"))
+    let .Some(p) = params else { c.refuse(id, "params are missing", -32602); return }
+    if !(method == "session/request_permission" || method == "fs/read_text_file" || method == "fs/write_text_file") {
+        c.refuse(id, "this editor does not do that", -32601)
+        return
+    }
+    if text_of(p, "sessionId") != c.session { c.refuse(id, "there is no such session", -32602); return }
+    if method == "session/request_permission" {
+        // Si se le ha dicho que lo deje, no tiene nada para lo que pedir permiso.
+        if !(c.mood is .Busy) {
+            c.body.push_str("{\"outcome\":{\"outcome\":\"cancelled\"}}")
+            c.reply(id)
+            return
+        }
+        let what: Option<u64> = if part_of(p, "toolCall") is .Some(call) { c.heard_feat(call) } else { .None }
+        let choices: Vec<Choice> = []
+        each_of(p, "options") { o => choices.push(Choice { id: text_of(o, "optionId"), name: plain_words(text_of(o, "name"), true), means: means_of(text_of(o, "kind")) }) }
+        let .Some(feat) = what else { c.refuse(id, "it does not say what for", -32602); return }
+        if choices.is_empty() { c.refuse(id, "it does not say what can be answered", -32602); return }
+        c.wishes.push(.Leave { id: id.clone(), feat, choices: move choices })
+        return
+    }
+    let path = text_of(p, "path")
+    if !is_abs(path) { c.refuse(id, "the path has to be absolute", -32602); return }
+    if method == "fs/read_text_file" {
+        c.wishes.push(.Read { id: id.clone(), path: move path, from: (number_of(p, "line") ?? 1).saturating_sub(1), lines: number_of(p, "limit") })
+        return
+    }
+    let .Some(text) = words_of(p, "content") else { c.refuse(id, "content is missing", -32602); return }
+    c.wishes.push(.Write { id: id.clone(), path: move path, text: move text })
+}
+
+/// Lo que contesta a algo que se le preguntó.
+fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure: Option<std.json.Cursor>) {
+    let at = c.awaited.len()
+    for i in 0..c.awaited.len() { if c.awaited[i].id == id { at = i } }
+    if at == c.awaited.len() { return }
+    let matter = (c.awaited.remove(at) catch { NotFound {} => return }).matter
+    if failure is .Some(f) {
+        let why = brief_to(plain_words(text_of(f, "message")).replace("\n", " "), 400)
+        // Quiere saber antes quién lo usa: lo dice al pedir una conversación, o en mitad de una.
+        let code = (try f.opt_i64("code")).ok() ?? .None
+        if code == .Some(-32000) && !c.doors.is_empty() {
+            c.mood = .Locked
+            c.note = move why
+            c.settle(.Stopped)
+            c.rev += 1
+            return
+        }
+        match matter {
+            .Hello => c.end("The assistant refused to start: ${why}", "El asistente se ha negado a empezar: ${why}")
+            .Open => if code == .Some(-32000) {
+                c.end("The assistant wants to know first who you are: ${why}\nStart it once in a terminal, sign in there and come back.", "El asistente quiere saber primero quién eres: ${why}\nArráncalo una vez en un terminal, inicia sesión ahí y vuelve.")
+            } else { c.end("The assistant could not begin the conversation: ${why}", "El asistente no ha podido empezar la conversación: ${why}") }
+            .Door => {
+                c.mood = .Locked
+                c.note = move why
+                c.rev += 1
+            }
+            .Turn => {
+                c.mood = .Ready
+                c.settle(.Stopped)
+                c.remark("The assistant could not go on: ${why}", "El asistente no ha podido seguir: ${why}")
+            }
+        }
+        return
+    }
+    match matter {
+        .Hello => {
+            let .Some(r) = result else { c.end("The assistant did not answer the greeting.", "El asistente no ha contestado al saludo."); return }
+            let speaks = number_of(r, "protocolVersion") ?? 0
+            if speaks != ACP {
+                c.end("The assistant speaks version ${speaks} of the protocol, and Fleam speaks ${ACP}.", "El asistente habla la versión ${speaks} del protocolo, y Fleam habla la ${ACP}.")
+                return
+            }
+            if part_of(r, "agentCapabilities") is .Some(able) { if part_of(able, "promptCapabilities") is .Some(p) { c.takes_text = yes_of(p, "embeddedContext") } }
+            c.doors.clear()
+            each_of(r, "authMethods") { m =>
+                // Las que necesitan una terminal no las ofrece el editor, y no deberían venir.
+                let kind = text_of(m, "type")
+                if kind.is_empty() || kind == "agent" { c.doors.push(Door { id: text_of(m, "id"), name: plain_words(text_of(m, "name"), true), about: plain_words(text_of(m, "description")) }) }
+            }
+            c.open()
+        }
+        .Door => c.open()
+        .Open => {
+            c.session = if result is .Some(r) { text_of(r, "sessionId") } else { "" }
+            if c.session.is_empty() { c.end("The assistant did not begin the conversation.", "El asistente no ha empezado la conversación."); return }
+            c.mood = .Ready
+            c.note = ""
+            c.rev += 1
+        }
+        .Turn => {
+            let why = if result is .Some(r) { text_of(r, "stopReason") } else { "" }
+            let left = c.mood is .Stopping
+            c.mood = .Ready
+            c.message = ""
+            c.drop_leaves()
+            c.settle(.Stopped)
+            c.rev += 1
+            match why {
+                "cancelled" => c.remark("Stopped.", "Parado.")
+                "max_tokens" => c.remark("The assistant stopped because its answer was too long. Tell it to go on.", "El asistente se ha parado porque su respuesta era demasiado larga. Dile que siga.")
+                "max_turn_requests" => c.remark("The assistant stopped after too many steps. Tell it to go on.", "El asistente se ha parado tras demasiados pasos. Dile que siga.")
+                "refusal" => c.remark("The assistant refused to go on.", "El asistente se ha negado a seguir.")
+                _ => if left { c.remark("Stopped.", "Parado.") }
+            }
+        }
+    }
+}
+
+/// Si una línea es un objeto de JSON, sin nada después.
+fn is_message(line: [u8]) -> bool {
+    let c = std.json.Cursor.new(line)
+    if !((try c.kind()).ok() == .Some(.Object)) { return false }
+    (try c.skip_value()).ok() is .Some(_) && c.at_end()
+}
+
+/// Coge un mensaje entero.
+fn Chat.take(mut c: Chat, line: [u8]) {
+    let m = std.json.Cursor.new(line)
+    if !is_message(line) {
+        // No debería escribir ahí nada más, pero algunos lo hacen: se guarda lo último, por si dice por qué termina.
+        let text = plain_words(std.text.from_utf8_lossy(line)).trim().clone()
+        if !text.is_empty() && !(c.mood is .Ready) { c.note = brief_to(text, 200) }
+        return
+    }
+    let method = text_of(m, "method")
+    let id: Option<[u8]> = if part_of(m, "id") is .Some(i) { (try i.raw()).ok() } else { .None }
+    if method.is_empty() {
+        let .Some(raw) = id else { return }
+        let n = std.num.parse_u64(std.text.from_utf8_lossy(raw)) catch { std.Malformed { .. } => return, std.Overflow { .. } => return }
+        c.answered(n, part_of(m, "result"), part_of(m, "error"))
+        return
+    }
+    let params = part_of(m, "params")
+    if id is .Some(raw) { c.asked(std.text.from_utf8_lossy(raw), method, params); return }
+    let .Some(p) = params else { return }
+    if method == "session/update" { c.heard(p) } else if method == "$$/cancel_request" {
+        let .Some(which) = part_of(p, "requestId") else { return }
+        let raw = std.text.from_utf8_lossy((try which.raw()).ok() ?? line[0..0])
+        if !c.waits_for(raw) { return }
+        c.refuse(raw, "cancelled", -32800)
+        c.wishes.push(.Never { id: move raw })
+    }
+}
+
+/// Hasta dónde se ha mirado lo que llega sin encontrar un final de línea; y si lo que llegue hasta el siguiente
+/// se tira, porque es demasiado largo.
+@derive(Copy)
+struct Reader { looked: u64 = 0, skip: bool = false }
+
+/// Dónde empieza y acaba la siguiente línea entera que hay desde `at`. `at` se queda pasado lo que ya no sirve.
+fn Reader.next(mut r: Reader, bytes: std.bytes.Bytes, mut at: u64) -> Option<(u64, u64)> {
+    let n = bytes.len()
+    loop {
+        let end = std.bytes.find(bytes.view_of(), std.num.max<u64>(at, r.looked), n, "\n")
+        if end == n {
+            r.looked = n - at
+            if r.skip || n - at > MOST_MESSAGE {
+                r.skip = true
+                r.looked = 0
+                at = n
+            }
+            return .None
+        }
+        let (from, whole) = (at, !r.skip)
+        r.skip = false
+        r.looked = 0
+        at = end + 1
+        if whole { return .Some((from, end)) }
+    }
+}
+
+/// Lee los mensajes enteros que hay en `back`, y devuelve lo que le pide al editor.
+pub fn Chat.read(mut c: Chat) -> Vec<Wish> {
+    let bytes = std.mem.take(mut c.back)
+    let at: u64 = 0
+    let n = bytes.len()
+    while !(c.mood is .Over) {
+        let .Some((from, end)) = c.reader.next(bytes, mut at) else { break }
+        c.take(bytes.view_range(from, end))
+    }
+    if c.mood is .Over { at = n; c.reader = Reader {} }
+    c.back = move bytes
+    c.back.consume(std.num.min<u64>(at, n))
+    std.mem.take(mut c.wishes)
+}

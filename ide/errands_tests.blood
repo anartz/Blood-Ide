@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que el asistente puede hacer con los archivos, probado en una carpeta propia: nada fuera de ella, nada encima
+/// de lo que no ha visto, y todo se puede devolver.
+namespace ide
+
+/// Una carpeta con un proyecto en `p`, y al lado algo que no es asunto suyo.
+fn put_errands(root: str) -> App needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(join(root, "p/sub"))?
+    std.sys.Fs.make_dir_all(join(root, "pp"))?
+    std.sys.write_text(join(root, "secret.txt"), "mine\n")?
+    std.sys.write_text(join(root, "pp/near.txt"), "near\n")?
+    std.sys.write_text(join(root, "p/a.blood"), "one\ntwo\nthree")?
+    std.sys.write_text(join(root, "p/w.txt"), "a\r\nb\r\n")?
+    let app = App { tree: Tree { root: in_it(root, "p") } }
+    app.tree.refresh()
+    app
+}
+
+/// Lo que se le dice de un archivo, o por qué no.
+fn told_of_it(app: App, mut e: Errands, path: str, from: u64 = 0, lines: Option<u64> = .None) -> str needs { std.sys.Fs } {
+    read_for(app, mut e, app.tree.root, path, from, lines) catch { Refused { why, code } => "no ${code}: ${why.en}" }
+}
+
+fn left_there(mut app: App, mut e: Errands, path: str, text: str) -> str needs { std.sys.Fs } {
+    let root = app.tree.root.clone()
+    write_for(mut app, mut e, root, path, text) catch { Refused { why, code } => return "no ${code}: ${why.en}" }
+    "done"
+}
+
+fn put_it_back(mut app: App, mut e: Errands, path: str) -> str needs { std.sys.Fs } {
+    put_back(mut app, mut e, path) catch { Trouble { en, .. } => return "no: ${en}" }
+    "done"
+}
+
+test "encargos: solo se puede leer o escribir lo que está en la carpeta abierta" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let app = put_errands(root)?
+        let e = Errands {}
+        assert told_of_it(app, mut e, in_it(root, "p/a.blood")) == "one\ntwo\nthree"
+        assert told_of_it(app, mut e, join(in_it(root, "p"), "sub/../a.blood")) == "one\ntwo\nthree"
+        for wrong in [in_it(root, "secret.txt"), join(in_it(root, "p"), "../secret.txt"), in_it(root, "pp/near.txt"), in_it(root, "p"), "a.blood", "", root.clone(), "${in_it(root, "p/a.blood")}\0"] {
+            assert told_of_it(app, mut e, wrong).contains("is outside of the open folder")
+            assert left_there(mut app, mut e, wrong, "gone").contains("is outside of the open folder")
+        }
+        assert text_in(join(root, "secret.txt")) == "mine\n" && text_in(join(root, "pp/near.txt")) == "near\n"
+        // Lo que no hay, se le dice como lo dice el protocolo.
+        assert told_of_it(app, mut e, in_it(root, "p/none.txt")) == "no -32002: none.txt does not exist."
+        assert left_there(mut app, mut e, in_it(root, "p/sub"), "x") == "no -32603: sub is a folder."
+    }
+}
+
+test "encargos: un enlace que sale de la carpeta está fuera de ella" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let app = put_errands(root)?
+        let e = Errands {}
+        std.sys.Fs.symlink("../secret.txt", join(root, "p/file"))?
+        std.sys.Fs.symlink(root, join(root, "p/dir"))?
+        std.sys.Fs.symlink("../nothing-yet", join(root, "p/hole"))?
+        std.sys.Fs.symlink("sub", join(root, "p/within"))?
+        for wrong in ["p/file", "p/dir/secret.txt", "p/dir/new.txt", "p/hole", "p/dir/pp/near.txt"] {
+            assert told_of_it(app, mut e, join(root, wrong)).contains("is outside")
+            assert left_there(mut app, mut e, join(root, wrong), "gone").contains("is outside")
+        }
+        assert text_in(join(root, "secret.txt")) == "mine\n" && !taken(join(root, "nothing-yet")) && !taken(join(root, "new.txt"))
+        // Uno que se queda en ella vale como cualquiera, y se conoce por el sitio al que lleva.
+        assert left_there(mut app, mut e, join(root, "p/within/new.txt"), "hello") == "done"
+        assert text_in(join(root, "p/sub/new.txt")) == "hello"
+        assert e.changes.len() == 1 && e.changes[0].path == join(root, "p/sub/new.txt")
+        // A la propia carpeta se puede llegar por un enlace.
+        std.sys.Fs.symlink("p", join(root, "door"))?
+        let other = App { tree: Tree { root: join(root, "door") } }
+        assert told_of_it(other, mut e, join(root, "door/a.blood")) == "one\ntwo\nthree"
+        assert told_of_it(other, mut e, join(root, "p/a.blood")) == "one\ntwo\nthree"
+        assert told_of_it(other, mut e, join(root, "door/../secret.txt")).contains("is outside")
+    }
+}
+
+test "encargos: unas líneas de un archivo, se pidan como se pidan" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let a = in_it(t.path(), "p/a.blood")
+        assert told_of_it(app, mut e, a, 1) == "two\nthree"
+        assert told_of_it(app, mut e, a, 1, .Some(1)) == "two\n"
+        assert told_of_it(app, mut e, a, 0, .Some(2)) == "one\ntwo\n"
+        assert told_of_it(app, mut e, a, 2, .Some(std.u64.MAX)) == "three"
+        assert told_of_it(app, mut e, a, 3, .Some(1)) == "" && told_of_it(app, mut e, a, std.u64.MAX) == ""
+        assert told_of_it(app, mut e, a, 0, .Some(0)) == ""
+        assert told_of_it(app, mut e, in_it(t.path(), "p/w.txt"), 1, .Some(1)) == "b\r\n"
+    }
+}
+
+test "encargos: lo que está abierto se dice y se cambia como está en la pantalla, en un solo paso" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let a = in_it(t.path(), "p/a.blood")
+        assert open_file(mut app, a)
+        app.docs[0].buf.insert("zero\n")
+        // Sin guardar, no se escribe encima hasta que se le ha dicho.
+        assert left_there(mut app, mut e, a, "x").contains("has changes that are not saved. Read it first.")
+        assert app.docs[0].buf.text() == "zero\none\ntwo\nthree"
+        assert told_of_it(app, mut e, a) == "zero\none\ntwo\nthree"
+        assert left_there(mut app, mut e, a, "zero\none\n2\nthree") == "done"
+        assert app.docs[0].buf.text() == "zero\none\n2\nthree" && !app.docs[0].buf.dirty() && text_in(a) == "zero\none\n2\nthree"
+        assert app.docs[0].stamp == stamp(a)
+        // Escrito desde entonces: hay que leerlo otra vez.
+        app.docs[0].buf.place(Pos {}, false)
+        app.docs[0].buf.insert("-")
+        assert left_there(mut app, mut e, a, "x").contains("has changed since you read it")
+        app.docs[0].buf.undo()
+        assert left_there(mut app, mut e, a, "zero\none\n3\nthree") == "done"
+        // Cada vez es un paso de su historia.
+        app.docs[0].buf.undo()
+        assert app.docs[0].buf.text() == "zero\none\n2\nthree" && app.docs[0].buf.dirty()
+        app.docs[0].buf.undo()
+        assert app.docs[0].buf.text() == "zero\none\ntwo\nthree"
+        assert e.changes.len() == 1 && e.changes[0].before == .Some("zero\none\ntwo\nthree") && e.changes[0].after == "zero\none\n3\nthree"
+    }
+}
+
+test "encargos: lo que otro programa ha escrito entretanto no se pierde" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let (a, w) = (in_it(t.path(), "p/a.blood"), in_it(t.path(), "p/w.txt"))
+        assert told_of_it(app, mut e, w) == "a\r\nb\r\n"
+        std.sys.write_text(w, "a\r\nb and more\r\n")?
+        assert left_there(mut app, mut e, w, "x").contains("has changed since you read it")
+        assert told_of_it(app, mut e, w) == "a\r\nb and more\r\n"
+        // Conserva los finales de sus líneas.
+        assert left_there(mut app, mut e, w, "a\nc\n") == "done" && text_in(w) == "a\r\nc\r\n"
+        assert left_there(mut app, mut e, w, "a\nd\n") == "done" && text_in(w) == "a\r\nd\r\n"
+        // Abierto y sin nada que guardar, se lee otra vez; con algo, le toca a quien está escribiendo.
+        assert open_file(mut app, a) && told_of_it(app, mut e, a) == "one\ntwo\nthree"
+        std.sys.write_text(a, "one\ntwo\nthree\nfour")?
+        assert left_there(mut app, mut e, a, "x").contains("has changed since you read it")
+        assert app.docs[0].buf.text() == "one\ntwo\nthree\nfour" && told_of_it(app, mut e, a) == "one\ntwo\nthree\nfour"
+        app.docs[0].buf.insert("0")
+        assert told_of_it(app, mut e, a) == "0one\ntwo\nthree\nfour"
+        std.sys.write_text(a, "another thing altogether")?
+        assert left_there(mut app, mut e, a, "x").contains("and has changed on disk")
+        assert text_in(a) == "another thing altogether" && app.docs[0].buf.text() == "0one\ntwo\nthree\nfour"
+    }
+}
+
+test "encargos: lo que ha cambiado se devuelve, salvo que alguien haya seguido desde ahí" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let (a, n) = (in_it(t.path(), "p/a.blood"), in_it(t.path(), "p/far/away/n.blood"))
+        assert left_there(mut app, mut e, a, "1") == "done" && left_there(mut app, mut e, a, "2") == "done" && left_there(mut app, mut e, n, "new") == "done"
+        assert app.tree.listed().contains(in_it(t.path(), "p/far")) && e.changes.len() == 2
+        assert put_it_back(mut app, mut e, a) == "done" && text_in(a) == "one\ntwo\nthree"
+        assert put_it_back(mut app, mut e, n) == "done" && !taken(n) && e.changes.is_empty()
+        // Que no haya nada que devolver no es ningún fallo.
+        assert put_it_back(mut app, mut e, n) == "done"
+        // El mismo texto no es un cambio.
+        assert left_there(mut app, mut e, a, "one\ntwo\nthree") == "done" && e.changes.is_empty()
+        assert open_file(mut app, a) && left_there(mut app, mut e, a, "1") == "done"
+        app.docs[0].buf.insert("0")
+        assert put_it_back(mut app, mut e, a) == "no: a.blood has changed since the assistant wrote it: it has not been put back." && e.changes.len() == 1
+        app.docs[0].buf.undo()
+        assert put_it_back(mut app, mut e, a) == "done" && app.docs[0].buf.text() == "one\ntwo\nthree" && !app.docs[0].buf.dirty()
+    }
+}
+
+test "encargos: por lo que nadie ve se pregunta antes" {
+    for name in [".git/hooks/pre-commit", ".env", "sub/.vscode/tasks.json", "GIT~1/config", "a\\.b\\c", "x\u{202e}y", "\u{200c}.git/config"] { assert delicate(name) }
+    for name in ["a.blood", "src/deep/file.txt", "no ext", "ñu/ça.txt", "a..b"] { assert !delicate(name) }
+}
+
+test "encargos: lo que queda en el disco es lo que está en la pantalla, fueran como fueran sus finales de línea" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let w = in_it(t.path(), "p/w.txt")
+        assert open_file(mut app, w)
+        // Con una sola línea no se sabe por el texto cómo acaban las de este.
+        for text in ["one", "one\ntwo\n", "one", "one\r\ntwo\nthree\n", "\n", ""] {
+            assert !told_of_it(app, mut e, w).starts_with("no ")
+            assert left_there(mut app, mut e, w, text) == "done"
+            assert text_in(w) == app.docs[0].buf.text() && !app.docs[0].buf.dirty() && app.docs[0].stamp == stamp(w)
+            // Puede volver a escribir en lo que acaba de escribir, sin leerlo.
+            assert left_there(mut app, mut e, w, "${text}more\n") == "done"
+            assert text_in(w) == app.docs[0].buf.text() && text_in(w) == "${text.replace("\r\n", "\n")}more\n".replace("\n", "\r\n")
+        }
+        assert put_it_back(mut app, mut e, w) == "done" && text_in(w) == "a\r\nb\r\n" && app.docs[0].buf.text() == "a\r\nb\r\n"
+    }
+}
+
+test "encargos: lo que resalta en un texto que hubo que leer otra vez está donde está ahora" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = put_errands(t.path())?
+        let e = Errands {}
+        let a = in_it(t.path(), "p/a.blood")
+        assert open_file(mut app, a) && told_of_it(app, mut e, a) == "one\ntwo\nthree"
+        app.find.open = true
+        app.find.what.set("two")
+        app.find.stale = true
+        look_again(mut app)
+        assert app.find.hits.len() == 1
+        std.sys.write_text(a, "none of it, for a while")?
+        // Este no lo ha visto, así que no se escribe nada; pero es este el que está en la pantalla.
+        assert left_there(mut app, mut e, a, "x").contains("has changed since you read it")
+        assert app.docs[0].buf.text() == "none of it, for a while" && app.find.hits.is_empty()
+    }
+}

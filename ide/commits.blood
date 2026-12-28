@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que git guarda de un archivo: cómo era en el último commit. Se lee de los archivos que git deja en
+/// `.git`, y no se arranca git: sus ajustes, que vienen con la carpeta, pueden decir qué hay que
+/// ejecutar. Lo que hay ahí puede estar roto, o hecho para hacer daño: nada se da por bueno, y lo que no tiene
+/// sentido es como si no hubiera ningún commit.
+namespace ide
+
+/// Un objeto de git de más de este tamaño no se lee. Una carpeta con muchísimos archivos es uno de ellos.
+const MOST_OBJECT: u64 = 32 * 1024 * 1024
+/// Como mucho llevan a un objeto tantos cambios uno encima de otro, y entre todos ocupan esto.
+const MOST_DELTAS: u64 = 4096
+const MOST_IN_DELTAS: u64 = 64 * 1024 * 1024
+/// De los archivos pequeños, como el que dice cuál es el último commit, no se lee más de esto.
+const MOST_NOTE: u64 = 65536
+/// Y del que tiene juntas todas las ramas y etiquetas.
+const MOST_REFS: u64 = 16 * 1024 * 1024
+
+/// Dónde están los commits de una carpeta: `work` es la carpeta que cuida git, `own` lo que git guarda de ella, y
+/// `common` lo que comparte con las otras carpetas del mismo repositorio, si las hay.
+@derive(Eq)
+pub struct Commits { work: str, own: str, common: str }
+
+@derive(Copy, Eq)
+enum Sort { Commit, Tree, Blob, Tag }
+
+struct Thing { sort: Sort, bytes: Vec<u8> }
+
+/// Los commits entre los que está un archivo, subiendo desde su carpeta.
+pub fn commits_of(path: str) -> Option<Commits> needs { std.sys.Fs } {
+    let dir = parent(path)?
+    loop {
+        let git = join(dir, ".git")
+        if is_dir(git) { return .Some(Commits { work: dir, own: git.clone(), common: git }) }
+        if note_in(git, MOST_NOTE) is .Some(text) {
+            // En otro sitio: otra carpeta del mismo repositorio, o uno que es parte de otro.
+            if !text.starts_with("gitdir: ") { return .None }
+            let own = normalize(join(dir, text[8..text.len()].clone()))
+            if !is_dir(own) { return .None }
+            let common = if note_in(join(own, "commondir"), MOST_NOTE) is .Some(up) { normalize(join(own, up)) } else { own.clone() }
+            return .Some(Commits { work: dir, own, common })
+        }
+        dir = parent(dir)?
+    }
+}
+
+/// Lo que dice un archivo pequeño, sin el final de su última línea.
+fn note_in(path: str, most: u64) -> Option<str> needs { std.sys.Fs } {
+    let bytes = (try std.sys.Fs.read_regular_bounded(path, most)).ok()?
+    let text = (try std.bytes.to_str(bytes.view_of())).ok()?
+    .Some(text.trim_end().clone())
+}
+
+/// El nombre del último commit, si ya hay alguno.
+pub fn Commits.last(c: Commits) -> Option<str> needs { std.sys.Fs } {
+    let said = note_in(join(c.own, "HEAD"), MOST_NOTE)?
+    // Un nombre puede ser otra forma de decir otro.
+    for _ in 0..8 {
+        if is_id(said) { return .Some(said) }
+        if !said.starts_with("ref: ") { return .None }
+        let branch = said[5..said.len()].trim().clone()
+        if !is_branch(branch) { return .None }
+        said = c.points_to(branch)?
+    }
+    .None
+}
+
+/// Lo que hay escrito para una rama: por su cuenta, o junto con las demás.
+fn Commits.points_to(c: Commits, branch: str) -> Option<str> needs { std.sys.Fs } {
+    for dir in [c.own.clone(), c.common.clone()] {
+        if note_in(join(dir, branch), MOST_NOTE) is .Some(text) { return .Some(text) }
+    }
+    let all = note_in(join(c.common, "packed-refs"), MOST_REFS)?
+    for line in all.lines() {
+        if line.ends_with(branch) && line.len() > branch.len() && line.byte(line.len() - branch.len() - 1) == ' ' { return .Some(line[0..line.len() - branch.len() - 1].clone()) }
+    }
+    .None
+}
+
+/// El nombre de un objeto: 40 cifras en hexadecimal, o 64 en los repositorios que usan los largos.
+fn is_id(text: str) -> bool {
+    if text.len() != 40 && text.len() != 64 { return false }
+    for i in 0..text.len() { if std.enc.hex_nibble(text.byte(i)) is .None { return false } }
+    true
+}
+
+/// Está en algún sitio dentro de `refs`, y en ningún otro.
+fn is_branch(name: str) -> bool {
+    if !name.starts_with("refs/") || name.contains("\\") || name.contains(":") { return false }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") { return false } }
+    true
+}
+
+fn bytes_named(name: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for i in 0..name.len() / 2 { out.push((std.enc.hex_nibble(name.byte(2 * i)) ?? 0u8) * 16u8 + (std.enc.hex_nibble(name.byte(2 * i + 1)) ?? 0u8)) }
+    out
+}
+
+/// Un archivo como era en un commit, o nada si no estaba.
+pub fn Commits.text_at(c: Commits, commit: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    if !within(path, c.work) { return .None }
+    let stores = c.stores()
+    let top = find_object(stores, commit)?
+    if !(top.sort is .Commit) { return .None }
+    // `tree` y su nombre es lo primero que dice un commit.
+    let said = std.text.from_utf8_lossy(top.bytes[0..std.num.min<u64>(top.bytes.len(), 80)])
+    if !said.starts_with("tree ") { return .None }
+    let name = said[5..said.find("\n") catch { NotFound {} => return .None }].clone()
+    let parts: Vec<str> = []
+    for part in relative(c.work, path).replace("\\", if std.os.windows() { "/" } else { "\\" }).split("/") { parts.push(part.clone()) }
+    for i in 0..parts.len() {
+        if !is_id(name) { return .None }
+        let tree = find_object(stores, name)?
+        if !(tree.sort is .Tree) { return .None }
+        let (kind, next) = entry_in(tree.bytes, parts[i], name.len() / 2)?
+        let last = i + 1 == parts.len()
+        // Una carpeta, o un archivo corriente: ni un enlace ni otro repositorio.
+        if last != (kind == "100644" || kind == "100755" || kind == "100664") || (!last && kind != "40000") { return .None }
+        name = next
+    }
+    let file = find_object(stores, name)?
+    if !(file.sort is .Blob) || file.bytes.len() > MAX_FILE { return .None }
+    let text = (try std.bytes.to_str(file.bytes)).ok()?
+    .Some(text.clone())
+}
+
+/// Lo que una carpeta tiene con un nombre: de qué clase, y el nombre del objeto.
+fn entry_in(tree: [u8], name: str, wide: u64) -> Option<(str, str)> {
+    let at: u64 = 0
+    while at < tree.len() {
+        let space = std.bytes.find_byte(tree, at, tree.len(), ' ')
+        let end = std.bytes.find_byte(tree, space, tree.len(), 0u8)
+        if end + 1 + wide > tree.len() { return .None }
+        if std.bytes.eq(tree[space + 1..end], std.bytes.of_str(name)) {
+            return .Some((std.text.from_utf8_lossy(tree[at..space]), std.enc.hex_str_in(tree[end + 1..end + 1 + wide], .Lower)))
+        }
+        at = end + 1 + wide
+    }
+    .None
+}
+
+// ---- Objetos ----
+
+/// Las carpetas con objetos: las suyas, y las de otros de los que dice que los coge.
+fn Commits.stores(c: Commits) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [join(c.common, "objects")]
+    let at: u64 = 0
+    while at < out.len() && out.len() < 16 {
+        if note_in(join(out[at], "info/alternates"), MOST_NOTE) is .Some(text) {
+            for line in text.lines() {
+                let dir = normalize(join(out[at], line))
+                if !line.is_empty() && !line.starts_with("#") && !out.any({ o => o == dir }) { out.push(dir) }
+            }
+        }
+        at += 1
+    }
+    out
+}
+
+fn find_object(stores: Vec<str>, name: str) -> Option<Thing> needs { std.sys.Fs } {
+    if !is_id(name) { return .None }
+    for dir in stores { if loose(join(dir, "${name[0..2]}/${name[2..name.len()]}")) is .Some(k) { return .Some(k) } }
+    let id = bytes_named(name)
+    for dir in stores {
+        let entries = std.sys.Fs.list(join(dir, "pack")) catch { std.sys.IoError { .. } => continue }
+        for e in entries {
+            if !e.name.ends_with(".idx") { continue }
+            let base = join(dir, "pack/${e.name[0..e.name.len() - 4]}")
+            if place_of_object("${base}.idx", id) is .Some(at) { if packed(stores, "${base}.pack", at, id.len()) is .Some(k) { return .Some(k) } }
+        }
+    }
+    .None
+}
+
+/// Un objeto en un archivo propio: qué es y su tamaño, y después de un cero, él mismo.
+fn loose(path: str) -> Option<Thing> needs { std.sys.Fs } {
+    let raw = (try std.sys.Fs.read_regular_bounded(path, MOST_OBJECT)).ok()?
+    let all = (try std.compress.deflate.inflate_zlib(raw.view_of(), std.compress.deflate.Options { max_out: MOST_OBJECT })).ok()?
+    let end = std.bytes.find_byte(all, 0, all.len(), 0u8)
+    if end > 32 || end == all.len() { return .None }
+    let head = std.text.from_utf8_lossy(all[0..end])
+    let sort: Sort = if head.starts_with("blob ") { .Blob } else if head.starts_with("tree ") { .Tree } else if head.starts_with("commit ") { .Commit } else { .Tag }
+    .Some(Thing { sort, bytes: all[end + 1..all.len()].to_vec() })
+}
+
+/// Tantos bytes de un archivo desde un sitio, todos o ninguno.
+fn piece(fd: std.os.Fd, at: u64, n: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(n)
+    while out.len() < n {
+        let got = (try std.sys.Fs.read_at(fd, at + out.len(), n - out.len(), mut out)).ok()?
+        if got == 0 { return .None }
+    }
+    .Some(out.view_of().to_vec())
+}
+
+/// Un número de tantos bytes, el más grande primero.
+fn big(bytes: [u8], at: u64, n: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..n { out = out * 256 + bytes[at + i].to_u64() }
+    out
+}
+
+/// En qué sitio de un paquete está un objeto, como lo dice su índice: los nombres van en orden, y detrás de una
+/// tabla que dice cuántos hay hasta cada primer byte.
+fn place_of_object(index: str, id: Vec<u8>) -> Option<u64> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(index, .Read)).ok()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let head = piece(fd, 0, 1032)?
+    // La primera versión no lleva marca, y nadie la escribe desde 2007.
+    if big(head, 0, 4) != 0xff744f63 || big(head, 4, 4) != 2 { return .None }
+    let wide = id.len()
+    let first = id[0].to_u64()
+    let all = big(head, 8 + 255 * 4, 4)
+    let (low, high) = (if first == 0 { 0 } else { big(head, 8 + (first - 1) * 4, 4) }, big(head, 8 + first * 4, 4))
+    if high > all { return .None }
+    while low < high {
+        let mid = low + (high - low) / 2
+        let one = piece(fd, 1032 + mid * wide, wide)?
+        let k: u64 = 0
+        while k < wide && one[k] == id[k] { k += 1 }
+        if k == wide {
+            // Tras los nombres vienen una suma de cada uno y luego los sitios. El que no cabe en 31 bits está en una última tabla.
+            let at = big(piece(fd, 1032 + all * (wide + 4) + mid * 4, 4)?, 0, 4)
+            if at < 0x80000000 { return .Some(at) }
+            return .Some(big(piece(fd, 1032 + all * (wide + 8) + (at - 0x80000000) * 8, 8)?, 0, 8))
+        }
+        if one[k] < id[k] { low = mid + 1 } else { high = mid }
+    }
+    .None
+}
+
+/// Un objeto de un paquete. Muchos se guardan como lo que cambia de otro, que puede estar también así.
+fn packed(stores: Vec<str>, path: str, start: u64, wide: u64) -> Option<Thing> needs { std.sys.Fs } {
+    let fd = (try std.sys.Fs.open(path, .Read)).ok()?
+    defer std.sys.Fs.close_quiet(move fd)
+    let size = (try std.sys.Fs.size(fd)).ok()?
+    let at = start
+    let deltas: Vec<Vec<u8>> = []
+    let taken_up: u64 = 0
+    let base: Option<Thing> = .None
+    while base is .None {
+        if at >= size { return .None }
+        let head = piece(fd, at, std.num.min<u64>(size - at, 64))?
+        // Qué es y cuánto mide, de siete en siete bits, y luego a cuál cambia.
+        let (kind, long, k) = ((head[0] >> 4) & 7u8, (head[0] & 15u8).to_u64(), 1u64)
+        let shift: u64 = 4
+        while head[k - 1] >= 128u8 {
+            if k >= head.len() || shift > 40 { return .None }
+            long = long | ((head[k] & 127u8).to_u64() << shift)
+            shift += 7
+            k += 1
+        }
+        if long > MOST_OBJECT { return .None }
+        let from: Option<u64> = .None
+        let other = ""
+        if kind == 6u8 {
+            let back: u64 = 0
+            loop {
+                if k >= head.len() || back > size { return .None }
+                back = back * 128 + (head[k] & 127u8).to_u64()
+                k += 1
+                if head[k - 1] < 128u8 { break }
+                back += 1
+            }
+            if back == 0 || back > at { return .None }
+            from = .Some(at - back)
+        } else if kind == 7u8 {
+            if k + wide > head.len() { return .None }
+            other = std.enc.hex_str_in(head[k..k + wide], .Lower)
+            k += wide
+        }
+        // Cuánto ocupa en el archivo no se dice: nunca más de esto para lo que no se puede hacer más pequeño.
+        let raw = piece(fd, at + k, std.num.min<u64>(size - at - k, long + long / 512 + 128))?
+        let body: Vec<u8> = []
+        let _ = (try std.compress.deflate.inflate_zlib_consumed_into(raw, std.compress.deflate.Options { max_out: long, size_hint: long }, mut body)).ok()?
+        if body.len() != long { return .None }
+        if kind >= 1u8 && kind <= 4u8 {
+            base = .Some(Thing { sort: if kind == 1u8 { .Commit } else if kind == 2u8 { .Tree } else if kind == 3u8 { .Blob } else { .Tag }, bytes: move body })
+            break
+        }
+        taken_up += long
+        if deltas.len() >= MOST_DELTAS || taken_up > MOST_IN_DELTAS { return .None }
+        deltas.push(move body)
+        if from is .Some(place) { at = place; continue }
+        if kind != 7u8 { return .None }
+        // Por su nombre está en este mismo paquete, o en un archivo propio: git no escribe otra cosa.
+        if place_of_object("${path[0..path.len() - 5]}.idx", bytes_named(other)) is .Some(place) { if place == at { return .None }; at = place; continue }
+        for dir in stores { if base is .None { base = loose(join(dir, "${other[0..2]}/${other[2..other.len()]}")) } }
+        if base is .None { return .None }
+    }
+    let .Some(kept) = base else { return .None }
+    let out = kept.bytes.clone()
+    for i in 0..deltas.len() { out = changed_by(out, deltas[deltas.len() - 1 - i])? }
+    .Some(Thing { sort: kept.sort, bytes: move out })
+}
+
+/// Un objeto una vez cambiado: trozos del que había, y otros nuevos.
+fn changed_by(old: [u8], delta: [u8]) -> Option<Vec<u8>> {
+    let at: u64 = 0
+    let sizes: Vec<u64> = []
+    for _ in 0..2u64 {
+        let (n, shift): (u64, u64) = (0, 0)
+        loop {
+            if at >= delta.len() || shift > 40 { return .None }
+            n = n | ((delta[at] & 127u8).to_u64() << shift)
+            shift += 7
+            at += 1
+            if delta[at - 1] < 128u8 { break }
+        }
+        sizes.push(n)
+    }
+    if sizes[0] != old.len() || sizes[1] > MOST_OBJECT { return .None }
+    let out: Vec<u8> = Vec.with_capacity(sizes[1])
+    while at < delta.len() {
+        let op = delta[at].to_u64()
+        at += 1
+        if op == 0 { return .None }
+        if op < 128 {
+            if at + op > delta.len() || out.len() + op > sizes[1] { return .None }
+            for b in delta[at..at + op] { out.push(b) }
+            at += op
+            continue
+        }
+        // De dónde empieza y cuánto mide, solo están los bytes que no son cero.
+        let (from, n): (u64, u64) = (0, 0)
+        for bit in 0..7u64 {
+            if (op >> bit) & 1 == 0 { continue }
+            if at >= delta.len() { return .None }
+            let byte = delta[at].to_u64()
+            if bit < 4 { from = from | (byte << (8 * bit)) } else { n = n | (byte << (8 * (bit - 4))) }
+            at += 1
+        }
+        if n == 0 { n = 65536 }
+        if from + n > old.len() || out.len() + n > sizes[1] { return .None }
+        for b in old[from..from + n] { out.push(b) }
+    }
+    if out.len() != sizes[1] { return .None }
+    .Some(out)
+}

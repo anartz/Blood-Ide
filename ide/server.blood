@@ -522,17 +522,9 @@ pub struct Server {
     blind: bool = false
     /// Ha dicho eso desde la última vez que se le dio algo que hacer.
     priv complained: bool = false
-    /// La bandeja que comparte con quien atiende el proceso: `porter` aquí, salvo que lo haga un hilo
-    /// propio (`minded`).
-    priv line: Line
-    priv porter: Porter = Porter {}
-    priv minded: bool = false
+    priv link: Link
     /// Hay un proceso.
     priv running: bool = false
-    /// Su tubería admitió algo la última vez; cuánto ha admitido, y cuánto espera aún.
-    priv moving: bool = false
-    priv wrote: u64 = 0
-    priv held: u64 = 0
     /// Cuántas veces seguidas ha acabado mal, y cuándo arrancarlo otra vez.
     priv fails: u64 = 0
     priv again: u64 = 0
@@ -557,7 +549,7 @@ fn surroundings() -> Vec<str> needs { std.sys.Env } {
     out
 }
 
-pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), line: Line.new() } }
+pub fn Server.new(programs: Vec<str>) -> Server needs { std.sys.Env } { Server { programs: programs.clone(), env: surroundings(), link: Link.new() } }
 
 pub fn Server.state(s: Server) -> State {
     if s.why is .Some(w) { return .Off(w) }
@@ -611,7 +603,7 @@ fn spawn(programs: Vec<str>, env: Vec<str>, root: str) -> std.sys.IoChild needs 
 
 /// Termina el proceso en el acto, si lo hay.
 fn Server.halt(mut s: Server) needs { std.sys.Process, std.sys.Fs } {
-    if s.running { s.put(.None) }
+    if s.running { s.link.put(.None) }
     s.running = false
     s.blind = false
     s.complained = false
@@ -637,26 +629,14 @@ fn Server.failed(mut s: Server, now: u64) needs { std.sys.Process, std.sys.Fs } 
 fn Server.carry(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs } {
     if !s.running { return false }
     // Se dice con ello si se espera algo del servidor pronto.
-    let n = s.line.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
+    let n = s.link.give(s.client.pending(HELD), !s.client.free() || s.client.out.len() > 0)
     s.client.wrote(n)
-    if !s.minded { let _ = s.porter.carry(s.line) } else if n > 0 { s.line.ring() }
-    let left = s.line.take(mut s.client.back, mut s.note)
+    let left = s.link.take(mut s.client.back, mut s.note)
     // Lo que dice cuando no puede leer el proyecto: el manifiesto está mal, o falta un paquete.
     if left.said && s.note.starts_with("blood lsp: discover failed") { s.complained = true }
-    s.moving = left.wrote != s.wrote
-    s.wrote = left.wrote
-    s.held = left.held
     left.alive
 }
 
-/// Deja un proceso que atender, o ninguno, en lugar del que había, que se termina.
-fn Server.put(mut s: Server, move c: Option<std.sys.IoChild>) needs { std.sys.Process, std.sys.Fs } {
-    if s.line.swap(move c) is .Some(old) { std.sys.IoChild.abort(move old) }
-    s.wrote = 0
-    s.held = 0
-    // Donde la ventana atiende ella misma el proceso, el que había se termina ahora.
-    if !s.minded { let _ = s.porter.carry(s.line) } else { s.line.ring() }
-}
 
 /// Arranca el servidor si tiene que estar en marcha, le da lo que hay listo para él y devuelve lo que ha dicho.
 pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Process, std.sys.Fs } {
@@ -674,7 +654,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
                     return []
                 }
             }
-            s.put(.Some(move c))
+            s.link.put(.Some(move c))
             s.running = true
         } else {
             s.next = .Some(s.again)
@@ -707,9 +687,9 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     } else if !alive || s.client.broken || (!s.client.free() && waited > STUCK_NS) {
         s.failed(now)
         if s.why is .None { s.next = .Some(s.again) }
-    } else if s.client.out.len() > 0 || s.held > 0 {
+    } else if s.client.out.len() > 0 || s.link.held > 0 {
         // Hay más que enviar de lo que cabe en su tubería: el resto va tan rápido como lea, si está leyendo.
-        s.next = .Some(now + (if s.moving { 2000000 } else { 30000000 }))
+        s.next = .Some(now + (if s.link.moving { 2000000 } else { 30000000 }))
     } else if !s.client.free() {
         // La respuesta a una pregunta llega en el acto. El final de una comprobación tarda segundos: no hay prisa por verlo.
         s.next = .Some(now + (if waited < 300000000 { 15000000 } else { 60000000 }))
@@ -727,34 +707,20 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
 /// acaba por su cuenta y recoge lo suyo, y se le da un momento para ello. Uno ocupado tardaría lo que
 /// dure su comprobación: no se le espera.
 pub fn Server.stop(move s: Server) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let Server { line, porter, minded, running, client, .. } = move s
-    let Porter { child, files, .. } = move porter
-    // Un servidor no escribe en ninguno.
-    Files.close(move files)
-    if minded {
-        // El hilo cierra su entrada, lo ve irse y, cuando se le dice que se vaya, termina lo que quede.
-        if running && client.free() { line.close_and_wait(GOODBYE_NS) }
-        line.quit()
-    }
-    if move child is .Some(c) {
-        if client.free() {
-            c.close_stdin()
-            let _ = c.wait_within(GOODBYE_NS) ?? .None
-        }
-        std.sys.IoChild.abort(move c)
-    }
-    Line.drop(move line)
+    let Server { link, running, client, .. } = move s
+    // Un servidor no escribe en ningún archivo. Uno en mitad de algo no terminaría solo.
+    Link.stop(move link, running && client.free(), GOODBYE_NS)
 }
 
 /// Ejecuta `body` con un hilo propio que atiende las tuberías del servidor, y después termina el
 /// servidor y el hilo. Si no se puede tener un hilo, las atiende la propia ventana.
 @inline
 pub fn minded(move s: Server, body: (mut Server) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
-    let line = s.line.share()
+    let line = s.link.line.share()
     let from = std.perf.thread_id()
     let code = scope {
         let minder = fork { mind(move line.share(), from) }
-        s.minded = !line.refused()
+        s.link.minded = !line.refused()
         let code = body(mut s)
         Server.stop(move s)
         // Cancelado, hasta una tubería de la que no podía salir lo suelta.

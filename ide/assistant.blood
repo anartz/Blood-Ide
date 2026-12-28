@@ -1,0 +1,340 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El programa de un asistente: cuáles se conocen, dónde están en el ordenador, cómo se arranca
+/// cada uno, y su proceso mientras funciona. Lo que se habla con él está en `agent.blood`.
+///
+/// Ninguno arranca solo: quien usa el editor lo elige cada vez, y qué programa es
+/// nunca sale de la carpeta abierta.
+namespace ide
+
+/// Cuánto tiene para terminar solo uno al que se le ha dicho que no hay nada más para él.
+const FAREWELL_NS: u64 = 3000000000
+/// Cada cuánto se mira a uno sin nada que hacer, y a uno del que se espera que diga algo: poco después de
+/// que haya dicho algo, y más tarde.
+const CALM_NS: u64 = 1000000000
+const NEAR_NS: u64 = 15000000
+const FAR_NS: u64 = 60000000
+const SOON_NS: u64 = 500000000
+
+/// Un asistente que Fleam sabe arrancar. `get` es lo que lo trae a un ordenador que no lo tiene:
+/// lo que se escribe en una terminal, o dónde cuenta cómo.
+pub struct Known { name: str, command: str, get: str }
+
+/// Los que hablan el protocolo por sí mismos, y Codex, con el que se habla a través de `codex.blood`. Cualquier
+/// otro se arranca con una línea que escribe quien lo usa.
+pub fn known_ones() -> Vec<Known> {
+    [
+        Known { name: "Gemini CLI", command: "gemini --acp", get: "npm install -g @google/gemini-cli" }
+        Known { name: "Codex", command: "codex app-server", get: "npm install -g @openai/codex" }
+        Known { name: "GitHub Copilot", command: "copilot --acp", get: "npm install -g @github/copilot" }
+        Known { name: "OpenCode", command: "opencode acp", get: "npm install -g opencode-ai" }
+        Known { name: "Qwen Code", command: "qwen --acp", get: "npm install -g @qwen-code/qwen-code" }
+        Known { name: "goose", command: "goose acp", get: "https://block.github.io/goose" }
+        Known { name: "Mistral Vibe", command: "vibe-acp", get: "https://github.com/mistralai/mistral-vibe" }
+        Known { name: "Cursor", command: "cursor-agent acp", get: "https://cursor.com/docs/cli" }
+        Known { name: "Junie", command: "junie --acp=true", get: "https://junie.jetbrains.com" }
+        Known { name: "Auggie", command: "auggie --acp", get: "npm install -g @augmentcode/auggie" }
+        Known { name: "Cline", command: "cline --acp", get: "npm install -g cline" }
+    ]
+}
+
+/// Cómo se llama un asistente: su propio nombre si es uno conocido, o si no el de su programa.
+pub fn helper_name(command: str) -> str {
+    for k in known_ones() { if k.command == command { return k.name.clone() } }
+    let words = arguments_in(command) ?? []
+    if words.is_empty() { command.clone() } else { short(words[0]) }
+}
+
+/// Lo que hace falta para arrancar uno: su programa, entero, lo que se le da, y las carpetas donde buscará
+/// otros. `codex` es uno al que hay que hablarle a la manera de Codex.
+@derive(Eq)
+pub struct Start { program: str, args: Vec<str>, folders: Vec<str>, codex: bool = false }
+
+/// El número de una versión, `v22.4.1`, para saber cuál es más nueva.
+fn version_in(name: str) -> [u64; 3] {
+    let out: [u64; 3] = [0; 3]
+    let at: u64 = 0
+    for part in (if name.starts_with("v") { name[1..name.len()].clone() } else { name.clone() }).split(".") {
+        if at == 3 { break }
+        out[at] = count_in(part) ?? 0
+        at += 1
+    }
+    out
+}
+
+/// Las carpetas con los programas de cada versión de Node que `nvm` guarda en `dir`, la más nueva primero.
+fn node_folders(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return [] }
+    let names: Vec<str> = []
+    for e in entries { if e.kind is .Dir { names.push(e.name.clone()) } }
+    let out: Vec<str> = []
+    while !names.is_empty() {
+        let best: u64 = 0
+        for i in 1..names.len() {
+            let (a, b) = (version_in(names[i]), version_in(names[best]))
+            if a[0] > b[0] || (a[0] == b[0] && (a[1] > b[1] || (a[1] == b[1] && a[2] > b[2]))) { best = i }
+        }
+        let name = names.remove(best) catch { NotFound {} => break }
+        out.push(join(join(dir, name), "bin"))
+    }
+    out
+}
+
+/// Dónde pueden estar los programas de los asistentes: en el PATH, y donde los dejan quienes los instalan.
+/// Un programa abierto desde un menú no siempre hereda el PATH de la terminal.
+pub fn helper_folders() -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out = whole_folders(std.sys.Env.var("PATH") ?? "", std.os.windows())
+    let more: Vec<str> = []
+    let home = std.sys.home_dir() ?? ""
+    let homely: Vec<str> = [".local/bin", ".npm-global/bin", ".opencode/bin", ".bun/bin", ".volta/bin", ".yarn/bin", ".cargo/bin", "bin"]
+    if is_abs(home) { for dir in homely { more.push(normalize(join(home, dir))) } }
+    if std.os.windows() {
+        for (base, dir) in [("APPDATA", "npm"), ("LOCALAPPDATA", "pnpm"), ("LOCALAPPDATA", "Microsoft\\WinGet\\Links"), ("ProgramFiles", "nodejs")] {
+            if std.sys.Env.var(base) is .Some(b) { if is_abs(b) { more.push(join(b, dir)) } }
+        }
+        if is_abs(home) { more.push(join(home, "scoop\\shims")) }
+    } else {
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/home/linuxbrew/.linuxbrew/bin", "/snap/bin"] { more.push(dir.clone()) }
+        let nvm = std.sys.Env.var("NVM_DIR") ?? ""
+        if !is_abs(nvm) && is_abs(home) { nvm = join(home, ".nvm") }
+        if is_abs(nvm) { more.append_move(node_folders(join(nvm, "versions/node"))) }
+    }
+    for dir in more { if !out.contains(dir) && is_dir(dir) { out.push(dir.clone()) } }
+    out
+}
+
+/// Hay un archivo en `path` que se puede ejecutar.
+fn runs(path: str) -> bool needs { std.sys.Fs } {
+    let st = follow(path) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File && (std.os.windows() || (st.mode & 0o111u16) != 0u16)
+}
+
+/// Lo que ejecuta un guion que `npm` o `pnpm` deja en Windows, `gemini.cmd`: un programa, y lo que se le
+/// da. El guion en sí no se ejecuta, porque la consola que necesita lee como órdenes parte de lo que se le
+/// da. `dir` es su carpeta, y un programa sin ella es uno que hay que buscar. Nada si no se entiende.
+fn behind(script: str, dir: str) -> Option<(str, Vec<str>)> {
+    // Su última línea es la que lo ejecuta, con todo lo que se le da detrás. Lo que pueda haber antes es para
+    // dejar la consola como estaba.
+    let last = ""
+    let prog = ""
+    for line in script.replace("\r", "").split("\n") {
+        let t = line.trim()
+        if t.ends_with("%*") { last = t[0..t.len() - 2].trim().clone() }
+        // Cuál es cuando no está al lado del guion.
+        if t.starts_with("SET \"_prog=") && t.ends_with("\"") && !t.contains("%") { prog = t[11..t.len() - 1].clone() }
+    }
+    for sign in [" & ", "|| "] { if last_index(last, sign) is .Some(at) { last = last[at + sign.len()..last.len()].trim().clone() } }
+    if last.starts_with("@") { last = last[1..last.len()].clone() }
+    let words = arguments_in(last)?
+    let out: Vec<str> = []
+    for word in words {
+        let inside = if word.starts_with("%dp0%\\") { 6u64 } else if word.starts_with("%~dp0\\") { 6 } else if word.starts_with("%~dp0") { 5 } else { 0 }
+        let whole = if inside > 0 { std.path.normalize_in(.Windows, "${dir}\\${word[inside..word.len()]}") } else if word == "%_prog%" { prog.clone() } else { word.clone() }
+        // Otra cosa que solo sabe la consola.
+        if whole.is_empty() || whole.contains("%") { return .None }
+        out.push(move whole)
+    }
+    if out.is_empty() { return .None }
+    let program = out.remove(0) catch { NotFound {} => return .None }
+    .Some((move program, move out))
+}
+
+fn last_index(text: str, what: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let from: u64 = 0
+    while from < text.len() {
+        let at = std.text.find(text[from..text.len()], what) catch { NotFound {} => break }
+        found = .Some(from + at)
+        from += at + 1
+    }
+    found
+}
+
+/// El programa en `path` y lo que va primero en lo que se le da, si hay uno ahí. En Windows, `path`
+/// puede venir sin el final de su nombre.
+fn program_at(path: str, folders: Vec<str>) -> Option<(str, Vec<str>)> needs { std.sys.Fs } {
+    if !std.os.windows() { return if runs(path) { .Some((path.clone(), [])) } else { .None } }
+    let low = std.text.ascii_lower_str(path)
+    if low.ends_with(".exe") { return if runs(path) { .Some((path.clone(), [])) } else { .None } }
+    let script = if low.ends_with(".cmd") { path.clone() } else {
+        if runs("${path}.exe") { return .Some(("${path}.exe", [])) }
+        "${path}.cmd"
+    }
+    let dir = parent(script)?
+    let text = load(script) catch { Trouble { .. } => return .None }
+    // El que viene con Node no se parece a ningún otro.
+    if std.text.eq_ignore_ascii_case(short(script), "npx.cmd") {
+        let (node, npx) = (join(dir, "node.exe"), join(dir, "node_modules\\npm\\bin\\npx-cli.js"))
+        return if runs(node) && runs(npx) { .Some((move node, [move npx])) } else { .None }
+    }
+    let (program, args) = behind(text, dir)?
+    if is_abs(program) { return if std.text.ascii_lower_str(program).ends_with(".exe") && runs(program) { .Some((move program, move args)) } else { .None } }
+    if bad_name(program) is .Some(_) { return .None }
+    let name = if std.text.ascii_lower_str(program).ends_with(".exe") { move program } else { "${program}.exe" }
+    let next = join(dir, name)
+    if runs(next) { return .Some((move next, move args)) }
+    for f in folders { if runs(join(f, name)) { return .Some((join(f, name), move args)) } }
+    .None
+}
+
+/// Cómo arrancar lo que dice una línea, como se escribiría en una terminal: un programa de esas carpetas, o uno
+/// con su ruta entera, y lo que se le da.
+pub fn start_for(command: str, folders: Vec<str>) -> Start needs { std.sys.Fs } fails { Trouble } {
+    let .Some(words) = arguments_in(command) else { fail Trouble { en: "There is a quote that is not closed.", es: "Hay unas comillas sin cerrar." } }
+    if words.is_empty() { fail Trouble { en: "Write what starts the assistant.", es: "Escribe lo que arranca el asistente." } }
+    let name = words[0]
+    let places: Vec<str> = []
+    if name.contains("/") || (std.os.windows() && name.contains("\\")) {
+        // Uno dado desde aquí o desde allí sería otro según la carpeta que esté abierta.
+        if !is_abs(name) { fail Trouble { en: "Write only the name of the program, or its whole path.", es: "Escribe solo el nombre del programa, o su ruta entera." } }
+        places.push(normalize(name))
+    } else { for dir in folders { places.push(join(dir, name)) } }
+    for path in places {
+        let .Some((program, args)) = program_at(path, folders) else { continue }
+        for i in 1..words.len() { args.push(words[i].clone()) }
+        // Lo que busca por su nombre, como `node`, es primero lo que tiene al lado.
+        let beside = parent(path) ?? path.clone()
+        let all: Vec<str> = [beside.clone()]
+        for dir in folders { if dir != beside { all.push(dir.clone()) } }
+        return Start { program: move program, args: move args, folders: move all, codex: is_codex(words) }
+    }
+    fail Trouble { en: "`${name}` is not on this computer, or Fleam cannot find it.", es: "`${name}` no está en este ordenador, o Fleam no lo encuentra." }
+}
+
+/// Uno de los conocidos, y si está en el ordenador.
+pub struct Offered { known: Known, here: bool }
+
+/// Los conocidos, primero los que están en el ordenador.
+pub fn offered() -> Vec<Offered> needs { std.sys.Fs, std.sys.Env } {
+    let folders = helper_folders()
+    let (out, others): (Vec<Offered>, Vec<Offered>) = ([], [])
+    for known in move known_ones() {
+        let here = (try start_for(known.command, folders)).is_ok()
+        if here { out.push(Offered { known: move known, here }) } else { others.push(Offered { known: move known, here }) }
+    }
+    out.append_move(move others)
+    out
+}
+
+/// El proceso del asistente.
+pub struct Aide {
+    priv link: Link
+    /// Lo que hay entre él y la conversación, si no habla como los demás.
+    priv bridge: Option<Bridge> = .None
+    /// Hay un proceso.
+    running: bool = false
+    /// Cómo terminó, si se sabe.
+    exit: Option<std.sys.Exit> = .None
+    /// Se le ha dicho que no hay nada más para él, y hasta cuándo se le espera.
+    priv leaving: Option<u64> = .None
+    /// Cuándo se le oyó por última vez, y cuándo volver a mirar.
+    priv heard: u64 = 0
+    priv next: Option<u64> = .None
+}
+
+pub fn Aide.new() -> Aide { Aide { link: Link.new() } }
+
+/// Cuándo volver a llamar a `carry` si no pasa nada antes.
+pub fn Aide.wake(a: Aide) -> Option<u64> { a.next }
+
+/// Lo arranca en una carpeta, en lugar del que había.
+pub fn Aide.start(mut a: Aide, s: Start, root: str, now: u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    a.drop()
+    let env = tool_env(["PATH=${std.text.join(s.folders, if std.os.windows() { ";" } else { ":" })}"])
+    let cmd = std.sys.Command { program: s.program.clone(), args: s.args.clone(), cwd: root.clone(), env: .Some(move env), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    a.link.put(.Some(move c))
+    a.bridge = if s.codex { .Some(Bridge {}) } else { .None }
+    a.running = true
+    a.exit = .None
+    a.heard = now
+    a.next = .Some(now)
+}
+
+/// Lo termina de golpe, si hay uno.
+fn Aide.drop(mut a: Aide) needs { std.sys.Fs, std.sys.Process } {
+    if a.running { a.link.put(.None) }
+    a.running = false
+    a.leaving = .None
+    a.next = .None
+}
+
+/// Le dice que no hay nada más para él. Tiene un rato para terminar solo.
+pub fn Aide.leave(mut a: Aide, now: u64) {
+    if !a.running || a.leaving is .Some(_) { return }
+    a.link.shut()
+    a.leaving = .Some(now + FAREWELL_NS)
+    a.next = .Some(now)
+}
+
+/// Acompaña hasta su final a uno al que se le ha dicho que no hay nada más para él.
+fn Aide.see_off(mut a: Aide, now: u64) needs { std.sys.Fs, std.sys.Process } {
+    let .Some(until) = a.leaving else { return }
+    let lost = std.bytes.Bytes.new()
+    let note = ""
+    let left = a.link.take(mut lost, mut note)
+    if !left.alive || now >= until { a.drop(); return }
+    a.next = .Some(now + FAR_NS)
+}
+
+/// Mueve lo que hay entre él y la conversación, sin esperar a nada. Devuelve false si se ha
+/// ido: lo que había dicho está en la conversación, para leerlo antes.
+fn Aide.carry(mut a: Aide, mut c: Chat, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if !a.running { a.next = .None; return false }
+    let note = ""
+    let had = c.back.len()
+    let (left, more) = if std.mem.take(mut a.bridge) is .Some(bridge) {
+        let b = move bridge
+        b.lang = c.lang
+        // Lo que escribe la conversación son mensajes enteros, y se coge todo de una vez.
+        let back = std.mem.take(mut c.back)
+        b.tell(c.pending(u64.MAX), mut back)
+        c.wrote(u64.MAX)
+        b.wrote(a.link.give(b.pending(HELD), c.at_work()))
+        let left = a.link.take(mut b.back, mut note)
+        b.read(mut back)
+        c.back = move back
+        let more = b.pending(1).len() > 0
+        a.bridge = .Some(move b)
+        (move left, more)
+    } else {
+        c.wrote(a.link.give(c.pending(HELD), c.at_work()))
+        let left = a.link.take(mut c.back, mut note)
+        (move left, c.pending(1).len() > 0)
+    }
+    if c.back.len() != had { a.heard = now }
+    if !note.is_empty() { c.heard_aside(note) }
+    if !left.alive {
+        a.exit = left.exit
+        a.drop()
+        return false
+    }
+    more = more || a.link.held > 0
+    let calm = c.mood is .Ready || c.mood is .Locked
+    let pause = if more { if a.link.moving { 2000000 } else { 30000000 } } else if calm { CALM_NS } else if now.saturating_sub(a.heard) < SOON_NS { NEAR_NS } else { FAR_NS }
+    a.next = .Some(now + pause)
+    true
+}
+
+/// Lo termina, y devuelve lo que tenía.
+pub fn Aide.stop(move a: Aide) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Aide { link, running, .. } = move a
+    Link.stop(move link, running, GOODBYE_NS)
+}
+
+/// Ejecuta `body` con un hilo propio que cuida de las tuberías del asistente, y termina los dos después.
+@inline
+pub fn aided(move a: Aide, body: (mut Aide) -> u8 from { body }) -> u8 needs { std.tasks.Tasks, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let line = a.link.line.share()
+    let from = std.perf.thread_id()
+    let code = scope {
+        let minder = fork { mind(move line.share(), from) }
+        a.link.minded = !line.refused()
+        let code = body(mut a)
+        Aide.stop(move a)
+        std.tasks.Task.cancel(move minder)
+        code
+    }
+    Line.drop(move line)
+    code
+}
