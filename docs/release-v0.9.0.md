@@ -16,7 +16,7 @@ On a Mac it is ⌘ instead of Ctrl.
 
 What it does not do yet: change the name of what a structure has inside. Blood does not say where that is used.
 
-If you come from 0.8.0 or earlier, see also [what 0.8.1 brought](https://github.com/anartz/Blood-Ide/releases/tag/v0.8.1): Blood 0.0.25, and a debugger that opens tuples.
+If you come from 0.8.0 or earlier, see also [what 0.8.1 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md): Blood 0.0.25, and a debugger that opens tuples.
 
 **When you change to a newer Blood,** your own code may need changes. Blood's notes say which: [0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) and [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 
@@ -65,7 +65,7 @@ En un Mac es ⌘ en vez de Ctrl.
 
 Lo que aún no hace: cambiar el nombre de lo que una estructura lleva dentro. Blood no dice dónde se usa.
 
-Si vienes de la 0.8.0 o una anterior, mira también [lo que trajo la 0.8.1](https://github.com/anartz/Blood-Ide/releases/tag/v0.8.1): Blood 0.0.25, y un depurador que abre las tuplas.
+Si vienes de la 0.8.0 o una anterior, mira también [lo que trajo la 0.8.1](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v0.8.1.md): Blood 0.0.25, y un depurador que abre las tuplas.
 
 **Al cambiar a un Blood más nuevo,** puede que tu código necesite cambios. Las notas de Blood dicen cuáles: [0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23), [0.0.24](https://github.com/anomalyco/blood/releases/tag/v0.0.24) y [0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25).
 
