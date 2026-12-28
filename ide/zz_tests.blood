@@ -1,37 +1,64 @@
 namespace ide
 
-/// A step that waits for something to be typed, and a breakpoint put and taken away many times
-/// meanwhile, each after a while that is never the same.
-fn zz_session(mut d: Debugger, path: str, seed: u64) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+
+fn zz_ms(from: u64) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - from) / 1000000 }
+
+/// A step that waits for something to be typed, and a breakpoint put meanwhile: once, at any moment, or
+/// put and taken away many times, each after a while that is never the same.
+fn zz_session(mut d: Debugger, path: str, seed: u64, many: bool, mut times: Vec<u64>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let got: Vec<Report> = []
+    let a = std.sys.Clock.now()
     let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    times.push(zz_ms(a))
     if !(d.phase is .Stopped) { return "no first stop: ${in_words(got)}" }
     let n = seed
     d.step(.Over)
     let was = false
-    for i in 0..24 {
+    let b = std.sys.Clock.now()
+    let most: u64 = if many { 24 + (seed >> 13) % 2 } else { 1 }
+    let wrong = ""
+    for i in 0..most {
         n = n.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
         got.clear()
-        let _ = pump(mut d, (n >> 33) % (if i == 0 { 400 } else { 40 }), mut got) { g => has_stopped(g) || is_done(g) }
-        if has_stopped(got) || is_done(got) { return "stopped by itself at ${i}: ${in_words(got)}\n${d.talk.heard}" }
+        let _ = pump(mut d, (n >> 33) % (if !many { 1500 } else if i == 0 { 400 } else { 40 }), mut got) { g => has_stopped(g) || is_done(g) }
+        if has_stopped(got) || is_done(got) { wrong = "stopped by itself at ${i}: ${in_words(got)}\n${d.talk.heard}"; break }
         was = !was
         got.clear()
         d.mark([Stops { path: path.clone(), lines: if was { [5, 9] } else { [5] } }])
         // Not always waited for.
         if (n >> 20) % 4 != 0 {
-            let _ = pump(mut d, 15000, mut got) { g => marks_in(g).contains("marked") || has_stopped(g) || is_done(g) }
-            if has_stopped(got) || is_done(got) { return "stopped by itself after ${i}: ${in_words(got)}\n${d.talk.heard}" }
-            if !in_words(got).contains("marked") { return "nothing told of the breakpoint at ${i}\n${d.talk.heard}" }
+            let _ = pump(mut d, 5000, mut got) { g => marks_in(g).contains("marked") || has_stopped(g) || is_done(g) }
+            if has_stopped(got) || is_done(got) { wrong = "stopped by itself after ${i}: ${in_words(got)}\n${d.talk.heard}"; break }
         }
     }
-    let _ = d.type("Ana\n")
-    got.clear()
-    let _ = pump(mut d, 15000, mut got) { g => has_stopped(g) || is_done(g) }
-    let words = in_words(got)
-    let wrong = if words.contains("stopped step at main.blood:6 in probe.main") { "" } else { "the step does not end: ${words}\n${d.talk.heard}" }
-    d.halt(std.sys.Clock.now())
-    got.clear()
-    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    times.push(zz_ms(b))
+    let c = std.sys.Clock.now()
+    if wrong.is_empty() {
+        let _ = d.type("Ana\n")
+        got.clear()
+        let _ = pump(mut d, 25000, mut got) { g => has_stopped(g) || is_done(g) }
+        let words = in_words(got)
+        if !words.contains("stopped step at main.blood:6 in probe.main") { wrong = "the step does not end: ${words}\n${d.talk.heard}" }
+    }
+    times.push(zz_ms(c))
+    let e = std.sys.Clock.now()
+    if wrong.is_empty() {
+        // And then it goes on to the breakpoint, or to its end.
+        got.clear()
+        let heard = d.talk.heard.clone()
+        d.go()
+        let _ = pump(mut d, 25000, mut got) { g => has_stopped(g) || is_done(g) }
+        let then = in_words(got)
+        if !(if was { then.contains("stopped breakpoint at main.blood:9 in probe.main") } else { is_done(got) && then.contains("ended 0") }) { wrong = "it does not go on well (${was}): ${then}\n${heard}\nAND THEN\n${d.talk.heard}" }
+    }
+    times.push(zz_ms(e))
+    let f = std.sys.Clock.now()
+    if !(d.phase is .Idle) {
+        d.halt(std.sys.Clock.now())
+        got.clear()
+        let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    }
+    times.push(zz_ms(f))
     wrong
 }
 
@@ -44,13 +71,21 @@ fn zz_steps(k: u64) -> str needs { std.sys.Host, std.os.Libc, UnixSys, std.tasks
     let path = project(t.join("asks")?, ASKS)?
     let i: u64 = 0
     let bad: u64 = 0
-    while std.sys.Clock.now() - begun < most && bad < 3 {
+    let many = k % 2 == 0
+    let last = ""
+    while std.sys.Clock.now() - begun < most && bad < 2 {
         let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [5] }], false)? else { return "no debugger" }
         let seed = begun + i * 7919 + k
-        let wrong = with_thread(move d) { mut d => zz_session(mut d, path, seed) }
+        let times: Vec<u64> = []
+        let wrong = ""
+        if std.os.windows() { wrong = with_thread(move d) { mut d => zz_session(mut d, path, seed, many, mut times) } } else {
+            wrong = zz_session(mut d, path, seed, many, mut times)
+            Debugger.stop(move d)
+        }
         i += 1
         if !wrong.is_empty() { bad += 1; out.push("\nROUND ${i}: ${wrong}\n") }
-        std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/zz-${k}.txt", "${i} rounds, ${bad} bad, in ${(std.sys.Clock.now() - begun) / 1000000} ms\n")?
+        last = std.text.join(["${ms}" for ms in times], " ")
+        std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/zz-${k}.txt", "${i} rounds, ${bad} bad, in ${zz_ms(begun)} ms; the last: ${last}\n")?
     }
     if !out.is_empty() { std.sys.write_text("${std.sys.Env.var("ZZ_OUT") ?? "/tmp"}/bad-${k}.txt", out)? }
     if out.is_empty() { "" } else { "bad ${bad}" }

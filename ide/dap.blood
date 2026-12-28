@@ -444,7 +444,7 @@ fn Talk.ask(mut t: Talk, command: str, errand: Errand) {
         message.push_bytes(t.body.view_of())
     }
     message.push_str("}")
-    if t.heard.len() > 40000 { t.heard = t.heard[t.heard.floor_char_boundary(20000)..t.heard.len()].clone() }
+    if t.heard.len() > 300000 { t.heard = t.heard[t.heard.floor_char_boundary(20000)..t.heard.len()].clone() }
     if true { t.heard.push("> ${std.text.from_utf8_lossy(message.view_of())}\n") }
     t.body.clear()
     t.out.push_str("Content-Length: ${message.len()}\r\n\r\n")
@@ -479,6 +479,13 @@ fn lldb_setup(launch: Launch) -> Vec<str> {
         out.push("settings set target.input-path ${e.input}")
         out.push("settings set target.output-path ${e.output}")
         out.push("settings set target.error-path ${e.errors}")
+    }
+    for e in launch.env {
+        if e.starts_with("ZZ_LOG=") {
+            let name = launch.program.replace("\\", "_").replace("/", "_").replace(":", "_")
+            let to = e[7..].clone().replace("\\", "/")
+            out.push("log enable -T -f ${to}/${name[name.floor_char_boundary(name.len().saturating_sub(90))..]}.log lldb step process")
+        }
     }
     out
 }
@@ -1290,6 +1297,7 @@ fn Talk.why(t: Talk, first: str) -> Halt {
     if trap_kind(first) is .Some(kind) { return .Trap(move kind) }
     let r = t.reason
     let said = if r.description.is_empty() { r.text.clone() } else { r.description.clone() }
+    if t.halfway(r) { return .Pause }
     if r.reason == "step" { return .Step }
     if r.reason == "breakpoint" || r.reason == "function breakpoint" || r.reason == "entry" { return .Breakpoint }
     if r.reason == "pause" || (t.pausing && t.paused()) || t.own { return .Pause }
@@ -1304,6 +1312,11 @@ fn Talk.paused(t: Talk) -> bool {
     if r.reason == "pause" { return true }
     t.speaks is .Lldb && (r.reason == "exception" || r.reason == "signal") && (r.description.contains("SIGSTOP") || r.text.contains("SIGSTOP"))
 }
+
+/// Whether that is no stop of the program's: `lldb` was moving it by one instruction, in the middle of
+/// a step or away from a breakpoint, and a pause, or another thread's stop, came just then. It says the
+/// same of a step that has ended, but for its description. What it was doing goes on if the program does.
+fn Talk.halfway(t: Talk, r: TheirStop) -> bool { t.speaks is .Lldb && r.reason == "step" && r.description == "trace" }
 
 /// Whether a stack is that of the thread Windows starts in a program to stop it for a debugger:
 /// that is how a pause comes there, as an exception in a thread that is none of the program's.
@@ -1411,6 +1424,12 @@ fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
 /// often in several, with what it calls in between: going on from such a line would stop on it
 /// again and again. `gdb` stops at the first stretch only, and so does this.
 fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
+    let halfway = t.halfway(t.reason)
+    if halfway && !t.pausing {
+        t.held = false
+        t.send_on("continue")
+        return
+    }
     if t.broke_in(calls) {
         // That thread is the system's and stops for nobody but a debugger. If no pause is wanted
         // any more, the program goes on; if one is, its own threads are looked at, and this stack
@@ -1440,7 +1459,7 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
     }
     // A pause may catch the program in a thread with none of its own code in it: another is
     // looked for, so that what is shown is where the program is.
-    let paused = t.reason.reason == "pause" || (t.pausing && t.paused())
+    let paused = t.reason.reason == "pause" || (t.pausing && (halfway || t.paused()))
     if paused && !t.in_sight(calls) {
         t.spare = calls.clone()
         t.spare_of = t.thread
@@ -1698,7 +1717,10 @@ fn Talk.happened(mut t: Talk, m: Packet) {
         }
     } else if m.event == "stopped" {
         if t.status is .Over { return }
-        t.reason = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        let why = (try std.json.decode<TheirStop>(m.body)).ok() ?? TheirStop {}
+        // `lldb` tells of each thread that has something to say, one after another.
+        if (t.held || t.status is .Stopped) && t.halfway(why) { return }
+        t.reason = move why
         // The window is only told once it is known where: until then it is as if it ran.
         if t.status is .Stopped { t.resumed() }
         t.held = true
