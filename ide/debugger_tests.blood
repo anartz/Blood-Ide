@@ -1039,11 +1039,19 @@ fn names_in(reports: Vec<Report>) -> Vec<str> {
     out
 }
 
-/// Un paso de una clase, y dónde deja el programa: la línea y las llamadas en marcha.
-fn stepped(mut d: Debugger, how: Step) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+/// Un paso de una clase, y dónde deja al programa: la línea y las llamadas en marcha. Si no sale nada de él,
+/// una pausa dice si el depurador todavía contesta: en Windows puede quedarse atascado él solo, véase `MUTE_NS`.
+fn stepped(mut d: Debugger, how: Step, mut held: bool) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    if held { return STUCK.clone() }
     let got: Vec<Report> = []
     d.step(how)
     let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    if std.os.windows() && !has_stopped(got) && !is_done(got) {
+        let after: Vec<Report> = []
+        d.pause()
+        let _ = pump(mut d, 20000, mut after) { g => has_stopped(g) || is_done(g) || is_held(g) }
+        if is_held(after) { held = true; return STUCK.clone() }
+    }
     let words = in_words(got)
     let from = words.find("stopped ") ?? words.find("ended ") ?? words.len()
     words[from..words.len()].trim().clone()
@@ -1053,32 +1061,33 @@ fn stepped(mut d: Debugger, how: Step) -> str needs { std.sys.Clock, std.sys.Fs,
 /// entrar en una línea así no entra en la biblioteca, cuyo código no le toca ver al programa.
 fn stepping(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
+    let held = false
     let got: Vec<Report> = []
     let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
     w.has("the stop", in_words(got), "stopped breakpoint at main.blood:46 in probe.main")
-    let inside = stepped(mut d, .Into)
+    let inside = stepped(mut d, .Into, mut held)
     w.unless("into a function of the program: ${inside}", inside.starts_with("stopped step at main.blood:2") && inside.contains(" in probe.down probe.main"))
-    let again = stepped(mut d, .Into)
+    let again = stepped(mut d, .Into, mut held)
     w.unless("and on inside it: ${again}", again.starts_with("stopped step at main.blood:2") && again.contains(" in probe.down "))
     // Fuera, tantas veces como entró, hasta volver a donde se la llamó.
-    let back = stepped(mut d, .Out)
-    for _ in 0..8 { if back.contains(" in probe.down ") { back = stepped(mut d, .Out) } }
+    let back = stepped(mut d, .Out, mut held)
+    for _ in 0..8 { if back.contains(" in probe.down ") { back = stepped(mut d, .Out, mut held) } }
     w.unless("out of it: ${back}", back.starts_with("stopped step at main.blood:4") && back.contains(" in probe.main"))
     // Hasta la línea que escribe, que es toda llamadas a la biblioteca.
     let at = back.clone()
-    for _ in 0..4 { if !at.starts_with("stopped step at main.blood:47 ") { at = stepped(mut d, .Over) } }
+    for _ in 0..4 { if !at.starts_with("stopped step at main.blood:47 ") { at = stepped(mut d, .Over, mut held) } }
     w.unless("over to the next line: ${at}", at.starts_with("stopped step at main.blood:47 in probe.main"))
-    let into = stepped(mut d, .Into)
+    let into = stepped(mut d, .Into, mut held)
     w.unless("a step into a line of calls to the library stays in the program: ${into}", into.starts_with("stopped step at main.blood:4") && into.contains(" in probe.main"))
     // Sobre las últimas líneas; y pasado el final de `main` no hay nada del programa que enseñar: sigue hasta su final.
     let last = into.clone()
-    for _ in 0..12 { if last.starts_with("stopped step at main.blood:") { last = stepped(mut d, .Over) } }
+    for _ in 0..12 { if last.starts_with("stopped step at main.blood:") { last = stepped(mut d, .Over, mut held) } }
     w.unless("past the end of the program's code it goes on to its end: ${last}", last.starts_with("ended 0"))
     if last.starts_with("ended") { return w.all }
     d.halt(std.sys.Clock.now())
     got.clear()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
-    w.all
+    if held { STUCK.clone() } else { w.all }
 }
 
 test "debugger: con gdb, los pasos entran en las funciones del programa y no en las de la biblioteca" {
@@ -1098,10 +1107,17 @@ test "debugger: con lldb, los pasos entran en las funciones del programa y no en
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("steps")?, PROBE)?
-        let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
-        if std.os.windows() { assert with_thread(move d) { mut d => stepping(mut d) } == ""; return }
-        defer Debugger.stop(move d)
-        assert stepping(mut d) == ""
+        // Se dice cuando se atasca él solo, y se prueba otra vez con otra sesión.
+        let said = STUCK.clone()
+        for _ in 0..3 {
+            if said != STUCK { break }
+            let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [46] }], false)? else { return }
+            said = if std.os.windows() { with_thread(move d) { mut d => stepping(mut d) } } else {
+                defer Debugger.stop(move d)
+                stepping(mut d)
+            }
+        }
+        assert said == ""
     }
 }
 
@@ -1358,6 +1374,7 @@ test "debugger: con lldb, lo que se le dio a una función se lee de donde está"
 /// paso sigue siendo un paso del código propio del programa: sale a su línea siguiente, de una vez.
 fn steps_home(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
     let w = Wrong {}
+    let held = false
     let got: Vec<Report> = []
     let _ = pump(mut d, 180000, mut got) { g => written(g).len() > 0 || is_done(g) }
     for how in [Step.Over, Step.Into, Step.Out] {
@@ -1369,7 +1386,8 @@ fn steps_home(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys
         if !(d.phase is .Stopped) { return w.all }
         // Dónde estaba el código propio del programa: en `tick`, en la línea que duerme, casi siempre.
         let asleep = paused.starts_with("stopped pause at main.blood:3 in ") && !paused.contains(" in probe.tick ") && paused.contains(" probe.tick probe.main")
-        let after = stepped(mut d, how)
+        let after = stepped(mut d, how, mut held)
+        if held { break }
         // Estuviera donde estuviera, el paso termina en el código propio del programa.
         w.unless("a step ${how} after a pause ends in the program: ${paused} / ${after}", after.starts_with("stopped step at main.blood:") && (after.contains(" in probe.tick probe.main") || after.contains(" in probe.main ")))
         // Desde la línea que duerme: en la línea siguiente de esa función, o fuera de ella.
@@ -1382,7 +1400,7 @@ fn steps_home(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys
     d.halt(std.sys.Clock.now())
     got.clear()
     let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
-    w.all
+    if held { STUCK.clone() } else { w.all }
 }
 
 test "debugger: con gdb, un paso después de una pausa es un paso del código propio del programa" {
@@ -1402,10 +1420,17 @@ test "debugger: con lldb, un paso después de una pausa es un paso del código p
         let t = std.r#test.TempDir.new()?
         defer std.r#test.TempDir.close(move t)?
         let path = project(t.join("slow")?, SLOW)?
-        let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
-        if std.os.windows() { assert with_thread(move d) { mut d => steps_home(mut d) } == ""; return }
-        defer Debugger.stop(move d)
-        assert steps_home(mut d) == ""
+        // Se dice cuando se atasca él solo, y se prueba otra vez con otra sesión.
+        let said = STUCK.clone()
+        for _ in 0..3 {
+            if said != STUCK { break }
+            let .Some(d) = session(.Lldb, parent(path) ?? "", [], false)? else { return }
+            said = if std.os.windows() { with_thread(move d) { mut d => steps_home(mut d) } } else {
+                defer Debugger.stop(move d)
+                steps_home(mut d)
+            }
+        }
+        assert said == ""
     }
 }
 
@@ -1627,7 +1652,8 @@ fn through_link(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sy
     w.same("where the breakpoint is", marks_in(got), "marked main.blood: 20>20\n")
     w.has("the stop", in_words(got), "stopped breakpoint at main.blood:20 in probe.sum probe.main")
     // Y lo que se le pide desde ahí se entiende: un paso, y seguir hasta el final.
-    let after = stepped(mut d, .Over)
+    let held = false
+    let after = stepped(mut d, .Over, mut held)
     w.unless("a step: ${after}", after.starts_with("stopped step at main.blood:1"))
     got.clear()
     d.mark([])
