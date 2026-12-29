@@ -1,0 +1,334 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Pruebas de varios cursores a la vez.
+namespace ide
+
+/// Un texto con un cursor en cada `^`, y lo que tiene seleccionado desde el `~` de antes, si hay uno. El primero es
+/// el principal.
+fn many(text: str) -> Doc {
+    let d = Doc.new("/x/a.blood", text.replace("^", "").replace("~", ""), .None)
+    let all: Vec<Caret> = []
+    let from: Option<Pos> = .None
+    let (line, col) = (0u64, 0u64)
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '~' { from = .Some(Pos { line, col }) }
+            else if c == '^' { all.push(Caret { at: Pos { line, col }, anchor: from ?? Pos { line, col } }); from = .None }
+            else if c == '\n' { line += 1; col = 0 } else { col += 1 }
+    }
+    d.buf.leave(move all, 0)
+    d
+}
+
+/// Al revés, y con `!` detrás del principal si no es el primero.
+fn told_all(b: Buffer) -> str {
+    let marks: Vec<(Pos, u64, str)> = []
+    let all = b.carets()
+    for i in 0..all.len() {
+        let c = all[i]
+        let (from, to) = c.reach()
+        if from != to { marks.push((from, 1, "~")) }
+        marks.push((to, 0, if i == 0 && b.more.any({ m => m.at.before(c.at) }) { "^!" } else { "^" }))
+    }
+    marks.sort_by({ x, y => if x.0.before(y.0) { .Less } else if y.0.before(x.0) { .Greater } else if x.1 < y.1 { .Less } else { .Greater } })
+    let out = ""
+    let at = Pos {}
+    for (p, _, sign) in marks {
+        out.push(b.slice(at, p))
+        out.push(sign)
+        at = p
+    }
+    out.push(b.slice(at, Pos { line: b.lines.len() - 1, col: b.lines[b.lines.len() - 1].len() }))
+    out
+}
+
+/// Cómo queda un texto después de unas órdenes.
+fn after_all(text: str, cmds: Vec<Cmd>) -> str needs { ui.WindowHost } {
+    let d = many(text)
+    for c in cmds { let _ = d.run(c, 0) }
+    // Fuera lo que fuera, se deshace de una vez, y se vuelve a hacer.
+    let end = told_all(d.buf)
+    if cmds.len() == 1 && d.buf.undo.len() > 0 {
+        if !d.buf.undo() || d.buf.undo.len() > 0 || told_all(d.buf) != told_all(many(text).buf) { return "undone, it is ${told_all(d.buf)}" }
+        if !d.buf.redo() || d.buf.redo.len() > 0 || told_all(d.buf) != end { return "done again, it is ${told_all(d.buf)} and not ${end}" }
+    }
+    end
+}
+
+/// Escribe letra a letra.
+fn typed_all(text: str, keys: str) -> str {
+    let d = many(text)
+    for i in 0..keys.len() { d.type_text(sign(keys.byte(i))) }
+    told_all(d.buf)
+}
+
+test "cursores: los textos de estas pruebas dicen lo que enseñan" {
+    for text in ["a^b", "a^b^\n^c", "~ab^c~d\ne^", "^a~b^"] { assert told_all(many(text).buf) == text }
+    // Los que se tocan son uno, pero dos cosas seleccionadas una detrás de otra son dos.
+    assert told_all(many("a^^b").buf) == "a^b" && told_all(many("~ab^^").buf) == "~ab^" && told_all(many("~ab^~cd^").buf) == "~ab^~cd^"
+}
+
+test "cursores: lo que se escribe va en todos, y se deshace como una sola cosa" {
+    assert typed_all("a^ b^\nc^", "xy") == "axy^ bxy^\ncxy^" && typed_all("~ab^ ~cd^e", "x") == "x^ x^e"
+    let d = many("a^ b^\nc^")
+    for c in ["x", "y", " ", "z"] { d.type_text(c) }
+    assert told_all(d.buf) == "axy z^ bxy z^\ncxy z^" && d.buf.dirty()
+    assert d.buf.undo() && told_all(d.buf) == "axy^ bxy^\ncxy^"
+    assert d.buf.undo() && told_all(d.buf) == "a^ b^\nc^" && !d.buf.dirty() && !d.buf.undo()
+    assert d.buf.redo() && d.buf.redo() && !d.buf.redo() && told_all(d.buf) == "axy z^ bxy z^\ncxy z^"
+    // Moverse empieza otro paso, y seguir después de deshacer también.
+    let e = many("^\n^")
+    e.type_text("a")
+    e.at_each(false, { mut d, _ => d.buf.go(.Left, false) })
+    e.type_text("b")
+    assert told_all(e.buf) == "b^a\nb^a" && e.buf.undo() && told_all(e.buf) == "^a\n^a" && e.buf.undo() && told_all(e.buf) == "^\n^"
+}
+
+test "cursores: lo que se abre se cierra en cada uno, y se pasa por encima en cada uno" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert typed_all("f^\ng^", "(") == "f(^)\ng(^)" && typed_all("f^\ng^", "(1)") == "f(1)^\ng(1)^" && typed_all("f^ + g^", "(1)") == "f(1)^ + g(1)^"
+        assert typed_all("^ ^", "([{x}])") == "([{x}])^ ([{x}])^" && typed_all("a = ^\nb = ^", "\"c d\"") == "a = \"c d\"^\nb = \"c d\"^"
+        assert typed_all("~ab^ ~cd^", "(") == "(~ab^) (~cd^)"
+        assert after_all("f(^) + g(^)", [.Back { word: false }]) == "f^) + g^)"
+        let d = many("f^ + g^\nh^")
+        d.type_text("(")
+        assert d.run(.Back { word: false }, 0) && told_all(d.buf) == "f^ + g^\nh^"
+    }
+}
+
+test "cursores: borrar, líneas nuevas y tabuladores" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert after_all("ab^c\nde^", [.Back { word: false }]) == "a^c\nd^" && after_all("a^b^", [.Back { word: false }]) == "^" && after_all("^a^b", [.Delete { word: false }]) == "^"
+        assert after_all("one^\n^two", [.Back { word: false }]) == "on^two"
+        assert after_all("~ab^c~de^", [.Delete { word: false }]) == "^c^" && after_all("one two^\nthree^", [.Back { word: true }]) == "one ^\n^"
+        assert after_all("  a^b^", [.Enter]) == "  a\n  ^b\n  ^" && after_all("a^\n bc^", [.Tab]) == "a   ^\n bc ^"
+        assert after_all("~a\nb^\nc\n~d\ne^", [.Tab]) == "~    a\n    b^\nc\n~    d\n    e^"
+        assert after_all("    a^\nb\n  c^", [.Untab]) == "a^\nb\nc^" && after_all("  a^\n  b", [.Untab]) == "a^\n  b"
+    }
+}
+
+test "cursores: las líneas enteras suben, bajan, se copian o se van" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert after_all("a\nb^\nc\nd^\ne", [.Carry { down: true }]) == "a\nc\nb^\ne\nd^" && after_all("a\nb^\nc\nd^\ne", [.Carry { down: false }]) == "b^\na\nd^\nc\ne"
+        assert after_all("a^\nb^\nc", [.Carry { down: true }]) == "c\na^\nb^" && after_all("a^\nb\nc^", [.Carry { down: false }]) == "a^\nc^\nb"
+        assert after_all("a^\nb\nc^", [.Double { down: true }]) == "a\na^\nb\nc\nc^" && after_all("a^\nb\nc^", [.Double { down: false }]) == "a^\na\nb\nc^\nc"
+        assert after_all("ab^\nc\nd~e^f\nghi", [.Drop]) == "c^\ng^hi" && after_all("a^b^\nc", [.Drop]) == "c^" && after_all("a^\nb^", [.Drop]) == "^"
+        assert after_all("a^\nb\nc^", [.Open { above: false }]) == "a\n^\nb\nc\n^" && after_all("a^\nb\nc^", [.Open { above: true }]) == "^\na\nb\n^\nc"
+        assert after_all("a^b\nc\n  d~e^f", [.Comment]) == "// a^b\nc\n  // d~e^f" && after_all("// a^b\nc\n  // d^", [.Comment]) == "a^b\nc\n  d^" && after_all("a^b^\n^c\nd", [.Comment]) == "// a^b^\n// ^c\nd"
+    }
+}
+
+test "cursores: se mueven y seleccionan a la vez, y los que se encuentran son uno" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert after_all("a^b\nc^d", [.Go { to: .Right, extend: false }]) == "ab^\ncd^" && after_all("a^bc^", [.Go { to: .Home, extend: false }]) == "^abc"
+        assert after_all("a^b\nc^d", [.Go { to: .Right, extend: true }]) == "a~b^\nc~d^" && after_all("a^b^c", [.Go { to: .Right, extend: true }]) == "a~b^~c^"
+        assert after_all("a^b^c", [.Go { to: .End, extend: true }]) == "a~bc^" && after_all("ab^\nc^", [.Go { to: .Up, extend: false }]) == "^a^b\nc"
+        assert after_all("a^\nb^", [.Escape]) == "a^\nb" && after_all("a^\nb^", [.All]) == "~a\nb^"
+    }
+}
+
+test "cursores: uno más encima o debajo, en su columna" {
+    provide { std.sys.Host, ui.WindowHost } {
+        assert after_all("ab^c\nd\nefg", [.Another { down: true }]) == "ab^c\nd^!\nefg" && after_all("ab^c\nd\nefg", [.Another { down: true }, .Another { down: true }]) == "ab^c\nd^\nef^!g"
+        assert after_all("abc\nd\nef^g", [.Another { down: false }, .Another { down: false }]) == "ab^c\nd^\nef^g" && after_all("a^", [.Another { down: true }]) == "a^" && after_all("a^", [.Another { down: false }]) == "a^"
+        let b = many("abc").buf
+        b.place(Pos { col: 1 }, false)
+        assert b.toggle_caret(Pos { col: 3 }) && told_all(b) == "a^bc^!" && !b.toggle_caret(Pos { col: 3 }) && told_all(b) == "a^bc" && !b.toggle_caret(Pos { col: 1 }) && told_all(b) == "a^bc"
+    }
+}
+
+test "cursores: el siguiente igual, y todos" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let next: Cmd = .Same { all: false }
+        let all: Cmd = .Same { all: true }
+        // Primero el nombre; y después, solo nombres enteros.
+        assert after_all("ca^t cats cat\ncat", [next]) == "~cat^ cats cat\ncat" && after_all("ca^t cats cat\ncat", [next, next]) == "~cat^ cats ~cat^!\ncat"
+        assert after_all("ca^t cats cat\ncat", [next, next, next, next]) == "~cat^ cats ~cat^\n~cat^!" && after_all("ca^t cats cat\ncat", [all]) == "~cat^ cats ~cat^\n~cat^"
+        // Lo que se seleccionó a mano se busca en cualquier parte, y otra vez desde el principio.
+        assert after_all("cat ~cat^s cat", [next, next]) == "~cat^ ~cat^s ~cat^" && after_all("cat ~cat^s cat", [all]) == "~cat^ ~cat^!s ~cat^"
+        assert after_all("aa~aa^", [all]) == "~aa^~aa^!" && after_all("a ^ b", [next]) == "a ^ b" && after_all("~a\nb^ a\nb", [next]) == "~a\nb^ a\nb"
+        assert after_all("ñu^ ñu", [next, next]) == "~ñu^ ~ñu^!"
+        let d = many("let ca^t = cat + 1")
+        let _ = d.run(all, 0)
+        for c in ["d", "o", "g"] { d.type_text(c) }
+        assert told_all(d.buf) == "let dog^ = dog^ + 1" && d.buf.undo() && told_all(d.buf) == "let d^ = d^ + 1" && d.buf.undo() && told_all(d.buf) == "let ~cat^ = ~cat^ + 1"
+    }
+}
+
+test "cursores: cada uno recibe su línea de lo copiado" {
+    let d = many("~a^ ~bc^\n~d^")
+    assert d.buf.selected_all() == "a\nbc\nd"
+    d.paste("1\n2\n3")
+    assert told_all(d.buf) == "1^ 2^\n3^"
+    d.paste("x")
+    assert told_all(d.buf) == "1x^ 2x^\n3x^"
+    d.paste("y\nz")
+    assert told_all(d.buf) == "1xy\nz^ 2xy\nz^\n3xy\nz^" && d.buf.undo() && d.buf.undo() && d.buf.undo() && told_all(d.buf) == "~a^ ~bc^\n~d^"
+}
+
+test "cursores: lo que no sabe nada de ellos deja uno" {
+    let b = many("a^ b^\nc^").buf
+    b.edit(Pos {}, Pos {}, "x", .Single)
+    assert b.caret_count() == 1 && b.undo() && b.caret_count() == 1
+    let d = many("a^ b^\nc^")
+    d.buf.place(Pos { line: 1 }, false)
+    assert told_all(d.buf) == "a b\n^c"
+    // Un paso deshecho de cuando había varios, y otro de cuando había uno.
+    d.type_text("k")
+    d.buf.toggle_caret(Pos {})
+    d.type_text("m")
+    assert d.buf.text() == "ma b\nkmc" && d.buf.undo() && told_all(d.buf) == "^a b\nk^c"
+    assert d.buf.undo() && d.buf.text() == "a b\nc" && d.buf.caret_count() == 1
+}
+
+/// Algunos sitios de un texto, el que tiene algo seleccionado y el que no.
+fn scatter(mut t: std.Tape, mut b: Buffer) {
+    let all: Vec<Caret> = []
+    for _ in 0..t.pick(5) + 1 {
+        let one = b.clamp(Pos { line: t.pick(6), col: t.pick(6) })
+        let two = if t.pick(3) == 0 { b.clamp(Pos { line: t.pick(6), col: t.pick(6) }) } else { one }
+        all.push(Caret { at: one, anchor: two })
+    }
+    let n = all.len()
+    b.leave(move all, t.pick(n))
+}
+
+/// Dónde está un sitio en el texto entero.
+fn offset_in(b: Buffer, p: Pos) -> u64 { b.slice(Pos {}, p).len() }
+
+test "cursores: los cambios al azar hacen lo mismo que sobre el texto entero" (seed: u64) {
+    verify.property(seed: seed, trials: 300) { mut t =>
+        let text = ""
+        for _ in 0..t.pick(12) + 1 { text.push(["a", "bc", "\n", "d e", "\n\n"][t.pick(5)]) }
+        let d = Doc.new("/x/a.txt", text, .None)
+        let fine = true
+        for _ in 0..4 {
+            scatter(mut t, mut d.buf)
+            let before = told_all(d.buf)
+            let now = d.buf.text()
+            let spans: Vec<(u64, u64)> = []
+            for c in d.buf.carets() { let (a, z) = c.reach(); spans.push((offset_in(d.buf, a), offset_in(d.buf, z))) }
+            spans.sort()
+            let how = t.pick(5)
+            let put: str = ["x", "", "yz", "", "k\nl"][how]
+            if how == 1 { d.at_each(false, { mut d, _ => d.buf.backspace(false) }) } else if how == 3 { d.at_each(false, { mut d, _ => d.buf.delete(false) }) } else { d.at_each(false, { mut d, _ => d.buf.insert(put) }) }
+            let out = ""
+            let at: u64 = 0
+            for (a, z) in spans {
+                let from = if how == 1 && a == z && a > 0 { a - 1 } else { a }
+                let to = if how == 3 && a == z && z < now.len() { z + 1 } else { z }
+                if from > at { out.push(now[at..from]) }
+                out.push(put)
+                at = std.num.max<u64>(at, to)
+            }
+            out.push(now[at..now.len()])
+            let end = told_all(d.buf)
+            fine = fine && d.buf.text() == out
+            if out != now { fine = fine && d.buf.undo() && told_all(d.buf) == before && d.buf.redo() && told_all(d.buf) == end }
+        }
+        fine
+    }
+}
+
+test "cursores: se haga lo que se haga con ellos, se deshace entero, con sus puntos de parada" (seed: u64) {
+    provide { std.sys.Host, ui.WindowHost } {
+        verify.property(seed: seed, trials: 400) { mut t =>
+            let text = ""
+            for i in 0..t.pick(7) + 1 {
+                if i > 0 { text.push("\n") }
+                text.push(["a", "  b", "", "\tñ {", "// c", "    ", "f(x)", "  //e"][t.pick(8)])
+            }
+            let d = Doc.new("/x/a.blood", text, .None)
+            for l in 0..d.buf.lines.len() { if t.pick(3) == 0 { d.buf.toggle_stop(l) } }
+            let fine = true
+            for _ in 0..t.pick(8) {
+                if t.pick(2) == 0 { scatter(mut t, mut d.buf) }
+                let (before, stops, rev, steps) = (told_all(d.buf), d.buf.stops.clone(), d.buf.rev, d.buf.undo.len())
+                let extend = t.pick(2) == 0
+                d.buf.sealed = true
+                let kind = t.pick(16)
+                match kind {
+                    0 => { let _ = d.run(.Carry { down: extend }, 0) }
+                    1 => { let _ = d.run(.Double { down: extend }, 0) }
+                    2 => { let _ = d.run(.Drop, 0) }
+                    3 => { let _ = d.run(.Open { above: extend }, 0) }
+                    4 => { let _ = d.run(.Enter, 0) }
+                    5 => { let _ = d.run(.Back { word: extend }, 0) }
+                    6 => { let _ = d.run(.Delete { word: extend }, 0) }
+                    7 => { let _ = d.run(if extend { .Tab } else { .Untab }, 0) }
+                    8 => { let _ = d.run(.Comment, 0) }
+                    9 => d.paste(["x", "x\ny", "1\n2\n3"][t.pick(3)])
+                    10 => { let _ = d.run(.Go { to: [Move.Left, Move.Right, Move.Up, Move.Down, Move.End, Move.WordRight][t.pick(6)], extend }, 0) }
+                    11 => { let _ = d.run(.Another { down: extend }, 0) }
+                    12 => { let _ = d.run(.Same { all: extend }, 0) }
+                    13 => { let _ = d.run(.Cross, 0) }
+                    _ => d.type_text(["k", " ", "}", "(", "\"", ")"][t.pick(6)])
+                }
+                // Son sitios del texto, en orden, y ninguno está encima de otro.
+                let last: Option<Pos> = .None
+                let all = d.buf.carets()
+                all.sort_by({ x, y => if x.reach().0.before(y.reach().0) { .Less } else { .Greater } })
+                for c in all {
+                    let (from, to) = c.reach()
+                    fine = fine && d.buf.clamp(from) == from && d.buf.clamp(to) == to && !(last is .Some(l) && from.before(l))
+                    last = .Some(to)
+                }
+                for k in 1..d.buf.stops.len() { fine = fine && d.buf.stops[k - 1] < d.buf.stops[k] }
+                if d.buf.rev == rev || d.buf.undo.len() == steps { continue }
+                let (after, kept) = (told_all(d.buf), d.buf.stops.clone())
+                fine = fine && d.buf.undo() && d.buf.undo.len() == steps && told_all(d.buf) == before && d.buf.stops == stops
+                fine = fine && d.buf.redo() && told_all(d.buf) == after && d.buf.stops == kept
+            }
+            fine
+        }
+    }
+}
+
+test "cursores: sus teclas, en cada sistema" {
+    let ctrl = ui.Mods { cmd: true }
+    let both = ui.Mods { cmd: true, shift: true }
+    let alt = ui.Mods { cmd: true, opt: true }
+    for mac in [false, true] {
+        assert command(.Char { ch: 100u32 }, ctrl, 9, mac) == .Some(.Same { all: false }) && command(.Char { ch: 108u32 }, both, 9, mac) == .Some(.Same { all: true })
+        assert command(.Up, alt, 9, mac) == .Some(.Another { down: false }) && command(.Down, alt, 9, mac) == .Some(.Another { down: true })
+        // Cada una sigue haciendo lo que hacía.
+        assert command(.Up, ui.Mods { opt: true }, 9, mac) == .Some(.Carry { down: false })
+        assert command(.Down, ui.Mods { cmd: true, opt: true, shift: true }, 9, mac) is .None
+    }
+    assert command(.Up, both, 9, false) == .Some(.Another { down: false }) && command(.Down, both, 9, false) == .Some(.Another { down: true })
+    assert command(.Down, both, 9, true) == .Some(.Go { to: .DocEnd, extend: true })
+}
+
+test "cursores: el ratón los pone, los quita y selecciona con el último" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/" } }
+        app.docs.push(Doc.new("/x/a.blood", "one two\nthree four\nfive", .None))
+        let (at, line) = (PAD, AREA.line)
+        let _ = send(mut app, .Press { x: at, y: 0.5 * line, clicks: 1u32, extend: false, area: AREA })
+        let _ = send(mut app, .Release)
+        let _ = send(mut app, .Press { x: at + 3.0 * AREA.cell, y: 1.5 * line, clicks: 1u32, extend: false, more: true, area: AREA })
+        assert told_all(app.docs[0].buf) == "^one two\nthr^!ee four\nfive"
+        let _ = send(mut app, .Drag { x: at + 5.0 * AREA.cell, y: 1.5 * line, area: AREA })
+        let _ = send(mut app, .Release)
+        assert told_all(app.docs[0].buf) == "^one two\nthr~ee^! four\nfive"
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert told_all(app.docs[0].buf) == "x^one two\nthrx^! four\nfive"
+        // Sobre uno que está, se va; el último se queda.
+        let _ = send(mut app, .Press { x: at + 4.0 * AREA.cell, y: 1.5 * line, clicks: 1u32, extend: false, more: true, area: AREA })
+        let _ = send(mut app, .Release)
+        assert told_all(app.docs[0].buf) == "x^one two\nthrx four\nfive"
+        let _ = send(mut app, .Press { x: at + AREA.cell, y: 0.5 * line, clicks: 1u32, extend: false, more: true, area: AREA })
+        let _ = send(mut app, .Release)
+        assert app.docs[0].buf.caret_count() == 1
+        // Arrastrado por encima del primero, son uno.
+        let _ = send(mut app, .Press { x: at, y: 2.5 * line, clicks: 1u32, extend: false, more: true, area: AREA })
+        let _ = send(mut app, .Drag { x: at, y: 0.5 * line, area: AREA })
+        let _ = send(mut app, .Release)
+        assert app.docs[0].buf.caret_count() == 1 && app.docs[0].buf.has_selection()
+        // Un clic normal deja uno.
+        let _ = send(mut app, .Press { x: at, y: 1.5 * line, clicks: 1u32, extend: false, more: true, area: AREA })
+        let _ = send(mut app, .Release)
+        let _ = send(mut app, .Press { x: at, y: 2.5 * line, clicks: 1u32, extend: false, area: AREA })
+        assert told_all(app.docs[0].buf) == "xone two\nthrx four\n^five"
+    }
+}

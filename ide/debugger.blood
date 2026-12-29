@@ -39,6 +39,8 @@ const SNATCHED: str = "object changed under the build"
 const MOST_BUILDS: u64 = 4
 /// Cuántas unidades de información de depuración se repasan en cada vuelta.
 const RELABEL_UNITS: u64 = 256
+/// Y cuánto del código cada vez mientras se construye.
+const LORE_BYTES: u64 = 262144
 /// Lo que se escribe para el programa y aún no ha leído: no se guarda más que esto.
 const MOST_TYPED: u64 = 65536
 /// Cuánto puede escribir un programa en los archivos que se le dan en lugar de una terminal antes de
@@ -347,7 +349,11 @@ pub struct Debugger {
     /// La información de depuración del programa está como la necesita este depurador, y lo que dice de
     /// los tipos del programa, si se ha leído por el camino.
     priv labelled: bool = false
+    /// O solo leído, para `gdb`.
+    priv looked: bool = false
     priv types: Types = Types {}
+    /// Lo que el código del proyecto dice de sus tipos, leído mientras se construye.
+    priv lore: Lore = Lore {}
     priv tty: Option<Terminal> = .None
     priv outputs: Option<Outputs> = .None
     /// Por dónde va quien atiende las tuberías con los archivos en los que escribe el programa.
@@ -478,7 +484,9 @@ pub fn Debugger.start(mut d: Debugger, move plan: Plan, now: u64) needs { std.sy
     d.note = ""
     d.last = .None
     d.labelled = false
+    d.looked = false
     d.types = Types {}
+    d.lore = Lore.of(d.plan.cwd)
     d.typed.clear()
     d.key = 0
     d.shut = false
@@ -574,6 +582,7 @@ fn Debugger.building(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env,
     // Se mira antes de leer: una vez que ha acabado, esta lectura se lleva el resto.
     let done = c.try_wait() ?? .Some(.Unknown)
     let said = d.drain(mut c)
+    let _ = d.lore.learn(LORE_BYTES)
     if said { d.said = last_of("${d.said}${std.text.from_utf8_lossy(d.piece.view_of())}", 4096) }
     if done is .None || said {
         d.hold_build(move c)
@@ -619,10 +628,12 @@ fn Debugger.launch(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
     }
     let speaks = d.plan.adapters[d.which].speaks
     // `lldb` no enseña ninguna variable de un lenguaje para el que no tiene nombre: véase `dwarf.blood`.
-    if speaks is .Lldb && !d.labelled && !std.os.windows() {
-        d.labelled = true
+    // Para `gdb` solo se lee, para saber sus tipos: por ellos se cuenta lo que hay dentro de un enum.
+    if !std.os.windows() && (if speaks is .Lldb { !d.labelled } else { !d.looked && !std.os.macos() }) {
+        d.looked = true
+        if speaks is .Lldb { d.labelled = true }
         d.phase = .Preparing
-        if !std.os.macos() { d.label(d.plan.program.clone()); return }
+        if !std.os.macos() { d.label(d.plan.program.clone(), speaks is .Gdb); return }
         // En un Mac la información de depuración se queda en los archivos que dejó el compilador: se junta una copia.
         let tool = if (std.sys.Fs.exists("/usr/bin/dsymutil") ?? false) { "/usr/bin/dsymutil" } else { "dsymutil" }
         let cmd = std.sys.Command { program: tool.clone(), args: [d.plan.program.clone(), "-o", "${d.plan.program}.dSYM"], cwd: d.plan.dir.clone(), env: .Some(tool_env([])), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
@@ -638,11 +649,11 @@ fn Debugger.launch(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, s
 }
 
 /// Abre la información de depuración del programa para que diga C donde dice Blood.
-fn Debugger.label(mut d: Debugger, path: str) needs { std.sys.Fs, std.os.Libc } {
+fn Debugger.label(mut d: Debugger, path: str, only: bool) needs { std.sys.Fs, std.os.Libc } {
     let opened = try Relabel.open(path)
     match move opened {
-        .Ok(r) => d.hold_relabel(move r)
-        .Err(_) => d.blind("the program's debug information is not written as expected.", "la información de depuración del programa no está escrita como se esperaba.")
+        .Ok(r) => { r.only = only; d.hold_relabel(move r) }
+        .Err(_) => if !only { d.blind("the program's debug information is not written as expected.", "la información de depuración del programa no está escrita como se esperaba.") }
     }
 }
 
@@ -660,7 +671,7 @@ fn Debugger.preparing(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env
         }
         std.sys.IoChild.abort(move c)
         if done is .Some(.Code { code: 0 }) {
-            d.label("${d.plan.program}.dSYM/Contents/Resources/DWARF/${short(d.plan.program)}")
+            d.label("${d.plan.program}.dSYM/Contents/Resources/DWARF/${short(d.plan.program)}", false)
         } else {
             d.blind("dsymutil, one of Xcode's tools, did not work.", "dsymutil, una de las herramientas de Xcode, no ha funcionado.")
         }
@@ -673,7 +684,7 @@ fn Debugger.preparing(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env
             d.next = .Some(now)
             return
         }
-        let lost = r.lost
+        let lost = r.lost && !r.only
         d.types = r.learnt()
         Relabel.close(move r)
         if lost { d.blind("the program's debug information is not written as expected.", "la información de depuración del programa no está escrita como se esperaba.") }
@@ -736,6 +747,9 @@ fn Debugger.spawn(mut d: Debugger, now: u64) needs { std.sys.Fs, std.sys.Env, st
         program: d.plan.program.clone(), args: d.plan.args.clone(), cwd: d.plan.cwd.clone(), env: program_env(), tty: move tty, bare: ends is .Some(_), ends: move ends,
         ours: d.plan.cwd.clone(), theirs: real_path(d.plan.cwd), wide: !std.os.windows(), types: if speaks is .Lldb { d.types.clone() } else { Types {} }, beyond: std.os.windows(),
     }
+    while !d.lore.learn(LORE_BYTES) {}
+    d.lore.heed(d.types)
+    launch.lore = d.lore.clone()
     d.talk = Talk.new(speaks, move launch, d.lang)
     d.talk.stops(d.stops)
     d.put(.Some(move child))

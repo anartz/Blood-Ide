@@ -1,0 +1,281 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Las tablas que el asistente escribe en Markdown: cómo se leen, y cómo se ponen en el ancho que hay.
+namespace ide
+
+/// A qué lado va lo que dice una columna.
+@derive(Copy, Eq, Show)
+pub enum Lean { Left, Middle, Right }
+
+/// Una celda: lo que dice, sin los signos de Markdown, y lo que resalta en ella.
+pub struct Nook { text: str, dabs: Vec<Dab> = [] }
+
+/// Una tabla. La primera de sus filas es su cabecera, y cada una tiene tantas celdas como `leans`.
+pub struct Grid { leans: Vec<Lean>, rows: Vec<Vec<Nook>> }
+
+/// Con menos sitio que esto para cada columna, una tabla se cuenta fila a fila, sin columnas.
+const LEAST_COLUMN: u64 = 6
+/// Lo que hay entre dos columnas.
+const FENCE: str = " │ "
+const FENCE_WIDTH: u64 = 3
+
+/// Las celdas de una línea de una tabla. Una barra dentro de un trozo de código separa dos celdas como cualquier otra, salvo
+/// con `whole`.
+fn cells_in(line: str, whole: bool = false) -> Vec<str> {
+    let bare = line.trim()
+    let out: Vec<str> = []
+    let cell = ""
+    let at: u64 = if bare.starts_with("|") { 1 } else { 0 }
+    let from = at
+    while at < bare.len() {
+        let c = bare.byte(at)
+        if c == '\\' && at + 1 < bare.len() {
+            // `\|` es una barra de la celda. Cualquier otro signo conserva su `\`, que es para quien lea la celda.
+            if bare.byte(at + 1) == '|' { cell.push(bare[from..at]); from = at + 1 }
+            at += 2
+        } else if c == '`' && whole {
+            let end = at
+            while end < bare.len() && bare.byte(end) == '`' { end += 1 }
+            let shut = if closing_ticks(bare, end, end - at) is .Some(close) { close + (end - at) } else { end }
+            cell.push(bare[from..at])
+            let code = bare[at..shut].clone().replace("\\|", "|")
+            cell.push(code)
+            at = shut
+            from = shut
+        } else if c == '|' {
+            cell.push(bare[from..at])
+            out.push(cell.trim().clone())
+            cell = ""
+            at += 1
+            from = at
+        } else { at += 1 }
+    }
+    cell.push(bare[from..bare.len()])
+    // Después de la última barra no hay otra.
+    if !cell.trim().is_empty() { out.push(cell.trim().clone()) }
+    out
+}
+
+/// A dónde se inclina cada columna, si esta es la línea de debajo de la cabecera de una tabla: `|:--|--:|`.
+fn leans_in(line: str) -> Option<Vec<Lean>> {
+    if !line.contains("|") || !line.contains("-") { return .None }
+    let out: Vec<Lean> = []
+    for cell in cells_in(line) {
+        let (left, right) = (cell.starts_with(":"), cell.ends_with(":"))
+        let dashes = cell[if left { 1u64 } else { 0u64 }..if right && cell.len() > 1 { cell.len() - 1 } else { cell.len() }]
+        if dashes.is_empty() { return .None }
+        for i in 0..dashes.len() { if dashes.byte(i) != '-' { return .None } }
+        out.push(if left && right { .Middle } else if right { .Right } else { .Left })
+    }
+    if out.is_empty() { .None } else { .Some(move out) }
+}
+
+fn nook(text: str) -> Nook {
+    // La única manera que tiene Markdown de partir una línea dentro de una celda es una de la web.
+    let broken = text.replace("\t", " ").replace("<br>", "\n").replace("<br/>", "\n").replace("<br />", "\n")
+    let (said, dabs) = without_signs(broken)
+    Nook { text: move said, dabs: move dabs }
+}
+
+/// La tabla que empieza en la línea `at`, si empieza una, y cuál es la primera línea después de ella.
+fn table_at(lines: Vec<str>, at: u64) -> Option<(Grid, u64)> {
+    if at + 1 >= lines.len() || !lines[at].contains("|") { return .None }
+    let .Some(leans) = leans_in(lines[at + 1]) else { return .None }
+    let n = leans.len()
+    if cells_in(lines[at]).len() != n { return .None }
+    let rows: Vec<Vec<Nook>> = []
+    let next = at
+    while next < lines.len() {
+        if next == at + 1 { next += 1; continue }
+        if !lines[next].contains("|") || lines[next].trim().starts_with("```") { break }
+        let cells = cells_in(lines[next])
+        // Demasiadas: alguna barra era código.
+        if cells.len() > n { cells = cells_in(lines[next], true) }
+        let row: Vec<Nook> = []
+        for i in 0..n { row.push(if i < cells.len() { nook(cells[i]) } else { Nook { text: "" } }) }
+        rows.push(move row)
+        next += 1
+    }
+    .Some((Grid { leans: move leans, rows: move rows }, next))
+}
+
+/// Lo ancha que es una celda si no se dobla.
+fn Nook.width(n: Nook) -> u64 {
+    let most: u64 = 0
+    let from: u64 = 0
+    while from <= n.text.len() {
+        let end = std.text.find_from(n.text, "\n", from) catch { NotFound {} => n.text.len() }
+        most = std.num.max<u64>(most, visual_from(n.text, from, end, 0))
+        from = end + 1
+    }
+    most
+}
+
+/// Lo ancha que es cada columna en un ancho de `cols`, o nada si no hay sitio para tantas. Las estrechas se dejan
+/// como están, y las demás se reparten lo que hay.
+fn Grid.widths(g: Grid, cols: u64) -> Option<Vec<u64>> {
+    let n = g.leans.len()
+    let want: Vec<u64> = []
+    let total: u64 = 0
+    for i in 0..n {
+        let most: u64 = 1
+        for row in g.rows { most = std.num.max<u64>(most, row[i].width()) }
+        want.push(most)
+        total += most
+    }
+    let room = cols.saturating_sub(FENCE_WIDTH * (n - 1))
+    if total <= room { return .Some(move want) }
+    let (left, open) = (room, n)
+    let settled: Vec<bool> = []
+    for _ in 0..n { settled.push(false) }
+    loop {
+        let share = left / open
+        let before = open
+        for i in 0..n { if !settled[i] && want[i] <= share { settled[i] = true; left -= want[i]; open -= 1 } }
+        if open == before { break }
+    }
+    if left / open < LEAST_COLUMN { return .None }
+    for i in 0..n {
+        if settled[i] { continue }
+        want[i] = left / open
+        left -= want[i]
+        open -= 1
+    }
+    .Some(move want)
+}
+
+/// Las líneas de la tabla en un ancho de `cols`: sus columnas una al lado de otra, cada celda doblada en la suya o, si hay
+/// demasiadas, lo que dice cada fila de cada columna, una debajo de otra.
+pub fn Grid.lay(g: Grid, cols: u64) -> Vec<Uttered> {
+    let out: Vec<Uttered> = []
+    let .Some(widths) = g.widths(cols) else {
+        for r in 1..g.rows.len() {
+            if r > 1 { out.push(Uttered { text: "" }) }
+            for i in 0..g.leans.len() {
+                let name = g.rows[0][i].text.replace("\n", " ")
+                let cell = g.rows[r][i]
+                let start = if name.is_empty() { 0 } else { name.len() + 2 }
+                let dabs: Vec<Dab> = if name.is_empty() { [] } else { [Dab { from: 0, to: name.len() + 1, ink: .Loud }] }
+                for d in cell.dabs { dabs.push(Dab { from: d.from + start, to: d.to + start, ink: d.ink }) }
+                out.push(Uttered { text: "${if name.is_empty() { "" } else { "${name}: " }}${cell.text.replace("\n", " ")}", dabs: move dabs })
+            }
+        }
+        return out
+    }
+    let rule = ""
+    for i in 0..widths.len() {
+        if i > 0 { rule.push("─┼─") }
+        for _ in 0..widths[i] { rule.push("─") }
+    }
+    let ruled = rule.len()
+    // Donde alguna celda ocupa más de una línea, no se sabría dónde acaba una fila y empieza la siguiente.
+    let folded = false
+    for row in g.rows { for i in 0..widths.len() { if row[i].text.contains("\n") || row[i].width() > widths[i] { folded = true } } }
+    for r in 0..g.rows.len() {
+        if r == 1 || (r > 1 && folded) { out.push(Uttered { text: rule.clone(), dabs: [Dab { from: 0, to: ruled, ink: .Rule }] }) }
+        g.lay_row(r, widths, mut out)
+    }
+    if g.rows.len() == 1 { out.push(Uttered { text: rule.clone(), dabs: [Dab { from: 0, to: ruled, ink: .Rule }] }) }
+    out
+}
+
+fn Grid.lay_row(g: Grid, r: u64, widths: Vec<u64>, mut out: Vec<Uttered>) {
+    let cuts: Vec<Vec<(u64, u64)>> = []
+    let tall: u64 = 1
+    for i in 0..widths.len() {
+        let mine: Vec<(u64, u64)> = []
+        let text = g.rows[r][i].text
+        let from: u64 = 0
+        while from <= text.len() {
+            let end = std.text.find_from(text, "\n", from) catch { NotFound {} => text.len() }
+            fold_text(text, from, end, widths[i], true, mut mine)
+            from = end + 1
+        }
+        tall = std.num.max<u64>(tall, mine.len())
+        cuts.push(move mine)
+    }
+    for k in 0..tall {
+        let text = ""
+        let dabs: Vec<Dab> = []
+        for i in 0..widths.len() {
+            if i > 0 {
+                dabs.push(Dab { from: text.len(), to: text.len() + FENCE.len(), ink: .Rule })
+                text.push(FENCE)
+            }
+            let cell = g.rows[r][i]
+            let (from, to) = if k < cuts[i].len() { cuts[i][k] } else { (0u64, 0u64) }
+            // El espacio por donde se corta no se ve, ni la quita de su lado.
+            while to > from && cell.text.byte(to - 1) == ' ' { to -= 1 }
+            let spare = widths[i].saturating_sub(visual_from(cell.text, from, to, 0))
+            let before = match g.leans[i] { .Left => 0u64, .Middle => spare / 2, .Right => spare }
+            for _ in 0..before { text.push(" ") }
+            let start = text.len()
+            text.push(cell.text[from..to])
+            if r == 0 { if to > from { dabs.push(Dab { from: start, to: text.len(), ink: .Loud }) } } else {
+                for d in cell.dabs {
+                    let (a, z) = (std.num.max<u64>(d.from, from), std.num.min<u64>(d.to, to))
+                    if a < z { dabs.push(Dab { from: start + a - from, to: start + z - from, ink: d.ink }) }
+                }
+            }
+            if i + 1 < widths.len() { for _ in 0..spare - before { text.push(" ") } }
+        }
+        out.push(Uttered { text: move text, dabs: move dabs })
+    }
+}
+
+/// Las palabras que dicen en qué lenguaje está un código, detrás del signo que lo abre: solo importa la primera. Y
+/// los que no se conocen por ese nombre se colorean como aquel al que más se parecen.
+fn tongue_of(mark: str) -> str {
+    let end: u64 = 0
+    while end < mark.len() && mark.byte(end) != ' ' && mark.byte(end) != ',' && mark.byte(end) != '{' && mark.byte(end) != ':' { end += 1 }
+    let name = std.text.ascii_lower_str(mark[0..end].clone())
+    match name {
+        "java" | "kotlin" | "kt" | "swift" | "go" | "golang" | "cs" | "csharp" | "c#" | "dart" | "scala" | "zig" | "php" => "c"
+        "toml" | "ini" | "rb" | "ruby" => "py"
+        "shell-session" | "shellsession" | "sh-session" | "terminal" | "powershell" | "ps1" => "sh"
+        "node" | "vue" | "svelte" => "js"
+        _ => name
+    }
+}
+
+/// Cómo empieza algún código que no podría ser de otro lenguaje.
+const FIRST_WORDS: [(str, str); 9] = [("#!/", "sh"), ("#include", "c"), ("package main", "c"), ("function ", "js"), ("import {", "js"), ("def ", "py"), ("SELECT ", "sql"), ("CREATE TABLE", "sql"), ("INSERT INTO", "sql")]
+
+/// El lenguaje de un código que no lo dice, si se puede saber con seguridad por cómo empieza una línea.
+fn guess_tongue(lines: Vec<str>, from: u64, to: u64) -> str {
+    let first = true
+    for i in from..to {
+        let bare = lines[i].trim()
+        if bare.is_empty() { continue }
+        if first && (bare.starts_with("diff --git ") || bare.starts_with("--- a/") || bare.starts_with("@@ -")) { return "diff" }
+        if first && (bare.starts_with("{") || bare.starts_with("[")) {
+            // A su lado, o en la línea siguiente, hay un nombre entre comillas.
+            let near = if bare.len() > 1 { bare[1..bare.len()].trim() } else if i + 1 < to { lines[i + 1].trim() } else { "" }
+            if (near.starts_with("\"") && near.contains("\":")) || near.starts_with("{\"") { return "json" }
+        }
+        for (sign, tongue) in FIRST_WORDS { if first && bare.starts_with(sign) { return tongue.clone() } }
+        for sign in ["$$ ", "blood ", "git ", "cd ", "npm ", "npx ", "sudo ", "curl ", "mkdir ", "echo "] { if first && bare.starts_with(sign) { return "sh" } }
+        for sign in ["fn ", "pub ", "test \"", "namespace ", "struct ", "enum ", "service ", "///"] { if bare.starts_with(sign) { return "blood" } }
+        if ((bare.starts_with("let ") || bare.starts_with("const ")) && bare.contains("=")) || (bare.starts_with("match ") && bare.ends_with("{")) { return "blood" }
+        first = false
+    }
+    ""
+}
+
+/// El signo que abre un código, si esta línea lo hace, y lo que dice después: en qué lenguaje está.
+fn fence_of(bare: str) -> Option<(str, str)> {
+    let c: u8 = if bare.starts_with("```") { '`' } else if bare.starts_with("~~~") { '~' } else { return .None }
+    let end: u64 = 0
+    while end < bare.len() && bare.byte(end) == c { end += 1 }
+    let more = bare[end..bare.len()].trim()
+    // Todo en la misma línea, es un trozo de código como cualquier otro.
+    if c == '`' && more.contains("`") { return .None }
+    .Some((bare[0..end].clone(), more.clone()))
+}
+
+/// Si esta línea cierra el código que abrió `sign`.
+fn shuts(bare: str, sign: str) -> bool {
+    if bare.len() < sign.len() { return false }
+    for i in 0..bare.len() { if bare.byte(i) != sign.byte(0) { return false } }
+    true
+}

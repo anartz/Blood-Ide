@@ -569,3 +569,113 @@ test "agent: lo que cambia por su cuenta se cuenta cuando está hecho, y otra ve
     assert c.feats[0].rewrites.len() == 1 && c.feats[0].rewrites[0].came == 2 && c.feats[0].rewrites[0].gone == 2
     assert c.feats[0].rewrites[0].lines == [(.Stays, "1"), (.Goes, "x"), (.Comes, "y"), (.Skips, ""), (.Goes, "x"), (.Comes, "y"), (.Stays, "9")]
 }
+
+const RECALLS: str = r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true,"sessionCapabilities":{"list":{},"resume":{},"close":{}}}}}"#
+
+const THREE_PASTS: str = r#"{"jsonrpc":"2.0","id":2,"result":{"sessions":[{"sessionId":"old","cwd":"/p","title":"The gate","updatedAt":"2026-12-01T10:00:00Z"},{"sessionId":"s1","cwd":"/p","title":"This one"},{"sessionId":"","title":"none"},{"sessionId":"dateless","cwd":"/p","updatedAt":"soon"},{"sessionId":"new","cwd":"/p","title":"A\ntower\u202e","updatedAt":"2026-12-02T10:00:00.5Z"}]}}"#
+
+/// Uno que ha dicho que puede seguir con las de antes, y cuáles hay.
+fn with_pasts(greeting: str = RECALLS) -> Chat {
+    let c = Chat.new("/p", .En, "1.0.0")
+    hears(mut c, greeting)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1","modes":{"currentModeId":"a","availableModes":[{"id":"a","name":"Auto"},{"id":"b","name":"Ask"}]}}}"#)
+    assert posted(mut c).ends_with("2 session/list{\"cwd\":\"/p\"}\n")
+    hears(mut c, THREE_PASTS)
+    c
+}
+
+/// Algo de la conversación `id`.
+fn news_from(mut c: Chat, id: str, body: str) -> Vec<Wish> { hears(mut c, "{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{\"sessionId\":\"${id}\",\"update\":${body}}}") }
+
+test "agente: se saben las de antes, primero las últimas, y solo si puede seguir con ellas" {
+    let c = with_pasts()
+    let told = ""
+    for p in c.pasts { told.push("${p.id}|${p.title}|${p.at is .Some(_)}\n") }
+    assert told == "new|A tower<U+202E>|true\nold|The gate|true\ndateless||false\n"
+    // Al que no dice que puede no se le pregunta.
+    for able in [r#"{}"#, r#"{"loadSession":true}"#, r#"{"sessionCapabilities":{"list":{}}}"#, r#"{"loadSession":true,"sessionCapabilities":{"list":null}}"#, r#"{"loadSession":1,"sessionCapabilities":[]}"#] {
+        let other = Chat.new("/p", .En, "1.0.0")
+        hears(mut other, "{\"jsonrpc\":\"2.0\",\"id\":0,\"result\":{\"protocolVersion\":1,\"agentCapabilities\":${able}}}")
+        hears(mut other, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+        assert !posted(mut other).contains("session/list") && other.mood is .Ready
+    }
+    // Que no sepa, o que conteste un disparate, no cambia nada.
+    for line in [r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no"}}"#, r#"{"jsonrpc":"2.0","id":2,"result":{"sessions":4}}"#, r#"{"jsonrpc":"2.0","id":2}"#] {
+        let odd = Chat.new("/p", .En, "1.0.0")
+        hears(mut odd, RECALLS)
+        hears(mut odd, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+        hears(mut odd, line)
+        assert odd.mood is .Ready && odd.pasts.is_empty() && odd.parts.is_empty() && odd.note == ""
+    }
+}
+
+test "agente: sigue con una de antes, y nada de lo que se hizo entonces se vuelve a hacer" {
+    let c = with_pasts()
+    c.recall("nobody")
+    assert c.mood is .Ready && posted(mut c) == ""
+    c.recall("old")
+    assert c.mood is .Opening && c.recalling()
+    assert posted(mut c) == "3 session/load{\"sessionId\":\"old\",\"cwd\":\"/p\",\"mcpServers\":[]}\n"
+    // Lo que se le dice mientras tanto espera.
+    assert c.say("and now?") && posted(mut c) == ""
+    let asked = 0
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Build "},"messageId":"m1"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"a gate"},"messageId":"m1"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"[@a.blood](file:///p/a.blood)"},"messageId":"m1"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"\n<context ref=\"file:///p/a.blood\">\nx\n</context>"},"messageId":"m1"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"tool_call","toolCallId":"t","title":"Write a.txt","kind":"edit","status":"pending","content":[{"type":"diff","path":"/p/a.txt","oldText":null,"newText":"x\n"}],"locations":[{"path":"/p/a.txt"}]}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"tool_call","toolCallId":"u","title":"Run it","kind":"execute","status":"in_progress"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Built."},"messageId":"m2"}"#).len()
+    asked += news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Thanks"},"messageId":"m3"}"#).len()
+    // La que había ya no dice nada aquí.
+    asked += news_from(mut c, "s1", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Hello?"}}"#).len()
+    assert asked == 0 && !c.stirred
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"modes":{"currentModeId":"b","availableModes":[{"id":"b","name":"Ask"}]}}}"#)
+    assert told_so_far(c) == "mine: Build a gate\ndid: Write a.txt Aim.Edit Course.Done\ndid: Run it Aim.Run Course.Stopped\nsaid: Built.\nmine: Thanks\nmine: and now?\n"
+    assert c.feats[0].rewrites.len() == 1 && c.feats[0].rewrites[0].came == 1
+    assert c.mode == "b" && c.modes.len() == 1 && c.pasts.is_empty() && !c.recalling()
+    // La vacía se suelta, y lo que esperaba se le dice a la que ha vuelto.
+    assert posted(mut c) == "4 session/close{\"sessionId\":\"s1\"}\n5 session/prompt{\"sessionId\":\"old\",\"prompt\":[{\"type\":\"text\",\"text\":\"and now?\"}]}\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":4,"error":{"code":-32601,"message":"what?"}}"#)
+    assert c.mood is .Busy
+    // De aquí en adelante, lo que hace se hace ahora.
+    assert wished(news_from(mut c, "old", r#"{"sessionUpdate":"tool_call","toolCallId":"v","title":"Write","kind":"edit","status":"completed","content":[{"type":"diff","path":"/p/b.txt","oldText":"a","newText":"b"}]}"#)).contains("changed 2 /p/b.txt:a>b") && c.stirred
+    // En mitad de una no se va a otra.
+    hears(mut c, r#"{"jsonrpc":"2.0","id":5,"result":{"stopReason":"end_turn"}}"#)
+    c.recall("new")
+    assert c.mood is .Ready && posted(mut c) == ""
+}
+
+test "agente: si no puede seguir con una de antes, queda la que había" {
+    let c = with_pasts()
+    c.recall("old")
+    news_from(mut c, "old", r#"{"sessionUpdate":"user_message_chunk","content":{"type":"text","text":"Build"}}"#)
+    assert c.say("wait")
+    posted(mut c)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32002,"message":"Resource not found"}}"#)
+    assert c.mood is .Ready && !c.recalling() && c.untouched() && c.unsaid == "wait" && c.pasts.len() == 2
+    assert told_so_far(c) == "remark: The assistant could not go on with that one: Resource not found\n" && posted(mut c) == ""
+    // Lo que se le dice va a ella, y lo que diga de la que no llegó no es nada.
+    assert c.say("hello")
+    assert posted(mut c) == "4 session/prompt{\"sessionId\":\"s1\",\"prompt\":[{\"type\":\"text\",\"text\":\"hello\"}]}\n"
+    news_from(mut c, "old", r#"{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"boo"}}"#)
+    assert !told_so_far(c).contains("boo")
+    // Si lo que quiere es saber quién lo usa, se pregunta.
+    let shut = with_pasts()
+    shut.recall("old")
+    hears(mut shut, r#"{"jsonrpc":"2.0","id":3,"error":{"code":-32000,"message":"Authentication required"}}"#)
+    assert shut.mood is .Over && shut.note.contains("Authentication required")
+}
+
+test "agente: el que solo sigue, y no vuelve a decir lo que se dijo, lo cuenta" {
+    let c = with_pasts(r#"{"jsonrpc":"2.0","id":0,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"list":{},"resume":{}}}}}"#)
+    c.recall("new")
+    assert posted(mut c) == "3 session/resume{\"sessionId\":\"new\",\"cwd\":\"/p\",\"mcpServers\":[]}\n"
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{}}"#)
+    assert c.mood is .Ready && told_so_far(c).starts_with("remark: It goes on from where it was left.")
+    // No dice que se pueda cerrar una: no se le pide. Y está en el modo en el que estaba.
+    assert posted(mut c) == "" && c.pasts.is_empty() && c.mode == "a"
+    assert c.say("go")
+    assert posted(mut c).contains("\"sessionId\":\"new\"")
+}

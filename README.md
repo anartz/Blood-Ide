@@ -105,6 +105,11 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Mayús+K | Borrar las líneas |
 | Ctrl+Intro, Ctrl+Mayús+Intro | Una línea nueva debajo de esta, o encima |
 | Ctrl+M | Ir a la llave o el paréntesis que hace pareja con el del cursor |
+| Ctrl+D | Seleccionar el nombre que hay en el cursor; otra vez, también el siguiente igual, con un cursor ahí |
+| Ctrl+Mayús+L | Lo mismo con todos |
+| Ctrl+Mayús+↑, Ctrl+Mayús+↓, o Alt y clic | Un cursor más (⌥⌘↑ y ⌥⌘↓ en un Mac). Esc deja solo uno |
+| Ctrl+E, o un clic en su flecha | Plegar el bloque de código en el que está el cursor, o desplegarlo |
+| Ctrl+Mayús+E | Plegarlo todo, o desplegarlo |
 | Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
@@ -167,14 +172,19 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Los corchetes y las comillas se cierran solos al abrirlos, salvo que haya algo pegado detrás. Escribir
   el que cierra pasa por encima, borrar quita los dos si no hay nada dentro, y con texto seleccionado
   lo rodean.
+- Con varios cursores, lo que escribes, borras, copias o haces con líneas enteras se hace en cada uno, y
+  Ctrl+Z lo deshace de una vez. Lo que se copió en varios se pega uno en cada uno, si hay los mismos.
+- Un bloque plegado va con su línea cuando la mueves, la copias o la borras, y se abre solo cuando el cursor
+  tiene que estar dentro. Su signo es rojo si dentro hay un error. Fleam no recuerda lo que estaba plegado
+  una vez cerrado el archivo.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado, y Ctrl+Z trae lo que había.
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
-- Los ajustes (Ctrl+,) tienen los colores claros y oscuros, el tamaño de la letra, el idioma, y si los
-  errores y las sugerencias salen solos. Fleam los recuerda.
+- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de la letra, el
+  idioma, y si los errores y las sugerencias salen solos. Fleam los recuerda.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -200,6 +210,8 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
   preguntas con la orden o el archivo entero.
 - Algunos hacen cosas sin preguntar, si no se les dice otra cosa. Si él dice en qué modo trabaja, Fleam lo enseña, y
   puedes elegir otro ahí mismo: abajo a la derecha de la columna.
+- Al arrancar salen las conversaciones que tuviste con él en esa carpeta, si las guarda: haz clic en una para
+  seguir con ella. Claude Agent las guarda.
 - Lo que le escribes mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir.
 - Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
   hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
@@ -213,8 +225,9 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
 - Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
-- Enseñar en el depurador la variable de un `for` que recorre textos o estructuras, o lo que hay dentro de
-  un `Option` o de un `enum`: Blood aún no se lo describe a los depuradores.
+- Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
+  describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
+  de un tipo de la biblioteca de Blood que Fleam no conoce.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
   igual. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
@@ -235,6 +248,8 @@ El código del IDE está en `ide/`:
 | `buffer.blood` | Texto, cursor, selección, deshacer |
 | `edits.blood` | Líneas enteras, comentarios y parejas de llaves |
 | `pairs.blood` | Corchetes y comillas que se cierran solos |
+| `carets.blood` | Varios cursores a la vez |
+| `folds.blood` | Bloques de código plegados |
 | `jump.blood` | Ir a un archivo, una línea o un nombre escribiéndolo |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
@@ -264,9 +279,11 @@ El código del IDE está en `ide/`:
 | `given.blood` | Los argumentos del programa, y lo que se le escribe |
 | `terminal.blood` | La terminal del programa que se depura |
 | `watching.blood` | El depurador en la ventana |
+| `insides.blood` | Lo que hay dentro de un `Option`, un `Result` o un enum, que Blood no describe a los depuradores |
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
 | `shades.blood` | Los colores oscuros y los claros |
+| `daylight.blood` | Si el sistema está en claro o en oscuro |
 | `trials.blood` | La marca de cada prueba, y ejecutar una sola |
 | `commits.blood` | Lo que era un archivo en el último commit, leído de los archivos del propio git |
 | `compare.blood` | Qué líneas cambian de un texto a otro |
@@ -276,6 +293,7 @@ El código del IDE está en `ide/`:
 | `assistant.blood` | El programa de un asistente: encontrarlo, arrancarlo, terminarlo |
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
+| `grid.blood` | Las tablas que escribe el asistente |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |

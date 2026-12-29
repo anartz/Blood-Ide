@@ -26,28 +26,46 @@ pub fn App.talk_width(app: App, window: f32) -> f32 {
     std.f32.max(std.f32.round(std.f32.min(std.f32.clamp(window * 0.32, TALK_LEAST, TALK_MOST), window - SIDE - 222.0)), 0.0)
 }
 
+/// Parte `from..end` de una línea en trozos de `width` celdas como mucho, entre `words` donde puede.
+fn fold_text(line: str, from: u64, end: u64, width: u64, words: bool, mut out: Vec<(u64, u64)>) {
+    let at = from
+    loop {
+        let to = if end - at <= width && !line[at..end].contains("\t") { end } else { std.num.min<u64>(std.num.max<u64>(col_from(line, at, width), ui.doc.boundary(line, at + 1, .After)), end) }
+        if to >= end { out.push((at, end)); return }
+        let cut = to
+        if words && line.byte(to) != ' ' {
+            while cut > at && line.byte(cut - 1) != ' ' { cut -= 1 }
+            // Lo que hay antes de la primera palabra no hace una fila.
+            if line[at..cut].trim().is_empty() { cut = to }
+        }
+        out.push((at, cut))
+        at = cut
+        // El espacio por donde se corta no se ve.
+        if words { while at < end && line.byte(at) == ' ' { at += 1 } }
+        if at >= end { return }
+    }
+}
+
 /// Parte las líneas en filas de `cols` celdas como mucho, entre palabras donde se puede. El código se corta donde toque.
-pub fn fold_lines(lines: Vec<Uttered>, cols: u64) -> Vec<Piece> {
+/// Las líneas de las tablas, que dependen del sitio que hay, se dejan en `laid`: sus filas se numeran detrás de la
+/// última de `lines`.
+pub fn fold_lines(lines: Vec<Uttered>, cols: u64, mut laid: Vec<Uttered>) -> Vec<Piece> {
     let out: Vec<Piece> = Vec.with_capacity(lines.len())
     let width = std.num.max<u64>(cols, 8)
+    let cuts: Vec<(u64, u64)> = []
     for i in 0..lines.len() {
-        let line = lines[i].text
-        let from: u64 = 0
-        loop {
-            let to = if line.len() - from <= width && !line[from..line.len()].contains("\t") { line.len() } else { std.num.max<u64>(col_from(line, from, width), ui.doc.boundary(line, from + 1, .After)) }
-            if to >= line.len() { out.push(Piece { line: i, from, to: line.len() }); break }
-            let cut = to
-            if !(lines[i].tone is .Code) && line.byte(to) != ' ' {
-                while cut > from && line.byte(cut - 1) != ' ' { cut -= 1 }
-                // Lo que hay antes de la primera palabra no hace una fila.
-                if line[from..cut].trim().is_empty() { cut = to }
+        if lines[i].grid is .Some(g) {
+            for l in move g.lay(width) {
+                cuts.clear()
+                fold_text(l.text, 0, l.text.len(), width, true, mut cuts)
+                for (from, to) in cuts { out.push(Piece { line: lines.len() + laid.len(), from, to }) }
+                laid.push(move l)
             }
-            out.push(Piece { line: i, from, to: cut })
-            from = cut
-            // El espacio por donde se corta no se ve.
-            if !(lines[i].tone is .Code) { while from < line.len() && line.byte(from) == ' ' { from += 1 } }
-            if from >= line.len() { break }
+            continue
         }
+        cuts.clear()
+        fold_text(lines[i].text, 0, lines[i].text.len(), width, !(lines[i].tone is .Code), mut cuts)
+        for (from, to) in cuts { out.push(Piece { line: i, from, to }) }
     }
     out
 }
@@ -68,38 +86,62 @@ fn Tone.colors(t: Tone) -> (u32, Option<u32>) {
     }
 }
 
-/// Dibuja las filas desde `top`, tantas como caben en `h`.
-fn paint_lines(mut v: ui.View<Msg>, hue: Shade, lines: Vec<Uttered>, rows: Vec<Piece>, top: u64, w: f32, h: f32, cell: f32) {
-    let s = Slot { y: 0.0, left: 0.0, first: 0, last: 100000, cell }
+/// Dibuja las filas desde `top`, tantas como caben en `h`. Las que pasan de la última de `lines` son de `laid`.
+fn paint_lines(mut v: ui.View<Msg>, hue: Shade, lines: Vec<Uttered>, laid: Vec<Uttered>, rows: Vec<Piece>, top: u64, w: f32, h: f32, cell: f32) {
     for i in top..std.num.min<u64>(top + (h / OUT_LINE).to_u64() + 1, rows.len()) {
         let p = rows[i]
-        let l = lines[p.line]
-        let (color, behind_) = l.tone.colors()
         let y = (i - top).to_f32() * OUT_LINE + 4.0
-        if behind_ is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + 2.0, w, OUT_LINE), fill: hue.rgb(b) }) }
-        let here = Slot { y: y - (LINE - OUT_LINE) / 2.0, ..s }
-        let (at, from) = (0u64, p.from)
-        for d in l.dabs {
-            if d.to <= from { continue }
-            if d.from >= p.to { break }
-            let (a, z) = (std.num.max<u64>(d.from, from), std.num.min<u64>(d.to, p.to))
-            at = paint_span(mut v, l.text, from, a, at, here, hue.rgb(color))
-            let next = visual_from(l.text, a, z, at)
-            match d.ink {
-                .Code(role) => { let _ = paint_span(mut v, l.text, a, z, at, here, ink(role, hue)) }
-                .Named => {
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + at.to_f32() * cell - 1.5, y + 3.0, (next - at).to_f32() * cell + 3.0, OUT_LINE - 2.0), fill: hue.rgb(0x26262cu32), radius: 3.0 })
-                    let _ = paint_span(mut v, l.text, a, z, at, here, hue.rgb(0xd9cba3u32))
-                }
-                .Loud => {
-                    // La letra del código no tiene negrita: dos veces, un poco apartadas, lo parece.
-                    for off in [0.0f32, 0.5f32] { let _ = paint_span(mut v, l.text, a, z, at, Slot { left: 0.0 - off, ..here }, hue.rgb(0xf4f4f5u32)) }
-                }
+        if p.line < lines.len() { paint_line(mut v, hue, lines[p.line], p, w, y, cell) } else { paint_line(mut v, hue, laid[p.line - lines.len()], p, w, y, cell) }
+    }
+}
+
+/// Dibuja un trozo de una línea a la altura `y`.
+fn paint_line(mut v: ui.View<Msg>, hue: Shade, l: Uttered, p: Piece, w: f32, y: f32, cell: f32) {
+    let (color, behind_) = l.tone.colors()
+    if behind_ is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + 2.0, w, OUT_LINE), fill: hue.rgb(b) }) }
+    let here = Slot { y: y - (LINE - OUT_LINE) / 2.0, left: 0.0, first: 0, last: 100000, cell }
+    let (at, from) = (0u64, p.from)
+    for d in l.dabs {
+        if d.to <= from { continue }
+        if d.from >= p.to { break }
+        let (a, z) = (std.num.max<u64>(d.from, from), std.num.min<u64>(d.to, p.to))
+        at = paint_span(mut v, l.text, from, a, at, here, hue.rgb(color))
+        let next = visual_from(l.text, a, z, at)
+        match d.ink {
+            .Code(role) => { let _ = paint_span(mut v, l.text, a, z, at, here, ink(role, hue)) }
+            .Faint => { let _ = paint_span(mut v, l.text, a, z, at, here, hue.rgb(0x8b8b95u32)) }
+            .Rule => paint_rule(mut v, l.text, a, z, at, y, cell, hue.rgb(0x3f3f46u32))
+            .Named => {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + at.to_f32() * cell - 1.5, y + 3.0, (next - at).to_f32() * cell + 3.0, OUT_LINE - 2.0), fill: hue.rgb(0x26262cu32), radius: 3.0 })
+                let _ = paint_span(mut v, l.text, a, z, at, here, hue.rgb(0xd9cba3u32))
             }
-            at = next
-            from = z
+            .Loud => {
+                // La letra del código no tiene negrita: dos veces, un poco apartadas, lo parece.
+                for off in [0.0f32, 0.5f32] { let _ = paint_span(mut v, l.text, a, z, at, Slot { left: 0.0 - off, ..here }, hue.rgb(0xf4f4f5u32)) }
+            }
         }
-        let _ = paint_span(mut v, l.text, from, p.to, at, here, hue.rgb(color))
+        at = next
+        from = z
+    }
+    let _ = paint_span(mut v, l.text, from, p.to, at, here, hue.rgb(color))
+}
+
+/// Dibuja las líneas entre las celdas de una tabla: enteras, de una fila a la siguiente, que con sus letras no lo serían.
+fn paint_rule(mut v: ui.View<Msg>, line: str, from: u64, to: u64, at: u64, y: f32, cell: f32, color: ui.Color) {
+    let (i, x) = (from, at)
+    // Donde empieza la línea que cruza.
+    let begun: Option<u64> = .None
+    while i < to {
+        let c = line.decode_char(i)
+        let across = c.c == '─' || c.c == '┼'
+        if across && begun is .None { begun = .Some(x) }
+        if c.c == '│' || c.c == '┼' { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + (x.to_f32() + 0.5) * cell - 0.5, y + 2.0, 1.0, OUT_LINE), fill: color }) }
+        x += 1
+        i += c.len
+        if begun is .Some(b) && (!across || i >= to) {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + b.to_f32() * cell, y + 2.0 + OUT_LINE / 2.0, ((if across { x } else { x - 1 }) - b).to_f32() * cell, 1.0), fill: color })
+            begun = .None
+        }
     }
 }
 
@@ -137,16 +179,18 @@ fn draw_talk_head(app: App, mut v: ui.View<Msg>) {
 
 /// La conversación.
 fn draw_words(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: Area) {
-    let rows = fold_lines(app.parley.lines, talk_cols(w, cell))
+    let laid: Vec<Uttered> = []
+    let rows = fold_lines(app.parley.lines, talk_cols(w, cell), mut laid)
     let fit = (std.f32.max(h - 6.0, 0.0) / OUT_LINE).to_u64()
     let max = rows.len().saturating_sub(fit)
     let top = if app.parley.follow { max } else { std.num.min<u64>(app.parley.top, max) }
     v.row("words", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x111113u32)) }) }) { mut v =>
-            paint_lines(mut v, app.shade, app.parley.lines, rows, top, w, h, cell)
+            paint_lines(mut v, app.shade, app.parley.lines, laid, rows, top, w, h, cell)
         }
     }
-    let blocked = app.busy()
+    // Las líneas de una tabla no llevan a ninguna parte.
+    let (blocked, told) = (app.busy(), app.parley.lines.len())
     v.on_input { move e =>
         if blocked { return .Pass }
         match e.kind {
@@ -156,7 +200,7 @@ fn draw_words(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: Ar
             }
             .Down { button: .Left, .. } => {
                 let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
-                if i < rows.len() { .Send(.Aid(.Pick { line: rows[i].line, area })) } else { .Pass }
+                if i < rows.len() && rows[i].line < told { .Send(.Aid(.Pick { line: rows[i].line, area })) } else { .Pass }
             }
             _ => .Pass
         }
@@ -177,7 +221,7 @@ fn App.modes_shown(app: App, c: Chat) -> u64 { if app.parley.modes { std.num.min
 
 /// Cuántas filas de una pregunta se ven a la vez, y cuántas hay.
 fn plea_rows(p: Plea, cols: u64) -> (u64, u64) {
-    let n = fold_lines(p.said, cols).len()
+    let n = fold_lines(p.said, cols, mut []).len()
     (std.num.min<u64>(n, MOST_ASKED_ROWS), n)
 }
 
@@ -266,11 +310,12 @@ fn Choice.label(c: Choice, l: Lang) -> str {
 
 /// Algo que pregunta: de qué trata, entero, y lo que se puede contestar.
 fn draw_plea(mut v: ui.View<Msg>, hue: Shade, p: Plea, w: f32, cols: u64, cell: f32, l: Lang) {
-    let rows = fold_lines(p.said, cols)
+    let laid: Vec<Uttered> = []
+    let rows = fold_lines(p.said, cols, mut laid)
     let (seen, all) = plea_rows(p, cols)
     v.scroll("asked", ui.Box { w: .Fill, h: .Fixed { pt: seen.to_f32() * OUT_LINE + 10.0 }, style: v.style(ui.Style { bg: .Some(hue.rgb(0x1f1a10u32)) }) }) { mut v =>
         let tall = all.to_f32() * OUT_LINE + 8.0
-        v.stack("text", ui.Box { w: .Fill, h: .Fixed { pt: tall } }) { mut v => paint_lines(mut v, hue, p.said, rows, 0, w, tall, cell) }
+        v.stack("text", ui.Box { w: .Fill, h: .Fixed { pt: tall } }) { mut v => paint_lines(mut v, hue, p.said, laid, rows, 0, w, tall, cell) }
     }
     let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }
     v.scroll("answers", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets.xy(10.0, 4.0) }) { mut v =>

@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Bloques de código plegados: de cada uno solo se ve la línea donde se abre.
+///
+/// Un bloque es lo que está más adentro que la línea que lo abre, con la línea que lo cierra si no hay nada más
+/// en ella. Lo que no se ve sigue en el texto para todo lo que se haga con él. Lo que se ha bajado por un documento
+/// cuenta líneas del texto, como sin nada plegado; lo que se dibuja cuenta filas, que son las líneas que se
+/// ven. Ningún cursor está nunca en una línea que no se ve: abre lo que la tape.
+namespace ide
+
+/// De la línea que se ve a la última de las que no.
+@derive(Copy, Eq)
+pub struct Fold { line: u64, last: u64 }
+
+/// Lo adentro que empieza una línea, en celdas. Nada si está en blanco.
+fn depth_of(line: str) -> Option<u64> {
+    let n = indent_of(line)
+    if n == line.len() { .None } else { .Some(visual(line, n)) }
+}
+
+/// Si una línea solo cierra lo que otras abrieron.
+fn only_closes(line: str) -> bool {
+    let n = indent_of(line)
+    if n == line.len() || !is_close(line.byte(n)) { return false }
+    for i in n..line.len() { let c = line.byte(i); if !(is_close(c) || c == ',' || c == ';' || c == '?') { return false } }
+    true
+}
+
+/// Si en una línea se abre un bloque: la siguiente con algo está más adentro.
+fn Buffer.opens(b: Buffer, line: u64) -> bool {
+    let .Some(n) = depth_of(b.lines[line]) else { return false }
+    for i in line + 1..b.lines.len() { if depth_of(b.lines[i]) is .Some(k) { return k > n } }
+    false
+}
+
+/// La última línea del bloque que se abre en una línea, si se abre uno.
+pub fn Buffer.block(b: Buffer, line: u64) -> Option<u64> {
+    let n = depth_of(b.lines[line])?
+    let last = line
+    for i in line + 1..b.lines.len() {
+        let .Some(k) = depth_of(b.lines[i]) else { continue }
+        if k <= n {
+            if last > line && k == n && only_closes(b.lines[i]) { last = i }
+            break
+        }
+        last = i
+    }
+    if last == line { .None } else { .Some(last) }
+}
+
+/// La línea que abre el bloque más interior en el que está una línea, o esa línea si abre uno.
+fn Buffer.block_around(b: Buffer, line: u64) -> Option<u64> {
+    if b.opens(line) { return .Some(line) }
+    let n = depth_of(b.lines[line]) ?? std.u64.MAX
+    let i = line
+    while i > 0 {
+        i -= 1
+        let .Some(k) = depth_of(b.lines[i]) else { continue }
+        if k > n { continue }
+        n = k
+        if b.block(i) is .Some(last) && last >= line { return .Some(i) }
+    }
+    .None
+}
+
+/// El bloque que está plegado en una línea, si hay uno.
+pub fn Buffer.folded(b: Buffer, line: u64) -> Option<Fold> {
+    for f in b.folds { if f.line == line { return .Some(f) } }
+    .None
+}
+
+/// La última de las líneas que van con una: ella misma, o las que están plegadas en ella.
+fn Buffer.fold_end(b: Buffer, line: u64) -> u64 { if b.folded(line) is .Some(f) { f.last } else { line } }
+
+/// La línea que se ve en lugar de una: ella misma, o aquella donde está plegado lo que la tapa.
+fn Buffer.fold_head(b: Buffer, line: u64) -> u64 {
+    // Están en orden, y el de más afuera va primero.
+    for f in b.folds { if f.line < line && line <= f.last { return f.line } }
+    line
+}
+
+/// Si una línea no se ve.
+pub fn Buffer.hides(b: Buffer, line: u64) -> bool { b.fold_head(line) != line }
+
+/// Cuántas líneas se ven antes que una. Si no se ve, antes que la que está en su lugar.
+pub fn Buffer.row(b: Buffer, line: u64) -> u64 {
+    let out = line
+    let next: u64 = 0
+    for f in b.folds {
+        if f.line >= line { break }
+        // Lo plegado en algo plegado no quita nada más.
+        if f.line < next { continue }
+        out -= std.num.min<u64>(f.last, line) - f.line
+        next = f.last + 1
+    }
+    out
+}
+
+/// La línea que tiene tantas a la vista por delante. Puede estar pasado el final del texto.
+pub fn Buffer.at_row(b: Buffer, row: u64) -> u64 {
+    let out = row
+    let next: u64 = 0
+    for f in b.folds {
+        if f.line < next { continue }
+        if f.line >= out { break }
+        out += f.last - f.line
+        next = f.last + 1
+    }
+    out
+}
+
+/// Lo abajo que está un sitio del texto, en filas, y al revés. Las dos con su parte de una línea.
+fn Buffer.down_to(b: Buffer, top: f32) -> f32 {
+    if b.folds.is_empty() { return top }
+    let line = top.to_u64()
+    b.row(line).to_f32() + top - line.to_f32()
+}
+fn Buffer.up_from(b: Buffer, down: f32) -> f32 {
+    if b.folds.is_empty() { return down }
+    let row = down.to_u64()
+    b.at_row(row).to_f32() + down - row.to_f32()
+}
+
+/// Las líneas que se ven desde una en adelante, `n` como mucho.
+fn Buffer.seen(b: Buffer, from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let line = b.fold_head(from)
+    while line < b.lines.len() && out.len() < n {
+        out.push(line)
+        line = b.fold_end(line) + 1
+    }
+    out
+}
+
+/// Pliega el bloque que se abre en una línea. Falso si no hay ninguno, o ya está plegado.
+pub fn Buffer.fold(mut b: Buffer, line: u64) -> bool {
+    if b.folded(line) is .Some(_) || b.hides(line) { return false }
+    let .Some(last) = b.block(line) else { return false }
+    b.hide([Fold { line, last }])
+    true
+}
+
+/// Pliega unos bloques. Los cursores que estaban en ellos, de cualquier mitad, quedan donde empieza la línea que se ve.
+fn Buffer.hide(mut b: Buffer, all: Vec<Fold>) {
+    for f in all { b.folds.push(f) }
+    b.sort_folds()
+    b.caret = b.out_of_folds(b.caret)
+    b.anchor = b.out_of_folds(b.anchor)
+    for i in 0..b.more.len() { b.more[i] = Caret { at: b.out_of_folds(b.more[i].at), anchor: b.out_of_folds(b.more[i].anchor), goal: .None } }
+    b.gather()
+    if b.other is .Some(e) { b.other = .Some(Eye { caret: b.out_of_folds(e.caret), anchor: b.out_of_folds(e.anchor), ..e }) }
+    b.goal = .None
+    b.sealed = true
+}
+
+fn Buffer.out_of_folds(b: Buffer, p: Pos) -> Pos {
+    let line = b.fold_head(p.line)
+    if line == p.line { p } else { Pos { line, col: indent_of(b.lines[line]) } }
+}
+
+/// Los deja en orden. De dos que se taparían una parte el uno al otro, solo queda el primero.
+fn Buffer.sort_folds(mut b: Buffer) {
+    b.folds.sort_by({ x, y => if x.line < y.line { .Less } else if x.line > y.line { .Greater } else { .Equal } })
+    let kept: Vec<Fold> = []
+    for f in b.folds { if !kept.any({ g => f.line == g.line || (f.line <= g.last && f.last > g.last) }) { kept.push(f) } }
+    b.folds = move kept
+}
+
+/// Abre el bloque que está plegado en una línea.
+pub fn Buffer.unfold(mut b: Buffer, line: u64) { b.folds.retain { f => f.line != line } }
+
+/// Pliega el bloque de una línea, o lo abre si está plegado.
+pub fn Buffer.turn_fold(mut b: Buffer, line: u64) { if b.folded(line) is .Some(_) { b.unfold(line) } else { let _ = b.fold(line) } }
+
+/// Lo pliega todo, o lo abre todo si hay algo plegado. Todo son los bloques de más afuera; si solo hay
+/// uno, los que tiene dentro, y así.
+pub fn Buffer.fold_all(mut b: Buffer) {
+    if !b.folds.is_empty() { b.folds.clear(); return }
+    let (from, to) = (0u64, b.lines.len())
+    loop {
+        let found: Vec<Fold> = []
+        let line = from
+        while line < to {
+            let .Some(last) = b.block(line) else { line += 1; continue }
+            found.push(Fold { line, last })
+            line = last + 1
+        }
+        if found.len() == 1 {
+            let f = found[0]
+            let more = for i in f.line + 1..f.last + 1 { if b.opens(i) { break true } } else { false }
+            if more { from = f.line + 1; to = f.last + 1; continue }
+        }
+        b.hide(found)
+        return
+    }
+}
+
+/// Abre lo que tape un cursor, o el otro extremo de lo que tiene seleccionado.
+pub fn Buffer.open_up(mut b: Buffer) {
+    if b.folds.is_empty() { return }
+    for c in b.carets() { for p in [c.at, c.anchor] { b.folds.retain { f => !(f.line < p.line && p.line <= f.last) } } }
+}
+
+/// Cuando `from..to` ha pasado a ser otra cosa que acaba en `end`: lo plegado sigue estándolo donde esté ahora, salvo que
+/// la línea donde estaba ya no abra nada, o se haya juntado con lo que tapa.
+fn Buffer.move_folds(mut b: Buffer, from: Pos, to: Pos, end: Pos) {
+    if b.folds.is_empty() { return }
+    let old = std.mem.take(mut b.folds)
+    for f in old {
+        if from.line > f.last { b.folds.push(f); continue }
+        let moved = Fold { line: f.line - std.num.min<u64>(to.line, f.line) + end.line, last: f.last - std.num.min<u64>(to.line, f.line) + end.line }
+        // En lo que se ve de él, o antes.
+        if to.line <= f.line { if to.line < f.line || b.opens(moved.line) { b.folds.push(moved) }; continue }
+        if from.line > f.line && to.line <= f.last { if b.block(f.line) is .Some(last) { b.folds.push(Fold { line: f.line, last }) }; continue }
+        // O en todo él, línea a línea, como cuando se mete más adentro.
+        if from.line <= f.line && to.line >= f.last && to.line == end.line && b.block(f.line) == .Some(f.last) { b.folds.push(f) }
+    }
+    b.sort_folds()
+}
+
+/// Deja la vista de las dos mitades en una línea que se ve.
+fn Doc.rest(mut d: Doc) {
+    if d.buf.folds.is_empty() { return }
+    let line = d.top.to_u64()
+    if d.buf.hides(line) { d.top = d.buf.fold_head(line).to_f32() }
+    if d.buf.other is .Some(e) { let at = e.top.to_u64(); if d.buf.hides(at) { d.buf.other = .Some(Eye { top: d.buf.fold_head(at).to_f32(), ..e }) } }
+}
+
+/// Pliega el bloque en el que está el cursor, o abre el que está plegado ahí; o todos.
+fn Doc.fold_here(mut d: Doc, all: bool) {
+    if all { d.buf.fold_all() } else if d.buf.block_around(d.buf.caret.line) is .Some(line) { d.buf.turn_fold(line) }
+    d.rest()
+}
+
+/// En qué parte de una línea con algo plegado se dice: la primera celda y la siguiente a la última.
+fn Doc.chip(d: Doc, line: u64) -> (u64, u64) {
+    let from = visual(d.buf.lines[line], d.buf.lines[line].len()) + 1
+    (from, from + 3)
+}
+
+/// Cuántas celdas ocupa eso después de la línea, con lo que cierra el bloque.
+fn Doc.chip_cells(d: Doc, line: u64) -> u64 {
+    let last = d.buf.lines[d.buf.fold_end(line)]
+    4 + if only_closes(last) { last.trim().len() + 1 } else { 0 }
+}
+
+/// Lo que hace un clic con los bloques, en la flecha de uno o en lo que dice que hay algo plegado. Falso si
+/// ahí no había nada de eso.
+fn Doc.click_fold(mut d: Doc, x: f32, y: f32, area: Area) -> bool {
+    let .Some(line) = d.line_under(y / area.line) else { return false }
+    let shut = d.buf.folded(line) is .Some(_)
+    if x >= 0.0 && x < ARROW && d.left == 0.0 {
+        if !shut && !d.buf.opens(line) { return false }
+        d.buf.turn_fold(line)
+    } else {
+        let (from, to) = d.chip(line)
+        let cell = (x - PAD) / area.cell + d.left
+        if !shut || cell < from.to_f32() || cell >= to.to_f32() { return false }
+        d.buf.unfold(line)
+    }
+    d.rest()
+    // Puede haber ahora menos texto de lo que se había bajado.
+    d.scroll(0.0, 0.0, area)
+    d.scroll_other(0.0, 0.0, area)
+    true
+}
+
+/// Lo ancho que es el sitio de las flechas, antes del código.
+const ARROW: f32 = 9.0
+
+/// Dibuja la flecha de un bloque: hacia abajo si está abierto, a la derecha si está plegado.
+fn draw_arrow(mut v: ui.View<Msg>, hue: Shade, shut: bool, y: f32, tall: f32) {
+    let fill = hue.rgb(if shut { 0xa1a1aau32 } else { 0x4a4a55u32 })
+    let mid = std.f32.round(y + tall / 2.0)
+    for k in 0..8u64 {
+        let (far, half) = (k.to_f32() * 0.5, 3.5 - k.to_f32() * 0.45)
+        let _ = v.paint_rect(ui.PaintRect { at: if shut { ui.Rect.new(1.5 + far, mid - half, 0.5, 2.0 * half) } else { ui.Rect.new(3.5 - half, mid - 1.5 + far, 2.0 * half, 0.5) }, fill })
+    }
+}
+
+/// Dice detrás de una línea que hay algo plegado, en rojo si dentro hay un error, y con lo que lo cierra.
+fn draw_chip(mut v: ui.View<Msg>, hue: Shade, d: Doc, f: Fold, s: Slot) {
+    let bad = false
+    for g in d.buf.flags { if g.line > f.line && g.line <= f.last && !g.advice { bad = true } }
+    let (from, to) = d.chip(f.line)
+    let x = PAD + from.to_f32() * s.cell - s.left
+    let wide = (to - from).to_f32() * s.cell
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, s.y + 4.0, wide, s.tall - 7.0), fill: hue.rgb(0x27272au32), radius: 4.0, border_w: 1.0, border_color: hue.rgb(if bad { 0xf47067u32 } else { 0x4a4a55u32 }) })
+    for k in 0..3u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.f32.round(x + wide / 2.0) - 6.0 + k.to_f32() * 5.0, std.f32.round(s.y + 4.0 + (s.tall - 7.0) / 2.0) - 1.0, 2.0, 2.0), fill: hue.rgb(0xa1a1aau32), radius: 1.0 }) }
+    let last = d.buf.lines[f.last]
+    if only_closes(last) { paint_text(mut v, last.trim(), to + 1, last.trim().len(), s, hue.rgb(0xa1a1aau32)) }
+}

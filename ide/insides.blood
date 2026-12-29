@@ -1,0 +1,676 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que hay dentro de un `Option`, un `Result` o un enum del programa que se está depurando.
+///
+/// De estos, Blood 0.0.25 le dice a un depurador lo grandes que son y nada más. De qué están hechos está en el código,
+/// así que se lee de ahí (`Lore.study`), y dónde va cada cosa se calcula como lo hace Blood, con las reglas de
+/// su propio `compiler/codegen/layout.blood`: `Lore.lay`. Después, lo que son en un momento dado sale de sus bytes.
+///
+/// Aquí tampoco se adivina nada: dos tipos con un mismo nombre, uno con su propia disposición (`@repr`, `@align`), uno que
+/// se tiene a sí mismo dentro o uno que tiene algo que no se conoce se dejan como estaban, y también los bytes que ningún
+/// valor de ese tipo puede tener.
+namespace ide
+
+/// La primera palabra que no es la capacidad de un texto, y la de una lista: ahí guarda Blood que no hay ninguno.
+const TEXT_SPARE: u64 = 0xC000_0000_0000_0000
+const LIST_SPARE: u64 = 281474976710656
+const MOST_LABEL: u64 = 200
+const DEEPEST: u64 = 24
+const MOST_STATED: u64 = 20000
+/// Con más archivos que estos, no es la carpeta de un proyecto.
+const MOST_LEARNT: u64 = 20000
+/// Lo adentro que se escribe un valor en otro, y cuántos de los campos de cada uno.
+const TOLD_DEEP: u64 = 3
+const TOLD_FIELDS: u64 = 6
+/// Cuántos textos que están en otra parte de la memoria se leen para una fila.
+const MOST_FAR: u64 = 8
+
+/// Uno de los casos de un enum, o un registro: los nombres de sus campos y de sus tipos. `bare` son los que no tienen nombre.
+struct Arm { name: str, bare: bool = false, fields: Vec<(str, str)> = [] }
+
+/// Un enum o un registro como lo dice el código. Con `odd`, uno que no se puede contar.
+struct Stated { sum: bool, odd: bool = false, arms: Vec<Arm> = [] }
+
+/// Valores que un tipo nunca tiene: `count` desde `first`, en un número de `size` bytes que está `at` bytes adentro.
+@derive(Copy)
+struct Unheld { size: u64, at: u64, first: u64, count: u64 }
+
+/// Algo de dentro, y lo adentro que está.
+struct Inlay { name: str, label: str, at: u64 }
+
+/// Cómo dice un enum en cuál de sus casos está.
+@derive(Copy)
+enum Telltale {
+    /// Su número va primero.
+    Ahead { size: u64 }
+    /// Todos menos uno, `full`, son valores que lo que `full` tiene dentro nunca tiene.
+    Spare { gap: Unheld, full: u64 }
+}
+
+enum Form {
+    Number
+    Truth
+    Text
+    /// De qué.
+    List(str)
+    Record(Vec<Inlay>)
+    /// Sin nombres: sus campos van por su sitio.
+    Tuple(Vec<Inlay>)
+    Sum { arms: Vec<Laying>, how: Telltale }
+}
+
+struct Laying { name: str, bare: bool, slots: Vec<Inlay> }
+
+/// Un tipo tal como está en la memoria.
+struct Laid { size: u64, align: u64, gap: Option<Unheld> = .None, form: Form }
+
+/// Lo que el código dice de sus tipos, y lo que se ha calculado con ello. Un tipo va por el nombre que Blood le da para el
+/// depurador: `Option_u64`, `Vec_Str`, `Bat`.
+pub struct Lore {
+    priv stated: std.Map<str, Stated> = std.Map.new()
+    /// Su sitio en `all` más uno, o cero si no se conoce.
+    priv found: std.Map<str, u64> = std.Map.new()
+    /// Lo que el propio programa dice de sus tipos, que tiene la última palabra.
+    priv said: Types = Types {}
+    priv all: Vec<Laid> = []
+    priv busy: Vec<str> = []
+    /// Lo que queda por leer.
+    priv todo: Vec<Todo> = []
+    priv read: u64 = 0
+}
+
+/// Un valor, tal como se escribe: lo que se sabe, y los textos que hay que ir a buscar.
+enum Bit { Said(str), Far { at: u64, len: u64 } }
+
+/// Lo que se puede abrir de un valor.
+enum Within {
+    Nothing
+    /// Los campos de un registro, o del caso en el que está un enum.
+    Fields { label: str, at: u64 }
+    /// Tantas cosas seguidas.
+    Things { of: str, at: u64, len: u64 }
+}
+
+// ---- Del código ----
+
+/// Lo que se va a leer: el código de una carpeta.
+pub fn Lore.of(root: str) -> Lore { Lore { todo: [Todo { path: root.clone(), dir: true }] } }
+
+/// Lee un poco más, `budget` bytes más o menos. Devuelve si eso era todo.
+pub fn Lore.learn(mut l: Lore, budget: u64) -> bool needs { std.sys.Fs } {
+    let left = budget
+    while left > 0 {
+        let next = l.todo.pop() catch { NotFound {} => return true }
+        left = left.saturating_sub(ENTRY_COST)
+        if next.dir {
+            for t in entries_of(next.path) { if t.dir || (t.path.ends_with(".blood") && !t.path.ends_with("_tests.blood")) { l.todo.push(t.clone()) } }
+            continue
+        }
+        l.read += 1
+        if l.read > MOST_LEARNT {
+            // De un tipo que se declara dos veces, puede que solo se haya visto una.
+            l.todo.clear()
+            l.stated.clear()
+            return true
+        }
+        let st = std.sys.Fs.lstat(next.path) catch { std.sys.IoError { .. } => continue }
+        if st.len > MAX_FILE { continue }
+        let text = std.sys.Fs.read_text(next.path) catch { std.sys.IoError { .. } => continue, std.Malformed { .. } => continue }
+        left = left.saturating_sub(text.len())
+        l.study(text)
+    }
+    l.todo.is_empty()
+}
+
+/// Las palabras y los signos de un texto, sin sus comentarios: un texto en él es solo `"`, y el final de una línea `\n`.
+fn signs_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lexer = syntax.start("blood")
+    let spans: Vec<syntax.Span> = []
+    for line in text.lines() {
+        spans.clear()
+        // Donde acabó la última palabra: una que sigue en el trozo siguiente es una sola.
+        let ended = line.len() + 1
+        syntax.lex_line(mut lexer, line, mut spans)
+        for s in spans {
+            if s.tone is .Comment || s.tone is .Space { continue }
+            if s.tone is .StringLit { if out.len() == 0 || out[out.len() - 1] != "\"" { out.push("\"") }; continue }
+            let i = s.start
+            while i < s.end {
+                let from = i
+                while i < s.end && in_name(line.byte(i)) { i += 1 }
+                if i > from {
+                    if from == ended { let had = out.pop() ?? ""; out.push("${had}${line[from..i]}") } else { out.push(line[from..i].clone()) }
+                    ended = i
+                    continue
+                }
+                if line.byte(i) != ' ' && line.byte(i) != '\t' && line.byte(i) < 128u8 { out.push(line[i..i + 1].clone()) }
+                i += 1
+            }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+fn in_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c == '.' || c == '#' }
+
+/// Aprende los tipos que declara un archivo.
+pub fn Lore.study(mut l: Lore, text: str) {
+    if !text.contains("enum ") && !text.contains("struct ") { return }
+    let s = signs_in(text)
+    let i: u64 = 0
+    let depth: u64 = 0
+    // Lo que lleva escrito encima.
+    let odd = false
+    while i < s.len() {
+        let w = s[i]
+        if w == "{" || w == "(" || w == "[" { depth += 1; i += 1; continue }
+        if w == "}" || w == ")" || w == "]" { depth = depth.saturating_sub(1); i += 1; if w == "}" && depth == 0 { odd = false }; continue }
+        if depth > 0 { i += 1; continue }
+        if w == "@" { if i + 1 < s.len() && s[i + 1] != "derive" && s[i + 1] != "prelude" && s[i + 1] != "deprecated" { odd = true }; i += 2; continue }
+        if (w != "enum" && w != "struct") || i + 2 >= s.len() {
+            if w == "fn" || w == "const" || w == "service" || w == "layer" || w == "test" { odd = false }
+            i += 1
+            continue
+        }
+        let name = last_name(s[i + 1])
+        let sum = w == "enum"
+        i += 2
+        // Uno hecho para cualquier tipo va por otros nombres.
+        if s[i] != "{" { continue }
+        let said = Stated { sum, odd }
+        odd = false
+        i += 1
+        if sum { arms_at(s, mut i, mut said) } else {
+            let only = Arm { name: "" }
+            if !fields_at(s, mut i, "}", mut only) { said.odd = true }
+            said.arms.push(move only)
+        }
+        if l.stated.lookup(name) is .Some(_) { l.stated.insert(name.clone(), Stated { sum, odd: true }) } else if l.stated.len() < MOST_STATED { l.stated.insert(name.clone(), move said) }
+    }
+}
+
+fn last_name(path: str) -> str {
+    let k = path.len()
+    while k > 0 && path.byte(k - 1) != '.' { k -= 1 }
+    path[k..path.len()].clone()
+}
+
+/// Los casos de un enum, desde detrás de su llave hasta pasada la que lo cierra.
+fn arms_at(s: Vec<str>, mut i: u64, mut said: Stated) {
+    while i < s.len() && s[i] != "}" {
+        let w = s[i]
+        i += 1
+        if w == "," || w == "\n" { continue }
+        if w == "@" || !is_name(w) { said.odd = true; skip_to(s, mut i); continue }
+        let arm = Arm { name: w.clone() }
+        if i < s.len() && s[i] == "{" {
+            i += 1
+            if !fields_at(s, mut i, "}", mut arm) { said.odd = true }
+        } else if i < s.len() && s[i] == "(" {
+            i += 1
+            arm.bare = true
+            if !fields_at(s, mut i, ")", mut arm) { said.odd = true }
+        }
+        // Con un número propio, no es el de su sitio.
+        if i < s.len() && s[i] != "," && s[i] != "\n" && s[i] != "}" { said.odd = true; skip_to(s, mut i) }
+        said.arms.push(move arm)
+    }
+    i += 1
+}
+
+/// Sigue hasta la siguiente coma, final de línea o llave de cierre que no esté dentro de algo.
+fn skip_to(s: Vec<str>, mut i: u64) {
+    let depth: u64 = 0
+    while i < s.len() {
+        let w = s[i]
+        if depth == 0 && (w == "," || w == "\n" || w == "}" || w == ")") { return }
+        if w == "(" || w == "{" || w == "[" || w == "<" { depth += 1 }
+        if w == ")" || w == "}" || w == "]" || w == ">" { depth = depth.saturating_sub(1) }
+        i += 1
+    }
+}
+
+/// Los campos hasta `end`, y pasado este. Falso si hay algo en ellos que cambie dónde van.
+fn fields_at(s: Vec<str>, mut i: u64, end: str, mut arm: Arm) -> bool {
+    let good = true
+    while i < s.len() && s[i] != end {
+        let w = s[i]
+        if w == "," || w == "\n" { i += 1; continue }
+        if w == "@" {
+            // Los que dicen cómo se escribe en otra parte, `@std.Json(…)`, no importan; los demás pueden.
+            if i + 1 >= s.len() || !s[i + 1].contains(".") { good = false }
+            i += 2
+            if i < s.len() && s[i] == "(" { i += 1; loop { skip_to(s, mut i); if i >= s.len() || s[i] == ")" || s[i] == "}" { break }; i += 1 }; i += 1 }
+            continue
+        }
+        if (w == "pub" || w == "priv") && i + 1 < s.len() && s[i + 1] != ":" { i += 1; continue }
+        let name = "${arm.fields.len()}"
+        if !arm.bare {
+            name = w.clone()
+            i += 1
+            if i >= s.len() || s[i] != ":" { good = false; skip_to(s, mut i); continue }
+            i += 1
+        }
+        let from = i
+        let depth: u64 = 0
+        while i < s.len() {
+            let c = s[i]
+            if depth == 0 && (c == "," || c == "=" || c == "\n" || c == end) { break }
+            if c == "(" || c == "{" || c == "[" || c == "<" { depth += 1 }
+            if c == ")" || c == "}" || c == "]" || c == ">" { depth = depth.saturating_sub(1) }
+            i += 1
+        }
+        arm.fields.push((move name, label_of(s[from..i].to_vec())))
+        if i < s.len() && s[i] == "=" { skip_to(s, mut i) }
+    }
+    i += 1
+    good
+}
+
+/// Cómo llama Blood a un tipo para el depurador, por sus palabras en el código. Vacío si no es uno que se pueda contar.
+fn label_of(words: Vec<str>) -> str {
+    let w: Vec<str> = []
+    for x in words { if x != "\n" { w.push(x.clone()) } }
+    if w.len() == 0 { return "" }
+    let name = w[0].clone()
+    if name == "(" {
+        if w[w.len() - 1] != ")" { return "" }
+        let given = given_in(w, 1)
+        for g in given { if g.is_empty() { return "" } }
+        if given.is_empty() { return "Unit" }
+        if given.len() == 1 { return given[0].clone() }
+        let out = "Tup${given.len()}"
+        for g in given { out.push("_${g}") }
+        return move out
+    }
+    if w.len() == 1 {
+        if name == "str" { return "Str" }
+        // Lo que la biblioteca tiene bajo un nombre no está en el código que se lee.
+        return if name.starts_with("std.") || !is_name(last_name(name)) { "" } else { last_name(name) }
+    }
+    if w[1] != "<" || w[w.len() - 1] != ">" { return "" }
+    let given = given_in(w, 2)
+    let plain = last_name(name)
+    if plain == "Vec" && given.len() == 1 { return "Vec_${if given[0].is_empty() { "?" } else { given[0] }}" }
+    for g in given { if g.is_empty() { return "" } }
+    if plain == "Option" && given.len() == 1 { return "Option_${given[0]}" }
+    if plain == "Result" && given.len() == 2 { return "Result_${given[0]}_${given[1]}" }
+    ""
+}
+
+/// Los tipos que hay entre dos llaves, de `start` a la última palabra: uno por cada coma que no esté dentro de otra.
+fn given_in(w: Vec<str>, start: u64) -> Vec<str> {
+    let given: Vec<str> = []
+    let (from, depth) = (start, 0u64)
+    for i in start..w.len() {
+        let last = i + 1 == w.len()
+        if ((w[i] == "," && depth == 0) || last) && (i > from || !last) { given.push(label_of(w[from..i].to_vec())); from = i + 1 }
+        if w[i] == "<" || w[i] == "(" || w[i] == "[" { depth += 1 }
+        if w[i] == ">" || w[i] == ")" || w[i] == "]" { depth = depth.saturating_sub(1) }
+    }
+    given
+}
+
+// ---- Dónde va cada cosa ----
+
+fn rounded(at: u64, align: u64) -> u64 { (at + align - 1) / align * align }
+
+/// El tamaño de uno de los números de Blood.
+fn number_size(label: str) -> Option<u64> {
+    match label {
+        "u8" | "i8" => .Some(1)
+        "u16" | "i16" => .Some(2)
+        "u32" | "i32" | "f32" => .Some(4)
+        "u64" | "i64" | "f64" => .Some(8)
+        _ => .None
+    }
+}
+
+/// Cómo está un tipo en la memoria: su sitio en `all`.
+fn Lore.lay(mut l: Lore, label: str) -> Option<u64> {
+    if l.found.lookup(label) is .Some(i) { return if i == 0 { .None } else { .Some(i - 1) } }
+    // Uno que se tiene a sí mismo dentro se guarda de otra manera.
+    if label.is_empty() || label.len() > MOST_LABEL || l.busy.len() >= DEEPEST || l.busy.any({ b => b == label }) { return .None }
+    l.busy.push(label.clone())
+    let made = l.lay_new(label)
+    let _ = l.busy.pop() ?? ""
+    if move made is .Some(laid) && !l.denied(label, laid) {
+        l.all.push(move laid)
+        l.found.insert(label.clone(), l.all.len())
+        return .Some(l.all.len() - 1)
+    }
+    l.found.insert(label.clone(), 0)
+    .None
+}
+
+/// Recoge lo que el programa dice de sus propios tipos: uno que no es como lo tiene el código es otro con ese nombre.
+pub fn Lore.heed(mut l: Lore, said: Types) {
+    l.said = said.clone()
+    l.found.clear()
+    l.all.clear()
+}
+
+fn Lore.denied(l: Lore, label: str, laid: Laid) -> bool {
+    match laid.form {
+        .Record(slots) => l.said.denies(label, laid.size, slots.len(), [])
+        // De uno con algo en sus casos solo se dice el tamaño.
+        .Sum { arms, .. } => l.said.denies(label, laid.size, 0, if arms.any({ a => a.slots.len() > 0 }) { [] } else { [a.name.clone() for a in arms] })
+        _ => false
+    }
+}
+
+fn Lore.lay_new(mut l: Lore, label: str) -> Option<Laid> {
+    if number_size(label) is .Some(n) { return .Some(Laid { size: n, align: n, form: .Number }) }
+    if label == "bool" { return .Some(Laid { size: 1, align: 1, gap: .Some(Unheld { size: 1, at: 0, first: 2, count: 254 }), form: .Truth }) }
+    if label == "Str" || label == "str" { return .Some(Laid { size: 24, align: 8, gap: .Some(Unheld { size: 8, at: 16, first: TEXT_SPARE, count: std.u64.MAX - TEXT_SPARE + 1 }), form: .Text }) }
+    if label.starts_with("Vec_") { return .Some(Laid { size: 24, align: 8, gap: .Some(Unheld { size: 8, at: 16, first: LIST_SPARE, count: std.u64.MAX - LIST_SPARE + 1 }), form: .List(label[4..label.len()].clone()) }) }
+    if label.starts_with("Option_") {
+        return l.lay_sum([Arm { name: "None" }, Arm { name: "Some", bare: true, fields: [("value", label[7..label.len()].clone())] }])
+    }
+    if label.starts_with("Result_") {
+        let both = l.parts_of_name(label[7..label.len()].clone(), 2)?
+        return l.lay_sum([Arm { name: "Ok", bare: true, fields: [("value", both[0].clone())] }, Arm { name: "Err", bare: true, fields: [("error", both[1].clone())] }])
+    }
+    if label.starts_with("Tup") && label.len() > 5 && label.byte(4) == '_' && std.text.is_ascii_digit(label.byte(3)) {
+        let all = l.parts_of_name(label[5..label.len()].clone(), (label.byte(3) - '0').to_u64())?
+        let arm = Arm { name: "" }
+        for i in 0..all.len() { arm.fields.push(("${i}", all[i].clone())) }
+        let laid = l.lay_record(arm)?
+        let slots = l.slots_of(laid.form)
+        return .Some(Laid { size: laid.size, align: laid.align, gap: laid.gap, form: .Tuple(move slots) })
+    }
+    let arms: Vec<Arm> = []
+    let sum = false
+    if l.stated.lookup(label) is .Some(s) {
+        if s.odd { return .None }
+        sum = s.sum
+        for a in s.arms { arms.push(Arm { name: a.name.clone(), bare: a.bare, fields: a.fields.clone() }) }
+    } else { return if label == "Unit" { .Some(Laid { size: 0, align: 1, form: .Tuple([]) }) } else { .None } }
+    if sum { l.lay_sum(arms) } else { l.lay_record(arms[0]) }
+}
+
+/// Los nombres de `n` tipos que están escritos uno detrás de otro en el nombre de otro, `u32_Vec_Str`. Dónde acaba uno
+/// y empieza el siguiente no se dice: solo se cuentan si hay una única manera de leerlo.
+fn Lore.parts_of_name(mut l: Lore, text: str, n: u64) -> Option<Vec<str>> {
+    if n == 0 { return .None }
+    if n == 1 { return if l.sure(text) { .Some([text.clone()]) } else { .None } }
+    let found: Option<Vec<str>> = .None
+    for k in 1..text.len() {
+        if text.byte(k) != '_' { continue }
+        let first = text[0..k].clone()
+        if !l.sure(first) { continue }
+        let rest = l.parts_of_name(text[k + 1..text.len()].clone(), n - 1)
+        if move rest is .Some(more) {
+            if found is .Some(_) { return .None }
+            let all: Vec<str> = [move first]
+            for m in more { all.push(m.clone()) }
+            found = .Some(move all)
+        }
+    }
+    found
+}
+
+/// Los campos de un registro o de una tupla.
+fn Lore.slots_of(l: Lore, form: Form) -> Vec<Inlay> {
+    match form {
+        .Record(slots) | .Tuple(slots) => [Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at } for s in slots]
+        _ => []
+    }
+}
+
+/// Si un nombre es el de un tipo que se conoce hasta el fondo.
+fn Lore.sure(mut l: Lore, label: str) -> bool {
+    let .Some(i) = l.lay(label) else { return false }
+    if l.all[i].form is .List(of) { let inner = of.clone(); l.sure(inner) } else { true }
+}
+
+/// Pone los campos uno detrás de otro según vienen. Devuelve lo grandes que son y cómo hay que colocarlos.
+fn Lore.in_line(mut l: Lore, arm: Arm, mut out: Vec<Inlay>) -> Option<(u64, u64)> {
+    let (end, align) = (0u64, 1u64)
+    for (name, label) in arm.fields {
+        let i = l.lay(label)?
+        let (size, a) = (l.all[i].size, l.all[i].align)
+        end = rounded(end, a)
+        out.push(Inlay { name: name.clone(), label: label.clone(), at: end })
+        end += size
+        align = std.num.max<u64>(align, a)
+    }
+    .Some((rounded(end, align), align))
+}
+
+/// Un registro: Blood pone primero lo que hay que colocar con más cuidado, luego lo más grande, luego lo que tiene valores de sobra.
+fn Lore.lay_record(mut l: Lore, arm: Arm) -> Option<Laid> {
+    let order: Vec<u64> = []
+    let known: Vec<u64> = []
+    for (_, label) in arm.fields { known.push(l.lay(label)?) }
+    for i in 0..known.len() {
+        let k = order.len()
+        while k > 0 && l.goes_before(known[i], known[order[k - 1]]) { k -= 1 }
+        order.insert(k, i) catch { NotFound {} => return .None }
+    }
+    let sorted = Arm { name: "" }
+    for i in order { sorted.fields.push(arm.fields[i].clone()) }
+    let slots: Vec<Inlay> = []
+    let (size, align) = l.in_line(sorted, mut slots)?
+    // Se enseñan como están en el código.
+    let shown: Vec<Inlay> = []
+    for (name, _) in arm.fields { for s in slots { if s.name == name { shown.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) } } }
+    let gap: Option<Unheld> = if known.len() == 1 { l.all[known[0]].gap } else { .None }
+    .Some(Laid { size, align, gap, form: .Record(move shown) })
+}
+
+fn Lore.goes_before(l: Lore, a: u64, b: u64) -> bool {
+    if l.all[a].align != l.all[b].align { return l.all[a].align > l.all[b].align }
+    if l.all[a].size != l.all[b].size { return l.all[a].size > l.all[b].size }
+    l.all[a].gap is .Some(_) && l.all[b].gap is .None
+}
+
+fn Lore.lay_sum(mut l: Lore, arms: Vec<Arm>) -> Option<Laid> {
+    let n = arms.len()
+    if n == 0 { return .None }
+    let tag: u64 = if n <= 256 { 1 } else if n <= 65536 { 2 } else { 4 }
+    let made: Vec<Laying> = []
+    let (align, size, tight, some) = (1u64, 0u64, tag, false)
+    let aligns: Vec<u64> = []
+    for a in arms {
+        let slots: Vec<Inlay> = []
+        let (s, al) = l.in_line(a, mut slots)?
+        if a.fields.len() > 0 { some = true }
+        align = std.num.max<u64>(align, al)
+        size = std.num.max<u64>(size, s)
+        if s > 0 { tight = std.num.max<u64>(tight, rounded(tag, al) + s) }
+        aligns.push(al)
+        made.push(Laying { name: a.name.clone(), bare: a.bare, slots: move slots })
+    }
+    let whole = std.num.max<u64>(tag, align)
+    // Con su número primero: todos desde el mismo sitio, o cada uno tan cerca de él como pueda, si eso es menos.
+    let total = if size == 0 { rounded(tag, whole) } else { rounded(rounded(tag, align) + size, whole) }
+    let close = some && rounded(tight, whole) < total
+    if close { total = rounded(tight, whole) }
+    let spare = l.spare_in(arms)
+    if spare is .Some((gap, full, s, al)) && s <= total {
+        // Lo que queda de lo que el lleno nunca tiene.
+        let left: Option<Unheld> = if gap.count > n - 1 { .Some(Unheld { size: gap.size, at: gap.at, first: masked(gap.first.wrapping_add(n - 1), gap.size), count: gap.count - (n - 1) }) } else { .None }
+        return .Some(Laid { size: s, align: al, gap: left, form: .Sum { arms: move made, how: .Spare { gap, full } } })
+    }
+    for i in 0..n { for k in 0..made[i].slots.len() { made[i].slots[k].at += rounded(tag, if close { aligns[i] } else { align }) } }
+    let gap: Option<Unheld> = if some { .None } else { .Some(Unheld { size: tag, at: 0, first: n, count: masked(std.u64.MAX, tag) - (n - 1) }) }
+    .Some(Laid { size: total, align: whole, gap, form: .Sum { arms: move made, how: .Ahead { size: tag } } })
+}
+
+/// Si los casos de un enum se pueden distinguir por lo que uno de ellos nunca tiene, cuál es, y lo grande que es entonces.
+fn Lore.spare_in(mut l: Lore, arms: Vec<Arm>) -> Option<(Unheld, u64, u64, u64)> {
+    let others = arms.len() - 1
+    let full: Vec<u64> = []
+    for i in 0..arms.len() { if arms[i].fields.len() > 0 { full.push(i) } }
+    for d in full {
+        if arms[d].fields.len() != 1 { if full.len() == 1 { return .None }; continue }
+        let i = l.lay(arms[d].fields[0].1)?
+        let (size, align) = (l.all[i].size, l.all[i].align)
+        let .Some(gap) = l.all[i].gap else { continue }
+        // Los demás, si tienen algo, tienen una sola cosa que cabe antes de esos valores.
+        if full.len() > 1 {
+            if gap.at == 0 { continue }
+            let fit = true
+            for o in full {
+                if o == d { continue }
+                if arms[o].fields.len() != 1 { fit = false; break }
+                let k = l.lay(arms[o].fields[0].1)?
+                if l.all[k].align > 8 || l.all[k].size > gap.at { fit = false }
+            }
+            if !fit { continue }
+        }
+        if gap.count < others { return .None }
+        if (gap.at == 0 && size == gap.size && align == gap.size) || (gap.at > 0 && gap.at + gap.size <= size) { return .Some((gap, d, size, align)) }
+        return .None
+    }
+    .None
+}
+
+fn masked(n: u64, size: u64) -> u64 { if size >= 8 { n } else { n & ((1 << (size * 8)) - 1) } }
+
+/// Lo grande que tiene que ser lo que lleva este nombre, si es de los que se abren aquí: un enum con algo en alguno de sus casos.
+pub fn Lore.opens(mut l: Lore, label: str) -> Option<u64> {
+    let i = l.lay(label)?
+    if l.all[i].form is .Sum { arms, .. } { if arms.any({ a => a.slots.len() > 0 }) { return .Some(l.all[i].size) } }
+    .None
+}
+
+/// Si un enum sin nada en ninguno de sus casos tiene uno con este nombre.
+pub fn Lore.has_case(mut l: Lore, label: str, name: str) -> bool {
+    let .Some(i) = l.lay(label) else { return false }
+    if l.all[i].form is .Sum { arms, .. } { arms.any({ a => a.name == name }) && !arms.any({ a => a.slots.len() > 0 }) } else { false }
+}
+
+// ---- De sus bytes ----
+
+/// El número de `size` bytes que hay ahí, que tiene que estar.
+fn number_from(bytes: [u8], at: u64, size: u64) -> u64 {
+    let n: u64 = 0
+    for k in 0..size { n |= bytes[at + k].to_u64() << (k * 8) }
+    n
+}
+
+fn say_bit(mut out: Vec<Bit>, text: str) {
+    let k = out.len()
+    if k > 0 && out[k - 1] is .Said(had) { let all = "${had}${text}"; out[k - 1] = .Said(move all) } else { out.push(.Said(text.clone())) }
+}
+
+/// Un número como lo escribe Blood.
+fn number_text(label: str, bytes: [u8]) -> str {
+    let size = number_size(label) ?? 0
+    let n = number_from(bytes, 0, size)
+    if label == "f64" { return "${std.f64.from_bits(n)}" }
+    if label == "f32" { return "${std.f32.from_bits(n.to_u32())}" }
+    if label.starts_with("i") && (n >> (size * 8 - 1)) == 1 { return "-${masked(n.wrapping_neg(), size)}" }
+    "${n}"
+}
+
+/// En cuál de sus casos está un enum. Nada si no puede ser ninguno.
+fn case_of(how: Telltale, count: u64, bytes: [u8]) -> Option<u64> {
+    match how {
+        .Ahead { size } => { let k = number_from(bytes, 0, size); if k < count { .Some(k) } else { .None } }
+        .Spare { gap, full } => {
+            let k = masked(number_from(bytes, gap.at, gap.size).wrapping_sub(gap.first), gap.size)
+            .Some(if k >= count - 1 { full } else if k < full { k } else { k + 1 })
+        }
+    }
+}
+
+/// Dónde están las cosas de una lista y cuántas hay, si sus bytes son los de una lista.
+fn list_at(bytes: [u8]) -> Option<(u64, u64)> {
+    let (at, len, room) = (number_from(bytes, 0, 8), number_from(bytes, 8, 8), number_from(bytes, 16, 8))
+    if room >= LIST_SPARE || len >= LIST_SPARE || (room > 0 && len > room) || (len > 0 && at == 0) { .None } else { .Some((at, len)) }
+}
+
+/// Escribe un valor con sus bytes, que son todos suyos. Falso si no son los de uno.
+fn Lore.tell(mut l: Lore, label: str, bytes: [u8], deep: u64, lang: Lang, mut out: Vec<Bit>) -> bool {
+    let .Some(i) = l.lay(label) else { return false }
+    if bytes.len() < l.all[i].size { return false }
+    let shown: Vec<Inlay> = []
+    let bare = false
+    match l.all[i].form {
+        .Number => { say_bit(mut out, number_text(label, bytes)); return true }
+        .Truth => {
+            if bytes[0] > 1u8 { return false }
+            say_bit(mut out, if bytes[0] == 1u8 { "true" } else { "false" })
+            return true
+        }
+        .Text => {
+            match cell_of(bytes[0..24]) {
+                .Here { len } => { if quoted(bytes[0..len], len) is .Some(text) { say_bit(mut out, text) } else { return false } }
+                .There { at, len } => if len == 0 { say_bit(mut out, "\"\"") } else { out.push(.Far { at, len }) }
+                .Odd => return false
+            }
+            return true
+        }
+        .List(_) => {
+            let .Some((_, len)) = list_at(bytes) else { return false }
+            say_bit(mut out, if len == 1 { lang.say("1 item", "1 elemento") } else { lang.say("${len} items", "${len} elementos") })
+            return true
+        }
+        .Tuple(slots) => {
+            bare = true
+            for s in slots { shown.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) }
+            if shown.is_empty() { say_bit(mut out, "()"); return true }
+        }
+        .Record(slots) => {
+            say_bit(mut out, label)
+            for s in slots { shown.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) }
+            if shown.is_empty() { return true }
+            say_bit(mut out, " ")
+        }
+        .Sum { arms, how } => {
+            let .Some(k) = case_of(how, arms.len(), bytes) else { return false }
+            say_bit(mut out, ".${arms[k].name}")
+            bare = arms[k].bare
+            for s in arms[k].slots { shown.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) }
+            if shown.is_empty() { return true }
+            if !bare { say_bit(mut out, " ") }
+        }
+    }
+    say_bit(mut out, if bare { "(" } else { "{ " })
+    for k in 0..shown.len() {
+        if k > 0 { say_bit(mut out, ", ") }
+        if deep >= TOLD_DEEP || k >= TOLD_FIELDS { say_bit(mut out, "…"); break }
+        if !bare { say_bit(mut out, "${shown[k].name}: ") }
+        let size = l.size_of(shown[k].label)
+        if !l.tell(shown[k].label, bytes[shown[k].at..shown[k].at + size], deep + 1, lang, mut out) { return false }
+    }
+    say_bit(mut out, if bare { ")" } else { " }" })
+    true
+}
+
+fn Lore.size_of(mut l: Lore, label: str) -> u64 { if l.lay(label) is .Some(i) { l.all[i].size } else { 0 } }
+
+/// Los campos que tiene un valor, si es un registro o un enum: los del caso en el que está.
+fn Lore.fields_of(mut l: Lore, label: str, bytes: [u8]) -> Vec<Inlay> {
+    let out: Vec<Inlay> = []
+    let .Some(i) = l.lay(label) else { return out }
+    if bytes.len() < l.all[i].size { return out }
+    match l.all[i].form {
+        .Record(slots) | .Tuple(slots) => for s in slots { out.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) }
+        .Sum { arms, how } => if case_of(how, arms.len(), bytes) is .Some(k) { for s in arms[k].slots { out.push(Inlay { name: s.name.clone(), label: s.label.clone(), at: s.at }) } }
+        _ => ()
+    }
+    out
+}
+
+/// Lo que hay para abrir en un valor que está en el sitio `at`. Un caso con una sola cosa se abre como esa cosa.
+fn Lore.within(mut l: Lore, label: str, bytes: [u8], at: u64) -> Within {
+    let .Some(i) = l.lay(label) else { return .Nothing }
+    if bytes.len() < l.all[i].size { return .Nothing }
+    if l.all[i].form is .List(of) {
+        let inner = of.clone()
+        return if list_at(bytes) is .Some((from, len)) && len > 0 && l.size_of(inner) > 0 { .Things { of: move inner, at: from, len } } else { .Nothing }
+    }
+    let slots = l.fields_of(label, bytes)
+    if slots.is_empty() { return .Nothing }
+    if slots.len() == 1 && l.all[i].form is .Sum { .. } {
+        let s = slots[0]
+        return l.within(s.label, bytes[s.at..s.at + l.size_of(s.label)], at + s.at)
+    }
+    .Fields { label: label.clone(), at }
+}

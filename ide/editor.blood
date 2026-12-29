@@ -14,6 +14,8 @@ pub const PAD: f32 = 10.0
 const DROP: f32 = 0.1
 /// Cada cuántas líneas se guarda el estado del coloreado, para no releer el archivo desde el principio.
 const STRIDE: u64 = 64
+/// Más líneas de las que hay nunca a la vista.
+const IN_VIEW: u64 = 300
 
 pub fn code_font(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
 
@@ -61,6 +63,8 @@ pub fn Doc.prime(mut d: Doc) {
     if d.marks.len() > keep { d.marks.truncate(keep) }
     d.buf.touched = std.u64.MAX
     let first = std.f32.max(d.top, if d.buf.other is .Some(e) { e.top } else { 0.0 }).to_u64()
+    // Con algo plegado puede haber mucho texto entre lo que se ve arriba y lo que se ve abajo.
+    if !d.buf.folds.is_empty() { first = d.buf.at_row(d.buf.row(first) + IN_VIEW) }
     let spans: Vec<syntax.Span> = []
     let parts: Vec<Part> = []
     while d.marks.len() * STRIDE <= first && d.marks.len() * STRIDE < d.buf.lines.len() {
@@ -72,12 +76,12 @@ pub fn Doc.prime(mut d: Doc) {
 }
 
 fn Doc.bottom(d: Doc, area: Area) -> f32 {
-    std.f32.max(d.buf.lines.len().to_f32() - (area.h - PAD) / area.line, 0.0)
+    std.f32.max(d.buf.row(d.buf.lines.len()).to_f32() - (area.h - PAD) / area.line, 0.0)
 }
 
 /// Por dónde va una vista del documento cuando se mueve tantos puntos.
 fn Doc.scrolled(d: Doc, e: Eye, dx: f32, dy: f32, area: Area) -> Eye {
-    Eye { top: std.f32.clamp(e.top + dy / area.line, 0.0, d.bottom(area)), left: std.f32.max(e.left + dx / area.cell, 0.0), ..e }
+    Eye { top: d.buf.up_from(std.f32.clamp(d.buf.down_to(e.top) + dy / area.line, 0.0, d.bottom(area))), left: std.f32.max(e.left + dx / area.cell, 0.0), ..e }
 }
 
 pub fn Doc.scroll(mut d: Doc, dx: f32, dy: f32, area: Area) {
@@ -91,11 +95,13 @@ pub fn Doc.scroll_other(mut d: Doc, dx: f32, dy: f32, area: Area) { if d.buf.oth
 
 /// Mueve la vista lo justo para que se vea el cursor.
 pub fn Doc.reveal(mut d: Doc, area: Area) {
-    let y = d.buf.caret.line.to_f32()
+    d.buf.open_up()
+    let y = d.buf.row(d.buf.caret.line).to_f32()
     let tall = area.h / area.line
-    if y + 1.0 > d.top + tall { d.top = y + 1.0 - tall }
-    if y < d.top { d.top = y }
-    d.top = std.f32.clamp(d.top, 0.0, d.bottom(area))
+    let top = d.buf.down_to(d.top)
+    if y + 1.0 > top + tall { top = y + 1.0 - tall }
+    if y < top { top = y }
+    d.top = d.buf.up_from(std.f32.clamp(top, 0.0, d.bottom(area)))
     let x = visual(d.buf.lines[d.buf.caret.line], d.buf.caret.col).to_f32()
     let room = (area.w - PAD * 3.0) / area.cell
     if x > d.left + room { d.left = x - room + 8.0 }
@@ -104,33 +110,36 @@ pub fn Doc.reveal(mut d: Doc, area: Area) {
 
 /// Si se ve una línea entera. A una que se dejó abajo del todo puede faltarle menos de lo que se aprecia.
 pub fn Doc.shows(d: Doc, line: u64, area: Area) -> bool {
-    let y = (line.to_f32() - d.top) * area.line
+    if d.buf.hides(line) { return false }
+    let y = (d.buf.row(line).to_f32() - d.buf.down_to(d.top)) * area.line
     y > -0.5 && y + area.line < area.h + 0.5
 }
 
 /// Deja el cursor a la vista. Si su línea no se veía, con algo de contexto por encima.
 pub fn Doc.show(mut d: Doc, area: Area) {
-    if !d.shows(d.buf.caret.line, area) { d.top = std.f32.clamp(d.buf.caret.line.to_f32() - area.h / area.line / 3.0, 0.0, d.bottom(area)) }
+    d.buf.open_up()
+    if !d.shows(d.buf.caret.line, area) { d.top = d.buf.up_from(std.f32.clamp(d.buf.row(d.buf.caret.line).to_f32() - area.h / area.line / 3.0, 0.0, d.bottom(area))) }
     d.reveal(area)
 }
 
 /// Va a una línea y la deja a la vista con algo de contexto por encima.
 pub fn Doc.jump(mut d: Doc, line: u64, col: u64) {
     d.buf.place(Pos { line, col }, false)
-    d.top = d.buf.caret.line.saturating_sub(5).to_f32()
+    d.buf.open_up()
+    d.top = d.buf.at_row(d.buf.row(d.buf.caret.line).saturating_sub(5)).to_f32()
     d.left = 0.0
 }
 
 /// La posición del texto bajo un punto de la zona de código.
 pub fn Doc.hit(d: Doc, x: f32, y: f32, area: Area) -> Pos {
-    let line = std.num.min<u64>(std.f32.max(y / area.line + d.top, 0.0).to_u64(), d.buf.lines.len() - 1)
+    let line = d.buf.fold_head(std.num.min<u64>(d.buf.at_row(std.f32.max(y / area.line + d.buf.down_to(d.top), 0.0).to_u64()), d.buf.lines.len() - 1))
     let cell = std.f32.round(std.f32.max((x - PAD) / area.cell + d.left, 0.0)).to_u64()
     Pos { line, col: col_at(d.buf.lines[line], cell) }
 }
 
 /// La línea que está tantas líneas por debajo de lo primero que se ve, si el texto llega hasta ahí.
 pub fn Doc.line_under(d: Doc, down: f32) -> Option<u64> {
-    let line = std.f32.max(down + d.top, 0.0).to_u64()
+    let line = d.buf.at_row(std.f32.max(down + d.buf.down_to(d.top), 0.0).to_u64())
     if line < d.buf.lines.len() { .Some(line) } else { .None }
 }
 
@@ -142,6 +151,11 @@ pub enum Cmd {
     Carry { down: bool }, Double { down: bool }, Drop, Comment, Open { above: bool }
     /// Al otro corchete de la pareja.
     Cross
+    /// Un cursor más, en la línea encima de los que hay o debajo; o en el siguiente sitio que dice lo mismo que
+    /// lo seleccionado, o en todos.
+    Another { down: bool }, Same { all: bool }
+    /// Pliega el bloque del cursor, o lo abre; o todos.
+    Fold { all: bool }
 }
 
 /// La orden de una tecla. En Windows y Linux la tecla Ctrl llega como `cmd`, igual que ⌘ en un Mac.
@@ -155,6 +169,8 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
         let down = key is .Down
         return .Some(if mods.shift { .Double { down } } else { .Carry { down } })
     }
+    // Más cursores: con Ctrl y Alt como en Windows, o con Ctrl y Mayús como en Linux, donde los otros pueden ser del escritorio.
+    if key is .Up | .Down && mods.cmd && !mods.ctrl && (if mac { mods.opt && !mods.shift } else { mods.opt != mods.shift }) { return .Some(.Another { down: key is .Down }) }
     if mac && (mods.opt || mods.cmd) && !mods.ctrl {
         if mac_command(key, mods) is .Some(cmd) { return .Some(cmd) }
     }
@@ -186,6 +202,9 @@ pub fn command(key: ui.KeyIn, mods: ui.Mods, page: u64, mac: bool = std.os.macos
                 121u32 => .Some(.Redo)
                 122u32 => .Some(if extend { .Redo } else { .Undo })
                 107u32 => if extend { .Some(.Drop) } else { .None }
+                100u32 => if extend { .None } else { .Some(.Same { all: false }) }
+                101u32 => .Some(.Fold { all: extend })
+                108u32 => if extend { .Some(.Same { all: true }) } else { .None }
                 _ => if types_slash(ch, extend) { .Some(.Comment) } else { .None }
             }
         }
@@ -225,32 +244,37 @@ fn mac_command(key: ui.KeyIn, mods: ui.Mods) -> Option<Cmd> {
 /// Falso si había que copiar algo y no se pudo.
 pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) -> bool needs { ui.WindowHost } {
     match cmd {
-        .Go { to, extend } => d.buf.go(to, extend)
-        .Back { word } => d.buf.backspace(word)
-        .Delete { word } => d.buf.delete(word)
-        .Enter => d.buf.newline()
-        .Tab => d.buf.indent()
-        .Untab => d.buf.dedent()
-        .Carry { down } => d.buf.carry(down)
-        .Double { down } => d.buf.double(down)
-        .Drop => d.buf.drop_lines()
-        .Open { above } => d.buf.open_line(above)
-        .Comment => { if comment_sign(extension(d.path)) is .Some(sign) { d.buf.comment(sign) } }
-        .Cross => d.cross()
-        .Space => d.buf.type_text(" ")
+        .Go { to, extend } => d.at_each(false, { mut d, _ => d.buf.go(to, extend) })
+        .Back { word } => d.at_each(!word, { mut d, _ => d.buf.backspace(word) })
+        .Delete { word } => d.at_each(false, { mut d, _ => d.buf.delete(word) })
+        .Enter => d.at_each(false, { mut d, _ => d.buf.newline() })
+        .Tab => if d.buf.selects_lines() { d.buf.by_rows(.Some(.Shift { right: true }), "") } else { d.at_each(false, { mut d, _ => d.buf.indent() }) }
+        .Untab => d.buf.by_rows(.Some(.Shift { right: false }), "")
+        .Carry { down } => d.buf.by_rows(.Some(.Carry { down }), "")
+        .Double { down } => d.buf.by_rows(.Some(.Double { down }), "")
+        .Drop => d.buf.by_rows(.Some(.Drop), "")
+        .Open { above } => d.at_each(false, { mut d, _ => d.buf.open_line(above) })
+        .Comment => { if comment_sign(extension(d.path)) is .Some(sign) { d.buf.by_rows(.None, sign) } }
+        .Cross => d.at_each(false, { mut d, _ => d.cross() })
+        .Space => d.type_text(" ")
         .All => d.buf.select_all()
-        .Complete | .Escape => ()
+        .Another { down } => d.buf.one_more(down)
+        .Same { all } => if all { d.buf.select_all_same() } else { d.buf.select_same() }
+        .Escape => d.buf.only_one()
+        .Fold { all } => d.fold_here(all)
+        .Complete => ()
         .Undo => { let _ = d.buf.undo() }
         .Redo => { let _ = d.buf.redo() }
         // Solo se borra lo cortado si de verdad ha llegado al portapapeles.
         .Copy | .Cut => {
-            if !d.buf.has_selection() { return true }
-            if !ui.engine.host_clipboard_write(host, d.buf.selected()) { return false }
-            if cmd is .Cut { d.buf.insert("") }
+            let text = d.buf.selected_all()
+            if text.is_empty() { return true }
+            if !ui.engine.host_clipboard_write(host, text) { return false }
+            if cmd is .Cut { d.at_each(false, { mut d, _ => if d.buf.has_selection() { d.buf.insert("") } }) }
         }
         .Paste => {
             if ui.engine.host_clipboard_read(host) is .Some(text) {
-                d.buf.insert(text.replace("\r\n", "\n").replace("\r", "\n"))
+                d.paste(text.replace("\r\n", "\n").replace("\r", "\n"))
             }
         }
     }
@@ -260,7 +284,12 @@ pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) -> bool needs { ui.WindowHost } 
 /// Escribe la sugerencia elegida en lugar de lo que se había tecleado de ella.
 fn Doc.accept(mut d: Doc, m: Menu) {
     let at = d.buf.caret
-    d.buf.edit(Pos { line: at.line, col: m.from }, at, m.items[m.pick].name, .Single)
+    let typed = d.buf.slice(Pos { line: at.line, col: m.from }, at)
+    // En los demás cursores, si se escribió lo mismo ahí.
+    d.at_each(false, { mut d, _ =>
+        let to = d.buf.caret
+        if to.col >= typed.len() && !d.buf.has_selection() && d.buf.lines[to.line][0..to.col].ends_with(typed) { d.buf.edit(Pos { line: to.line, col: to.col - typed.len() }, to, m.items[m.pick].name, .Single) }
+    })
 }
 
 /// Qué hace una tecla mientras se ven las sugerencias. Falso si la tecla no es para ellas, y entonces
@@ -289,8 +318,9 @@ pub fn Doc.menu_key(mut d: Doc, cmd: Cmd) -> bool {
 }
 
 /// Qué parte de una línea se ve: el desplazamiento y la primera y la última casilla. Y cuánto mide la línea y su letra.
+/// `taken` es cuántas celdas después de su final tienen otra cosa.
 @derive(Copy)
-struct Slot { y: f32, left: f32, first: u64, last: u64, cell: f32, tall: f32 = LINE, size: f32 = USUAL }
+struct Slot { y: f32, left: f32, first: u64, last: u64, cell: f32, tall: f32 = LINE, size: f32 = USUAL, taken: u64 = 0 }
 
 fn paint_text(mut v: ui.View<Msg>, text: str, at: u64, cells: u64, s: Slot, color: ui.Color) {
     let _ = v.paint_text(text, ui.PaintText {
@@ -359,7 +389,7 @@ fn draw_flag(mut v: ui.View<Msg>, hue: Shade, line: str, f: Flag, s: Slot, w: f3
 
 /// Escribe algo detrás del final de una línea de código, si hay sitio.
 fn draw_after(mut v: ui.View<Msg>, hue: Shade, line: str, text: str, s: Slot, w: f32, color: u32) {
-    let x = PAD + (visual(line, line.len()) + 3).to_f32() * s.cell - s.left
+    let x = PAD + (visual(line, line.len()) + 3 + s.taken).to_f32() * s.cell - s.left
     let room = ((w - x) / s.cell).to_i64()
     if room < 12 || x < 0.0 { return }
     let _ = v.paint_text(brief_to(text, room.to_u64()), ui.PaintText { at: ui.Rect.new(x, s.y + s.tall * DROP, w - x, s.tall), color: hue.rgb(color), font: code_font(s.size) })
@@ -371,15 +401,18 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
     let Area { h, cell, line: tall, size, .. } = area
     let gutter = w - area.w
     let left = eye.left * cell
-    let first = std.num.min<u64>(eye.top.to_u64(), count - 1)
-    let end = std.num.min<u64>(first + (h / tall).to_u64() + 2, count)
+    // Lo abajo que empieza y las líneas que se ven, en filas: puede haber algunas plegadas.
+    let up = d.buf.down_to(eye.top)
+    let first = d.buf.fold_head(std.num.min<u64>(eye.top.to_u64(), count - 1))
+    let seen = d.buf.seen(first, (h / tall).to_u64() + 2)
+    let end = seen[seen.len() - 1] + 1
     let caret = eye.caret
     v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
         let clip = v.style(ui.Style { clip_children: true, bg: .Some(hue.rgb(0x111113u32)) })
         v.stack("gutter", ui.Box { w: .Fixed { pt: gutter }, h: .Fill, style: clip }) { mut v =>
-            for i in first..end {
+            for i in seen {
                 let n = "${i + 1}"
-                let y = (i.to_f32() - eye.top) * tall
+                let y = (d.buf.row(i).to_f32() - up) * tall
                 let sign = signs.at(i)
                 let stop = sign == .Some(.Full)
                 let here = signs.here == .Some(i)
@@ -403,26 +436,26 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                     font: code_font(size)
                 })
             }
-            for (i, f) in signs.tests { draw_test(mut v, hue, f, 0.5 * cell, (i.to_f32() - eye.top) * tall, tall) }
+            for (i, f) in signs.tests { if !d.buf.hides(i) { draw_test(mut v, hue, f, 0.5 * cell, (d.buf.row(i).to_f32() - up) * tall, tall) } }
             for h in d.past.hunks {
                 let (from, to) = h.span(count)
-                for i in std.num.max<u64>(from, first)..std.num.min<u64>(to, end) { draw_mark(mut v, hue, h, gutter, (i.to_f32() - eye.top) * tall, tall, h.now >= count) }
+                for i in seen { if i >= from && i < to { draw_mark(mut v, hue, h, gutter, (d.buf.row(i).to_f32() - up) * tall, tall, h.now >= count) } }
             }
         }
         v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             let (from, to) = eye.selection()
-            let y = (caret.line.to_f32() - eye.top) * tall
+            let y = (d.buf.row(caret.line).to_f32() - up) * tall
             if from == to { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, tall), fill: hue.rgb(0x1a1a1eu32) }) }
-            if signs.outer is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: hue.rgb(0x2b2618u32) }) }
-            if signs.here is .Some(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (at.to_f32() - eye.top) * tall, w, tall), fill: hue.rgb(0x4a3a14u32) }) }
+            if signs.outer is .Some(at) { if !d.buf.hides(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (d.buf.row(at).to_f32() - up) * tall, w, tall), fill: hue.rgb(0x2b2618u32) }) } }
+            if signs.here is .Some(at) { if !d.buf.hides(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (d.buf.row(at).to_f32() - up) * tall, w, tall), fill: hue.rgb(0x4a3a14u32) }) } }
             if find.open {
                 for at in find.hits {
-                    if at.line < first || at.line >= end { continue }
+                    if at.line < first || at.line >= end || d.buf.hides(at.line) { continue }
                     let line = d.buf.lines[at.line]
                     let a = visual(line, at.col)
                     let z = visual(line, std.num.min<u64>(at.col + find.what.value.len(), line.len()))
                     let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (at.line.to_f32() - eye.top) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
+                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (d.buf.row(at.line).to_f32() - up) * tall + 1.0, (z - a).to_f32() * cell, tall - 2.0)
                         fill: hue.rgb(0x5a4a1cu32), radius: 2.0
                     })
                 }
@@ -430,37 +463,53 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
             // El corchete del cursor y el que hace pareja con él.
             if mode.theirs is .None && d.pair is .Some((one, other)) {
                 for at in [one, other] {
-                    if at.line < first || at.line >= end { continue }
+                    if at.line < first || at.line >= end || d.buf.hides(at.line) { continue }
                     let x = PAD + visual(d.buf.lines[at.line], at.col).to_f32() * cell - left
-                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (at.line.to_f32() - eye.top) * tall + 2.5, cell + 1.0, tall - 3.0), fill: hue.rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: hue.rgb(0x6b6b78u32) })
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 0.5, (d.buf.row(at.line).to_f32() - up) * tall + 2.5, cell + 1.0, tall - 3.0), fill: hue.rgb(0x35353du32), radius: 3.0, border_w: 1.0, border_color: hue.rgb(0x6b6b78u32) })
                 }
             }
-            if from != to {
-                for i in std.num.max<u64>(from.line, first)..std.num.min<u64>(to.line + 1, end) {
-                    let line = d.buf.lines[i]
-                    let a = if i == from.line { visual(line, from.col) } else { 0 }
-                    // El salto de línea elegido se ve como una celda más.
-                    let z = if i == to.line { visual(line, to.col) } else { visual(line, line.len()) + 1 }
-                    let _ = v.paint_rect(ui.PaintRect {
-                        at: ui.Rect.new(PAD + a.to_f32() * cell - left, (i.to_f32() - eye.top) * tall, (z - a).to_f32() * cell, tall)
-                        fill: hue.rgb(0x2f4870u32)
-                    })
+            // Los demás cursores son solo de la mitad en la que se escribe.
+            let sights: Vec<(Pos, Pos, Pos)> = [(from, to, caret)]
+            if mode.theirs is .None { for c in d.buf.more { let (a, z) = c.reach(); sights.push((a, z, c.at)) } }
+            for (from, to, caret) in sights {
+                if to.line < first || from.line >= end { continue }
+                if from != to {
+                    for i in seen {
+                        if i < from.line || i > to.line { continue }
+                        let line = d.buf.lines[i]
+                        let a = if i == from.line { visual(line, from.col) } else { 0 }
+                        // El salto de línea elegido se ve como una celda más.
+                        let z = if i == to.line { visual(line, to.col) } else { visual(line, line.len()) + 1 }
+                        let _ = v.paint_rect(ui.PaintRect {
+                            at: ui.Rect.new(PAD + a.to_f32() * cell - left, (d.buf.row(i).to_f32() - up) * tall, (z - a).to_f32() * cell, tall)
+                            fill: hue.rgb(0x2f4870u32)
+                        })
+                    }
                 }
+                if caret.line < first || caret.line >= end || d.buf.hides(caret.line) { continue }
+                let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - left
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, (d.buf.row(caret.line).to_f32() - up) * tall + 2.0, 2.0, tall - 4.0), fill: hue.rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
             }
-            let x = PAD + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - left
-            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, y + 2.0, 2.0, tall - 4.0), fill: hue.rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
 
             let cover = if mode.theirs is .None && d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, eye, area) } else { Cover {} }
             let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
             let painter = d.marks[mark].clone()
             let spans: Vec<syntax.Span> = []
             let parts: Vec<Part> = []
-            for i in mark * STRIDE..end {
+            // La línea en la que está `painter`.
+            let at = mark * STRIDE
+            for i in seen {
+                if i / STRIDE * STRIDE > at && i / STRIDE < d.marks.len() { at = i / STRIDE * STRIDE; painter = d.marks[i / STRIDE].clone() }
+                while at < i { painter.line(d.buf.lines[at], mut spans, mut parts); at += 1 }
+                at = i + 1
                 let line = d.buf.lines[i]
                 painter.line(line, mut spans, mut parts)
-                if i < first { continue }
-                let s = Slot { y: (i.to_f32() - eye.top) * tall, left, first: eye.left.to_u64(), last: (eye.left + w / cell).to_u64() + 1, cell, tall, size }
-                let covered = i >= cover.line && i < cover.line + cover.rows
+                let shut = d.buf.folded(i)
+                let s = Slot { y: (d.buf.row(i).to_f32() - up) * tall, left, first: eye.left.to_u64(), last: (eye.left + w / cell).to_u64() + 1, cell, tall, size, taken: if shut is .Some(_) { d.chip_cells(i) } else { 0 } }
+                if eye.left == 0.0 && (shut is .Some(_) || d.buf.opens(i)) { draw_arrow(mut v, hue, shut is .Some(_), s.y, tall) }
+                let row = d.buf.row(i)
+                let covered = row >= cover.row && row < cover.row + cover.rows
+                if !covered && shut is .Some(f) { draw_chip(mut v, hue, d, f, s) }
                 if !covered && d.buf.flag_at(i) is .Some(k) { draw_flag(mut v, hue, line, d.buf.flags[k], s, w) }
                     else if !covered && signs.at(i) == .Some(.Empty) { draw_after(mut v, hue, line, l.say("The program has no code on this line", "El programa no tiene código en esta línea"), s, w, 0x77777fu32) }
                 if covered {
@@ -469,7 +518,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                     if cover.last < s.last { paint_parts(mut v, hue, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
                 } else { paint_parts(mut v, hue, line, parts, s) }
             }
-            if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, hue, m, cover, eye.top, area) } else if card is .Some(c) { draw_card(mut v, hue, c, cover, eye.top, area) }
+            if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, hue, m, cover, up, area) } else if card is .Some(c) { draw_card(mut v, hue, c, cover, up, area) }
         }
     }
     let code = extension(d.path) == "blood"
@@ -485,10 +534,10 @@ fn paint_parts(mut v: ui.View<Msg>, hue: Shade, line: str, parts: Vec<Part>, s: 
     }
 }
 
-/// Dónde va la lista de sugerencias: su sitio en la zona de código, las líneas y celdas que tapa,
+/// Dónde va la lista de sugerencias: su sitio en la zona del código, las filas y celdas que tapa,
 /// y cuánto miden sus dos columnas.
 @derive(Copy)
-struct Cover { x: f32 = 0.0, w: f32 = 0.0, line: u64 = 0, rows: u64 = 0, first: u64 = 0, last: u64 = 0, names: u64 = 0, cols: u64 = 0 }
+struct Cover { x: f32 = 0.0, w: f32 = 0.0, row: u64 = 0, rows: u64 = 0, first: u64 = 0, last: u64 = 0, names: u64 = 0, cols: u64 = 0 }
 
 /// Coloca la lista bajo la palabra que se escribe, o encima si no cabe debajo.
 fn place_menu(d: Doc, m: Menu, area: Area) -> Cover {
@@ -506,12 +555,13 @@ fn place_menu(d: Doc, m: Menu, area: Area) -> Cover {
     let w = (cols + 2).to_f32() * cell
     let caret = d.buf.caret
     let x = std.f32.clamp(PAD + (visual(d.buf.lines[caret.line], m.from).to_f32() - d.left - 1.0) * cell, 0.0, std.f32.max(area.w - w - 2.0, 0.0))
-    let fits = ((caret.line + 1 + rows).to_f32() - d.top) * area.line + 4.0 <= area.h
-    let above = !fits && caret.line >= rows && (caret.line - rows).to_f32() >= d.top
+    let (row, up) = (d.buf.row(caret.line), d.buf.down_to(d.top))
+    let fits = ((row + 1 + rows).to_f32() - up) * area.line + 4.0 <= area.h
+    let above = !fits && row >= rows && (row - rows).to_f32() >= up
     let from = std.f32.max((x - PAD) / cell + d.left, 0.0)
     Cover {
         x, w, rows, names, cols
-        line: if above { caret.line - rows } else { caret.line + 1 }
+        row: if above { row - rows } else { row + 1 }
         first: from.to_u64()
         last: (from + w / cell).to_u64() + 1
     }
@@ -519,7 +569,7 @@ fn place_menu(d: Doc, m: Menu, area: Area) -> Cover {
 
 fn draw_menu(mut v: ui.View<Msg>, hue: Shade, m: Menu, c: Cover, top: f32, area: Area) {
     let Area { cell, line: tall, size, .. } = area
-    let y = (c.line.to_f32() - top) * tall
+    let y = (c.row.to_f32() - top) * tall
     // Entra dos puntos en las líneas vecinas, donde no hay letras.
     let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(c.x, y - 2.0, c.w, c.rows.to_f32() * tall + 4.0), fill: hue.rgb(0x1f1f23u32), radius: 6.0, border_w: 1.0, border_color: hue.rgb(0x3f3f46u32) })
     for k in 0..c.rows {
@@ -552,8 +602,11 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             if x < 0.0 && x >= -MARK_REACH { return .Send(.PastAt { y, area }) }
             if x < 0.0 && code && e.x < TEST_REACH * area.cell { return .Send(.TestAt { down: .Some(y / area.line), right: area.right }) }
             if x < 0.0 && code { return .Send(.Breakpoint { down: .Some(y / area.line), right: area.right }) }
+            // Donde Alt y un clic son del escritorio, Ctrl y Mayús también ponen el cursor.
+            let more = if std.os.macos() { mods.opt && !mods.cmd } else { mods.opt != (mods.cmd && mods.shift) }
+            if more { return .Send(.Press { x, y, clicks, extend: false, more, area }) }
             if mods.cmd && !mods.shift && clicks == 1u32 { return .Send(.Follow { x, y, area }) }
-            .Send(.Press { x, y, clicks, extend: mods.shift, area })
+            .Send(.Press { x, y, clicks, extend: mods.shift, more, area })
         }
         .Move => {
             if mode.dragging { return .Send(.Drag { x, y, area }) }

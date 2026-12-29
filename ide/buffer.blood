@@ -29,6 +29,11 @@ struct Change {
     turn: Option<Turn> = .None
     /// Dónde quedaron el cursor y la otra punta de la selección, si no es al final del texto.
     then: Option<(Pos, Pos)> = .None
+    /// De un paso con varios cambios, uno por cursor: cuál es, igual en todos; cómo estaban los cursores antes
+    /// de él, en el primero; y cómo quedaron, en el último. El principal es el primero.
+    step: u64 = 0
+    before: Vec<Caret> = []
+    after: Vec<Caret> = []
     /// Lo que deshacerlo no hace por sí solo con los puntos de parada.
     debt: Debt = Debt {}
 }
@@ -91,6 +96,17 @@ pub struct Buffer {
     shut: Vec<Shut> = []
     /// Desde dónde ve este mismo texto la otra mitad de la ventana, si también lo tiene. Se mueve con el texto.
     other: Option<Eye> = .None
+    /// Los bloques plegados, en orden: mira `folds.blood`. Se mueven con el texto.
+    folds: Vec<Fold> = []
+    /// Los demás cursores, si hay varios: mira `carets.blood`.
+    more: Vec<Caret> = []
+    /// Se está atendiendo a cada uno de los cursores.
+    priv at_all: bool = false
+    priv steps: u64 = 0
+    /// Las líneas a las que se está atendiendo, diga lo que diga el cursor.
+    priv rows: Option<(u64, u64)> = .None
+    /// Lo que se seleccionó por ser un nombre: entonces solo son iguales los nombres enteros.
+    priv name_at: Option<(Pos, Pos)> = .None
 }
 
 /// Desde dónde se ve un texto: cuánto está desplazado, en líneas y en celdas, y qué está seleccionado.
@@ -150,7 +166,6 @@ fn top_id(b: Buffer) -> u64 {
     if n == 0 { 0 } else { b.undo[n - 1].id }
 }
 
-
 /// Si un paso, por su número, es el próximo que se va a deshacer, o a rehacer.
 fn Buffer.next_is(b: Buffer, id: u64, back: bool) -> bool {
     let n = b.redo.len()
@@ -180,8 +195,9 @@ pub fn Buffer.selection(b: Buffer) -> (Pos, Pos) {
 /// La primera y la última de las líneas en las que está la selección. Una que termina al principio de una
 /// línea no la incluye.
 fn Buffer.reach(b: Buffer) -> (u64, u64) {
+    if b.rows is .Some(r) { return r }
     let (from, to) = b.selection()
-    (from.line, if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line })
+    (from.line, b.fold_end(if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line }))
 }
 
 pub fn Buffer.slice(b: Buffer, from: Pos, to: Pos) -> str {
@@ -305,6 +321,8 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Debt {
     b.goal = .None
     let end = end_of(from, text)
     b.move_other(from, to, end)
+    b.move_more(from, to, end)
+    b.move_folds(from, to, end)
     if b.flags.is_empty() && b.stops.is_empty() { return Debt {} }
     let grown = end.line - from.line
     let gap = Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest }
@@ -336,8 +354,16 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
         if f.line >= t.top && f.line < t.end { f.line = t.place(f.line); carried.push(move f) } else { b.flags.push(move f) }
     }
     let seen = b.other
+    let others = b.more.clone()
+    // Lo plegado en líneas que van juntas va con ellas.
+    let shut: Vec<Fold> = []
+    for f in b.folds { if f.line >= t.top && f.last < t.end && (f.line >= t.mid || f.last < t.mid) { shut.push(Fold { line: t.place(f.line), last: t.place(f.last) }) } }
+    b.folds.retain { f => !(f.line >= t.top && f.last < t.end) }
     let _ = splice(mut b, from, to, text)
+    b.folds.append_move(move shut)
+    b.sort_folds()
     if seen is .Some(e) { b.other = .Some(Eye { caret: t.carry(e.caret), anchor: t.carry(e.anchor), ..e }) }
+    if b.at_all { b.more = [Caret { at: t.carry(c.at), anchor: t.carry(c.anchor), goal: c.goal } for c in others] }
     b.flags.append_move(move carried)
     for i in 0..b.stops.len() { if b.stops[i] >= t.top && b.stops[i] < t.end { b.stops[i] = t.place(b.stops[i]) } }
     b.stops.sort()
@@ -435,28 +461,50 @@ fn Buffer.settle(mut b: Buffer, caret: Pos, anchor: Pos) {
 }
 
 pub fn Buffer.undo(mut b: Buffer) -> bool {
-    let c = b.undo.pop() catch { NotFound {} => return false }
-    let _ = rewrite(mut b, c.at, end_of(c.at, c.inserted), c.removed, if c.turn is .Some(t) { .Some(t.back()) } else { .None })
-    b.stops.retain { l => !c.debt.extra.contains(l) }
-    for l in c.debt.lost { if !b.stops.contains(l) { b.stops.push(l) } }
-    b.stops.sort()
-    b.caret = c.caret
-    b.anchor = c.anchor
-    b.sealed = true
-    b.redo.push(move c)
-    true
+    let done = false
+    let step: u64 = 0
+    // Un cambio o, si son de un mismo paso, todos ellos.
+    while b.undo.len() > 0 && (!done || (step != 0 && b.undo[b.undo.len() - 1].step == step)) {
+        let c = b.undo.pop() catch { NotFound {} => return done }
+        done = true
+        step = c.step
+        let _ = rewrite(mut b, c.at, end_of(c.at, c.inserted), c.removed, if c.turn is .Some(t) { .Some(t.back()) } else { .None })
+        b.stops.retain { l => !c.debt.extra.contains(l) }
+        for l in c.debt.lost { if !b.stops.contains(l) { b.stops.push(l) } }
+        b.stops.sort()
+        b.caret = c.caret
+        b.anchor = c.anchor
+        b.sealed = true
+        b.put_carets(c.before)
+        b.redo.push(move c)
+    }
+    done
 }
 
 pub fn Buffer.redo(mut b: Buffer) -> bool {
-    let c = b.redo.pop() catch { NotFound {} => return false }
-    let _ = rewrite(mut b, c.at, end_of(c.at, c.removed), c.inserted, c.turn)
-    let end = end_of(c.at, c.inserted)
-    let (caret, anchor) = c.then ?? (end, end)
-    b.caret = caret
-    b.anchor = anchor
-    b.sealed = true
-    b.undo.push(move c)
-    true
+    let done = false
+    let step: u64 = 0
+    while b.redo.len() > 0 && (!done || (step != 0 && b.redo[b.redo.len() - 1].step == step)) {
+        let c = b.redo.pop() catch { NotFound {} => return done }
+        done = true
+        step = c.step
+        let _ = rewrite(mut b, c.at, end_of(c.at, c.removed), c.inserted, c.turn)
+        let end = end_of(c.at, c.inserted)
+        let (caret, anchor) = c.then ?? (end, end)
+        b.caret = caret
+        b.anchor = anchor
+        b.sealed = true
+        b.put_carets(c.after)
+        b.undo.push(move c)
+    }
+    done
+}
+
+/// Deja estos cursores, primero el principal, si hay alguno.
+fn Buffer.put_carets(mut b: Buffer, all: Vec<Caret>) {
+    if all.is_empty() { return }
+    b.take_caret(all[0])
+    b.more = all[1..all.len()].to_vec()
 }
 
 /// Sustituye la selección (o inserta en el cursor).
@@ -626,33 +674,45 @@ fn step(b: Buffer, p: Pos, m: Move) -> Pos {
 
 pub fn Buffer.go(mut b: Buffer, m: Move, extend: bool) {
     let p = b.caret
-    let last = b.lines.len() - 1
+    // Arriba y abajo van por lo que se ve.
+    let row = b.row(p.line)
+    let last = b.row(b.lines.len() - 1)
     let target: Option<u64> = match m {
-        .Up => .Some(if p.line == 0 { 0 } else { p.line - 1 })
-        .Down => .Some(std.num.min<u64>(p.line + 1, last))
-        .PageUp(n) => .Some(p.line - std.num.min<u64>(n, p.line))
-        .PageDown(n) => .Some(std.num.min<u64>(p.line + n, last))
+        .Up => .Some(if row == 0 { 0 } else { row - 1 })
+        .Down => .Some(std.num.min<u64>(row + 1, last))
+        .PageUp(n) => .Some(row - std.num.min<u64>(n, row))
+        .PageDown(n) => .Some(std.num.min<u64>(row + n, last))
         _ => .None
     }
     b.sealed = true
-    if target is .Some(line) {
+    if target is .Some(to) {
+        let line = b.at_row(to)
         let goal = b.goal ?? visual(b.lines[p.line], p.col)
         b.caret = if line == p.line {
             // Arriba en la primera línea va al principio; abajo en la última, al final.
-            step(b, p, if m is .Up | .PageUp(_) { .DocStart } else { .DocEnd })
+            b.around_folds(step(b, p, if m is .Up | .PageUp(_) { .DocStart } else { .DocEnd }), false)
         } else { Pos { line, col: col_at(b.lines[line], goal) } }
         b.goal = .Some(goal)
     } else {
         let (from, to) = b.selection()
         b.caret = if !extend && b.has_selection() && m is .Left { from }
             else if !extend && b.has_selection() && m is .Right { to }
-            else { step(b, p, m) }
+            else { b.around_folds(step(b, p, m), m is .Right | .WordRight) }
         b.goal = .None
     }
     if !extend { b.anchor = b.caret }
 }
 
+/// Un sitio, o si no se ve, el final de la línea que está en su lugar; o, si va hacia delante, el principio de la siguiente.
+fn Buffer.around_folds(b: Buffer, p: Pos, on: bool) -> Pos {
+    let line = b.fold_head(p.line)
+    if line == p.line { return p }
+    let next = b.fold_end(line) + 1
+    if on && next < b.lines.len() { Pos { line: next } } else { Pos { line, col: b.lines[line].len() } }
+}
+
 pub fn Buffer.place(mut b: Buffer, p: Pos, extend: bool) {
+    b.only_one()
     b.caret = b.clamp(p)
     if !extend { b.anchor = b.caret }
     b.goal = .None
@@ -660,12 +720,14 @@ pub fn Buffer.place(mut b: Buffer, p: Pos, extend: bool) {
 }
 
 pub fn Buffer.select_all(mut b: Buffer) {
+    b.only_one()
     b.anchor = Pos {}
     b.caret = step(b, b.caret, .DocEnd)
     b.sealed = true
 }
 
 pub fn Buffer.select_word(mut b: Buffer, p: Pos) {
+    b.only_one()
     let at = b.clamp(p)
     let line = b.lines[at.line]
     let a = at.col
@@ -680,9 +742,11 @@ pub fn Buffer.select_word(mut b: Buffer, p: Pos) {
 }
 
 pub fn Buffer.select_line(mut b: Buffer, line: u64) {
+    b.only_one()
     let l = std.num.min<u64>(line, b.lines.len() - 1)
+    let end = b.fold_end(l)
     b.anchor = Pos { line: l }
-    b.caret = if l + 1 < b.lines.len() { Pos { line: l + 1 } } else { Pos { line: l, col: b.lines[l].len() } }
+    b.caret = if end + 1 < b.lines.len() { Pos { line: end + 1 } } else { Pos { line: end, col: b.lines[end].len() } }
     b.goal = .None
     b.sealed = true
 }

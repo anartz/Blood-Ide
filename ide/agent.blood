@@ -124,12 +124,16 @@ pub enum Wish {
 /// Algo que se le puede decir al asistente por su nombre, `/nombre`.
 pub struct Trick { name: str, about: str }
 
+/// Una conversación de antes sobre la carpeta, con la que el asistente puede seguir. `at` es cuándo se tocó por última
+/// vez, en nanosegundos desde 1970, si lo dice.
+pub struct Bygone { id: str, title: str, at: Option<i64> = .None }
+
 /// Algo del editor que va con lo que se le dice al asistente: un archivo, o unas líneas suyas con su texto.
 pub struct About { path: str, text: Option<str> = .None, from: u64 = 0, to: u64 = 0 }
 
 /// De qué trata una respuesta que se espera.
 @derive(Copy, Eq, Show)
-enum Matter { Hello, Door, Open, Turn, Mode }
+enum Matter { Hello, Door, Open, Turn, Mode, Pasts, Recall, Close }
 
 @derive(Copy)
 struct Awaited { id: u64, matter: Matter }
@@ -165,6 +169,18 @@ pub struct Chat {
     /// Algo que ha hecho puede haber cambiado los archivos, y nadie ha mirado todavía.
     stirred: bool = false
     priv session: str = ""
+    /// Las de antes con las que puede seguir, primero las últimas.
+    pasts: Vec<Bygone> = []
+    /// Dice cuáles hubo; vuelve a decir lo que se dijo en una, o al menos sigue con ella; y se le puede
+    /// decir que una ya no sirve.
+    priv lists: bool = false
+    priv recalls: bool = false
+    priv resumes: bool = false
+    priv closes: bool = false
+    /// Está volviendo a decir lo que se dijo en una de antes: nada de eso está pasando ahora. `other` es la
+    /// conversación que había, por si no puede seguir con esa.
+    priv replay: bool = false
+    priv other: str = ""
     /// Coge el texto de un archivo con lo que se le dice, y no solo su nombre.
     priv takes_text: bool = false
     /// De qué mensaje suyo es la última parte, si lo dice.
@@ -375,6 +391,89 @@ fn Chat.open(mut c: Chat) {
     c.mood = .Opening
     c.rev += 1
     c.ask("session/new", .Open)
+}
+
+/// Pregunta qué conversaciones de antes hay sobre la carpeta, si puede seguir con una.
+fn Chat.ask_pasts(mut c: Chat) {
+    if !c.lists || !(c.recalls || c.resumes) { return }
+    c.body.push_str("{\"cwd\":")
+    quote(mut c.body, c.root)
+    c.body.push_str("}")
+    c.ask("session/list", .Pasts)
+}
+
+/// Si en ella todavía no se ha dicho nada, ni nadie salvo el editor.
+pub fn Chat.untouched(c: Chat) -> bool { !c.parts.any({ p => !(p is .Remark(_)) }) }
+
+/// Sigue con una de antes en lugar de esta, en la que no se ha dicho nada. Lo que se dijo en aquella vuelve
+/// a llegar, si sabe decirlo.
+pub fn Chat.recall(mut c: Chat, id: str) {
+    if !(c.mood is .Ready) || !c.untouched() || !c.pasts.any({ p => p.id == id }) { return }
+    c.body.push_str("{\"sessionId\":")
+    quote(mut c.body, id)
+    c.body.push_str(",\"cwd\":")
+    quote(mut c.body, c.root)
+    c.body.push_str(",\"mcpServers\":[]}")
+    c.other = std.mem.replace(mut c.session, id.clone())
+    c.replay = true
+    c.parts.clear()
+    c.message = ""
+    c.note = ""
+    c.mood = .Opening
+    c.rev += 1
+    c.ask(if c.recalls { "session/load" } else { "session/resume" }, .Recall)
+}
+
+/// Si está recuperando una de antes.
+pub fn Chat.recalling(c: Chat) -> bool { c.replay }
+
+/// No ha podido: queda la que había, sin nada dicho en ella.
+fn Chat.unrecall(mut c: Chat) {
+    c.replay = false
+    // Cuál era se queda en `other`.
+    c.session = std.mem.replace(mut c.other, c.session.clone())
+    c.parts.clear()
+    c.feats.clear()
+    c.message = ""
+    c.unhold()
+}
+
+/// La ha recuperado. La que había ya no sirve.
+fn Chat.recalled(mut c: Chat, result: Option<std.json.Cursor>) {
+    c.replay = false
+    c.settle(.Stopped)
+    c.message = ""
+    c.pasts.clear()
+    if result is .Some(r) { c.take_modes(r) }
+    if !c.recalls { c.remark("It goes on from where it was left. This assistant does not say again what was said.", "Sigue por donde se quedó. Este asistente no vuelve a contar lo que se dijo.") }
+    let left = std.mem.take(mut c.other)
+    if c.closes && !left.is_empty() {
+        c.body.push_str("{\"sessionId\":")
+        quote(mut c.body, left)
+        c.body.push_str("}")
+        c.ask("session/close", .Close)
+    }
+}
+
+/// Las conversaciones de antes que dice que hay, primero las últimas.
+fn Chat.take_pasts(mut c: Chat, r: std.json.Cursor) {
+    c.pasts.clear()
+    each_of(r, "sessions") { s =>
+        let id = text_of(s, "sessionId")
+        if id.is_empty() || id == c.session { return }
+        let at: Option<i64> = if (try std.time.parse_rfc3339(text_of(s, "updatedAt"))).ok() is .Some(t) && t.ns > 0 { .Some(t.ns) } else { .None }
+        c.pasts.push(Bygone { id: move id, title: brief_to(plain_words(text_of(s, "title"), true).replace("\n", " "), 120), at })
+    }
+    c.pasts.sort_by { a, b => (b.at ?? 0).cmp(a.at ?? 0) }
+    c.rev += 1
+}
+
+/// Los modos en los que dice que puede trabajar, y en cuál está.
+fn Chat.take_modes(mut c: Chat, r: std.json.Cursor) {
+    let .Some(all) = part_of(r, "modes") else { return }
+    c.mode = text_of(all, "currentModeId")
+    c.modes.clear()
+    each_of(all, "availableModes") { w => c.modes.push((text_of(w, "id"), brief_to(plain_words(text_of(w, "name"), true), 60), brief_to(plain_words(text_of(w, "description")).replace("\n", " "), 200))) }
 }
 
 /// Dice quién lo usa, de una de las formas que ofrece. Lo que haya que hacer entonces, lo hace él.
@@ -594,6 +693,24 @@ fn Chat.heard_words(mut c: Chat, up: std.json.Cursor, thought: bool) {
     c.rev += 1
 }
 
+/// Lo que se le dijo, dicho otra vez al recuperar una de antes. Detrás, algunos cuentan lo que iba con ello como si
+/// también se hubiera escrito.
+fn Chat.heard_mine(mut c: Chat, up: std.json.Cursor) {
+    let .Some(content) = part_of(up, "content") else { return }
+    if text_of(content, "type") != "text" { return }
+    let text = plain_words(text_of(content, "text"))
+    let bare = text.trim()
+    if bare.starts_with("<context ref=") || (bare.starts_with("[@") && bare.ends_with(")") && !bare.contains(" ")) { return }
+    let message = text_of(up, "messageId")
+    let same = message == c.message
+    c.message = move message
+    let last = c.parts.len()
+    if same && last > 0 && c.parts[last - 1] is .Mine(_) {
+        if std.mem.replace(mut c.parts[last - 1], .Intents([])) is .Mine(words) { let all = move words; add_words(mut all, text); c.parts[last - 1] = .Mine(move all) }
+        c.rev += 1
+    } else if !bare.is_empty() { c.put(.Mine(move text)) }
+}
+
 /// Encuentra lo que dice que hace por su `id`, o lo añade, y le pone lo que hay en un mensaje. Lo que
 /// el mensaje no dice se queda como estaba. Devuelve cuál es.
 fn Chat.heard_feat(mut c: Chat, up: std.json.Cursor) -> Option<u64> {
@@ -607,6 +724,12 @@ fn Chat.heard_feat(mut c: Chat, up: std.json.Cursor) -> Option<u64> {
     }
     let before = c.feats[at].course
     c.feats[at].hear(up)
+    if c.replay {
+        // Se hizo hace tiempo: ahora no cambia nada, y no hay nada que devolver.
+        c.feats[at].swaps.clear()
+        c.rev += 1
+        return .Some(at)
+    }
     let over = c.feats[at].course is .Done || c.feats[at].course is .Failed
     // Solo lo que mira, piensa o pregunta a otro no cambia nada con seguridad.
     let harmless = c.feats[at].aim is .Read | .Search | .Think | .Fetch | .Mode
@@ -719,6 +842,7 @@ fn Chat.heard(mut c: Chat, params: std.json.Cursor) {
     if text_of(params, "sessionId") != c.session { return }
     let .Some(up) = part_of(params, "update") else { return }
     match text_of(up, "sessionUpdate") {
+        "user_message_chunk" => if c.replay { c.heard_mine(up) }
         "agent_message_chunk" => c.heard_words(up, false)
         "agent_thought_chunk" => c.heard_words(up, true)
         "tool_call" => { c.heard_feat(up); () }
@@ -787,6 +911,9 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
     for i in 0..c.awaited.len() { if c.awaited[i].id == id { at = i } }
     if at == c.awaited.len() { return }
     let matter = (c.awaited.remove(at) catch { NotFound {} => return }).matter
+    if matter is .Close { return }
+    if matter is .Pasts { if result is .Some(r) { c.take_pasts(r) }; return }
+    if matter is .Recall && failure is .Some(_) { c.unrecall() }
     if matter is .Mode {
         let mode = std.mem.take(mut c.turning)
         if failure is .Some(f) {
@@ -807,7 +934,7 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
             c.rev += 1
             return
         }
-        if code == .Some(-32000) && (matter is .Open || matter is .Turn) { c.strange(why); return }
+        if code == .Some(-32000) && (matter is .Open || matter is .Turn || matter is .Recall) { c.strange(why); return }
         match matter {
             .Hello => c.end("The assistant refused to start: ${why}", "El asistente se ha negado a empezar: ${why}")
             .Open => c.end("The assistant could not begin the conversation: ${why}", "El asistente no ha podido empezar la conversación: ${why}")
@@ -822,7 +949,13 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
                 c.unhold()
                 c.remark("The assistant could not go on: ${why}", "El asistente no ha podido seguir: ${why}")
             }
-            .Mode => ()
+            .Recall => {
+                c.mood = .Ready
+                let missed = std.mem.take(mut c.other)
+                c.pasts.retain { p => p.id != missed }
+                c.remark("The assistant could not go on with that one: ${why}", "El asistente no ha podido seguir con esa: ${why}")
+            }
+            .Mode | .Pasts | .Close => ()
         }
         return
     }
@@ -834,7 +967,15 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
                 c.end("The assistant speaks version ${speaks} of the protocol, and Fleam speaks ${ACP}.", "El asistente habla la versión ${speaks} del protocolo, y Fleam habla la ${ACP}.")
                 return
             }
-            if part_of(r, "agentCapabilities") is .Some(able) { if part_of(able, "promptCapabilities") is .Some(p) { c.takes_text = yes_of(p, "embeddedContext") } }
+            if part_of(r, "agentCapabilities") is .Some(able) {
+                if part_of(able, "promptCapabilities") is .Some(p) { c.takes_text = yes_of(p, "embeddedContext") }
+                c.recalls = yes_of(able, "loadSession")
+                if part_of(able, "sessionCapabilities") is .Some(s) {
+                    c.lists = part_of(s, "list") is .Some(_)
+                    c.resumes = part_of(s, "resume") is .Some(_)
+                    c.closes = part_of(s, "close") is .Some(_)
+                }
+            }
             c.doors.clear()
             each_of(r, "authMethods") { m =>
                 // Las que necesitan una terminal no las ofrece el editor, y no deberían venir.
@@ -847,14 +988,11 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
         .Open => {
             c.session = if result is .Some(r) { text_of(r, "sessionId") } else { "" }
             if c.session.is_empty() { c.end("The assistant did not begin the conversation.", "El asistente no ha empezado la conversación."); return }
-            if result is .Some(r) { if part_of(r, "modes") is .Some(all) {
-                c.mode = text_of(all, "currentModeId")
-                c.modes.clear()
-                each_of(all, "availableModes") { w => c.modes.push((text_of(w, "id"), brief_to(plain_words(text_of(w, "name"), true), 60), brief_to(plain_words(text_of(w, "description")).replace("\n", " "), 200))) }
-            } }
+            if result is .Some(r) { c.take_modes(r) }
             c.mood = .Ready
             c.note = ""
             c.rev += 1
+            c.ask_pasts()
             c.go_on()
         }
         .Turn => {
@@ -876,7 +1014,14 @@ fn Chat.answered(mut c: Chat, id: u64, result: Option<std.json.Cursor>, failure:
             }
             c.go_on()
         }
-        .Mode => ()
+        .Recall => {
+            c.recalled(result)
+            c.mood = .Ready
+            c.note = ""
+            c.rev += 1
+            c.go_on()
+        }
+        .Mode | .Pasts | .Close => ()
     }
 }
 
