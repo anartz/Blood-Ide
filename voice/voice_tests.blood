@@ -3,7 +3,7 @@
 namespace voice
 
 test "what is said reaches the window as it was" {
-    let all: Vec<Said> = [.On, .Loud(37), .Busy, .Text("Añade una función que sume dos números."), .Text(""), .Got(90860637), .Ready, .Nothing, .Failed(.NoLibrary), .Failed(.NoMicrophone), .Failed(.Gone), .Failed(.Mute), .Failed(.NoModel), .Failed(.NoRoom)]
+    let all: Vec<Said> = [.Asking, .On, .Loud(37), .Busy, .Text("Añade una función que sume dos números."), .Text(""), .Got(90860637), .Ready, .Nothing, .Failed(.NoServer), .Failed(.NoMicrophone), .Failed(.NotAllowed), .Failed(.Gone), .Failed(.Mute), .Failed(.NoModel), .Failed(.NoRoom)]
     for s in all { assert Said.read(s.line()) == .Some(s.clone()) }
     assert Said.Text(" two\nlines\r\n").line() == "text two lines"
     for bad in ["", "o", "loud", "loud x", "failed", "failed at last", "got -1"] { assert Said.read(bad) is .None }
@@ -67,8 +67,72 @@ test "a recording is written as it was said" {
     }
 }
 
-test "what the loudspeakers play is not taken for a microphone" {
-    // The names that the system gives them, with PulseAudio and with PipeWire.
-    assert is_echo("alsa_output.pci-0000_00_1f.3.analog-stereo.monitor") && is_echo("auto_null.monitor") && is_echo("")
-    assert !is_echo("alsa_input.pci-0000_00_1f.3.analog-stereo") && !is_echo("bluez_input.00_11_22_33_44_55.0") && !is_echo("monitor.usb")
+/// What the program that listens has told the window.
+service Told { fn told() -> str }
+
+/// Its output, kept.
+layer Kept: std.sys.Stdio, Told {
+    let all: std.sync.Shared<std.sync.Mutex<str>> = std.sync.Shared.new_mutex<str>("")
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { all.with_mutex { mut s => s.push(std.text.from_utf8_lossy(bytes).replace("\n", ";")) } }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+    fn told() -> str { all.with_mutex { s => s.clone() } }
+}
+
+/// Waits until this is all that has been told.
+fn wait_told(all: str) needs { Told, std.sys.Clock } { while Told.told() != all { std.sys.Clock.sleep(std.time.millis(1)) } }
+
+test "what was said before the microphone went is written all the same" {
+    provide { mic.Fake, Kept } {
+        let over = std.sync.Atomic.new(false)
+        // With it unplugged from the start there is nothing.
+        mic.Fake.unplug()
+        assert (try record(over)) is .Err(.NoMicrophone) && Told.told() == ""
+        mic.Fake.plug()
+        // It is told to finish before it begins: what it has not heard is not said.
+        mic.Fake.hear([1, 2, 3])
+        over.store(true, .Release)
+        assert record(over)?.is_empty() && Told.told() == "on;"
+    }
+    provide { mic.Fake, Kept, std.tasks.PoolTasks, std.sys.Clock.Live } {
+        let over = std.sync.Atomic.new(false)
+        let sound = Vec.filled<i16>(SIP * 4 + 7, 8000i16)
+        mic.Fake.hear(sound)
+        let loud = "loud ${as_heard(loudness(sound))};"
+        let heard: std.Result<Vec<i16>, Fault> = .Err(.Mute)
+        scope {
+            let gone = fork { wait_told("on;${loud}${loud}"); mic.Fake.unplug() }
+            heard = try record(over)
+            gone.join()
+        }
+        assert heard is .Ok(h) && h == sound
+    }
+}
+
+test "while the system asks whether it may listen nothing is heard, and what is answered counts" {
+    for yes in [true, false] {
+        provide { mic.Fake, Kept, std.tasks.PoolTasks, std.sys.Clock.Live } {
+            let over = std.sync.Atomic.new(false)
+            // This is silence, that comes until there is an answer.
+            mic.Fake.hear(Vec.filled<i16>(SIP * 3 + 1, 0i16))
+            mic.Fake.ask()
+            let heard: std.Result<Vec<i16>, Fault> = .Err(.Mute)
+            scope {
+                let person = fork {
+                    wait_told("asking;")
+                    mic.Fake.answer(yes)
+                    if yes {
+                        wait_told("asking;on;")
+                        mic.Fake.hear(Vec.filled<i16>(SIP, 9000i16))
+                        mic.Fake.unplug()
+                    }
+                }
+                heard = try record(over)
+                person.join()
+            }
+            assert if yes { heard is .Ok(h) && h[h.len() - SIP..h.len()].to_vec().all({ n => n == 9000i16 }) } else { heard is .Err(.NotAllowed) }
+        }
+    }
 }

@@ -351,9 +351,10 @@ The IDE's code is in `ide/`:
 | `main.blood` | Main loop and running process |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | What each system does its own way |
 
-`voice/` hears the microphone of each system and `phonema/` turns what it hears into words: a program apart, which is Fleam
-itself started with `--voice`, does it, so that the window never waits. `phonema/` comes from
-[Phonema](https://github.com/tedin7/phonema).
+`mic/` hears the microphone of each system, `phonema/` turns what it hears into words and `voice/` joins them: a program apart, which is Fleam
+itself started with `--voice`, does it, so that the window never waits. `mic/` is a copy of
+[drivers-de-microfono-en-blood](https://github.com/anartz/drivers-de-microfono-en-blood), which any program in Blood can use, and
+`phonema/` comes from [Phonema](https://github.com/tedin7/phonema).
 
 What builds Fleam is written in Blood too: it is the program in `forge/`, which `scripts/setup.sh` leaves
 in `bin/forge`. Blood generates the code for the other systems from Linux, and there clang is enough to
@@ -409,5 +410,5 @@ The packages of Blood that `forge library` brings, `patches/` and `pty/`, which 
 them, keep Blood's MIT licence
 (`licenses/blood`).
 
-`phonema/` is by Phonema Contributors, under the MIT licence too (`licenses/phonema`). The voice that can be downloaded is
+`mic/` is under the MIT licence too (`licenses/mic`), and so is `phonema/`, by Phonema Contributors (`licenses/phonema`). The voice that can be downloaded is
 [Chiaro](https://github.com/tedin7/chiaro)’s, made from OpenAI’s Whisper, both MIT.

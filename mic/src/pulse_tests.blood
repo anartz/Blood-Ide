@@ -1,0 +1,157 @@
+/// What is said to a sound server of Linux and what is understood of its answers, with one that only repeats what is
+/// written here. With a real one, `example` is what tries it.
+namespace mic
+
+/// A packet as the server sends it.
+priv fn packet(channel: u32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_be(body.len().to_u32())
+    b.push_u32_be(channel)
+    for _ in 0..3 { b.push_u32_be(0) }
+    b.push_bytes(body)
+    b.view_of().to_vec()
+}
+
+priv fn numbers(all: [u32]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in all { put_u32(mut b, n) }
+    b.view_of().to_vec()
+}
+
+/// The answer to a recording: by which channel it goes, and of what source.
+priv fn recorded(channel: u32, source: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for n in [CMD_REPLY, 3, channel, 44, 160000, 640] { put_u32(mut b, n) }
+    b.push_byte('a'); b.push_byte(3); b.push_byte(1); b.push_u32_be(16000)
+    b.push_byte('m'); b.push_byte(1); b.push_byte(0)
+    put_u32(mut b, 1)
+    put_text(mut b, source)
+    put_yes(mut b, false)
+    b.view_of().to_vec()
+}
+
+/// What is heard of a server that has already said all this, until it says no more.
+priv fn hear(said: [Vec<u8>]) -> Vec<i16> needs { Memory, Socket, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Error } {
+    let (ours, theirs) = std.sys.Unix.pair() catch { std.sys.IoError { .. } => fail .System(-1) }
+    defer std.sys.Net.close_quiet(move theirs)
+    let p = watched(std.os.into_raw(move ours))
+    defer pulse_close(p)
+    for one in said { std.sys.Net.send(theirs, one) catch { std.sys.IoError { .. } => fail .System(-2) } }
+    pulse_start(mut p, Options {}, Vec.filled<u8>(COOKIE, 0))?
+    let out: Vec<i16> = []
+    let to: [i16; 3] = [0; 3]
+    // The first time it waits for as long as it takes.
+    for x in to[..pulse_read(mut p, mut to, std.u64.MAX)?] { out.push(x) }
+    loop {
+        let n = pulse_read(mut p, mut to, 0)?
+        if n == 0 { break out }
+        for x in to[..n] { out.push(x) }
+    }
+}
+
+priv fn hello() -> Vec<Vec<u8>> { [packet(CONTROL, numbers([CMD_REPLY, 1, 35])), packet(CONTROL, numbers([CMD_REPLY, 2, 7]))] }
+priv fn after_hello(more: [Vec<u8>]) -> Vec<Vec<u8>> {
+    let all = hello()
+    for one in more { all.push(one.clone()) }
+    all
+}
+
+@target(os: "linux")
+test "the sound of its recording is heard, and no other" {
+    provide { std.sys.Host, Memory, Socket } {
+        let r = try hear(after_hello([
+            packet(CONTROL, recorded(4, "mic"))
+            packet(4, [1, 0, 2, 0])
+            packet(9, [99, 0])
+            packet(CONTROL, numbers([66, NONE, 1]))
+            packet(4, [0xff, 0xff, 0, 0x80])
+        ]))
+        assert r == .Ok([1, 2, -1, -32768])
+    }
+}
+
+@target(os: "linux")
+test "with no microphone it does not listen to what the computer plays" {
+    provide { std.sys.Host, Memory, Socket } {
+        assert (try hear(after_hello([packet(CONTROL, recorded(4, "speakers.monitor"))]))) == .Err(.NoMicrophone)
+        assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, ERR_NO_ENTITY]))]))) == .Err(.NoMicrophone)
+    }
+}
+
+@target(os: "linux")
+test "what the server refuses is said by its name" {
+    provide { std.sys.Host, Memory, Socket } {
+        assert (try hear([packet(CONTROL, numbers([CMD_ERROR, 1, ERR_ACCESS]))])) == .Err(.NotAllowed)
+        assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, 15]))]))) == .Err(.System(15))
+        assert (try hear(after_hello([packet(CONTROL, numbers([CMD_ERROR, 3, NONE]))]))) == .Err(.System(0x7fffffff))
+    }
+}
+
+@target(os: "linux")
+test "when the recording ends or fails, it is lost" {
+    provide { std.sys.Host, Memory, Socket } {
+        for end in [numbers([CMD_KILLED, NONE, 4]), numbers([CMD_ERROR, NONE, 25])] {
+            assert (try hear(after_hello([packet(CONTROL, recorded(4, "mic")), packet(CONTROL, end)]))) == .Err(.Lost)
+        }
+    }
+}
+
+@target(os: "linux")
+test "an answer that is not understood does not break anything" {
+    provide { std.sys.Host, Memory, Socket } {
+        let short = recorded(4, "mic")
+        for n in [0u64, 5, 10, 20, 35, 45, 48] {
+            assert (try hear(after_hello([packet(CONTROL, short[..n])]))) == .Err(.Lost)
+        }
+        // A packet that says that it is longer than any.
+        assert (try hear([[0xff, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]])) == .Err(.Lost)
+    }
+}
+
+@target(os: "linux")
+test "a server that gets stuck without saying so is lost, and one that only takes its time is not" {
+    provide { std.sys.Host, Memory, Socket } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move theirs)
+        let p = watched(std.os.into_raw(move ours))
+        defer pulse_close(p)
+        p.channel = 4
+        let to: [i16; 3] = [0; 3]
+        provide { std.sys.Clock.Test } {
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Clock.Test.advance(std.time.millis(4000))
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Net.send(theirs, packet(4, [5, 0]))?
+            assert pulse_read(mut p, mut to, 0)? == 1
+            // It counts again from the last sound.
+            std.sys.Clock.Test.advance(std.time.millis(4000))
+            assert pulse_read(mut p, mut to, 0)? == 0
+            std.sys.Clock.Test.advance(std.time.millis(6000))
+            assert (try pulse_read(mut p, mut to, 0)) == .Err(.Lost)
+        }
+    }
+}
+
+@target(os: "linux")
+test "with no server, or one that does not answer, it says so" {
+    provide { Memory, Socket, std.sys.Env.Test } {
+        std.sys.Env.Test.set("PULSE_SERVER", "unix:/nowhere/at/all")
+        assert (try connect()) == .Err(.NoServer)
+        // Longer than what the system takes.
+        std.sys.Env.Test.set("PULSE_SERVER", "unix:/${"a".repeat(200)}")
+        assert (try connect()) == .Err(.NoServer)
+        let zeros = Vec.filled<u8>(COOKIE, 0)
+        std.sys.Env.Test.set("PULSE_COOKIE", "/nowhere/at/all")
+        assert cookie() == zeros
+    }
+}
+
+@target(os: "linux")
+test "it is looked for where the variables say" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1")
+        assert sockets() == ["/run/user/1/pulse/native", "/var/run/pulse/native"]
+        std.sys.Env.Test.set("PULSE_SERVER", "{abc}unix:/mnt/wslg/PulseServer tcp:far /other")
+        assert sockets() == ["/mnt/wslg/PulseServer", "/other"]
+    }
+}

@@ -1,0 +1,89 @@
+/// Windows: `winmm`, that every Windows brings, and that converts to the rate that is asked for.
+namespace mic
+
+pub extern service Winmm {
+    priv fn devices() -> u32 = "waveInGetNumDevs"
+    priv fn open(mut device: u64, which: u32, @ptr format: [u16], notice: u64, own: u64, flags: u32) -> u32 = "waveInOpen"
+    priv fn prepare(device: u64, block: u64, size: u32) -> u32 = "waveInPrepareHeader"
+    priv fn unprepare(device: u64, block: u64, size: u32) -> u32 = "waveInUnprepareHeader"
+    priv fn add(device: u64, block: u64, size: u32) -> u32 = "waveInAddBuffer"
+    priv fn start(device: u64) -> u32 = "waveInStart"
+    priv fn reset(device: u64) -> u32 = "waveInReset"
+    priv fn shut(device: u64) -> u32 = "waveInClose"
+    priv fn event(security: u64, manual: i32, set: i32, name: u64) -> u64 = "CreateEventW"
+    priv fn wait(event: u64, ms: u32) -> u32 = "WaitForSingleObject"
+    priv fn drop(event: u64) -> i32 = "CloseHandle"
+}
+
+/// The one that is chosen in the settings.
+priv const WAVE_MAPPER: u32 = 0xffffffff
+priv const CALLBACK_EVENT: u32 = 0x50000
+priv const WHDR_DONE: u32 = 1
+
+/// How long a WAVEHDR is: where the sound is (8 bytes), how much fits and how much there is (4 and 4), one's own (8),
+/// the flags (4) and what does not matter here.
+priv const HEADER: u32 = 48
+
+priv fn windows_open(rate: u32) -> Queue needs { Memory, Winmm } fails { Error } {
+    if Winmm.devices() == 0 { fail .NoMicrophone }
+    let notice = Winmm.event(0, 0, 0, 0)
+    if notice == 0 { fail .System(-1) }
+    // WAVEFORMATEX: samples as they are, one channel, the rate, the bytes a second, two bytes each, 16 bits, no more.
+    let bytes = rate * 2
+    let format: [u16; 9] = [1, 1, (rate % 65536).to_u16(), (rate / 65536).to_u16(), (bytes % 65536).to_u16(), (bytes / 65536).to_u16(), 2, 16, 0]
+    let device: u64 = 0
+    let r = Winmm.open(mut device, WAVE_MAPPER, format, notice, 0, CALLBACK_EVENT)
+    if r != 0 {
+        Winmm.drop(notice)
+        match r {
+            // What it says when the person has the microphone closed to programs, in the privacy settings.
+            1 => fail .NotAllowed
+            // There is no such device, or no driver for it.
+            2 | 6 => fail .NoMicrophone
+            _ => fail code(r)
+        }
+    }
+    let size = rate / A_SECOND * 2
+    let memory = Memory.calloc(BLOCKS, (HEADER + size).to_u64())
+    let q = Queue { rate, device, notice, blocks: [], memory, turn: 0, from: 0, left: 0, quiet: .None, answered: true }
+    if memory == 0 { windows_close(q); fail .System(7) }
+    for i in 0..BLOCKS {
+        let block = memory + i * HEADER.to_u64()
+        let sound = memory + BLOCKS * HEADER.to_u64() + i * size.to_u64()
+        Memory.copy_addresses_out(block, [sound, size.to_u64()], 16)
+        q.blocks.push(block)
+        let r = Winmm.prepare(device, block, HEADER)
+        let r = if r == 0 { Winmm.add(device, block, HEADER) } else { r }
+        if r != 0 { windows_close(q); fail code(r) }
+    }
+    let r = Winmm.start(device)
+    if r != 0 { windows_close(q); fail code(r) }
+    q
+}
+
+/// If the next block is full, says where its sound is and how much there is.
+priv fn windows_full(mut q: Queue, ns: u64) -> bool needs { Memory, Winmm } {
+    let block = q.blocks[q.turn]
+    let header: [u32; 8] = [0; 8]
+    Memory.copy_words(mut header, block, 32)
+    if header[6] & WHDR_DONE == 0 {
+        // The notice may be of an earlier block, so it is looked at again by whoever called.
+        if ns > 0 { Winmm.wait(q.notice, std.num.min<u64>(ns / 1000000 + 1, 1000).to_u32()) }
+        Memory.copy_words(mut header, block, 32)
+        if header[6] & WHDR_DONE == 0 { return false }
+    }
+    let where: [u64; 1] = [0]
+    Memory.copy_addresses(mut where, block, 8)
+    q.from = where[0]
+    q.left = header[3].to_u64()
+    true
+}
+
+priv fn windows_close(q: Queue) needs { Memory, Winmm } {
+    // First it gives back the blocks that it has: until then the memory is not only ours.
+    Winmm.reset(q.device)
+    for block in q.blocks { Winmm.unprepare(q.device, block, HEADER) }
+    Winmm.shut(q.device)
+    Winmm.drop(q.notice)
+    Memory.free(q.memory)
+}

@@ -1,0 +1,105 @@
+/// Mac: an Audio Queue, which converts to the rate that is asked for.
+///
+/// The system calls a function with each full block, from a thread of its own. Here that function is one of the system's:
+/// the one that signals a semaphore, which only looks at the first of what it is given. So none of ours is needed, nor
+/// that whoever uses this package allows it, and the blocks are known by their turn.
+namespace mic
+
+/// A class or an object of the system's.
+@repr(transparent) @derive(Copy)
+pub struct Object { priv raw: u64 }
+
+@repr(C) @derive(Copy)
+priv struct Format {
+    rate: f64
+    kind: u32
+    flags: u32
+    packet_bytes: u32
+    packet_frames: u32
+    frame_bytes: u32
+    channels: u32
+    bits: u32
+    zero: u32
+}
+
+pub extern service CoreAudio {
+    priv fn create(format: Format, notice: std.ffi.CFn<fn(u64) -> i64>, own: u64, run_loop: u64, mode: u64, flags: u32, mut queue: u64) -> i32 = "AudioQueueNewInput"
+    priv fn allocate(queue: u64, bytes: u32, mut block: u64) -> i32 = "AudioQueueAllocateBuffer"
+    priv fn enqueue(queue: u64, block: u64, packets: u32, described: u64) -> i32 = "AudioQueueEnqueueBuffer"
+    priv fn begin(queue: u64, at: u64) -> i32 = "AudioQueueStart"
+    priv fn dispose(queue: u64, now: u8) -> i32 = "AudioQueueDispose"
+    priv fn property(of: u32, @ptr which: [u32], more: u32, about: u64, mut bytes: u32, mut value: u32) -> i32 = "AudioObjectGetPropertyData"
+
+    priv fn semaphore(n: i64) -> u64 = "dispatch_semaphore_create"
+    @c_symbol("dispatch_semaphore_signal") priv fn signal() -> std.ffi.CFn<fn(u64) -> i64>
+    priv fn await(semaphore: u64, until: u64) -> i64 = "dispatch_semaphore_wait"
+    priv fn from_now(base: u64, ns: i64) -> u64 = "dispatch_time"
+    priv fn release(semaphore: u64) = "dispatch_release"
+
+    @objc_class("AVCaptureDevice") priv fn capture() -> Object
+    @objc("authorizationStatusForMediaType:") priv fn permission(class: Object, kind: Object) -> i64
+    priv fn text(allocator: u64, s: std.ffi.CStr, encoding: u32) -> Object = "CFStringCreateWithCString"
+    priv fn let_go(thing: Object) = "CFRelease"
+}
+
+/// Four letters in a number, as the system names things.
+priv const LPCM: u32 = 0x6c70636d
+priv const DEFAULT_INPUT: u32 = 0x64496e20
+priv const GLOBAL: u32 = 0x676c6f62
+priv const UTF8: u32 = 0x8000100
+
+priv fn mac_open(rate: u32) -> Queue needs { CoreAudio } fails { Error } {
+    // With the microphone that is chosen in the settings: 0 is none.
+    let device: u32 = 0
+    let bytes: u32 = 4
+    let r = CoreAudio.property(1, [DEFAULT_INPUT, GLOBAL, 0], 0, 0, mut bytes, mut device)
+    if r != 0 || device == 0 { fail .NoMicrophone }
+    // If nobody has been asked yet, the system does it when it starts.
+    let answered = mac_asked()?
+
+    let notice = CoreAudio.semaphore(0)
+    // Whole numbers with sign, with nothing between them.
+    let format = Format { rate: rate.to_f64(), kind: LPCM, flags: 12, packet_bytes: 2, packet_frames: 1, frame_bytes: 2, channels: 1, bits: 16, zero: 0 }
+    let queue: u64 = 0
+    let r = CoreAudio.create(format, CoreAudio.signal(), notice, 0, 0, 0, mut queue)
+    if r != 0 { CoreAudio.release(notice); fail .System(r) }
+    let q = Queue { rate, device: queue, notice, blocks: [], memory: 0, turn: 0, from: 0, left: 0, quiet: .None, answered }
+    for _ in 0..BLOCKS {
+        let block: u64 = 0
+        let r = CoreAudio.allocate(queue, rate / A_SECOND * 2, mut block)
+        let r = if r == 0 { CoreAudio.enqueue(queue, block, 0, 0) } else { r }
+        if r != 0 { mac_close(q); fail .System(r) }
+        q.blocks.push(block)
+    }
+    let r = CoreAudio.begin(queue, 0)
+    if r != 0 { mac_close(q); fail .System(r) }
+    q
+}
+
+/// Whether the person has already been asked if this program may listen. If they said no, or the Mac is not theirs to
+/// decide, it fails.
+priv fn mac_asked() -> bool needs { CoreAudio } fails { Error } {
+    let sound = CoreAudio.text(0, c"soun", UTF8)
+    let said = CoreAudio.permission(CoreAudio.capture(), sound)
+    CoreAudio.let_go(sound)
+    if said == 1 || said == 2 { fail .NotAllowed }
+    said != 0
+}
+
+/// If the next block is full, says where its sound is and how much there is.
+priv fn mac_full(mut q: Queue, ns: u64) -> bool needs { Memory, CoreAudio } {
+    // Each notice is a block, so the wait is asked for exactly once for each one that is read.
+    if CoreAudio.await(q.notice, CoreAudio.from_now(0, std.num.min<u64>(ns, 1000000000).to_i64())) != 0 { return false }
+    // AudioQueueBuffer: how much fits, in 8 bytes; where the sound is, in another 8; and how much there is, in 4.
+    let block: [u64; 3] = [0; 3]
+    Memory.copy_addresses(mut block, q.blocks[q.turn], 24)
+    q.from = block[1]
+    q.left = block[2] & 0xffffffff
+    true
+}
+
+priv fn mac_close(q: Queue) needs { CoreAudio } {
+    // At once: when it comes back there are no more notices, and the blocks have gone with it.
+    CoreAudio.dispose(q.device, 1)
+    CoreAudio.release(q.notice)
+}
