@@ -104,6 +104,8 @@ pub struct Launch {
     /// What the program's own debug information says of its types, where it could be read: what
     /// `lldb` says of a type is checked against it. See `types.blood`.
     types: Types = Types {}
+    /// What the project's code says of its types: what is inside an enum is read by it. See `insides.blood`.
+    lore: Lore = Lore {}
     /// The debugger also lists what a call does not have where it is, declared further down or
     /// in a block that is over, as something it cannot read: so does the one of Windows. That is
     /// left out, as the others leave it out.
@@ -243,6 +245,10 @@ enum Node {
     Items { at: u64, len: u64, of: str, frame: u64 }
     /// So many bytes in a row in the program's memory, read from it as they are.
     Bytes { at: u64, len: u64, signed: bool, frame: u64 }
+    /// What is inside a value, read from the program's memory by what the code says of its type: its fields, or so
+    /// many things of one type in a row.
+    Inside { at: u64, label: str, frame: u64 }
+    Things { at: u64, len: u64, of: str, frame: u64 }
 }
 
 /// What a request was made for: its answer is taken accordingly.
@@ -276,6 +282,12 @@ enum Errand {
     Where { list: u64, row: u64 }
     Cell { list: u64, row: u64 }
     Text { list: u64, row: u64, at: u64, len: u64, whole: u64 }
+    /// How big an enum is and where, its bytes, and one of the texts that are in it.
+    Span { list: u64, row: u64 }
+    Whole { list: u64, row: u64, at: u64, size: u64 }
+    Part { list: u64, row: u64, bit: u64, at: u64, len: u64, whole: u64 }
+    /// The bytes of all that is inside something.
+    Parts { list: u64 }
     Go
     Bye
     Nothing
@@ -309,6 +321,8 @@ struct Draft {
     place: Option<u64> = .None
     /// How the debugger is asked for it by name.
     path: str = ""
+    /// The pieces of its value, if it is put together here.
+    bits: Vec<Bit> = []
 }
 
 /// A level of variables that is being put together.
@@ -333,6 +347,8 @@ struct Listing {
     items: Option<(u64, str)> = .None
     /// Or they are bytes: from where, how many are shown, and whether they have a sign.
     bytes: Option<(u64, u64, bool)> = .None
+    /// Or what is inside a value: where it is, its type, how many there are of it, and whether they are in a row.
+    inside: Option<(u64, str, u64, bool)> = .None
     /// The name of the type of what the list is of, if it is a record.
     kind: str = ""
 }
@@ -823,6 +839,19 @@ pub fn Talk.open(mut t: Talk, ref: u64) {
                 t.ask("evaluate", .Elems { list: id })
             }
         }
+        .Inside { at, label, frame } => {
+            let size = t.launch.lore.size_of(label)
+            t.look_in(move list, at, label, size, 1, false, frame)
+            return
+        }
+        .Things { at, len, of, frame } => {
+            let size = t.launch.lore.size_of(of)
+            let n = std.num.min<u64>(std.num.min<u64>(len, MOST_VARS), MOST_INSIDE / std.num.max<u64>(size, 1))
+            list.row = true
+            list.more = len > n
+            t.look_in(move list, at, of, size, n, true, frame)
+            return
+        }
         .Bytes { at, len, signed, frame } => {
             list.frame = frame
             list.row = true
@@ -841,6 +870,56 @@ pub fn Talk.open(mut t: Talk, ref: u64) {
     }
     list.waiting = 1
     t.lists.push(move list)
+}
+
+/// Asks for the bytes of what a list is of: `n` things of a type, one after another.
+fn Talk.look_in(mut t: Talk, move list: Listing, at: u64, label: str, size: u64, n: u64, row: bool, frame: u64) {
+    list.frame = frame
+    list.inside = .Some((at, label.clone(), n, row))
+    list.waiting = 1
+    let id = list.id
+    t.lists.push(move list)
+    if size == 0 || n == 0 || !t.peek(at, size * n, frame, .Parts { list: id }) { t.cannot_read(t.lists.len() - 1); t.settled(t.lists.len() - 1) }
+}
+
+/// Leaves in a list only that it cannot be read.
+fn Talk.cannot_read(mut t: Talk, at: u64) {
+    t.lists[at].rows = [Draft { var: Var { name: "", text: t.unknown("the debugger cannot read them", "el depurador no puede leerlos"), known: false }, theirs: "", r: 0, count: 0, row: false }]
+    t.lists[at].more = false
+}
+
+/// Puts in a row what its bytes say, by what the code says of its type, and asks for the texts that are elsewhere.
+fn Talk.put_in(mut t: Talk, at: u64, i: u64, label: str, bytes: [u8], place: u64) {
+    let (id, frame) = (t.lists[at].id, t.lists[at].frame)
+    let bits: Vec<Bit> = []
+    if !t.launch.lore.tell(label, bytes, 0, t.lang, mut bits) {
+        t.lists[at].rows[i].var.text = t.unknown("this is not a valid value: it may not have one yet", "no es un valor válido: puede que aún no tenga uno")
+        t.lists[at].rows[i].var.known = false
+        return
+    }
+    t.lists[at].rows[i].var.known = true
+    match t.launch.lore.within(label, bytes, place) {
+        .Nothing => ()
+        .Fields { label: inner, at: p } => t.lists[at].rows[i].var.ref = t.node(.Inside { at: p, label: inner.clone(), frame })
+        .Things { of, at: p, len } => t.lists[at].rows[i].var.ref = if byte_kind(of) is .Some(signed) { t.node(.Bytes { at: p, len, signed, frame }) } else { t.node(.Things { at: p, len, of: of.clone(), frame }) }
+    }
+    let asked: u64 = 0
+    for k in 0..bits.len() {
+        let .Far { at: far, len } = bits[k] else { continue }
+        if asked == MOST_FAR { break }
+        asked += 1
+        let n = std.num.min<u64>(len, MOST_TEXT_INSIDE)
+        if t.peek(far, n, frame, .Part { list: id, row: i, bit: k, at: far, len: n, whole: len }) { t.lists[at].waiting += 1 }
+    }
+    t.lists[at].rows[i].bits = move bits
+    t.join_bits(at, i)
+}
+
+/// Writes a row's value from its pieces. A text that has not come is only `"…"`.
+fn Talk.join_bits(mut t: Talk, at: u64, i: u64) {
+    let text = ""
+    for b in t.lists[at].rows[i].bits { match b { .Said(s) => text.push(s), .Far { .. } => text.push("\"…\"") } }
+    t.lists[at].rows[i].var.text = move text
 }
 
 fn Talk.list(t: Talk, id: u64) -> Option<u64> {
@@ -899,8 +978,15 @@ fn byte_row(kind: str) -> Option<(u64, bool)> {
 /// only ever a name. What it would work out from an expression instead reads `short` as a type.
 fn asks_where(path: str) -> str { "python print(int((${path}).address))" }
 
+/// And how big it is, after that.
+fn asks_span(path: str) -> str { "python print(int((${path}).address), (${path}).type.sizeof)" }
+
 /// The longest way of asking `gdb` for something by name that is kept.
 const MOST_PATH: u64 = 2000
+
+/// How much is read at once of what is inside something, and of each text in the value of a row.
+const MOST_INSIDE: u64 = 65536
+const MOST_TEXT_INSIDE: u64 = 200
 
 /// The type the things in a row have, from that of what points at them: `struct Point *` is `struct Point`.
 fn pointed(kind: str) -> Option<str> {
@@ -961,6 +1047,21 @@ fn Talk.study(mut t: Talk, at: u64) {
         let text = d.var.text.clone()
         // What `lldb` says of a type holds only as far as the program's own words bear it out.
         let checked = t.speaks is .Lldb && t.launch.types.ready
+        if t.launch.lore.opens(kind) is .Some(size) {
+            // An enum with something in it, of which Blood only says how big it is.
+            t.lists[at].rows[i].var.text = t.unknown("Blood does not describe this type to debuggers yet", "Blood aún no describe este tipo a los depuradores")
+            t.lists[at].rows[i].var.known = false
+            if place is .Some(p) {
+                if p != 0 && t.peek(p, size, frame, .Whole { list: id, row: i, at: p, size }) { t.lists[at].waiting += 1 }
+            } else if t.speaks is .Gdb && !path.is_empty() {
+                t.body.push_str("{")
+                key_text(mut t.body, "expression", asks_span(path))
+                t.body.push_str(",\"frameId\":${frame},\"context\":\"repl\"}")
+                t.ask("evaluate", .Span { list: id, row: i })
+                t.lists[at].waiting += 1
+            }
+            continue
+        }
         if kind == "str" && (!checked || t.launch.types.blank("str")) {
             // Its text is in memory, where the debugger does not look for it.
             t.lists[at].rows[i].var.text = t.no_text()
@@ -999,6 +1100,8 @@ fn Talk.study(mut t: Talk, at: u64) {
             // A number, or what the debugger writes when it cannot get at one.
             if text.starts_with("<") { t.lists[at].rows[i].var.known = false }
             if byte_kind(kind) is .Some(signed) { if byte_number(text, signed) is .Some(n) { t.lists[at].rows[i].var.text = move n } }
+            // One of the cases of an enum, as Blood writes it.
+            if t.launch.lore.has_case(kind, text) { t.lists[at].rows[i].var.text = ".${text}" }
             continue
         }
         if row || kind.ends_with("]") {
@@ -1108,14 +1211,14 @@ fn Talk.settled(mut t: Talk, at: u64) {
 /// The answer to a request about a list, which may no longer be wanted.
 fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
     let (id, row) = match errand {
-        .Scopes { list } | .Elems { list } | .Bound { list } | .Row { list } => (list, 0u64)
+        .Scopes { list } | .Elems { list } | .Bound { list } | .Row { list } | .Parts { list } => (list, 0u64)
         .Level { list, .. } => (list, 0u64)
         .Probe { list, row } | .Inner { list, row } | .Where { list, row } | .Cell { list, row } | .Spot { list, row } => (list, row)
-        .Text { list, row, .. } => (list, row)
+        .Text { list, row, .. } | .Span { list, row } | .Whole { list, row, .. } | .Part { list, row, .. } => (list, row)
         _ => return
     }
     let .Some(at) = t.list(id) else { return }
-    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. }) { return }
+    if row >= t.lists[at].rows.len() && !(errand is .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. } | .Parts { .. }) { return }
     let frame = t.lists[at].frame
     match errand {
         .Scopes { .. } => {
@@ -1282,6 +1385,44 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                     t.lists[at].rows[row].var.text = t.unknown("${whole} bytes that are not text", "${whole} bytes que no son texto")
                 }
             }
+        }
+        .Span { .. } => {
+            let value: Option<TheirValue> = if ok { (try std.json.decode<TheirValue>(body)).ok() } else { .None }
+            let said = if value is .Some(v) { v.result.trim().split(" ") } else { [] }
+            if said.len() == 2 && count_in(said[0]) is .Some(p) && p != 0 {
+                let size = t.launch.lore.opens(t.lists[at].rows[row].var.kind) ?? 0
+                if count_in(said[1]) == .Some(size) && t.peek(p, size, frame, .Whole { list: id, row, at: p, size }) { t.lists[at].waiting += 1 }
+            }
+        }
+        .Whole { at: p, size, .. } => {
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, p, size) } else { .None }
+            if bytes is .Some(b) {
+                let label = t.lists[at].rows[row].var.kind.clone()
+                t.put_in(at, row, label, b, p)
+            }
+        }
+        .Part { bit, at: far, len, whole, .. } => {
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, far, len) } else { .None }
+            if bytes is .Some(b) && bit < t.lists[at].rows[row].bits.len() {
+                let text = quoted(b, whole) ?? t.unknown("${whole} bytes that are not text", "${whole} bytes que no son texto")
+                t.lists[at].rows[row].bits[bit] = .Said(move text)
+                t.join_bits(at, row)
+            }
+        }
+        .Parts { .. } => {
+            let (from, label, n, things) = t.lists[at].inside.clone() ?? (0u64, "", 0u64, false)
+            let size = t.launch.lore.size_of(label)
+            let bytes: Option<Vec<u8>> = if ok { t.peeked(body, from, size * n) } else { .None }
+            if bytes is .Some(b) {
+                let slots: Vec<Inlay> = if things { [] } else { t.launch.lore.fields_of(label, b) }
+                if things { for k in 0..n { slots.push(Inlay { name: "[${k}]", label: label.clone(), at: k * size }) } }
+                for s in slots {
+                    if t.lists[at].rows.len() >= MOST_VARS { t.lists[at].more = true; break }
+                    t.lists[at].rows.push(Draft { var: Var { name: s.name.clone(), text: "", kind: if s.label == "Str" { "str" } else { s.label.clone() } }, theirs: "", r: 0, count: 0, row: false })
+                    let i = t.lists[at].rows.len() - 1
+                    t.put_in(at, i, s.label, b[s.at..s.at + t.launch.lore.size_of(s.label)], from + s.at)
+                }
+            } else { t.cannot_read(at) }
         }
         _ => ()
     }
@@ -1705,7 +1846,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
                 t.send_pause()
             }
         }
-        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. } | .Spot { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } => t.listed(errand, m.success, m.body, m.message)
+        .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. } | .Spot { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } | .Span { .. } | .Whole { .. } | .Part { .. } | .Parts { .. } => t.listed(errand, m.success, m.body, m.message)
         .Bye => if m.success { t.parted = true }
         .Ready | .Traps | .Nothing => ()
     }
