@@ -257,7 +257,7 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
   de un tipo de la biblioteca de Blood que Fleam no conoce.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
   igual. Lo dice.
-- Abrir en el depurador de Windows una lista de estructuras tuyas, de enums o de `Option`: dice cuántos tiene.
+- Abrir en el depurador de Windows una lista de estructuras si dos de tus tipos se llaman igual: dice cuántos tiene.
 
 ## Desarrollo
 
@@ -302,6 +302,7 @@ El código del IDE está en `ide/`:
 | `dap.blood` | La conversación con `gdb` o `lldb` |
 | `values.blood` | Lo que un depurador dice de un valor, como lo escribe Blood |
 | `types.blood` | Lo que dicen los símbolos del programa de sus tipos, para comprobar lo que hace `lldb` con ellos |
+| `pdb.blood` | Lo mismo en Windows, donde están en un archivo junto al programa |
 | `dwarf.blood` | Una corrección a los símbolos del programa, para que `lldb` enseñe sus variables |
 | `given.blood` | Los argumentos del programa, y lo que se le escribe |
 | `terminal.blood` | La terminal del programa que se depura |

@@ -1,0 +1,228 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What a program for Windows says of its types, read by the editor itself, to check against it what the code says.
+///
+/// There it is not in the program but in a file beside it, the `.pdb`. It is a file of pages with several streams
+/// inside, each in pages of its own that may be anywhere, and the third of them has the types as CodeView writes them:
+/// one record after another, which name each other by their number.
+///
+/// Of each record with a name it is kept how big it is and what its fields are called and where they go, and of each
+/// enum with nothing in its cases, what they are called. Blood puts a mark of its own in each type, so two of one name
+/// are known to be two however much alike they are.
+namespace ide
+
+/// The most that is read of the list of streams, and of the types. Those of Fleam itself take less than half a megabyte.
+const MOST_INDEX: u64 = 16 * 1048576
+const MOST_RECORDS: u64 = 32 * 1048576
+/// The most pieces a list of fields comes in, of which each has room for some thousands.
+const MOST_HOPS: u64 = 64
+/// Its first bytes.
+const PDB_SAYS: str = "Microsoft C/C++ MSF 7.00\r\n"
+const PDB_ENDS: [u8; 6] = [0x1a, 0x44, 0x53, 0, 0, 0]
+/// How the types are written since 2004.
+const RECORDS_SINCE: u64 = 20040203
+/// The number of the first record: those below are the numbers and the like, which need none.
+const FIRST_RECORD: u64 = 0x1000
+
+const LF_FIELDS: u64 = 0x1203
+const LF_CLASS: u64 = 0x1504
+const LF_STRUCT: u64 = 0x1505
+const LF_UNION: u64 = 0x1506
+const LF_ENUM: u64 = 0x1507
+/// It only says that there is one of that name, and it is described elsewhere.
+const IS_ELSEWHERE: u64 = 0x80
+const HAS_MARK: u64 = 0x200
+
+/// The types that a program tells of in the file beside it: nothing if there is none, or it is not as expected.
+pub fn types_beside(program: str) -> Types needs { std.os.Libc } {
+    let stem = if program.len() > 4 && program[program.floor_char_boundary(program.len() - 4)..program.len()].lower() == ".exe" { program[0..program.len() - 4].clone() } else { program.clone() }
+    let fd = std.os.open("${stem}.pdb", std.os.O_RDONLY, 0) catch { std.os.Errno { .. } => return Types {} }
+    let read = try records_in(fd)
+    std.os.close_quiet(move fd)
+    let types = Types {}
+    match move read {
+        .Ok(bytes) => if types.take_records(bytes.view_of()) is .Some(_) { return types }
+        .Err(_) => ()
+    }
+    Types {}
+}
+
+/// The stream of the types, whole.
+fn records_in(fd: std.os.Fd) -> std.bytes.Bytes needs { std.os.Libc } fails { Unread } {
+    let head = read_at(fd, 0, 56)?
+    let b = head.view_of()
+    for i in 0..PDB_SAYS.len() { if b[i] != PDB_SAYS.byte(i) { fail .Shape } }
+    for i in 0..PDB_ENDS.len() { if b[PDB_SAYS.len() + i] != PDB_ENDS[i] { fail .Shape } }
+    let page = number_at(b, 32, 4) ?? 0
+    let pages = number_at(b, 40, 4) ?? 0
+    let len = number_at(b, 44, 4) ?? 0
+    let map = number_at(b, 52, 4) ?? 0
+    if page < 512 || page > 65536 || page & (page - 1) != 0 || map >= pages { fail .Shape }
+    // Which pages the list of streams is in is said in one page.
+    let many = pages_for(len, page)
+    if len < 16 || len > MOST_INDEX || many * 4 > page { fail .Shape }
+    let index = read_pages(fd, page, pages, read_at(fd, map * page, many * 4)?.view_of(), 0, len)?
+    let list = index.view_of()
+    // How many streams there are, how long each one is, and then the pages of each.
+    let streams = number_at(list, 0, 4) ?? 0
+    if streams < 3 || streams > len / 4 { fail .Shape }
+    let at = 4 + streams * 4
+    for k in 0..2u64 { at += pages_for(stream_len(list, k), page) * 4 }
+    let size = stream_len(list, 2)
+    if size == 0 || size > MOST_RECORDS { fail .Shape }
+    read_pages(fd, page, pages, list, at, size)?
+}
+
+fn pages_for(len: u64, page: u64) -> u64 { (len + page - 1) / page }
+
+/// How long a stream is. One that was taken away has the biggest number there is.
+fn stream_len(list: [u8], k: u64) -> u64 {
+    let len = number_at(list, 4 + k * 4, 4) ?? 0
+    if len == 0xffff_ffff { 0 } else { len }
+}
+
+/// Puts together `len` bytes that are in the pages of which the numbers are in `list`, from `at` on.
+fn read_pages(fd: std.os.Fd, page: u64, pages: u64, list: [u8], at: u64, len: u64) -> std.bytes.Bytes needs { std.os.Libc } fails { Unread } {
+    let out = std.bytes.Bytes.with_capacity(len)
+    let k: u64 = 0
+    while out.len() < len {
+        let first = number_at(list, at + k * 4, 4) ?? fail .Shape
+        // Those that come one after another are read at once.
+        let run: u64 = 1
+        while out.len() + run * page < len && number_at(list, at + (k + run) * 4, 4) == .Some(first + run) { run += 1 }
+        if first + run > pages { fail .Shape }
+        out.push_bytes(read_at(fd, first * page, std.num.min<u64>(run * page, len - out.len()))?.view_of())
+        k += run
+    }
+    out
+}
+
+/// A number of those that are written in as few bytes as they need. `at` goes past it.
+fn leaf_at(b: [u8], mut at: u64) -> Option<u64> {
+    let n = number_at(b, at, 2)?
+    at += 2
+    if n < 0x8000 { return .Some(n) }
+    let size: u64 = match n { 0x8000 => 1, 0x8001 | 0x8002 => 2, 0x8003 | 0x8004 => 4, 0x8009 | 0x800a => 8, _ => return .None }
+    let more = number_at(b, at, size)?
+    at += size
+    .Some(more)
+}
+
+/// Goes past a name, which ends in a zero. Gives where it ends.
+fn past_name(b: [u8], mut at: u64) -> Option<u64> {
+    let end = if at <= b.len() { std.bytes.find_byte(b, at, b.len(), 0u8) } else { return .None }
+    if end >= b.len() { return .None }
+    at = end + 1
+    .Some(end)
+}
+
+/// Takes in all the types there are in a stream. Nothing is known unless it was followed from end to end.
+fn Types.take_records(mut t: Types, b: [u8]) -> Option<()> {
+    let (head, first, last, len) = (number_at(b, 4, 4)?, number_at(b, 8, 4)?, number_at(b, 12, 4)?, number_at(b, 16, 4)?)
+    if number_at(b, 0, 4)? != RECORDS_SINCE || head < 20 || first != FIRST_RECORD || last < first || head + len > b.len() { return .None }
+    // Where each one is, by its number.
+    let places: Vec<(u64, u64)> = []
+    let at = head
+    while at < head + len {
+        // How long it is without counting this, and what it is.
+        let size = number_at(b, at, 2)?
+        if size < 2 || at + 2 + size > head + len || places.len() >= MOST_KEPT { return .None }
+        places.push((at + 2, at + 2 + size))
+        at += 2 + size
+    }
+    if places.len() != last - first { return .None }
+    for (from, to) in places { t.take_record(b, places, b[from..to])? }
+    t.ready = true
+    .Some(())
+}
+
+fn Types.take_record(mut t: Types, b: [u8], places: Vec<(u64, u64)>, r: [u8]) -> Option<()> {
+    let what = number_at(r, 0, 2)?
+    let sum = what == LF_ENUM
+    if !sum && what != LF_STRUCT && what != LF_CLASS && what != LF_UNION { return .Some(()) }
+    let options = number_at(r, 4, 2)?
+    if options & IS_ELSEWHERE != 0 { return .Some(()) }
+    let fields = number_at(r, if sum { 10 } else { 6 }, 4)?
+    let at: u64 = if sum { 14 } else if what == LF_UNION { 10 } else { 18 }
+    let size = if sum { 0 } else { leaf_at(r, mut at)? }
+    let from = at
+    let name = r[from..past_name(r, mut at)?]
+    let mark: u64 = 0
+    if options & HAS_MARK != 0 {
+        let begins = at
+        mark = mixed_text(1, r[begins..past_name(r, mut at)?])
+    }
+    let .Some(text) = (try std.text.from_utf8_slice(name)).ok() else { return .Some(()) }
+    if text.is_empty() { return .Some(()) }
+    let inside = fields_in(b, places, fields, sum)
+    if sum {
+        t.add_cases(text, if inside is .Some((_, cases)) { cases } else { 0 }, inside is .None)
+        return .Some(())
+    }
+    // Of one that has something here is no word for, nothing can be said, as when there are two.
+    let (members, shape) = inside ?? (0u64, 0u64)
+    let k = Kind { size, members, shape, mark, frame: shape, full: shape, frames: inside is .None }
+    if t.names.lookup(text) is .Some(j) {
+        if t.kinds[j].size != k.size || t.kinds[j].members != k.members || t.kinds[j].shape != k.shape || t.kinds[j].mark != k.mark { k.frames = true }
+        if k.frames { t.kinds[j].frames = true }
+    } else {
+        if t.kinds.len() >= MOST_NAMES { return .None }
+        t.names.insert(text.clone(), t.kinds.len())
+        t.kinds.push(k)
+    }
+    if text == "tuple" { t.pairs.insert(mixed(shape, size)) }
+    .Some(())
+}
+
+/// How many fields there are in a list of them, and all of them mixed: those of a record by their names and places, in
+/// any order, and those of an enum by their names, in theirs. Nothing if there is something that is not known.
+fn fields_in(b: [u8], places: Vec<(u64, u64)>, list: u64, sum: bool) -> Option<(u64, u64)> {
+    let (n, all) = (0u64, 0u64)
+    let next = list
+    // One that does not fit goes on in another, which comes before it.
+    let hops: u64 = 0
+    while next != 0 {
+        hops += 1
+        if hops > MOST_HOPS { return .None }
+        if next < FIRST_RECORD || next - FIRST_RECORD >= places.len() { return .None }
+        let (from, to) = places[next - FIRST_RECORD]
+        let r = b[from..to]
+        if number_at(r, 0, 2)? != LF_FIELDS { return .None }
+        let here = next
+        next = 0
+        let at: u64 = 2
+        while at < r.len() {
+            // What there is to fill up to where the next one goes.
+            if r[at] >= 0xf0 { at += 1; continue }
+            let what = number_at(r, at, 2)?
+            at += 2
+            match what {
+                // A field: how it is, of what type, where and its name.
+                0x150d => {
+                    at += 6
+                    let place = leaf_at(r, mut at)?
+                    let begins = at
+                    all = all.wrapping_add(field_mark(r[begins..past_name(r, mut at)?], place))
+                    n += 1
+                }
+                // A case: its number and its name.
+                0x1502 => {
+                    at += 2
+                    let _ = leaf_at(r, mut at)?
+                    let begins = at
+                    all = mixed_text(all, r[begins..past_name(r, mut at)?])
+                    n += 1
+                }
+                0x1404 => {
+                    next = number_at(r, at + 2, 4)?
+                    at += 6
+                    if next >= here { return .None }
+                }
+                // What only a program in another language has: what is of all of its kind, a type or a function in it.
+                0x150e | 0x150f | 0x1510 => { at += 6; let _ = past_name(r, mut at)? }
+                _ => return .None
+            }
+        }
+    }
+    if sum && n == 0 { .None } else { .Some((n, all)) }
+}

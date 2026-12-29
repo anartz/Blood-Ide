@@ -250,7 +250,7 @@ Each one has its own account and its own terms, and that is between you and it.
   library that Fleam does not know.
 - Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
   It says so.
-- Open a list of your own structures, of enums or of `Option`s in the debugger of Windows: it says how many it has.
+- Open, in the debugger of Windows, a list of structures if two of your types share that name: it says how many it has.
 
 ## Development
 
@@ -295,6 +295,7 @@ The IDE's code is in `ide/`:
 | `dap.blood` | The conversation with `gdb` or `lldb` |
 | `values.blood` | What a debugger says of a value, the way Blood writes it |
 | `types.blood` | What the program's symbols say of its types, to check what `lldb` makes of them |
+| `pdb.blood` | The same on Windows, where they are in a file beside the program |
 | `dwarf.blood` | A correction to the program's symbols, for `lldb` to show its variables |
 | `given.blood` | The arguments of the program, and what is typed for it |
 | `terminal.blood` | The terminal of the program that is debugged |
