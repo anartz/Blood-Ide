@@ -1,0 +1,130 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What must stay true of the code that is open when it is put in order.
+namespace ide
+
+fn tidied_doc(code: str) -> Doc { Doc.new("/p/a.blood", code, .None) }
+
+/// What there is after a place of a line, without its spaces.
+fn rest_of(lines: Vec<str>, at: Pos) -> str { lines[at.line][at.col..lines[at.line].len()].clone().replace(" ", "") }
+
+/// Writes something at the end of a line.
+fn put_at_end(mut app: App, line: u64, text: str) {
+    let end = Pos { line, col: app.docs[0].buf.lines[line].len() }
+    app.docs[0].buf.edit(end, end, text, .Single)
+}
+
+test "neat: the cursor stays by the same letter, and it is one step" {
+    let d = tidied_doc("fn f(){\nlet a=1\n\n\n  g( a )\n}")
+    d.buf.stops = [1, 4]
+    // By each place of each line, there and back.
+    let lines = d.buf.lines.clone()
+    for line in 0..lines.len() {
+        for col in 0..lines[line].len() + 1 {
+            d.buf.place(Pos { line, col }, false)
+            let rest = rest_of(lines, Pos { line, col })
+            assert d.buf.tidy_held()?
+            assert d.buf.text() == "fn f() {\n    let a = 1\n\n    g(a)\n}\n" && d.buf.stops == [1, 3]
+            let at = d.buf.caret
+            assert at == d.buf.anchor && (line == 3 || rest_of(d.buf.lines, at) == rest)
+            assert d.buf.undo() && d.buf.lines == lines && d.buf.caret == Pos { line, col } && d.buf.stops == [1, 4]
+            assert d.buf.redo() && d.buf.caret == at
+            assert d.buf.undo() && !(d.buf.undo())
+        }
+    }
+    // And if it was in order nothing changes, not even its version.
+    let e = tidied_doc("let a = 1\n")
+    let rev = e.buf.rev
+    assert !e.buf.tidy_held()? && e.buf.rev == rev && !e.buf.dirty()
+}
+
+test "neat: only what is selected, with several cursors, and what is folded" {
+    let d = tidied_doc("fn f(){\nlet a=1\nlet b=2\nlet c=3\n}\nlet z=1")
+    d.buf.place(Pos { line: 2, col: 1 }, false)
+    d.buf.place(Pos { line: 2, col: 5 }, true)
+    assert d.buf.tidy_held()?
+    assert d.buf.text() == "fn f(){\nlet a=1\n    let b = 2\nlet c=3\n}\nlet z=1"
+    assert d.buf.selected() == "et b" || d.buf.selected_all() == "et b"
+    let e = tidied_doc("fn f(){\na( 1 )\n\n\nb( 2 )\n}\nfn g() {\nc()\n}")
+    e.buf.folds = [Fold { line: 6, last: 8 }]
+    e.buf.place(Pos { line: 1, col: 1 }, false)
+    e.buf.more = [Caret { at: Pos { line: 4, col: 6 }, anchor: Pos { line: 4, col: 6 } }]
+    assert e.buf.tidy_held()?
+    assert e.buf.text() == "fn f() {\n    a(1)\n\n    b(2)\n}\nfn g() {\n    c()\n}\n"
+    assert e.buf.folds == [Fold { line: 5, last: 7 }]
+    assert e.buf.caret == Pos { line: 1, col: 5 } && e.buf.more.len() == 1 && e.buf.more[0].at == Pos { line: 3, col: 8 }
+    assert e.buf.undo() && e.buf.more.len() == 1 && e.buf.more[0].at == Pos { line: 4, col: 6 }
+}
+
+test "neat: what was in order goes on being so, and what was not is not touched" {
+    for (old, new, then) in [
+        // A line that is written.
+        ("fn f() {\n    a()\n}\n", "fn f() {\n    a()\nb( 1 )\n}\n", "fn f() {\n    a()\n    b(1)\n}\n")
+        // Something is put round what there was, and taken away.
+        ("fn f() {\n    a()\n    b()\n}\n", "fn f() {\n    if x{\n    a()\n    b()\n    }\n}\n", "fn f() {\n    if x {\n        a()\n        b()\n    }\n}\n")
+        ("fn f() {\n    if x {\n        a()\n    }\n}\n", "fn f() {\n        a()\n}\n", "fn f() {\n    a()\n}\n")
+        // Code with another indentation: only the spaces inside of what is new.
+        ("fn f() {\n  a( 1 )\n  c()\n}\n", "fn f() {\n  a( 1 )\n  b( 2 )\n  c()\n}\n", "fn f() {\n  a( 1 )\n  b(2)\n  c()\n}\n")
+        ("fn f() {\n\ta()\n}\n", "fn f() {\n\ta()\n\tb( 2 )\n}\n", "fn f() {\n\ta()\n\tb(2)\n}\n")
+        // What is wrong in another place stays wrong.
+        ("a( 1 )\n\n\n\nb()\n", "a( 1 )\n\n\n\nb()\nc( )\n", "a( 1 )\n\n\n\nb()\nc()\n")
+        // A new file, and one that does not end its last line.
+        ("", "fn f(){\na()}", "fn f() {\n    a() }\n"), ("a()", "a()\nb()", "a()\nb()\n"), ("a( )", "x()\na( )", "x()\na( )")
+    ] {
+        let d = tidied_doc(new)
+        let rows = since_then(old.split("\n"), d.buf.lines)?
+        assert rows.len() == d.buf.lines.len()
+        let _ = d.buf.set_rows(rows)
+        assert d.buf.text() == then
+    }
+}
+
+test "neat: on saving, only what has been written; and what was half written, once it is whole" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = join(t.path(), "a.blood")
+        std.sys.write_text(path, "namespace a\r\n\r\nfn old( ) { }\r\n")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        assert open_file(mut app, path)
+        put_at_end(mut app, 1, "\nfn new( ){\na( 1,2 )")
+        // The brace is missing: it is saved as it is.
+        assert save_doc(mut app, 0, false) && app.notice == ""
+        assert std.sys.Fs.read_text(path)? == "namespace a\r\n\r\nfn new( ){\r\na( 1,2 )\r\nfn old( ) { }\r\n"
+        put_at_end(mut app, 3, "\n}\n")
+        assert save_doc(mut app, 0, false) && !app.docs[0].buf.dirty()
+        assert std.sys.Fs.read_text(path)? == "namespace a\r\n\r\nfn new() {\r\n    a(1, 2)\r\n}\r\n\r\nfn old( ) { }\r\n"
+        assert app.docs[0].rough is .None
+        // Not at all, or all of it.
+        app.tidying = .Off
+        put_at_end(mut app, 0, "\nx( )")
+        assert save_doc(mut app, 0, false) && app.docs[0].buf.lines[1] == "x( )"
+        app.tidying = .All
+        put_at_end(mut app, 0, "\ny( )")
+        assert save_doc(mut app, 0, false)
+        assert std.sys.Fs.read_text(path)? == "namespace a\r\ny()\r\nx()\r\n\r\nfn new() {\r\n    a(1, 2)\r\n}\r\n\r\nfn old() {}\r\n"
+        // Other files are not Blood.
+        let other = join(t.path(), "b.txt")
+        std.sys.write_text(other, "a( 1 )\n")?
+        assert open_file(mut app, other)
+        app.docs[1].buf.edit(Pos {}, Pos {}, "b( 2 )\n", .Single)
+        assert save_doc(mut app, 1, false) && std.sys.Fs.read_text(other)? == "b( 2 )\na( 1 )\n"
+    }
+}
+
+test "neat: when it cannot be done it says why, in both languages" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, docs: [tidied_doc("fn f() {\n  a(\n}\n")] }
+        app.tidy_here()
+        assert app.notice.contains("Line 3") || app.notice.contains("line 3")
+        assert app.docs[0].buf.text() == "fn f() {\n  a(\n}\n"
+        app.lang = .Es
+        app.tidy_here()
+        assert app.notice.contains("línea 3")
+        app.docs[0] = tidied_doc("a( 1 )\n")
+        app.tidy_here()
+        assert app.notice == "" && app.docs[0].buf.text() == "a(1)\n"
+        app.tidy_here()
+        assert app.notice == "Ya estaba en orden."
+    }
+}
