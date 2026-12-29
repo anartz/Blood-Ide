@@ -1,0 +1,118 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El programa que escucha. Es el propio Fleam, arrancado aparte: lo que ocupa se va con él, y nada de lo que le
+/// pase toca la ventana. Oye hasta que se acaba su entrada, y entonces escribe lo que se ha dicho.
+namespace voice
+
+/// Esto es lo más que se oye de una vez: dos minutos.
+const MOST: u64 = 1920000
+/// Por debajo de esto no hablaba nadie: una centésima de lo más que puede dar un micrófono.
+const HUSH: f32 = 0.01
+
+/// Con qué fuerza suena un trozo, entre 0 y 1: la raíz cuadrada de la media de los cuadrados.
+pub fn loudness(piece: [i16]) -> f32 {
+    if piece.len() == 0 { return 0.0 }
+    let sum = 0.0f64
+    for n in piece { let v = n.to_f64() / 32768.0; sum += v * v }
+    (sum / piece.len().to_f64()).sqrt().to_f32()
+}
+
+/// Lo mismo, como lo nota el oído, hasta 100: desde 60 decibelios por debajo del máximo hasta 10.
+pub fn as_heard(loud: f32) -> u64 {
+    if loud < 0.001 { return 0 }
+    let db = 20.0 * std.f32.log10(loud)
+    std.num.min<u64>(((db + 60.0) * 2.0).to_u64(), 100)
+}
+
+/// Lo que se ha oído, para el modelo.
+fn waves(heard: [i16]) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(heard.len())
+    for n in heard { out.push(n.to_f32() / 32768.0) }
+    out
+}
+
+/// Lo que escribe el modelo cuando no hay voz, `[Music]` o `(coughs)`, no es algo que se haya dicho.
+pub fn spoken(text: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    for c in text.chars() {
+        if c == '[' || c == '(' { depth += 1; continue }
+        if c == ']' || c == ')' { depth = depth.saturating_sub(1); continue }
+        if depth == 0 { out.push_char(c) }
+    }
+    out.trim().clone()
+}
+
+/// Oye hasta que se le dice que termine, se acaba el tiempo o se va el micrófono, y dice con qué fuerza suena.
+fn record(over: std.sync.Atomic<bool>) -> Vec<i16> needs { std.sys.Stdio, Pulse, Wave, Queue, std.Unsafe, std.sys.Clock } fails { Fault } {
+    let mic = Mic.open() catch { d => fail (match d { .NoLibrary => Fault.NoLibrary, .NoMicrophone => Fault.NoMicrophone }) }
+    defer { mic.close() }
+    say(.On)
+    let heard = Vec.with_capacity<i16>(RATE * 20)
+    let beat: u64 = 0
+    while !over.load(.Acquire) && heard.len() < MOST {
+        let from = heard.len()
+        if !mic.hear(mut heard) {
+            if heard.len() == 0 { fail .Gone }
+            break
+        }
+        beat += 1
+        // Diez veces por segundo.
+        if beat % 2 == 0 { say(.Loud(as_heard(loudness(heard[from..heard.len()])))) }
+    }
+    heard
+}
+
+/// Lo que se dijo en lo que se ha oído, con el modelo de una carpeta.
+fn words(heard: [i16], dir: str, lang: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+    // Un sistema que no le deja oír le da silencio, y no dice nada.
+    let still = for n in heard { if n != 0i16 { break false } } else { true }
+    if still { fail .Mute }
+    let top = 0.0f32
+    let i: u64 = 0
+    while i + SIP <= heard.len() { top = std.f32.max(top, loudness(heard[i..i + SIP])); i += SIP }
+    if top < HUSH { return "" }
+    let bytes = std.sys.Fs.read(model_path(dir)) catch { _ => fail .NoModel }
+    let model = phonema.load_model(move bytes) catch { _ => fail .NoModel }
+    let how = phonema.TranscribeOptions { lang: lang.clone(), translate_to_en: false, timestamps: false, max_tokens: 0, audio_ctx: 0, dynamic_audio_ctx: true }
+    let r = phonema.transcribe_par(model, waves(heard), how) catch { _ => fail .NoModel }
+    spoken(r.text)
+}
+
+/// Espera a que se acabe la entrada.
+fn wait_end() needs { std.sys.Stdio } {
+    let scrap = std.bytes.Bytes.new()
+    loop {
+        scrap.clear()
+        let n = std.sys.Stdio.read_in(mut scrap) catch { std.sys.IoError { .. } => return }
+        if n == 0 { return }
+    }
+}
+
+/// El programa que escucha: `dir` es donde está el modelo, y `lang` el idioma, o `auto`.
+pub fn listen(dir: str, lang: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Pulse, Wave, Queue, std.Unsafe, std.sys.Clock } {
+    let over = std.sync.Atomic.new(false)
+    let out: Said = .Nothing
+    scope {
+        let end = fork { wait_end(); over.store(true, .Release) }
+        out = match try heard_words(over, dir, lang) { .Ok(t) => .Text(t), .Err(f) => .Failed(f) }
+        say(out)
+        let _ = end.join()
+    }
+}
+
+fn heard_words(over: std.sync.Atomic<bool>, dir: str, lang: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, Pulse, Wave, Queue, std.Unsafe, std.sys.Clock } fails { Fault } {
+    let heard = record(over)?
+    say(.Busy)
+    words(heard, dir, lang)?
+}
+
+/// El programa que trae el modelo a una carpeta.
+pub fn fetch(dir: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let over = std.sync.Atomic.new(false)
+    scope {
+        let end = fork { wait_end(); over.store(true, .Release) }
+        say(bring(dir, MODEL_URL, MODEL_BYTES, MODEL_HASH, over))
+        let _ = end.join()
+    }
+}

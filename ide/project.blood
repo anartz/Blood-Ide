@@ -183,14 +183,18 @@ fn first_part(space: str) -> str {
     name
 }
 
-/// El paquete que contiene `path` decide qué se comprueba, se prueba o se ejecuta.
-/// Las órdenes se lanzan desde el espacio de trabajo, si el paquete está en uno.
+/// El paquete que contiene a `path` decide qué se comprueba, se prueba o se ejecuta, y lo que no es de ninguno, en un
+/// espacio de trabajo vale por todo él. Las órdenes salen del espacio de trabajo, si lo hay.
 pub fn job_for(action: Action, path: str) -> Job needs { std.sys.Fs } fails { Trouble } {
     let start = if is_dir(path) { path.clone() } else { parent(path) ?? path.clone() }
     let args: Vec<str> = ["--no-color", match action { .Check => "check", .Test => "test", .Run => "run", .Lint | .Mend => "lint" }]
     if action is .Mend { args.push("--fix") }
-    let .Some(pkg) = above(start, "package.blood") else {
-        if !path.ends_with(".blood") {
+    let pkg = above(start, "package.blood")
+    let whole = above(start, "workspace.blood")
+    // Uno suelto no es del espacio de trabajo.
+    let code = path.ends_with(".blood") && short(path) != "workspace.blood"
+    if pkg is .None && (code || whole is .None) {
+        if !code {
             fail Trouble {
                 en: "There is no Blood package here (package.blood is missing)."
                 es: "No hay ningún paquete de Blood aquí (falta package.blood)."
@@ -208,23 +212,75 @@ pub fn job_for(action: Action, path: str) -> Job needs { std.sys.Fs } fails { Tr
         args.push(path.clone())
         return Job { cwd: start, args: move args, at: path.clone(), name: short(path) }
     }
-    let cwd = above(pkg, "workspace.blood") ?? pkg.clone()
-    let name = ""
     if action is .Run {
-        let manifest = load(join(pkg, "package.blood"))?
-        let .Some(entry) = entry_of(manifest) else {
-            fail Trouble {
-                en: "The package has no `entry` in package.blood, so it cannot be run."
-                es: "El paquete no tiene `entry` en package.blood, así que no se puede ejecutar."
-            }
-        }
-        name = entry.clone()
-        args.push(move entry)
-    } else {
-        let rel = relative(cwd, pkg)
-        args.push(if rel.is_empty() { "." } else { move rel })
+        let p = program_from(start)?
+        args.push(p.entry.clone())
+        return Job { cwd: whole ?? p.at.clone(), args: move args, at: p.at.clone(), name: p.entry.clone() }
     }
-    Job { cwd: move cwd, args: move args, at: move pkg, name: move name }
+    let at = pkg ?? whole ?? start
+    let cwd = above(at, "workspace.blood") ?? at.clone()
+    let rel = relative(cwd, at)
+    args.push(if rel.is_empty() { "." } else { move rel })
+    Job { cwd: move cwd, args: move args, at: move at, name: "" }
+}
+
+/// Dónde está un programa, y dónde empieza.
+pub struct Program { at: str, entry: str }
+
+/// El programa que se ejecuta o se depura desde una carpeta: el de su paquete o, si no tiene, el único que hay en su
+/// espacio de trabajo.
+pub fn program_from(start: str) -> Program needs { std.sys.Fs } fails { Trouble } {
+    if above(start, "package.blood") is .Some(pkg) {
+        if entry_of(load(join(pkg, "package.blood"))?) is .Some(entry) { return Program { at: pkg.clone(), entry: move entry } }
+    }
+    let found: Vec<Program> = []
+    if above(start, "workspace.blood") is .Some(whole) {
+        for m in members_of(load(join(whole, "workspace.blood"))?) {
+            let at = join(whole, m)
+            // Si falta uno, ya lo dice Blood.
+            let text = load(join(at, "package.blood")) catch { Trouble { .. } => continue }
+            if entry_of(text) is .Some(entry) { found.push(Program { at: move at, entry: move entry }) }
+        }
+    }
+    if found.len() > 1 {
+        let names = std.text.join([p.entry.clone() for p in found], ", ")
+        fail Trouble {
+            en: "There are several programs here: ${names}. Open a file of the one you want."
+            es: "Aquí hay varios programas: ${names}. Abre un archivo del que quieras."
+        }
+    }
+    if (try found.pop()) is .Ok(p) { return p }
+    if above(start, "package.blood") is .Some(_) {
+        fail Trouble {
+            en: "The package has no `entry` in package.blood, so there is no program to run."
+            es: "El paquete no tiene `entry` en package.blood, así que no hay programa que ejecutar."
+        }
+    }
+    fail Trouble {
+        en: "There is no program here: no package.blood says where it begins (`entry`)."
+        es: "Aquí no hay ningún programa: ningún package.blood dice dónde empieza (`entry`)."
+    }
+}
+
+/// Las carpetas de los paquetes de un espacio de trabajo, como las dice su `workspace.blood`.
+fn members_of(manifest: str) -> Vec<str> {
+    let lines = manifest.replace("\r", "").split("\n")
+    let code = bare(lines)
+    let out: Vec<str> = []
+    let (depth, inside, at) = (0u64, false, Pos {})
+    while sign_after(code, at) is .Some((c, p)) {
+        at = Pos { line: p.line, col: p.col + 1 }
+        if inside && c == ']' { break }
+        if inside && c == '"' {
+            let to = std.text.find(code[p.line][at.col..code[p.line].len()], "\"") catch { NotFound {} => break }
+            out.push(lines[p.line][at.col..at.col + to].clone())
+            at.col += to + 1
+        }
+        if c == ':' && depth == 1 && word_back(code, p).0 == "members" { inside = true }
+        if c == '{' || c == '[' || c == '(' { depth += 1 }
+        if c == '}' || c == ']' || c == ')' { depth = depth.saturating_sub(1) }
+    }
+    out
 }
 
 /// La carpeta más cercana, de `dir` hacia arriba, que contiene `name`.

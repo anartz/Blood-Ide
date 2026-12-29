@@ -1,0 +1,310 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Hablar al asistente en vez de escribirle. Quien escucha es este mismo programa, arrancado aparte (el paquete
+/// `voice`): aquí se arranca, se le dice cuándo parar, y lo que ha entendido se pone donde se escribe al asistente,
+/// para repasarlo antes de enviarlo.
+namespace ide
+
+/// Qué está haciendo la parte que escucha.
+@derive(Copy, Eq, Show)
+pub enum Ears {
+    Off
+    /// Lo que necesita para entender no está: se pregunta si traerlo.
+    Offer
+    /// Han llegado tantos bytes de ello.
+    Bringing(u64)
+    Opening
+    /// Desde cuándo, y con qué fuerza llega lo que se oye, hasta 100.
+    Listening { since: u64, loud: u64 }
+    Writing
+}
+
+/// Lo que se le ha dicho en la ventana, que el bucle aún no ha hecho.
+@derive(Copy, Eq)
+pub enum Bid { Listen, Bring, Finish, Leave }
+
+pub struct Dictation {
+    now: Ears = .Off
+    bid: Option<Bid> = .None
+    /// Lo que hay que decir de la última vez, y si algo fue mal.
+    word: str = ""
+    bad: bool = false
+    /// Este programa, y la carpeta donde se guarda lo que necesita para entender.
+    program: str = ""
+    dir: str = ""
+    /// Lo que ha llegado de una línea que aún no está entera.
+    priv rest: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// El momento de la última mirada, para decir cuánto lleva escuchando.
+    clock: u64 = 0
+}
+
+/// Cada cuánto se le mira mientras hace algo.
+const HEAR_NS: u64 = 50000000
+
+/// Dónde se guarda lo que necesita para entender: aparte de lo que recuerda la ventana, que es pequeño y se copia
+/// de un equipo a otro. `FLEAM_VOICE` es otra carpeta.
+pub fn voice_dir() -> str needs { std.sys.Env } {
+    let asked = std.sys.Env.var("FLEAM_VOICE") ?? ""
+    if is_abs(asked) { return asked }
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        return if is_abs(base) { join(join(base, "Fleam"), "voice") } else { "" }
+    }
+    let home = std.sys.home_dir() ?? ""
+    if !is_abs(home) { return "" }
+    if std.os.macos() { return "${home}/Library/Application Support/Fleam/voice" }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if is_abs(base) { "${base}/fleam/voice" } else { "${home}/.local/share/fleam/voice" }
+}
+
+/// El micrófono está abierto, o a punto, o se está escribiendo lo que oyó.
+pub fn Dictation.busy(d: Dictation) -> bool { d.now is .Opening || d.now is .Listening { .. } || d.now is .Writing }
+
+/// El botón del micrófono: empieza a escuchar, y pulsado otra vez escribe lo que ha oído.
+pub fn Dictation.press(mut d: Dictation) {
+    d.word = ""
+    match d.now {
+        .Off | .Offer => { d.bid = .Some(.Listen) }
+        .Listening { .. } => { d.bid = .Some(.Finish) }
+        .Opening => { d.bid = .Some(.Leave) }
+        .Bringing(_) | .Writing => ()
+    }
+}
+
+/// Deja lo que esté haciendo. Devuelve si había algo que dejar.
+pub fn Dictation.leave(mut d: Dictation) -> bool {
+    let had = !(d.now is .Off) || !d.word.is_empty()
+    if !(d.now is .Off) { d.bid = .Some(.Leave) }
+    d.word = ""
+    had
+}
+
+fn Dictation.tell(mut d: Dictation, text: str, bad: bool) {
+    d.word = text.clone()
+    d.bad = bad
+}
+
+/// Por qué no se ha podido oír nada, para quien estaba hablando.
+fn why_deaf(f: voice.Fault, l: Lang) -> str {
+    match f {
+        .NoLibrary => l.say("The library that hears the microphone is missing. It is called libpulse0 on Ubuntu and Debian, and pulseaudio-libs on Fedora.", "Falta la biblioteca que oye el micrófono. Se llama libpulse0 en Ubuntu y Debian, y pulseaudio-libs en Fedora.")
+        .NoMicrophone => l.say("No microphone answers. See that there is one and that the system lets programs use it.", "Ningún micrófono responde. Mira que haya uno y que el sistema deje usarlo a los programas.")
+        .Gone => l.say("The microphone has stopped answering.", "El micrófono ha dejado de responder.")
+        .Mute => l.say("Only silence comes from the microphone. See that it is not muted and that the system lets Fleam use it.", "Del micrófono solo llega silencio. Mira que no esté silenciado y que el sistema deje usarlo a Fleam.")
+        .NoModel => l.say("The voice could not be downloaded. See that there is a connection and try again.", "No se ha podido descargar la voz. Mira que haya conexión e inténtalo otra vez.")
+        .NoRoom => l.say("The voice could not be kept on the disk. See that there is room for it.", "No se ha podido guardar la voz en el disco. Mira que haya sitio.")
+    }
+}
+
+/// Si lo que se dice tiene adónde ir: una conversación a la vista sin nada que contestar antes.
+fn Parley.can_hear(p: Parley) -> bool {
+    if !p.open || p.changes || !p.pleas.is_empty() { return false }
+    if p.chat is .Some(c) { !(c.mood is .Over || c.mood is .Locked) } else { false }
+}
+
+/// Arranca este programa aparte para hacer algo con la voz. Devuelve si ha podido.
+fn send_ear(mut aide: Aide, d: Dictation, args: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.Command { program: d.program.clone(), args: args.clone(), cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => return false }
+    aide.ear.put(.Some(move c))
+    true
+}
+
+/// Atiende a la parte que escucha: hace lo que se le ha dicho y recoge lo que dice. Devuelve si hay que dibujar
+/// la ventana por ello.
+pub fn tend_voice(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let l = app.lang
+    let able = app.parley.can_hear()
+    let d = std.mem.replace(mut app.parley.voice, Dictation {})
+    let news = false
+    // No se oye nada sin que se vea que se oye. Si es porque se pregunta algo, lo dicho se guarda.
+    if d.busy() && !able && !(d.now is .Writing) {
+        d.bid = .Some(if d.now is .Listening { .. } && !app.parley.pleas.is_empty() { Bid.Finish } else { Bid.Leave })
+    }
+    if std.mem.take(mut d.bid) is .Some(bid) {
+        news = true
+        match bid {
+            .Listen => {
+                if able && !d.program.is_empty() && !d.dir.is_empty() {
+                    if !voice.has_model(d.dir) { d.now = .Offer } else if send_ear(mut aide, d, ["--voice", d.dir.clone(), "auto"]) {
+                        d.now = .Opening
+                        d.rest.clear()
+                    } else { d.now = .Off; d.tell(why_deaf(.Gone, l), true) }
+                }
+            }
+            .Bring => {
+                if send_ear(mut aide, d, ["--voice-model", d.dir.clone()]) {
+                    d.now = .Bringing(0)
+                    d.rest.clear()
+                } else { d.now = .Off; d.tell(why_deaf(.NoModel, l), true) }
+            }
+            .Finish => {
+                aide.ear.shut()
+                d.now = .Writing
+            }
+            .Leave => {
+                aide.ear.put(.None)
+                d.now = .Off
+            }
+        }
+    }
+    let typed = ""
+    if !(d.now is .Off || d.now is .Offer) {
+        let (note, back) = ("", std.bytes.Bytes.new())
+        let left = aide.ear.take(mut back, mut note)
+        d.rest.push_bytes(back.view_of())
+        let text = std.text.from_utf8_lossy(d.rest.view_of())
+        let lines = text.split("\n")
+        // La última no ha terminado.
+        let whole = lines.len() - 1
+        for i in 0..whole {
+            if d.now is .Off || d.now is .Offer { break }
+            if voice.Said.read(lines[i].trim()) is .Some(s) { news = true; typed = d.hear(move s, mut aide, l, now) }
+        }
+        let rest = std.bytes.of_str(lines[whole])
+        d.rest.clear()
+        d.rest.push_bytes(rest)
+        if !left.alive && !(d.now is .Off || d.now is .Offer) {
+            news = true
+            d.tell(why_deaf(if d.now is .Bringing(_) { .NoModel } else { .Gone }, l), true)
+            d.now = .Off
+            aide.ear.put(.None)
+        }
+        if d.now is .Listening { since, .. } { if (now - since) / 1000000000 != d.clock.saturating_sub(since) / 1000000000 { news = true } }
+    }
+    d.clock = now
+    aide.ear_next = if d.now is .Off || d.now is .Offer { .None } else { .Some(now + HEAR_NS) }
+    app.parley.voice = move d
+    // Junto a lo que hubiera, para repasarlo y enviarlo.
+    if !typed.is_empty() {
+        let had = app.parley.field.value.trim().clone()
+        app.parley.field.set(if had.is_empty() { move typed } else { "${had} ${typed}" })
+    }
+    news
+}
+
+/// Recoge una de las cosas que dice. Devuelve lo que se ha dicho al micrófono, una vez que se sabe.
+fn Dictation.hear(mut d: Dictation, move s: voice.Said, mut aide: Aide, l: Lang, now: u64) -> str needs { std.sys.Fs, std.sys.Process } {
+    match move s {
+        .On => { if d.now is .Opening { d.now = .Listening { since: now, loud: 0 } } }
+        .Loud(n) => { if d.now is .Listening { since, .. } { d.now = .Listening { since, loud: n } } }
+        // Se le acabó el tiempo, si nadie se lo dijo.
+        .Busy => { aide.ear.shut(); d.now = .Writing }
+        .Got(n) => { d.now = .Bringing(n) }
+        .Text(t) => {
+            aide.ear.put(.None)
+            d.now = .Off
+            if t.is_empty() { d.tell(l.say("No words were heard.", "No se ha oído ninguna palabra."), false) }
+            return t
+        }
+        .Ready => {
+            aide.ear.put(.None)
+            d.now = .Off
+            d.tell(l.say("The voice is ready. Press the microphone and speak.", "La voz está lista. Pulsa el micrófono y habla."), false)
+        }
+        .Nothing => { aide.ear.put(.None); d.now = .Off }
+        .Failed(f) => {
+            aide.ear.put(.None)
+            // Lo que hay en el disco no es lo que era: se vuelve a ofrecer.
+            let broken = f is .NoModel && !(d.now is .Bringing(_))
+            d.now = if broken { .Offer } else { .Off }
+            if !broken { d.tell(why_deaf(f, l), true) }
+        }
+    }
+    ""
+}
+
+// ---- Lo que se ve de ella ----
+
+/// Lo que mide de alto una línea de lo que dice, y lo que lleva botones.
+const SAID: f32 = 17.0
+const VOICE_ROW: f32 = 30.0
+
+/// Lo que necesita varias líneas: lo que se ofrece, o qué fue de la última vez.
+fn Dictation.words(d: Dictation, l: Lang) -> str {
+    if d.now is .Offer {
+        let size = megas(voice.MODEL_BYTES)
+        return l.say("To write what you say, Fleam has to download the voice once: ${size} MB. After that it works with no connection, and your voice never leaves this computer.",
+            "Para escribir lo que dices, Fleam tiene que descargar la voz una vez: ${size} MB. Después funciona sin conexión, y tu voz no sale nunca de este ordenador.")
+    }
+    if d.now is .Off { d.word.clone() } else { "" }
+}
+
+fn megas(bytes: u64) -> u64 { (bytes + 524288) / 1048576 }
+
+/// Cuántas líneas ocupa un texto en tantas columnas, palabra por palabra.
+fn said_rows(text: str, cols: u64) -> u64 {
+    let (rows, at) = (1u64, 0u64)
+    for w in text.split(" ") {
+        let n = std.text.char_count(w)
+        if at > 0 && at + 1 + n > cols { rows += 1; at = n } else { at += n + if at > 0 { 1 } else { 0 } }
+    }
+    rows
+}
+
+/// Lo que mide de alto, encima de donde se escribe al asistente.
+fn Dictation.height(d: Dictation, cols: u64, l: Lang) -> f32 {
+    let text = d.words(l)
+    if !text.is_empty() { return said_rows(text, if d.now is .Offer { cols } else { cols.saturating_sub(4) }).to_f32() * SAID + 8.0 + if d.now is .Offer { VOICE_ROW + 4.0 } else { 0.0 } }
+    if d.now is .Off { 0.0 } else { VOICE_ROW }
+}
+
+fn draw_voice(app: App, mut v: ui.View<Msg>, cols: u64) {
+    let l = app.lang
+    let d = app.parley.voice
+    let tall = d.height(cols, l)
+    if tall == 0.0 { return }
+    let text = d.words(l)
+    let plain = label_style(mut v, app.shade, 0xc8c8ceu32, 12.0)
+    let back = v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x1d1d22u32)) })
+    if !text.is_empty() {
+        let ink = label_style(mut v, app.shade, if d.bad && d.now is .Off { 0xf47067u32 } else { 0xc8c8ceu32 }, 12.0)
+        v.col("voice", ui.Box { w: .Fill, h: .Fixed { pt: tall }, gap: 4.0, pad: ui.Insets.xy(10.0, 4.0), style: back }) { mut v =>
+            v.row("told", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, h: .Fill }) { mut v => v.text("what", text, ink) }
+                if d.now is .Off { tool(mut v, app.shade, "leave", "×", false, .Aid(.LeaveVoice)) }
+            }
+            if d.now is .Offer {
+                v.row("choose", ui.Box { w: .Fill, h: .Fixed { pt: VOICE_ROW }, align: .Center, gap: 6.0 }) { mut v =>
+                    ui.kit.button(mut v, "bring", l.say("Download the voice", "Descargar la voz"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm }, app.shade.kit(), .Aid(.BringVoice))
+                    ui.kit.button(mut v, "no", l.say("Not now", "Ahora no"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, app.shade.kit(), .Aid(.LeaveVoice))
+                }
+            }
+        }
+        return
+    }
+    v.row("voice", ui.Box { w: .Fill, h: .Fixed { pt: tall }, align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: back }) { mut v =>
+        match d.now {
+            .Listening { since, loud } => {
+                let s = d.clock.saturating_sub(since) / 1000000000
+                let time = "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+                v.text("what", l.say("Listening ${time}", "Escuchando ${time}"), label_style(mut v, app.shade, 0xf0485cu32, 12.0))
+                ui.kit.progress_bar(mut v, "loud", loud.to_f32() / 100.0, 60.0, app.shade.kit())
+                v.text("how", l.say("Enter writes it", "Intro lo escribe"), label_style(mut v, app.shade, 0x8b8b95u32, 11.5))
+            }
+            .Bringing(n) => {
+                v.text("what", l.say("Downloading the voice: ${megas(n)} of ${megas(voice.MODEL_BYTES)} MB", "Descargando la voz: ${megas(n)} de ${megas(voice.MODEL_BYTES)} MB"), plain)
+                ui.kit.progress_bar(mut v, "come", n.to_f32() / voice.MODEL_BYTES.to_f32(), 60.0, app.shade.kit())
+            }
+            .Writing => v.text("what", l.say("Writing what you said…", "Escribiendo lo que has dicho…"), plain)
+            _ => v.text("what", l.say("Opening the microphone…", "Abriendo el micrófono…"), plain)
+        }
+        v.space()
+        tool(mut v, app.shade, "leave", "×", false, .Aid(.LeaveVoice))
+    }
+}
+
+/// El botón del micrófono, rojo mientras está abierto. Su nombre es para quien no puede ver el icono.
+fn draw_mic(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    let d = app.parley.voice
+    let open = d.now is .Listening { .. }
+    v.stack("mic", ui.Box { w: .Fixed { pt: 28.0 }, h: .Fixed { pt: 28.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 5.0, font: ui.Font.sized(0.0, 0u8), focus_for: v.scope_id().child("speak"), bg: .Some(if open { app.shade.rgb(0x3f3f46u32) } else { ui.Color.clear() }), hover_bg: .Some(app.shade.rgb(0x3f3f46u32)) })
+        v.button_box("speak", if open { l.say("Write what I have said", "Escribir lo que he dicho") } else { l.say("Speak to the assistant", "Hablar al asistente") }, .Fill, .Fill, st, .Aid(.Speak))
+        v.col("over", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(6.0) }) { mut v =>
+            v.decorative()
+            v.icon("icon", if open { "mic.on" } else { "mic" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Native })
+        }
+    }
+}

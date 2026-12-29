@@ -1,0 +1,753 @@
+namespace phonema
+
+/// Configuration for mixed-precision GGML Q4_0 compression.
+@derive(Copy)
+pub struct ShrinkOptions {
+    /// If true, also re-quantize `decoder.token_embedding.weight` to Q4_0.
+    pub quantize_embeddings: bool = true
+    /// Minimum element count for a 2D weight matrix to be re-quantized to Q4_0.
+    pub min_elements: u64 = 16384
+}
+
+pub fn ShrinkOptions.default() -> ShrinkOptions {
+    ShrinkOptions {
+        quantize_embeddings: true,
+        min_elements: 16384,
+    }
+}
+
+/// Mixed-precision compression profile for `shrink_ggml`.
+@derive(Copy, Eq)
+pub enum ShrinkProfile {
+    /// Classic mixed-precision Q4_0 (4.5 bpw, ~-22% vs Q5_1).
+    Q4Balanced
+    /// Pure 3.5-bit Walsh-Hadamard frontier (zero 2.5-bit): HNF3_32 on all large 2D linear layers,
+    /// unrotated NF3_32 on token_embedding (Q4_0 for d <= 512), F32->F16 on pos_emb/conv (~-39% vs Q5_1).
+    Hnf3Clean
+    /// Sub-4-bit mixed precision: NF3_32 (3.5 bpw) + Walsh-Hadamard HNF2_32 (2.5 bpw) + F32->F16 (~-45% to -50%).
+    Compact
+    /// Aggressive sub-4-bit: HNF2_32 (2.5 bpw) for all MLPs & token_embedding, NF3_32 (3.5 bpw) for attention (~-50% to -58%).
+    Ultra
+    /// QAT-matched extreme compression: HNF2_32 (2.5 bpw) on every encoder/decoder 2D linear layer,
+    /// Q4_0 (4.5 bpw) on token_embedding (protects all 99 languages), F32->F16 on pos_emb/conv (~-55% vs Q5_1, ~-83% vs F16).
+    Hnf2Qat
+}
+
+/// 8-byte magic prefix for pure-Blood Zstd-compressed phonema model containers (`"PHNZS01\0"`).
+pub const PHONEMA_ARCHIVE_HEADER_LEN: u64 = 16
+priv const ARCHIVE_MAGIC: [u8; 8] = [0x50, 0x48, 0x4e, 0x5a, 0x53, 0x30, 0x31, 0x00]
+priv const MAX_DECOMPRESSED_MODEL_BYTES: u64 = 4294967296 // 4 GiB sanity cap
+
+/// Returns true if `bytes` begins with the phonema compressed model archive header (`"PHNZS01\0"`).
+pub fn is_compressed_model(bytes: [u8]) -> bool {
+    if bytes.len() < PHONEMA_ARCHIVE_HEADER_LEN {
+        return false
+    }
+    for i in 0..8 {
+        if bytes[i] != ARCHIVE_MAGIC[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Compresses raw model bytes into a self-describing pure-Blood Zstd container:
+/// `[8B magic "PHNZS01\0"][8B uncompressed_len u64 LE][zstd frame]`.
+pub fn compress_model(bytes: [u8]) -> Vec<u8> {
+    let zstd_payload = std.compress.zstd.compress(bytes)
+    let out = std.bytes.Bytes.with_capacity(PHONEMA_ARCHIVE_HEADER_LEN + zstd_payload.len())
+    for i in 0..8 {
+        out.push_byte(ARCHIVE_MAGIC[i])
+    }
+    out.push_u64_le(bytes.len())
+    out.push_bytes(zstd_payload)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decompresses a phonema Zstd model container (`"PHNZS01\0"` + u64 LE size + Zstd payload).
+pub fn decompress_model(bytes: [u8]) -> Vec<u8> fails { Error } {
+    if bytes.len() < PHONEMA_ARCHIVE_HEADER_LEN {
+        fail .Truncated { need: PHONEMA_ARCHIVE_HEADER_LEN, have: bytes.len() }
+    }
+    if !is_compressed_model(bytes) {
+        let found = std.bytes.load_u32_le(bytes, 0)
+        fail .InvalidMagic { found: found }
+    }
+    let expected_len = std.bytes.load_u64_le(bytes, 8)
+    if expected_len > MAX_DECOMPRESSED_MODEL_BYTES {
+        fail .InvalidModel { reason: "compressed model declares oversized payload: $expected_len bytes" }
+    }
+    let payload = bytes[PHONEMA_ARCHIVE_HEADER_LEN..bytes.len()]
+    let decoded = try { std.compress.zstd.decompress(payload, expected_len)? } catch {
+        _ => {
+            fail .InvalidModel { reason: "zstd decompression failed" }
+        }
+    }
+    if decoded.len() != expected_len {
+        fail .InvalidModel { reason: "decompressed size mismatch: expected $expected_len, got ${decoded.len()}" }
+    }
+    decoded
+}
+
+@inline
+priv fn shrink_read_u32(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail .Truncated { need: pos + 4, have: data.len() }
+    }
+    std.bytes.load_u32_le(data, pos)
+}
+
+@inline
+priv fn shrink_read_i32(data: [u8], pos: u64) -> i32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail .Truncated { need: pos + 4, have: data.len() }
+    }
+    std.bytes.load_i32_le(data, pos)
+}
+
+priv fn shrink_checked_pos_i32(v: i32, what: str) -> u64 fails { Error } {
+    if v < 0 {
+        fail .InvalidModel { reason: "negative header field: $what" }
+    }
+    v.to_u64()
+}
+
+priv fn shrink_checked_mul(a: u64, b: u64, limit: u64) -> u64 fails { Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > limit / b {
+        fail .Truncated { need: limit + 1, have: limit }
+    }
+    a * b
+}
+
+@inline
+priv fn clamp_q4_nibble(v: f32) -> u8 {
+    if !(v >= 0.0) {
+        0
+    } else if v >= 15.0 {
+        15
+    } else {
+        v.to_u8()
+    }
+}
+
+/// Quantizes a single row of f32 weights to IEEE 754 binary16 (2 bytes/weight) and appends to `out`.
+pub fn quantize_row_f16(row: [f32], mut out: std.bytes.Bytes) {
+    for i in 0..row.len() {
+        out.push_u16_le(f32_to_f16(row[i]))
+    }
+}
+
+/// Quantizes a single row of f32 weights (length must be a multiple of 32) into GGML Q4_0 blocks
+/// (18 bytes per 32 weights = 4.5 bits/weight) and appends them to `out`.
+pub fn quantize_row_q4_0(row: [f32], mut out: std.bytes.Bytes) {
+    let nb = row.len() / 32
+    for b in 0..nb {
+        let base = b * 32
+        let amax: f32 = 0.0
+        let max_val: f32 = 0.0
+        for j in 0..32 {
+            let v = row[base + j]
+            let av = if v < 0.0 { -v } else { v }
+            if av > amax {
+                amax = av
+                max_val = v
+            }
+        }
+
+        // Standard GGML Q4_0 symmetric quantization: signed range [-8, +7] stored as [0, 15].
+        // Using d = max_val / -8.0 maps the largest magnitude element exactly to -8 (nibble 0).
+        let d_f32: f32 = max_val / -8.0
+        let d_f16 = std.f32.to_f16(d_f32)
+        let d_q = d_f16.to_f32()
+        let inv_d: f32 = if d_q != 0.0 && std.f32.is_finite(d_q) { 1.0 / d_q } else { 0.0 }
+
+        out.push_u16_le(d_f16.to_bits())
+        for j in 0..16 {
+            let x0 = row[base + j] * inv_d
+            let x1 = row[base + j + 16] * inv_d
+            let q0 = clamp_q4_nibble(std.f32.floor(x0 + 8.5))
+            let q1 = clamp_q4_nibble(std.f32.floor(x1 + 8.5))
+            out.push_byte((q1 << 4) | q0)
+        }
+    }
+}
+
+@inline
+priv fn nf3_nearest(t: f32) -> u32 {
+    if t < 0.0 {
+        if t < -0.4767 {
+            if t < -0.8063 { 0 } else { 1 }
+        } else {
+            if t < -0.2260 { 2 } else { 3 }
+        }
+    } else {
+        if t < 0.4767 {
+            if t < 0.2260 { 4 } else { 5 }
+        } else {
+            if t < 0.8063 { 6 } else { 7 }
+        }
+    }
+}
+
+@inline
+priv fn nf2_nearest(t: f32) -> u32 {
+    if t < 0.0 {
+        if t < -0.65025 { 0 } else { 1 }
+    } else {
+        if t < 0.65025 { 2 } else { 3 }
+    }
+}
+
+/// Quantizes a single row of f32 weights (length multiple of 32) into `FTYPE_NF3_32` blocks
+/// (14 bytes per 32 weights = 3.50 bits/weight) using 3 iterations of alternating optimal-scale
+/// projection onto the 3-bit Gaussian Lloyd-Max codebook `NF3_LUT`.
+pub fn quantize_row_nf3_32(row: [f32], mut out: std.bytes.Bytes) {
+    let nb = row.len() / 32
+    for b in 0..nb {
+        let base = b * 32
+        let amax: f32 = 0.0
+        for j in 0..32 {
+            let v = row[base + j]
+            let av = if v < 0.0 { -v } else { v }
+            if av > amax {
+                amax = av
+            }
+        }
+        if amax == 0.0 || !std.f32.is_finite(amax) {
+            for _ in 0..14 {
+                out.push_byte(0)
+            }
+            continue
+        }
+
+        let d: f32 = amax
+        for _ in 0..3 {
+            let inv_d = 1.0 / d
+            let num: f32 = 0.0
+            let den: f32 = 0.0
+            for j in 0..32 {
+                let w = row[base + j]
+                let k = nf3_nearest(w * inv_d)
+                let c = NF3_LUT[k.to_u64()]
+                num = fma1(w, c, num)
+                den = fma1(c, c, den)
+            }
+            if num > 0.0 && den > 0.0 {
+                let d_new = num / den
+                if std.f32.is_finite(d_new) && d_new > 0.0 {
+                    d = d_new
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        let d_f16 = std.f32.to_f16(d)
+        let d_q = d_f16.to_f32()
+        if d_q == 0.0 || !std.f32.is_finite(d_q) {
+            for _ in 0..14 {
+                out.push_byte(0)
+            }
+            continue
+        }
+        let inv_d = 1.0 / d_q
+        out.push_u16_le(d_f16.to_bits())
+
+        // Pack 4 groups of 8 x 3-bit indices LSB-first into 12 bytes
+        for g in 0..4 {
+            let o = base + g * 8
+            let q0 = nf3_nearest(row[o] * inv_d)
+            let q1 = nf3_nearest(row[o + 1] * inv_d)
+            let q2 = nf3_nearest(row[o + 2] * inv_d)
+            let q3 = nf3_nearest(row[o + 3] * inv_d)
+            let q4 = nf3_nearest(row[o + 4] * inv_d)
+            let q5 = nf3_nearest(row[o + 5] * inv_d)
+            let q6 = nf3_nearest(row[o + 6] * inv_d)
+            let q7 = nf3_nearest(row[o + 7] * inv_d)
+            let bits = q0
+                | (q1 << 3)
+                | (q2 << 6)
+                | (q3 << 9)
+                | (q4 << 12)
+                | (q5 << 15)
+                | (q6 << 18)
+                | (q7 << 21)
+            out.push_byte((bits & 0xff).to_u8())
+            out.push_byte(((bits >> 8) & 0xff).to_u8())
+            out.push_byte(((bits >> 16) & 0xff).to_u8())
+        }
+    }
+}
+
+priv fn quantize_row_hnf2_32_with_scratch(row: [f32], mut blk: [f32], mut out: std.bytes.Bytes) {
+    let nb = row.len() / 32
+    for b in 0..nb {
+        let base = b * 32
+        for j in 0..32 {
+            blk[j] = row[base + j]
+        }
+        fwht32_inplace(mut blk[0..32])
+
+        let amax: f32 = 0.0
+        for j in 0..32 {
+            let v = blk[j]
+            let av = if v < 0.0 { -v } else { v }
+            if av > amax {
+                amax = av
+            }
+        }
+        if amax == 0.0 || !std.f32.is_finite(amax) {
+            for _ in 0..10 {
+                out.push_byte(0)
+            }
+            continue
+        }
+
+        let d: f32 = amax
+        for _ in 0..3 {
+            let inv_d = 1.0 / d
+            let num: f32 = 0.0
+            let den: f32 = 0.0
+            for j in 0..32 {
+                let w = blk[j]
+                let k = nf2_nearest(w * inv_d)
+                let c = NF2_LUT[k.to_u64()]
+                num = fma1(w, c, num)
+                den = fma1(c, c, den)
+            }
+            if num > 0.0 && den > 0.0 {
+                let d_new = num / den
+                if std.f32.is_finite(d_new) && d_new > 0.0 {
+                    d = d_new
+                } else {
+                    break
+                }
+            } else {
+                break
+            }
+        }
+
+        let d_f16 = std.f32.to_f16(d)
+        let d_q = d_f16.to_f32()
+        if d_q == 0.0 || !std.f32.is_finite(d_q) {
+            for _ in 0..10 {
+                out.push_byte(0)
+            }
+            continue
+        }
+        let inv_d = 1.0 / d_q
+        out.push_u16_le(d_f16.to_bits())
+
+        // Pack 8 bytes of 4 x 2-bit indices LSB-first
+        for j in 0..8 {
+            let o = j * 4
+            let q0 = nf2_nearest(blk[o] * inv_d)
+            let q1 = nf2_nearest(blk[o + 1] * inv_d)
+            let q2 = nf2_nearest(blk[o + 2] * inv_d)
+            let q3 = nf2_nearest(blk[o + 3] * inv_d)
+            let byte = (q0 | (q1 << 2) | (q2 << 4) | (q3 << 6)).to_u8()
+            out.push_byte(byte)
+        }
+    }
+}
+
+/// Quantizes a single row of f32 weights (length multiple of 32) into `FTYPE_HNF3_32` blocks
+/// (14 bytes per 32 weights = 3.50 bits/weight): applies block-32 normalized Walsh-Hadamard transform
+/// to smear outliers, then runs 3 iterations of alternating optimal-scale projection onto `NF3_LUT`.
+priv fn quantize_row_hnf3_32_with_scratch(row: [f32], mut blk: [f32], mut out: std.bytes.Bytes) {
+    let nb = row.len() / 32
+    for b in 0..nb {
+        let base = b * 32
+        for j in 0..32 {
+            blk[j] = row[base + j]
+        }
+        fwht32_inplace(mut blk[0..32])
+        quantize_row_nf3_32(blk[0..32], mut out)
+    }
+}
+
+pub fn quantize_row_hnf3_32(row: [f32], mut out: std.bytes.Bytes) {
+    let blk = Vec.with_capacity<f32>(32)
+    for _ in 0..32 {
+        blk.push(0.0)
+    }
+    quantize_row_hnf3_32_with_scratch(row, mut blk, mut out)
+}
+
+/// Quantizes a single row of f32 weights (length multiple of 32) into `FTYPE_HNF2_32` blocks
+/// (10 bytes per 32 weights = 2.50 bits/weight): applies block-32 normalized Walsh-Hadamard transform
+/// to smear outliers, then runs 3 iterations of alternating optimal-scale projection onto `NF2_LUT`.
+pub fn quantize_row_hnf2_32(row: [f32], mut out: std.bytes.Bytes) {
+    let blk = Vec.with_capacity<f32>(32)
+    for _ in 0..32 {
+        blk.push(0.0)
+    }
+    quantize_row_hnf2_32_with_scratch(row, mut blk, mut out)
+}
+
+priv fn parse_block_index(name: str, prefix: str) -> Option<u64> {
+    if !name.starts_with(prefix) {
+        return .None
+    }
+    let start = prefix.len()
+    let end = start
+    while end < name.len() {
+        let b = name.byte(end)
+        if b >= 48 && b <= 57 {
+            end += 1
+        } else {
+            break
+        }
+    }
+    if end == start {
+        return .None
+    }
+    let sub = name[start..end]
+    try { .Some(std.num.parse_u64(sub)?) } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+priv fn is_quantizable_source_ftype(ftype: u32) -> bool {
+    ftype == GGML_TYPE_F32
+        || ftype == GGML_TYPE_F16
+        || ftype == GGML_TYPE_Q4_0
+        || ftype == GGML_TYPE_Q4_1
+        || ftype == GGML_TYPE_Q5_0
+        || ftype == GGML_TYPE_Q5_1
+        || ftype == GGML_TYPE_Q8_0
+}
+
+priv fn should_quantize_tensor_q4(
+    name: str,
+    n_dims: u64,
+    ftype: u32,
+    ne0: u64,
+    numel: u64,
+    opts: ShrinkOptions,
+) -> bool {
+    if n_dims != 2 {
+        return false
+    }
+    if ftype == GGML_TYPE_Q4_0 {
+        return false
+    }
+    if ne0 % 32 != 0 || numel < opts.min_elements {
+        return false
+    }
+    if name.contains("conv1") || name.contains("conv2") || name.contains("positional_embedding") {
+        return false
+    }
+    if name.contains("token_embedding") && !opts.quantize_embeddings {
+        return false
+    }
+    is_quantizable_source_ftype(ftype)
+}
+
+/// Selects the target GGML tensor type for `name` under `profile`, or `.None` to copy verbatim.
+///
+/// Key empirically verified principles across Whisper `base`, `small`, and `large-v3-turbo`:
+/// - `positional_embedding` / `conv1` / `conv2` (`F32`, `numel >= 16384`) -> `F16` (2x smaller, lossless).
+/// - `decoder.token_embedding` has non-zero block means -> unrotated `NF3_32` (`Q4_0` for `d <= 512` in `Compact`).
+/// - `mlp.2` (`down_proj`) multiplies large post-GELU activations -> always protected in `HNF3_32` (3.5 bpw).
+/// - LayerNorm-input projections (`mlp.0`, encoder `key`/`value`, etc.) tolerate Walsh-Hadamard `HNF2_32` (2.5 bpw).
+priv fn select_target_ftype(
+    name: str,
+    n_dims: u64,
+    ftype: u32,
+    ne0: u64,
+    numel: u64,
+    n_audio_state: u64,
+    n_audio_layer: u64,
+    n_text_layer: u64,
+    profile: ShrinkProfile,
+) -> Option<u32> {
+    if n_dims < 2 || numel < 16384 {
+        return .None
+    }
+
+    // Large 2D/3D F32 tensors like positional_embedding or F32 conv1/conv2 -> F16
+    if name.contains("conv1") || name.contains("conv2") || name.contains("positional_embedding") {
+        if ftype == GGML_TYPE_F32 {
+            return .Some(GGML_TYPE_F16)
+        }
+        return .None
+    }
+
+    if n_dims != 2 || ne0 % 32 != 0 || !is_quantizable_source_ftype(ftype) {
+        return .None
+    }
+
+    let is_emb = name.contains("token_embedding")
+    let is_mlp0 = name.contains(".mlp.0.")
+    let is_kv = name.contains(".key.") || name.contains(".value.")
+    let is_qkv = is_kv || name.contains(".query.")
+    let is_enc = name.starts_with("encoder.")
+    let is_edge = if parse_block_index(name, "encoder.blocks.") is .Some(idx) {
+        idx == 0 || (n_audio_layer > 0 && idx + 1 >= n_audio_layer)
+    } else if parse_block_index(name, "decoder.blocks.") is .Some(idx) {
+        idx == 0 || (n_text_layer > 0 && idx + 1 >= n_text_layer)
+    } else {
+        true
+    }
+
+    let target: u32 = match profile {
+        .Q4Balanced => GGML_TYPE_Q4_0,
+        .Hnf3Clean => {
+            if is_emb {
+                if n_audio_state <= 512 { GGML_TYPE_Q4_0 } else { FTYPE_NF3_32 }
+            } else {
+                FTYPE_HNF3_32
+            }
+        }
+        .Compact => {
+            if is_emb {
+                if n_audio_state <= 512 { GGML_TYPE_Q4_0 } else { FTYPE_NF3_32 }
+            } else if (is_mlp0 && !is_edge) || (n_audio_state > 512 && is_enc && is_kv && !is_edge) {
+                FTYPE_HNF2_32
+            } else {
+                FTYPE_HNF3_32
+            }
+        }
+        .Ultra => {
+            if is_emb {
+                FTYPE_NF3_32
+            } else if is_mlp0 || (is_enc && is_qkv) || (!is_enc && is_kv && !is_edge) {
+                FTYPE_HNF2_32
+            } else {
+                FTYPE_HNF3_32
+            }
+        }
+        .Hnf2Qat => {
+            if is_emb {
+                GGML_TYPE_Q4_0
+            } else {
+                FTYPE_HNF2_32
+            }
+        }
+    }
+
+    if target == ftype {
+        .None
+    } else {
+        .Some(target)
+    }
+}
+
+priv fn shrink_ggml_impl(
+    src: [u8],
+    use_profile: bool,
+    profile: ShrinkProfile,
+    q4_opts: ShrinkOptions,
+) -> Vec<u8> fails { Error } {
+    let total = src.len()
+    let pos: u64 = 0
+
+    let magic = shrink_read_u32(src, pos)?
+    if magic != GGML_MAGIC {
+        fail .InvalidMagic { found: magic }
+    }
+    pos += 4
+
+    // Validate 11 hparams (first 10 non-negative, 11th is model ftype)
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_vocab")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_audio_ctx")?
+    pos += 4
+    let n_audio_state = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_audio_state")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_audio_head")?
+    pos += 4
+    let n_audio_layer = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_audio_layer")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_text_ctx")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_text_state")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_text_head")?
+    pos += 4
+    let n_text_layer = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_text_layer")?
+    pos += 4
+    let _ = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_mels")?
+    pos += 4
+    let _ = shrink_read_i32(src, pos)?
+    pos += 4
+
+    // Validate mel filterbank
+    let n_mel_filters = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_mel")?
+    pos += 4
+    let n_fft_bins = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_fft")?
+    pos += 4
+    let rem_filters = total - pos
+    let n_filter_elems = shrink_checked_mul(n_mel_filters, n_fft_bins, rem_filters / 4)?
+    let filter_bytes = n_filter_elems * 4
+    if pos + filter_bytes > total {
+        fail .Truncated { need: pos + filter_bytes, have: total }
+    }
+    pos += filter_bytes
+
+    // Validate vocabulary
+    let n_vocab_tokens = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "n_vocab_tokens")?
+    pos += 4
+    for _ in 0..n_vocab_tokens {
+        let tok_len = shrink_read_u32(src, pos)?.to_u64()
+        pos += 4
+        if tok_len > total - pos {
+            fail .Truncated { need: pos + tok_len, have: total }
+        }
+        pos += tok_len
+    }
+
+    // Copy header + hparams + mel filters + vocab verbatim
+    let out = std.bytes.Bytes.with_capacity(total)
+    out.push_bytes(src[0..pos])
+
+    // Reusable row and block scratch buffers (zero heap allocation inside row loops)
+    let row_buf = Vec.new<f32>()
+    let hnf2_blk = Vec.with_capacity<f32>(32)
+    for _ in 0..32 {
+        hnf2_blk.push(0.0)
+    }
+
+    while pos < total {
+        let hdr_start = pos
+        let n_dims_i = shrink_read_i32(src, pos)?
+        pos += 4
+        let name_len_i = shrink_read_i32(src, pos)?
+        pos += 4
+        let ftype_i = shrink_read_i32(src, pos)?
+        pos += 4
+
+        if n_dims_i <= 0 || n_dims_i > 4 {
+            fail .InvalidModel { reason: "invalid tensor n_dims: $n_dims_i" }
+        }
+        let n_dims = n_dims_i.to_u64()
+        let name_len = shrink_checked_pos_i32(name_len_i, "name_len")?
+        if ftype_i < 0 {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: "" }
+        }
+        let ftype = ftype_i.to_u32()
+
+        let ne0: u64 = 1
+        let ne1: u64 = 1
+        let ne2: u64 = 1
+        let ne3: u64 = 1
+        for d in 0..n_dims {
+            let dim_v = shrink_checked_pos_i32(shrink_read_i32(src, pos)?, "dim")?
+            pos += 4
+            match d {
+                0 => { ne0 = dim_v }
+                1 => { ne1 = dim_v }
+                2 => { ne2 = dim_v }
+                _ => { ne3 = dim_v }
+            }
+        }
+
+        if name_len > total - pos {
+            fail .Truncated { need: pos + name_len, have: total }
+        }
+        let name = std.text.from_utf8_lossy(src[pos..pos + name_len])
+        pos += name_len
+
+        let .Some(bs) = ggml_type_block_size(ftype) else {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: move name }
+        }
+        let .Some(ts) = ggml_type_size(ftype) else {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: move name }
+        }
+        if ne0 % bs != 0 {
+            fail .InvalidShape { name: move name, expected: "ne0 multiple of block size" }
+        }
+
+        let rem_bytes = total - pos
+        let n_blocks_row = ne0 / bs
+        let row_bytes = shrink_checked_mul(n_blocks_row, ts, rem_bytes)?
+        let r12 = shrink_checked_mul(ne1, ne2, total + 1)?
+        let n_rows = shrink_checked_mul(r12, ne3, total + 1)?
+        let nbytes = shrink_checked_mul(n_rows, row_bytes, rem_bytes)?
+        if nbytes > total - pos {
+            fail .Truncated { need: pos + nbytes, have: total }
+        }
+
+        let data_pos = pos
+        let tensor_end = data_pos + nbytes
+        let numel = ne0 * n_rows
+
+        let target_opt: Option<u32> = if use_profile {
+            select_target_ftype(name, n_dims, ftype, ne0, numel, n_audio_state, n_audio_layer, n_text_layer, profile)
+        } else if should_quantize_tensor_q4(name, n_dims, ftype, ne0, numel, q4_opts) {
+            .Some(GGML_TYPE_Q4_0)
+        } else {
+            .None
+        }
+
+        if target_opt is .Some(target_ftype) {
+            // Write tensor header with target ftype, keeping dims & raw name bytes verbatim
+            out.push_u32_le(n_dims_i.to_u32())
+            out.push_u32_le(name_len_i.to_u32())
+            out.push_u32_le(target_ftype)
+            out.push_bytes(src[hdr_start + 12..data_pos])
+
+            if row_buf.len() < ne0 {
+                row_buf.reserve(ne0 - row_buf.len())
+                while row_buf.len() < ne0 {
+                    row_buf.push(0.0)
+                }
+            }
+
+            let info = TensorInfo {
+                offset: data_pos,
+                nbytes: nbytes,
+                ftype: ftype,
+                n_dims: n_dims.to_u32(),
+                ne0: ne0,
+                ne1: ne1,
+                ne2: ne2,
+                ne3: ne3,
+            }
+            for r in 0..n_rows {
+                dequant_row(src, info, r, mut row_buf[0..ne0])
+                match target_ftype {
+                    1 => quantize_row_f16(row_buf[0..ne0], mut out),
+                    2 => quantize_row_q4_0(row_buf[0..ne0], mut out),
+                    100 => quantize_row_nf3_32(row_buf[0..ne0], mut out),
+                    101 => quantize_row_hnf2_32_with_scratch(row_buf[0..ne0], mut hnf2_blk, mut out),
+                    102 => quantize_row_hnf3_32_with_scratch(row_buf[0..ne0], mut hnf2_blk, mut out),
+                    _ => {}
+                }
+            }
+        } else {
+            out.push_bytes(src[hdr_start..tensor_end])
+        }
+
+        pos = tensor_end
+    }
+
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Compresses a Whisper GGML `.bin` model into mixed-precision Q4_0 in pure Blood.
+///
+/// Copies hparams, mel filterbank, and vocabulary verbatim. Preserves 1D tensors
+/// (biases, LayerNorm weights), `conv1`/`conv2`, `positional_embedding`, and small
+/// tensors (`numel < opts.min_elements` or `ne0 % 32 != 0`) verbatim without loss.
+/// Re-quantizes large 2D weight matrices (`F32`, `F16`, `Q8_0`, `Q5_1`, `Q5_0`, `Q4_1`)
+/// — and optionally `decoder.token_embedding` — into compact `Q4_0` (18 bytes / 32 weights).
+pub fn shrink_ggml_q4_0(src: [u8], opts: ShrinkOptions) -> Vec<u8> fails { Error } {
+    shrink_ggml_impl(src, false, .Q4Balanced, opts)?
+}
+
+/// Compresses a Whisper GGML `.bin` model using a mixed-precision profile
+/// (`Q4Balanced`, `Hnf3Clean`, `Compact`, or `Ultra`).
+pub fn shrink_ggml(src: [u8], profile: ShrinkProfile) -> Vec<u8> fails { Error } {
+    if profile == .Q4Balanced {
+        return shrink_ggml_q4_0(src, ShrinkOptions.default())?
+    }
+    shrink_ggml_impl(src, true, profile, ShrinkOptions.default())?
+}

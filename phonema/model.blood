@@ -1,0 +1,1342 @@
+namespace phonema
+
+pub struct SpecialTokens {
+    pub is_multilingual: bool
+    pub num_languages: u64
+    pub eot: u64
+    pub sot: u64
+    pub translate: u64
+    pub transcribe: u64
+    pub solm: u64
+    pub prev: u64
+    pub nosp: u64
+    pub not: u64
+    pub beg: u64
+}
+
+pub struct EncoderLayer {
+    pub attn_ln_w: Vec<f32>
+    pub attn_ln_b: Vec<f32>
+    pub attn_q_w: TensorInfo
+    pub attn_q_b: Vec<f32>
+    pub attn_k_w: TensorInfo
+    pub attn_v_w: TensorInfo
+    pub attn_v_b: Vec<f32>
+    pub attn_out_w: TensorInfo
+    pub attn_out_b: Vec<f32>
+    pub mlp_ln_w: Vec<f32>
+    pub mlp_ln_b: Vec<f32>
+    pub mlp_0_w: TensorInfo
+    pub mlp_0_b: Vec<f32>
+    pub mlp_2_w: TensorInfo
+    pub mlp_2_b: Vec<f32>
+}
+
+pub struct DecoderLayer {
+    pub attn_ln_w: Vec<f32>
+    pub attn_ln_b: Vec<f32>
+    pub attn_q_w: TensorInfo
+    pub attn_q_b: Vec<f32>
+    pub attn_k_w: TensorInfo
+    pub attn_v_w: TensorInfo
+    pub attn_v_b: Vec<f32>
+    pub attn_out_w: TensorInfo
+    pub attn_out_b: Vec<f32>
+    pub cross_attn_ln_w: Vec<f32>
+    pub cross_attn_ln_b: Vec<f32>
+    pub cross_attn_q_w: TensorInfo
+    pub cross_attn_q_b: Vec<f32>
+    pub cross_attn_k_w: TensorInfo
+    pub cross_attn_v_w: TensorInfo
+    pub cross_attn_v_b: Vec<f32>
+    pub cross_attn_out_w: TensorInfo
+    pub cross_attn_out_b: Vec<f32>
+    pub mlp_ln_w: Vec<f32>
+    pub mlp_ln_b: Vec<f32>
+    pub mlp_0_w: TensorInfo
+    pub mlp_0_b: Vec<f32>
+    pub mlp_2_w: TensorInfo
+    pub mlp_2_b: Vec<f32>
+}
+
+pub struct WhisperModel {
+    pub file: GgmlFile
+    pub tokens: SpecialTokens
+    pub e_conv1_w: TensorInfo
+    pub e_conv1_b: Vec<f32>
+    pub e_conv2_w: TensorInfo
+    pub e_conv2_b: Vec<f32>
+    pub e_pos_emb: Vec<f32>
+    pub e_layers: Vec<EncoderLayer>
+    pub e_ln_post_w: Vec<f32>
+    pub e_ln_post_b: Vec<f32>
+    pub d_tok_emb_w: TensorInfo
+    pub d_pos_emb: Vec<f32>
+    pub d_layers: Vec<DecoderLayer>
+    pub d_ln_w: Vec<f32>
+    pub d_ln_b: Vec<f32>
+}
+
+pub struct TranscribeOptions {
+    /// Language code ("en", "it", ...) or "auto" for automatic language detection.
+    pub lang: str
+    /// If true, emit <|translate|> instead of <|transcribe|> (translates speech to English).
+    pub translate_to_en: bool
+    /// If true, emit timestamped segments; if false, decode with <|notimestamps|>.
+    pub timestamps: bool
+    /// Maximum tokens to generate per 30-second chunk (0 = default n_text_ctx - 4).
+    pub max_tokens: u64
+    /// Optional encoder context override (0 = full n_audio_ctx, or dynamic when dynamic_audio_ctx is true).
+    pub audio_ctx: u64
+    /// If true and audio_ctx == 0 (on 80-mel v1/v2 models), shrink encoder context for short audio clips.
+    /// Automatically disabled on 128-mel v3 / large-v3-turbo models unless `audio_ctx` is explicitly set.
+    pub dynamic_audio_ctx: bool
+}
+
+pub fn TranscribeOptions.default() -> TranscribeOptions {
+    TranscribeOptions {
+        lang: "auto",
+        translate_to_en: false,
+        timestamps: true,
+        max_tokens: 0,
+        audio_ctx: 0,
+        dynamic_audio_ctx: false,
+    }
+}
+
+pub struct Segment {
+    pub start_ms: u64
+    pub end_ms: u64
+    pub text: str
+}
+
+pub struct TranscribeResult {
+    pub text: str
+    pub detected_lang: str
+    pub segments: Vec<Segment>
+}
+
+pub fn resolve_special_tokens(n_vocab: u64) -> SpecialTokens {
+    let is_multi = n_vocab >= 51865
+    if !is_multi {
+        return SpecialTokens {
+            is_multilingual: false,
+            num_languages: 1,
+            eot: 50256,
+            sot: 50257,
+            translate: 50357,
+            transcribe: 50358,
+            solm: 50359,
+            prev: 50360,
+            nosp: 50361,
+            not: 50362,
+            beg: 50363,
+        }
+    }
+    let num_langs = n_vocab - 51766
+    let dt = if num_langs >= 98 { num_langs - 98 } else { 0 }
+    SpecialTokens {
+        is_multilingual: true,
+        num_languages: num_langs,
+        eot: 50257,
+        sot: 50258,
+        translate: 50357 + dt,
+        transcribe: 50358 + dt,
+        solm: 50359 + dt,
+        prev: 50360 + dt,
+        nosp: 50361 + dt,
+        not: 50362 + dt,
+        beg: 50363 + dt,
+    }
+}
+
+priv fn get_tensor(file: GgmlFile, name: str) -> TensorInfo fails { Error } {
+    if file.tensors.lookup(name) is .Some(info) {
+        info
+    } else {
+        fail .MissingTensor { name: name.clone() }
+    }
+}
+
+priv fn get_f32_vec(file: GgmlFile, name: str) -> Vec<f32> fails { Error } {
+    let info = get_tensor(file, name)?
+    read_f32_tensor(file.data, info)
+}
+
+priv fn reshape_conv_weight(info: TensorInfo, name: str) -> TensorInfo fails { Error } {
+    if info.n_dims != 3 {
+        fail .InvalidShape { name: name.clone(), expected: "3D conv weight (k, ic, oc)" }
+    }
+    let flat_in = info.ne0 * info.ne1
+    let .Some(bs) = ggml_type_block_size(info.ftype) else {
+        fail .UnsupportedTensorType { ftype: info.ftype.to_i32(), name: name.clone() }
+    }
+    if flat_in % bs != 0 {
+        fail .InvalidShape { name: name.clone(), expected: "conv k*ic divisible by block size" }
+    }
+    TensorInfo {
+        offset: info.offset,
+        nbytes: info.nbytes,
+        ftype: info.ftype,
+        n_dims: 2,
+        ne0: flat_in,
+        ne1: info.ne2,
+        ne2: 1,
+        ne3: 1,
+    }
+}
+
+pub fn load_model(move data: Vec<u8>) -> WhisperModel fails { Error } {
+    let raw = if is_compressed_model(data) {
+        decompress_model(data)?
+    } else {
+        move data
+    }
+    let file = parse_ggml(move raw)?
+    let hp = file.hparams
+    if hp.n_audio_head == 0 || hp.n_text_head == 0 {
+        fail .InvalidModel { reason: "zero attention heads" }
+    }
+    if hp.n_audio_state % hp.n_audio_head != 0 || hp.n_text_state % hp.n_text_head != 0 {
+        fail .InvalidModel { reason: "hidden state not divisible by head count" }
+    }
+
+    let tokens = resolve_special_tokens(hp.n_vocab)
+
+    let e_conv1_w = reshape_conv_weight(get_tensor(file, "encoder.conv1.weight")?, "encoder.conv1.weight")?
+    let e_conv1_b = get_f32_vec(file, "encoder.conv1.bias")?
+    let e_conv2_w = reshape_conv_weight(get_tensor(file, "encoder.conv2.weight")?, "encoder.conv2.weight")?
+    let e_conv2_b = get_f32_vec(file, "encoder.conv2.bias")?
+    let e_pos_emb = get_f32_vec(file, "encoder.positional_embedding")?
+    let e_ln_post_w = get_f32_vec(file, "encoder.ln_post.weight")?
+    let e_ln_post_b = get_f32_vec(file, "encoder.ln_post.bias")?
+
+    let e_layers = Vec.with_capacity<EncoderLayer>(hp.n_audio_layer)
+    for i in 0..hp.n_audio_layer {
+        let p = "encoder.blocks.$i"
+        let layer = EncoderLayer {
+            attn_ln_w: get_f32_vec(file, "$p.attn_ln.weight")?,
+            attn_ln_b: get_f32_vec(file, "$p.attn_ln.bias")?,
+            attn_q_w: get_tensor(file, "$p.attn.query.weight")?,
+            attn_q_b: get_f32_vec(file, "$p.attn.query.bias")?,
+            attn_k_w: get_tensor(file, "$p.attn.key.weight")?,
+            attn_v_w: get_tensor(file, "$p.attn.value.weight")?,
+            attn_v_b: get_f32_vec(file, "$p.attn.value.bias")?,
+            attn_out_w: get_tensor(file, "$p.attn.out.weight")?,
+            attn_out_b: get_f32_vec(file, "$p.attn.out.bias")?,
+            mlp_ln_w: get_f32_vec(file, "$p.mlp_ln.weight")?,
+            mlp_ln_b: get_f32_vec(file, "$p.mlp_ln.bias")?,
+            mlp_0_w: get_tensor(file, "$p.mlp.0.weight")?,
+            mlp_0_b: get_f32_vec(file, "$p.mlp.0.bias")?,
+            mlp_2_w: get_tensor(file, "$p.mlp.2.weight")?,
+            mlp_2_b: get_f32_vec(file, "$p.mlp.2.bias")?,
+        }
+        e_layers.push(move layer)
+    }
+
+    let d_tok_emb_w = get_tensor(file, "decoder.token_embedding.weight")?
+    let d_pos_emb = get_f32_vec(file, "decoder.positional_embedding")?
+    let d_ln_w = get_f32_vec(file, "decoder.ln.weight")?
+    let d_ln_b = get_f32_vec(file, "decoder.ln.bias")?
+
+    let d_layers = Vec.with_capacity<DecoderLayer>(hp.n_text_layer)
+    for i in 0..hp.n_text_layer {
+        let p = "decoder.blocks.$i"
+        let layer = DecoderLayer {
+            attn_ln_w: get_f32_vec(file, "$p.attn_ln.weight")?,
+            attn_ln_b: get_f32_vec(file, "$p.attn_ln.bias")?,
+            attn_q_w: get_tensor(file, "$p.attn.query.weight")?,
+            attn_q_b: get_f32_vec(file, "$p.attn.query.bias")?,
+            attn_k_w: get_tensor(file, "$p.attn.key.weight")?,
+            attn_v_w: get_tensor(file, "$p.attn.value.weight")?,
+            attn_v_b: get_f32_vec(file, "$p.attn.value.bias")?,
+            attn_out_w: get_tensor(file, "$p.attn.out.weight")?,
+            attn_out_b: get_f32_vec(file, "$p.attn.out.bias")?,
+            cross_attn_ln_w: get_f32_vec(file, "$p.cross_attn_ln.weight")?,
+            cross_attn_ln_b: get_f32_vec(file, "$p.cross_attn_ln.bias")?,
+            cross_attn_q_w: get_tensor(file, "$p.cross_attn.query.weight")?,
+            cross_attn_q_b: get_f32_vec(file, "$p.cross_attn.query.bias")?,
+            cross_attn_k_w: get_tensor(file, "$p.cross_attn.key.weight")?,
+            cross_attn_v_w: get_tensor(file, "$p.cross_attn.value.weight")?,
+            cross_attn_v_b: get_f32_vec(file, "$p.cross_attn.value.bias")?,
+            cross_attn_out_w: get_tensor(file, "$p.cross_attn.out.weight")?,
+            cross_attn_out_b: get_f32_vec(file, "$p.cross_attn.out.bias")?,
+            mlp_ln_w: get_f32_vec(file, "$p.mlp_ln.weight")?,
+            mlp_ln_b: get_f32_vec(file, "$p.mlp_ln.bias")?,
+            mlp_0_w: get_tensor(file, "$p.mlp.0.weight")?,
+            mlp_0_b: get_f32_vec(file, "$p.mlp.0.bias")?,
+            mlp_2_w: get_tensor(file, "$p.mlp.2.weight")?,
+            mlp_2_b: get_f32_vec(file, "$p.mlp.2.bias")?,
+        }
+        d_layers.push(move layer)
+    }
+
+    WhisperModel {
+        file: move file,
+        tokens: move tokens,
+        e_conv1_w: e_conv1_w,
+        e_conv1_b: move e_conv1_b,
+        e_conv2_w: e_conv2_w,
+        e_conv2_b: move e_conv2_b,
+        e_pos_emb: move e_pos_emb,
+        e_layers: move e_layers,
+        e_ln_post_w: move e_ln_post_w,
+        e_ln_post_b: move e_ln_post_b,
+        d_tok_emb_w: d_tok_emb_w,
+        d_pos_emb: move d_pos_emb,
+        d_layers: move d_layers,
+        d_ln_w: move d_ln_w,
+        d_ln_b: move d_ln_b,
+    }
+}
+
+priv fn zeros_f32(n: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n)
+    for _ in 0..n {
+        v.push(0.0)
+    }
+    v
+}
+
+/// Build im2col for conv1: mel is [n_mels, N_FRAMES], output is [n_mel_frames, n_mels * 3].
+/// Kernel size = 3, stride = 1, pad = 1.
+priv fn build_conv1_im2col(mel: [f32], n_mels: u64, n_mel_frames: u64) -> Vec<f32> {
+    let in_dim = n_mels * 3
+    let col = zeros_f32(n_mel_frames * in_dim)
+    for t in 0..n_mel_frames {
+        let row_off = t * in_dim
+        for ic in 0..n_mels {
+            let m_off = ic * N_FRAMES
+            let c_off = row_off + ic * 3
+            if t > 0 {
+                col[c_off] = mel[m_off + t - 1]
+            }
+            col[c_off + 1] = mel[m_off + t]
+            if t + 1 < N_FRAMES {
+                col[c_off + 2] = mel[m_off + t + 1]
+            }
+        }
+    }
+    col
+}
+
+/// Build im2col for conv2: h1 is [n_mel_frames, n_state], output is [enc_ctx, n_state * 3].
+/// Kernel size = 3, stride = 2, pad = 1.
+priv fn build_conv2_im2col(h1: [f32], n_mel_frames: u64, enc_ctx: u64, n_state: u64) -> Vec<f32> {
+    let in_dim = n_state * 3
+    let col = zeros_f32(enc_ctx * in_dim)
+    for t in 0..enc_ctx {
+        let row_off = t * in_dim
+        let center = t * 2
+        let has_prev = center > 0
+        let has_next = center + 1 < n_mel_frames
+        let prev_off = if has_prev { (center - 1) * n_state } else { 0 }
+        let cur_off = center * n_state
+        let next_off = if has_next { (center + 1) * n_state } else { 0 }
+        for ic in 0..n_state {
+            let c_off = row_off + ic * 3
+            if has_prev {
+                col[c_off] = h1[prev_off + ic]
+            }
+            col[c_off + 1] = h1[cur_off + ic]
+            if has_next {
+                col[c_off + 2] = h1[next_off + ic]
+            }
+        }
+    }
+    col
+}
+
+priv fn compute_enc_ctx(hp: HParams, chunk_samples: u64, opts: TranscribeOptions) -> u64 {
+    if opts.audio_ctx > 0 {
+        return if opts.audio_ctx > hp.n_audio_ctx { hp.n_audio_ctx } else { opts.audio_ctx }
+    }
+    if opts.dynamic_audio_ctx && hp.n_mels < 128 {
+        // Each encoder position represents 20ms (320 samples at 16 kHz)
+        let audio_enc_frames = (chunk_samples + 319) / 320
+        let padded = audio_enc_frames + 64
+        let aligned = ((padded + 31) / 32) * 32
+        let with_min = if aligned < 192 { 192 } else { aligned }
+        return if with_min > hp.n_audio_ctx { hp.n_audio_ctx } else { with_min }
+    }
+    hp.n_audio_ctx
+}
+
+/// Runs the Whisper encoder sequentially, returning [enc_ctx, n_audio_state].
+priv fn encode_seq(model: WhisperModel, mel: [f32], enc_ctx: u64) -> Vec<f32> {
+    let hp = model.file.hparams
+    let n_state = hp.n_audio_state
+    let n_head = hp.n_audio_head
+    let d_head = n_state / n_head
+    let n_mlp = model.e_layers[0].mlp_0_w.ne1
+    let n_mel_frames = enc_ctx * 2
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    // Conv1 + GELU
+    let col1 = build_conv1_im2col(mel, hp.n_mels, n_mel_frames)
+    let h1 = zeros_f32(n_mel_frames * n_state)
+    linear_proj(col1, data, model.e_conv1_w, model.e_conv1_b, true, mut h1, n_mel_frames)
+    gelu_inplace(mut h1)
+
+    // Conv2 + GELU + positional embedding
+    let col2 = build_conv2_im2col(h1, n_mel_frames, enc_ctx, n_state)
+    let x = zeros_f32(enc_ctx * n_state)
+    linear_proj(col2, data, model.e_conv2_w, model.e_conv2_b, true, mut x, enc_ctx)
+    gelu_inplace(mut x)
+    add_inplace(mut x, model.e_pos_emb[0..enc_ctx * n_state])
+
+    // Reusable layer buffers
+    let norm_buf = zeros_f32(enc_ctx * n_state)
+    let q_buf = zeros_f32(enc_ctx * n_state)
+    let k_buf = zeros_f32(enc_ctx * n_state)
+    let v_buf = zeros_f32(enc_ctx * n_state)
+    let q_h = zeros_f32(enc_ctx * n_state)
+    let k_h = zeros_f32(enc_ctx * n_state)
+    let v_h = zeros_f32(enc_ctx * n_state)
+    let attn_h = zeros_f32(enc_ctx * n_state)
+    let attn_merged = zeros_f32(enc_ctx * n_state)
+    let proj_buf = zeros_f32(enc_ctx * n_state)
+    let mlp_buf = zeros_f32(enc_ctx * n_mlp)
+
+    for il in 0..hp.n_audio_layer {
+        let layer = model.e_layers[il]
+        // Self-attention
+        layer_norm(x, layer.attn_ln_w, layer.attn_ln_b, mut norm_buf, enc_ctx, n_state)
+        linear_proj(norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut q_buf, enc_ctx)
+        linear_proj(norm_buf, data, layer.attn_k_w, empty_bias, false, mut k_buf, enc_ctx)
+        linear_proj(norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut v_buf, enc_ctx)
+
+        split_heads(q_buf, mut q_h, enc_ctx, n_head, d_head)
+        split_heads(k_buf, mut k_h, enc_ctx, n_head, d_head)
+        split_heads(v_buf, mut v_h, enc_ctx, n_head, d_head)
+
+        encoder_self_attn(q_h, k_h, v_h, mut attn_h, enc_ctx, n_head, d_head)
+        merge_heads(attn_h, mut attn_merged, enc_ctx, n_head, d_head)
+
+        linear_proj(attn_merged, data, layer.attn_out_w, layer.attn_out_b, true, mut proj_buf, enc_ctx)
+        add_inplace(mut x, proj_buf)
+
+        // Feed-forward MLP
+        layer_norm(x, layer.mlp_ln_w, layer.mlp_ln_b, mut norm_buf, enc_ctx, n_state)
+        linear_proj(norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut mlp_buf, enc_ctx)
+        gelu_inplace(mut mlp_buf)
+        linear_proj(mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut proj_buf, enc_ctx)
+        add_inplace(mut x, proj_buf)
+    }
+
+    // Final LayerNorm
+    layer_norm(x, model.e_ln_post_w, model.e_ln_post_b, mut norm_buf, enc_ctx, n_state)
+    norm_buf
+}
+
+/// Runs the Whisper encoder in parallel using std.tasks.Tasks, returning [enc_ctx, n_audio_state].
+priv fn encode_par(model: WhisperModel, mel: [f32], enc_ctx: u64) -> Vec<f32> needs { std.tasks.Tasks } {
+    let hp = model.file.hparams
+    let n_state = hp.n_audio_state
+    let n_head = hp.n_audio_head
+    let d_head = n_state / n_head
+    let n_mlp = model.e_layers[0].mlp_0_w.ne1
+    let n_mel_frames = enc_ctx * 2
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    // Conv1 + GELU
+    let col1 = build_conv1_im2col(mel, hp.n_mels, n_mel_frames)
+    let h1 = zeros_f32(n_mel_frames * n_state)
+    linear_proj_par(col1, data, model.e_conv1_w, model.e_conv1_b, true, mut h1, n_mel_frames)
+    gelu_inplace(mut h1)
+
+    // Conv2 + GELU + positional embedding
+    let col2 = build_conv2_im2col(h1, n_mel_frames, enc_ctx, n_state)
+    let x = zeros_f32(enc_ctx * n_state)
+    linear_proj_par(col2, data, model.e_conv2_w, model.e_conv2_b, true, mut x, enc_ctx)
+    gelu_inplace(mut x)
+    add_inplace(mut x, model.e_pos_emb[0..enc_ctx * n_state])
+
+    let norm_buf = zeros_f32(enc_ctx * n_state)
+    let q_buf = zeros_f32(enc_ctx * n_state)
+    let k_buf = zeros_f32(enc_ctx * n_state)
+    let v_buf = zeros_f32(enc_ctx * n_state)
+    let q_h = zeros_f32(enc_ctx * n_state)
+    let k_h = zeros_f32(enc_ctx * n_state)
+    let v_h = zeros_f32(enc_ctx * n_state)
+    let attn_h = zeros_f32(enc_ctx * n_state)
+    let attn_merged = zeros_f32(enc_ctx * n_state)
+    let proj_buf = zeros_f32(enc_ctx * n_state)
+    let mlp_buf = zeros_f32(enc_ctx * n_mlp)
+
+    for il in 0..hp.n_audio_layer {
+        let layer = model.e_layers[il]
+        layer_norm(x, layer.attn_ln_w, layer.attn_ln_b, mut norm_buf, enc_ctx, n_state)
+        linear_proj_par(norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut q_buf, enc_ctx)
+        linear_proj_par(norm_buf, data, layer.attn_k_w, empty_bias, false, mut k_buf, enc_ctx)
+        linear_proj_par(norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut v_buf, enc_ctx)
+
+        split_heads(q_buf, mut q_h, enc_ctx, n_head, d_head)
+        split_heads(k_buf, mut k_h, enc_ctx, n_head, d_head)
+        split_heads(v_buf, mut v_h, enc_ctx, n_head, d_head)
+
+        encoder_self_attn_par(q_h, k_h, v_h, mut attn_h, enc_ctx, n_head, d_head)
+        merge_heads(attn_h, mut attn_merged, enc_ctx, n_head, d_head)
+
+        linear_proj_par(attn_merged, data, layer.attn_out_w, layer.attn_out_b, true, mut proj_buf, enc_ctx)
+        add_inplace(mut x, proj_buf)
+
+        layer_norm(x, layer.mlp_ln_w, layer.mlp_ln_b, mut norm_buf, enc_ctx, n_state)
+        linear_proj_par(norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut mlp_buf, enc_ctx)
+        gelu_inplace(mut mlp_buf)
+        linear_proj_par(mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut proj_buf, enc_ctx)
+        add_inplace(mut x, proj_buf)
+    }
+
+    layer_norm(x, model.e_ln_post_w, model.e_ln_post_b, mut norm_buf, enc_ctx, n_state)
+    norm_buf
+}
+
+struct CrossKvCache {
+    // [n_text_layer * enc_ctx * n_text_state]
+    k: Vec<f32>
+    v: Vec<f32>
+    enc_ctx: u64
+}
+
+priv fn precompute_cross_kv_seq(model: WhisperModel, enc_out: [f32], enc_ctx: u64) -> CrossKvCache {
+    let hp = model.file.hparams
+    let n_layer = hp.n_text_layer
+    let n_state = hp.n_text_state
+    let layer_elems = enc_ctx * n_state
+    let k_all = zeros_f32(n_layer * layer_elems)
+    let v_all = zeros_f32(n_layer * layer_elems)
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    for il in 0..n_layer {
+        let layer = model.d_layers[il]
+        let off = il * layer_elems
+        linear_proj(enc_out, data, layer.cross_attn_k_w, empty_bias, false, mut k_all[off..off + layer_elems], enc_ctx)
+        linear_proj(enc_out, data, layer.cross_attn_v_w, layer.cross_attn_v_b, true, mut v_all[off..off + layer_elems], enc_ctx)
+    }
+
+    CrossKvCache { k: move k_all, v: move v_all, enc_ctx: enc_ctx }
+}
+
+priv fn precompute_cross_kv_par(model: WhisperModel, enc_out: [f32], enc_ctx: u64) -> CrossKvCache needs { std.tasks.Tasks } {
+    let hp = model.file.hparams
+    let n_layer = hp.n_text_layer
+    let n_state = hp.n_text_state
+    let layer_elems = enc_ctx * n_state
+    let k_all = zeros_f32(n_layer * layer_elems)
+    let v_all = zeros_f32(n_layer * layer_elems)
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    for il in 0..n_layer {
+        let layer = model.d_layers[il]
+        let off = il * layer_elems
+        linear_proj_par(enc_out, data, layer.cross_attn_k_w, empty_bias, false, mut k_all[off..off + layer_elems], enc_ctx)
+        linear_proj_par(enc_out, data, layer.cross_attn_v_w, layer.cross_attn_v_b, true, mut v_all[off..off + layer_elems], enc_ctx)
+    }
+
+    CrossKvCache { k: move k_all, v: move v_all, enc_ctx: enc_ctx }
+}
+
+struct DecoderState {
+    self_k: Vec<f32>
+    self_v: Vec<f32>
+    x: Vec<f32>
+    norm_buf: Vec<f32>
+    q: Vec<f32>
+    attn_out: Vec<f32>
+    proj: Vec<f32>
+    mlp_buf: Vec<f32>
+    scores: Vec<f32>
+    logits: Vec<f32>
+}
+
+priv fn init_decoder_state(model: WhisperModel, enc_ctx: u64) -> DecoderState {
+    let hp = model.file.hparams
+    let n_state = hp.n_text_state
+    let n_mlp = model.d_layers[0].mlp_0_w.ne1
+    let kv_elems = hp.n_text_layer * hp.n_text_ctx * n_state
+    let max_scores = if enc_ctx > hp.n_text_ctx { enc_ctx } else { hp.n_text_ctx }
+    DecoderState {
+        self_k: zeros_f32(kv_elems),
+        self_v: zeros_f32(kv_elems),
+        x: zeros_f32(n_state),
+        norm_buf: zeros_f32(n_state),
+        q: zeros_f32(n_state),
+        attn_out: zeros_f32(n_state),
+        proj: zeros_f32(n_state),
+        mlp_buf: zeros_f32(n_mlp),
+        scores: zeros_f32(max_scores),
+        logits: zeros_f32(hp.n_vocab),
+    }
+}
+
+/// Runs one decoder step for `token_id` at position `pos`, updating self-attention KV cache.
+/// If `compute_logits` is true, populates `st.logits[0..n_vocab]`.
+priv fn decode_step_seq(
+    model: WhisperModel,
+    cross: CrossKvCache,
+    mut st: DecoderState,
+    token_id: u64,
+    pos: u64,
+    compute_logits: bool,
+) {
+    let hp = model.file.hparams
+    let n_state = hp.n_text_state
+    let n_head = hp.n_text_head
+    let d_head = n_state / n_head
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    // Token embedding + positional embedding
+    dequant_row(data, model.d_tok_emb_w, token_id, mut st.x)
+    let pos_off = pos * n_state
+    for j in 0..n_state {
+        st.x[j] += model.d_pos_emb[pos_off + j]
+    }
+
+    let kv_len = pos + 1
+    let cross_layer_elems = cross.enc_ctx * n_state
+    let self_layer_elems = hp.n_text_ctx * n_state
+
+    for il in 0..hp.n_text_layer {
+        let layer = model.d_layers[il]
+        let self_base = il * self_layer_elems
+        let self_pos_off = self_base + pos * n_state
+
+        // Self-attention
+        layer_norm(st.x, layer.attn_ln_w, layer.attn_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q)
+        matvec_proj(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state])
+        matvec_proj(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state])
+
+        single_query_mha(st.q, st.self_k, st.self_v, self_base, kv_len, n_head, d_head, mut st.scores, mut st.attn_out)
+        matvec_proj(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+
+        // Cross-attention
+        layer_norm(st.x, layer.cross_attn_ln_w, layer.cross_attn_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q)
+        let cross_base = il * cross_layer_elems
+        single_query_mha(st.q, cross.k, cross.v, cross_base, cross.enc_ctx, n_head, d_head, mut st.scores, mut st.attn_out)
+        matvec_proj(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+
+        // MLP
+        layer_norm(st.x, layer.mlp_ln_w, layer.mlp_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf)
+        gelu_inplace(mut st.mlp_buf)
+        matvec_proj(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+    }
+
+    if compute_logits {
+        layer_norm(st.x, model.d_ln_w, model.d_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits)
+    }
+}
+
+priv fn decode_step_par(
+    model: WhisperModel,
+    cross: CrossKvCache,
+    mut st: DecoderState,
+    token_id: u64,
+    pos: u64,
+    compute_logits: bool,
+) needs { std.tasks.Tasks } {
+    let hp = model.file.hparams
+    let n_state = hp.n_text_state
+    let n_head = hp.n_text_head
+    let d_head = n_state / n_head
+    let data: [u8] = model.file.data
+    let empty_bias: [f32] = []
+
+    dequant_row(data, model.d_tok_emb_w, token_id, mut st.x)
+    let pos_off = pos * n_state
+    for j in 0..n_state {
+        st.x[j] += model.d_pos_emb[pos_off + j]
+    }
+
+    let kv_len = pos + 1
+    let cross_layer_elems = cross.enc_ctx * n_state
+    let self_layer_elems = hp.n_text_ctx * n_state
+
+    for il in 0..hp.n_text_layer {
+        let layer = model.d_layers[il]
+        let self_base = il * self_layer_elems
+        let self_pos_off = self_base + pos * n_state
+
+        layer_norm(st.x, layer.attn_ln_w, layer.attn_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj_par(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q)
+        matvec_proj_par(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state])
+        matvec_proj_par(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state])
+
+        single_query_mha(st.q, st.self_k, st.self_v, self_base, kv_len, n_head, d_head, mut st.scores, mut st.attn_out)
+        matvec_proj_par(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+
+        layer_norm(st.x, layer.cross_attn_ln_w, layer.cross_attn_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj_par(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q)
+        let cross_base = il * cross_layer_elems
+        single_query_mha(st.q, cross.k, cross.v, cross_base, cross.enc_ctx, n_head, d_head, mut st.scores, mut st.attn_out)
+        matvec_proj_par(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+
+        layer_norm(st.x, layer.mlp_ln_w, layer.mlp_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj_par(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf)
+        gelu_inplace(mut st.mlp_buf)
+        matvec_proj_par(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj)
+        add_inplace(mut st.x, st.proj)
+    }
+
+    if compute_logits {
+        layer_norm(st.x, model.d_ln_w, model.d_ln_b, mut st.norm_buf, 1, n_state)
+        matvec_proj_par(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits)
+    }
+}
+
+/// Detokenizes a sequence of non-special Whisper BPE token IDs into a UTF-8 string.
+pub fn detokenize(model: WhisperModel, token_ids: [u64]) -> str {
+    let raw = Vec.with_capacity<u8>(token_ids.len() * 4)
+    let n_toks = model.file.n_vocab_tokens
+    for i in 0..token_ids.len() {
+        let tid = token_ids[i]
+        if tid < n_toks {
+            let start = model.file.vocab_offsets[tid]
+            let end = model.file.vocab_offsets[tid + 1]
+            for b in start..end {
+                raw.push(model.file.vocab_bytes[b])
+            }
+        }
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Detects trailing repetition loops in recently generated non-timestamp tokens.
+/// Returns the number of trailing duplicate tokens to truncate, or `0` if no loop is detected:
+/// - Period `1..=4` repeated 3x consecutively (`3 * p` tokens) -> truncates `2 * p` duplicate tokens.
+/// - Period `5..=48` repeated 2x consecutively (`2 * p` tokens) -> truncates `p` duplicate tokens.
+priv fn detect_loop(tokens: [u64]) -> u64 {
+    let n = tokens.len()
+    // 1. Short period (p = 1..=4) repeated 3x consecutively
+    for p in 1..=4 {
+        if n >= p * 3 {
+            let matches = for k in 0..(p * 2) {
+                if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matches {
+                return p * 2
+            }
+        }
+    }
+    // 2. Phrase/sentence period (p = 5..=48) repeated 2x consecutively
+    for p in 5..=48 {
+        if n >= p * 2 {
+            let matches = for k in 0..p {
+                if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matches {
+                return p
+            }
+        }
+    }
+    0
+}
+
+priv fn truncate_loop_tail(mut pending: Vec<u64>, dup_len: u64) {
+    let trim = if dup_len < pending.len() { dup_len } else { pending.len() }
+    for _ in 0..trim {
+        let _ = pending.pop() catch { NotFound { .. } => 0 }
+    }
+}
+
+/// Picks the next token using Whisper's timestamp grammar rules.
+/// `phase`: 0 = ExpectStartTs, 1 = ExpectTextAfterStartTs, 2 = InSegment, 3 = NoTimestamps.
+priv fn select_next_token(
+    logits: [f32],
+    toks: SpecialTokens,
+    phase: u64,
+    last_ts_tok: u64,
+    max_ts_tok: u64,
+    has_segment: bool,
+) -> u64 {
+    let ts_end = if max_ts_tok < logits.len() { max_ts_tok } else { logits.len() }
+    let neg_inf: f32 = -1.0e30
+
+    if phase == 3 {
+        // NoTimestamps mode: allow 0..eot and eot
+        let best_id: u64 = toks.eot
+        let best_val: f32 = logits[toks.eot]
+        for v in 0..toks.eot {
+            let lv = logits[v]
+            if lv > best_val {
+                best_val = lv
+                best_id = v
+            }
+        }
+        return best_id
+    }
+
+    if phase == 0 {
+        // ExpectStartTs: allow timestamps in [last_ts_tok..ts_end), plus eot if we already emitted a segment
+        let best_id: u64 = if last_ts_tok < ts_end { last_ts_tok } else { toks.eot }
+        let best_val: f32 = neg_inf
+        if has_segment {
+            best_id = toks.eot
+            best_val = logits[toks.eot]
+        }
+        for v in last_ts_tok..ts_end {
+            let lv = logits[v]
+            if lv > best_val {
+                best_val = lv
+                best_id = v
+            }
+        }
+        return best_id
+    }
+
+    if phase == 1 {
+        // ExpectTextAfterStartTs: allow text (0..eot) or eot; suppress all timestamps
+        let best_id: u64 = toks.eot
+        let best_val: f32 = logits[toks.eot]
+        for v in 0..toks.eot {
+            let lv = logits[v]
+            if lv > best_val {
+                best_val = lv
+                best_id = v
+            }
+        }
+        return best_id
+    }
+
+    // phase == 2 (InSegment): allow text (0..eot), eot, and timestamps in [last_ts_tok..ts_end).
+    // Also apply OpenAI Whisper rule: if sum(p_timestamps) > max(p_text), force best timestamp.
+    let best_text_id: u64 = toks.eot
+    let best_text_val: f32 = logits[toks.eot]
+    for v in 0..toks.eot {
+        let lv = logits[v]
+        if lv > best_text_val {
+            best_text_val = lv
+            best_text_id = v
+        }
+    }
+
+    let best_ts_id: u64 = if last_ts_tok < ts_end { last_ts_tok } else { toks.eot }
+    let best_ts_val: f32 = neg_inf
+    for v in last_ts_tok..ts_end {
+        let lv = logits[v]
+        if lv > best_ts_val {
+            best_ts_val = lv
+            best_ts_id = v
+        }
+    }
+
+    // Compute log-sum-exp of valid timestamp logits (shifted by best_ts_val for numerical stability)
+    if best_ts_val > neg_inf * 0.5 {
+        let sum_exp_ts: f64 = 0.0
+        for v in last_ts_tok..ts_end {
+            let diff = (logits[v] - best_ts_val).to_f64()
+            if diff > -40.0 {
+                sum_exp_ts += std.f64.exp(diff)
+            }
+        }
+        let logsumexp_ts = best_ts_val.to_f64() + std.f64.ln(sum_exp_ts)
+        if logsumexp_ts > best_text_val.to_f64() {
+            return best_ts_id
+        }
+    }
+
+    if best_ts_val > best_text_val {
+        best_ts_id
+    } else {
+        best_text_id
+    }
+}
+
+priv fn pick_lang_token(
+    model: WhisperModel,
+    logits: [f32],
+    requested_lang: str,
+) -> (u64, str) fails { Error } {
+    let toks = model.tokens
+    if !toks.is_multilingual {
+        return (0, "en")
+    }
+    if requested_lang == "auto" || requested_lang == "" {
+        let best_id: u64 = 0
+        let best_val: f32 = -1.0e30
+        for i in 0..toks.num_languages {
+            let lv = logits[toks.sot + 1 + i]
+            if lv > best_val {
+                best_val = lv
+                best_id = i
+            }
+        }
+        let code = lang_code(best_id) ?? "en"
+        return (toks.sot + 1 + best_id, move code)
+    }
+    let .Some(lid) = lang_id(requested_lang) else {
+        fail .UnknownLanguage { code: requested_lang.clone() }
+    }
+    if lid >= toks.num_languages {
+        fail .UnknownLanguage { code: requested_lang.clone() }
+    }
+    (toks.sot + 1 + lid, requested_lang.clone())
+}
+
+struct ChunkDecoded {
+    detected_lang: str
+    segments: Vec<Segment>
+    advance_samples: u64
+}
+
+priv fn finalize_chunk_decode(
+    model: WhisperModel,
+    opts: TranscribeOptions,
+    move detected_lang: str,
+    chunk_start_ms: u64,
+    chunk_samples: u64,
+    move segments: Vec<Segment>,
+    pending_tokens: [u64],
+    seg_start_ms: u64,
+    last_ts_tok: u64,
+) -> ChunkDecoded {
+    let toks = model.tokens
+    let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
+
+    if pending_tokens.len() > 0 {
+        let txt = detokenize(model, pending_tokens).trim()
+        if !txt.is_empty() {
+            let end_ms = chunk_start_ms + chunk_dur_ms
+            let start_ms = if seg_start_ms <= end_ms { seg_start_ms } else { end_ms }
+            segments.push(Segment { start_ms: start_ms, end_ms: end_ms, text: move txt })
+        }
+    }
+
+    // Only seek back to the last closing timestamp when sliding across > 30s audio.
+    // For chunks shorter than 30s, the entire remaining audio was already decoded in this chunk.
+    let advance_samples = if chunk_samples >= CHUNK_SAMPLES && opts.timestamps && last_ts_tok > toks.beg {
+        let last_ts_ms = (last_ts_tok - toks.beg) * 20
+        if last_ts_ms > 0 && last_ts_ms < 29000 {
+            let s = (last_ts_ms * SAMPLE_RATE) / 1000
+            if s > 0 && s < chunk_samples { s } else { chunk_samples }
+        } else {
+            chunk_samples
+        }
+    } else {
+        chunk_samples
+    }
+
+    ChunkDecoded {
+        detected_lang: move detected_lang,
+        segments: move segments,
+        advance_samples: advance_samples,
+    }
+}
+
+priv fn decode_chunk_seq(
+    model: WhisperModel,
+    cross: CrossKvCache,
+    opts: TranscribeOptions,
+    chunk_start_ms: u64,
+    chunk_samples: u64,
+) -> ChunkDecoded fails { Error } {
+    let hp = model.file.hparams
+    let toks = model.tokens
+    let st = init_decoder_state(model, cross.enc_ctx)
+
+    // Step 0: feed <|startoftranscript|>
+    let pos: u64 = 0
+    let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
+    decode_step_seq(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
+    pos += 1
+
+    let (lang_tok, detected_lang) = pick_lang_token(model, st.logits, opts.lang)?
+
+    if toks.is_multilingual {
+        decode_step_seq(model, cross, mut st, lang_tok, pos, false)
+        pos += 1
+        let task_tok = if opts.translate_to_en { toks.translate } else { toks.transcribe }
+        decode_step_seq(model, cross, mut st, task_tok, pos, opts.timestamps)
+        pos += 1
+    }
+
+    if !opts.timestamps {
+        decode_step_seq(model, cross, mut st, toks.not, pos, true)
+        pos += 1
+    }
+
+    let max_ctx_gen = if hp.n_text_ctx > pos { hp.n_text_ctx - pos } else { 0 }
+    let max_gen = if opts.max_tokens > 0 && opts.max_tokens < max_ctx_gen {
+        opts.max_tokens
+    } else {
+        max_ctx_gen
+    }
+
+    let phase: u64 = if opts.timestamps { 0 } else { 3 }
+    let last_ts_tok: u64 = toks.beg
+    let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
+    let max_ts_tok = if chunk_samples < CHUNK_SAMPLES {
+        let cap = toks.beg + (chunk_dur_ms + 300) / 20 + 1
+        if cap < hp.n_vocab { cap } else { hp.n_vocab }
+    } else {
+        hp.n_vocab
+    }
+    let seg_start_ms: u64 = chunk_start_ms
+    let segments = Vec.new<Segment>()
+    let pending_tokens = Vec.new<u64>()
+    let recent_text_tokens = Vec.new<u64>()
+
+    for _ in 0..max_gen {
+        let next_tok = select_next_token(st.logits, toks, phase, last_ts_tok, max_ts_tok, segments.len() > 0)
+        if next_tok == toks.eot {
+            break
+        }
+        if opts.timestamps && next_tok >= toks.beg {
+            let rel_ms = (next_tok - toks.beg) * 20
+            let ts_ms = chunk_start_ms + rel_ms
+            last_ts_tok = next_tok
+            if phase == 0 {
+                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms && segments.len() > 0 {
+                    break
+                }
+                seg_start_ms = ts_ms
+                phase = 1
+            } else {
+                // Closing timestamp for current segment
+                let txt = detokenize(model, pending_tokens).trim()
+                pending_tokens.clear()
+                if !txt.is_empty() {
+                    let clamped_end = if rel_ms > chunk_dur_ms { chunk_start_ms + chunk_dur_ms } else { ts_ms }
+                    let end_ms = if clamped_end >= seg_start_ms { clamped_end } else { seg_start_ms }
+                    segments.push(Segment { start_ms: seg_start_ms, end_ms: end_ms, text: move txt })
+                }
+                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms {
+                    break
+                }
+                phase = 0
+            }
+        } else {
+            pending_tokens.push(next_tok)
+            recent_text_tokens.push(next_tok)
+            if phase == 1 {
+                phase = 2
+            }
+            let dup_len = detect_loop(recent_text_tokens)
+            if dup_len > 0 {
+                truncate_loop_tail(mut pending_tokens, dup_len)
+                break
+            }
+        }
+        if pos >= hp.n_text_ctx {
+            break
+        }
+        decode_step_seq(model, cross, mut st, next_tok, pos, true)
+        pos += 1
+    }
+
+    finalize_chunk_decode(
+        model,
+        opts,
+        move detected_lang,
+        chunk_start_ms,
+        chunk_samples,
+        move segments,
+        pending_tokens,
+        seg_start_ms,
+        last_ts_tok,
+    )
+}
+
+priv fn decode_chunk_par(
+    model: WhisperModel,
+    cross: CrossKvCache,
+    opts: TranscribeOptions,
+    chunk_start_ms: u64,
+    chunk_samples: u64,
+) -> ChunkDecoded needs { std.tasks.Tasks } fails { Error } {
+    let hp = model.file.hparams
+    let toks = model.tokens
+    let st = init_decoder_state(model, cross.enc_ctx)
+
+    let pos: u64 = 0
+    let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
+    decode_step_par(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
+    pos += 1
+
+    let (lang_tok, detected_lang) = pick_lang_token(model, st.logits, opts.lang)?
+
+    if toks.is_multilingual {
+        decode_step_par(model, cross, mut st, lang_tok, pos, false)
+        pos += 1
+        let task_tok = if opts.translate_to_en { toks.translate } else { toks.transcribe }
+        decode_step_par(model, cross, mut st, task_tok, pos, opts.timestamps)
+        pos += 1
+    }
+
+    if !opts.timestamps {
+        decode_step_par(model, cross, mut st, toks.not, pos, true)
+        pos += 1
+    }
+
+    let max_ctx_gen = if hp.n_text_ctx > pos { hp.n_text_ctx - pos } else { 0 }
+    let max_gen = if opts.max_tokens > 0 && opts.max_tokens < max_ctx_gen {
+        opts.max_tokens
+    } else {
+        max_ctx_gen
+    }
+
+    let phase: u64 = if opts.timestamps { 0 } else { 3 }
+    let last_ts_tok: u64 = toks.beg
+    let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
+    let max_ts_tok = if chunk_samples < CHUNK_SAMPLES {
+        let cap = toks.beg + (chunk_dur_ms + 300) / 20 + 1
+        if cap < hp.n_vocab { cap } else { hp.n_vocab }
+    } else {
+        hp.n_vocab
+    }
+    let seg_start_ms: u64 = chunk_start_ms
+    let segments = Vec.new<Segment>()
+    let pending_tokens = Vec.new<u64>()
+    let recent_text_tokens = Vec.new<u64>()
+
+    for _ in 0..max_gen {
+        let next_tok = select_next_token(st.logits, toks, phase, last_ts_tok, max_ts_tok, segments.len() > 0)
+        if next_tok == toks.eot {
+            break
+        }
+        if opts.timestamps && next_tok >= toks.beg {
+            let rel_ms = (next_tok - toks.beg) * 20
+            let ts_ms = chunk_start_ms + rel_ms
+            last_ts_tok = next_tok
+            if phase == 0 {
+                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms && segments.len() > 0 {
+                    break
+                }
+                seg_start_ms = ts_ms
+                phase = 1
+            } else {
+                let txt = detokenize(model, pending_tokens).trim()
+                pending_tokens.clear()
+                if !txt.is_empty() {
+                    let clamped_end = if rel_ms > chunk_dur_ms { chunk_start_ms + chunk_dur_ms } else { ts_ms }
+                    let end_ms = if clamped_end >= seg_start_ms { clamped_end } else { seg_start_ms }
+                    segments.push(Segment { start_ms: seg_start_ms, end_ms: end_ms, text: move txt })
+                }
+                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms {
+                    break
+                }
+                phase = 0
+            }
+        } else {
+            pending_tokens.push(next_tok)
+            recent_text_tokens.push(next_tok)
+            if phase == 1 {
+                phase = 2
+            }
+            let dup_len = detect_loop(recent_text_tokens)
+            if dup_len > 0 {
+                truncate_loop_tail(mut pending_tokens, dup_len)
+                break
+            }
+        }
+        if pos >= hp.n_text_ctx {
+            break
+        }
+        decode_step_par(model, cross, mut st, next_tok, pos, true)
+        pos += 1
+    }
+
+    finalize_chunk_decode(
+        model,
+        opts,
+        move detected_lang,
+        chunk_start_ms,
+        chunk_samples,
+        move segments,
+        pending_tokens,
+        seg_start_ms,
+        last_ts_tok,
+    )
+}
+
+priv fn join_segments_text(segments: [Segment]) -> str {
+    let out = ""
+    for i in 0..segments.len() {
+        let t = segments[i].text.trim()
+        if !t.is_empty() {
+            if !out.is_empty() {
+                out.push(" ")
+            }
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// Transcribes 16 kHz mono f32 PCM audio (sequential, zero capabilities/services required).
+pub fn transcribe(
+    model: WhisperModel,
+    pcm16k: [f32],
+    opts: TranscribeOptions,
+) -> TranscribeResult fails { Error } {
+    let hp = model.file.hparams
+    let all_segments = Vec.new<Segment>()
+    let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
+    let lang_locked = opts.lang != "auto" && opts.lang != ""
+
+    if pcm16k.len() == 0 {
+        return TranscribeResult { text: "", detected_lang: move detected_lang, segments: move all_segments }
+    }
+
+    let sample_off: u64 = 0
+    while sample_off < pcm16k.len() {
+        let rem = pcm16k.len() - sample_off
+        let chunk_len = if rem > CHUNK_SAMPLES { CHUNK_SAMPLES } else { rem }
+        let chunk = pcm16k[sample_off..sample_off + chunk_len]
+        let chunk_start_ms = (sample_off * 1000) / SAMPLE_RATE
+
+        let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+        let enc_ctx = compute_enc_ctx(hp, chunk_len, opts)
+        let enc_out = encode_seq(model, mel, enc_ctx)
+        let cross = precompute_cross_kv_seq(model, enc_out, enc_ctx)
+
+        let chunk_opts = TranscribeOptions {
+            lang: if lang_locked { detected_lang.clone() } else { opts.lang.clone() },
+            translate_to_en: opts.translate_to_en,
+            timestamps: opts.timestamps,
+            max_tokens: opts.max_tokens,
+            audio_ctx: opts.audio_ctx,
+            dynamic_audio_ctx: opts.dynamic_audio_ctx,
+        }
+        let decoded = decode_chunk_seq(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
+        if !lang_locked {
+            detected_lang = decoded.detected_lang.clone()
+            lang_locked = true
+        }
+        for i in 0..decoded.segments.len() {
+            let seg = decoded.segments[i]
+            all_segments.push(Segment {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                text: seg.text.clone(),
+            })
+        }
+        let adv = if decoded.advance_samples > 0 { decoded.advance_samples } else { chunk_len }
+        sample_off += adv
+    }
+
+    let full_text = join_segments_text(all_segments)
+    TranscribeResult {
+        text: move full_text,
+        detected_lang: move detected_lang,
+        segments: move all_segments,
+    }
+}
+
+/// Transcribes 16 kHz mono f32 PCM audio in parallel using caller-provided `std.tasks.Tasks`.
+pub fn transcribe_par(
+    model: WhisperModel,
+    pcm16k: [f32],
+    opts: TranscribeOptions,
+) -> TranscribeResult needs { std.tasks.Tasks } fails { Error } {
+    let hp = model.file.hparams
+    let all_segments = Vec.new<Segment>()
+    let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
+    let lang_locked = opts.lang != "auto" && opts.lang != ""
+
+    if pcm16k.len() == 0 {
+        return TranscribeResult { text: "", detected_lang: move detected_lang, segments: move all_segments }
+    }
+
+    let sample_off: u64 = 0
+    while sample_off < pcm16k.len() {
+        let rem = pcm16k.len() - sample_off
+        let chunk_len = if rem > CHUNK_SAMPLES { CHUNK_SAMPLES } else { rem }
+        let chunk = pcm16k[sample_off..sample_off + chunk_len]
+        let chunk_start_ms = (sample_off * 1000) / SAMPLE_RATE
+
+        let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+        let enc_ctx = compute_enc_ctx(hp, chunk_len, opts)
+        let enc_out = encode_par(model, mel, enc_ctx)
+        let cross = precompute_cross_kv_par(model, enc_out, enc_ctx)
+
+        let chunk_opts = TranscribeOptions {
+            lang: if lang_locked { detected_lang.clone() } else { opts.lang.clone() },
+            translate_to_en: opts.translate_to_en,
+            timestamps: opts.timestamps,
+            max_tokens: opts.max_tokens,
+            audio_ctx: opts.audio_ctx,
+            dynamic_audio_ctx: opts.dynamic_audio_ctx,
+        }
+        let decoded = decode_chunk_par(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
+        if !lang_locked {
+            detected_lang = decoded.detected_lang.clone()
+            lang_locked = true
+        }
+        for i in 0..decoded.segments.len() {
+            let seg = decoded.segments[i]
+            all_segments.push(Segment {
+                start_ms: seg.start_ms,
+                end_ms: seg.end_ms,
+                text: seg.text.clone(),
+            })
+        }
+        let adv = if decoded.advance_samples > 0 { decoded.advance_samples } else { chunk_len }
+        sample_off += adv
+    }
+
+    let full_text = join_segments_text(all_segments)
+    TranscribeResult {
+        text: move full_text,
+        detected_lang: move detected_lang,
+        segments: move all_segments,
+    }
+}
+
+/// Detects the spoken language of up to 30s of 16 kHz mono f32 PCM audio (sequential).
+pub fn detect_language(model: WhisperModel, pcm16k: [f32]) -> str fails { Error } {
+    if !model.tokens.is_multilingual {
+        return "en"
+    }
+    let hp = model.file.hparams
+    let chunk_len = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
+    let chunk = pcm16k[0..chunk_len]
+    let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+    let enc_ctx = hp.n_audio_ctx
+    let enc_out = encode_seq(model, mel, enc_ctx)
+    let cross = precompute_cross_kv_seq(model, enc_out, enc_ctx)
+    let st = init_decoder_state(model, enc_ctx)
+    decode_step_seq(model, cross, mut st, model.tokens.sot, 0, true)
+    let (_, lang) = pick_lang_token(model, st.logits, "auto")?
+    lang
+}
+
+/// Detects the spoken language of up to 30s of 16 kHz mono f32 PCM audio (parallel).
+pub fn detect_language_par(model: WhisperModel, pcm16k: [f32]) -> str needs { std.tasks.Tasks } fails { Error } {
+    if !model.tokens.is_multilingual {
+        return "en"
+    }
+    let hp = model.file.hparams
+    let chunk_len = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
+    let chunk = pcm16k[0..chunk_len]
+    let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+    let enc_ctx = hp.n_audio_ctx
+    let enc_out = encode_par(model, mel, enc_ctx)
+    let cross = precompute_cross_kv_par(model, enc_out, enc_ctx)
+    let st = init_decoder_state(model, enc_ctx)
+    decode_step_par(model, cross, mut st, model.tokens.sot, 0, true)
+    let (_, lang) = pick_lang_token(model, st.logits, "auto")?
+    lang
+}

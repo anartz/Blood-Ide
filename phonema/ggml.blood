@@ -1,0 +1,934 @@
+namespace phonema
+
+pub const GGML_MAGIC: u32 = 0x67676d6c
+
+pub const GGML_TYPE_F32: u32 = 0
+pub const GGML_TYPE_F16: u32 = 1
+pub const GGML_TYPE_Q4_0: u32 = 2
+pub const GGML_TYPE_Q4_1: u32 = 3
+pub const GGML_TYPE_Q5_0: u32 = 6
+pub const GGML_TYPE_Q5_1: u32 = 7
+pub const GGML_TYPE_Q8_0: u32 = 8
+pub const FTYPE_NF3_32: u32 = 100
+pub const FTYPE_HNF2_32: u32 = 101
+pub const FTYPE_HNF3_32: u32 = 102
+
+/// Optimal 3-bit Gaussian Lloyd-Max codebook normalized to [-1, 1].
+pub const NF3_LUT: [f32; 8] = [-1.0, -0.6126, -0.3408, -0.1112, 0.1112, 0.3408, 0.6126, 1.0]
+
+/// Optimal 2-bit Gaussian Lloyd-Max codebook normalized to [-1, 1].
+pub const NF2_LUT: [f32; 4] = [-1.0, -0.3005, 0.3005, 1.0]
+
+pub struct HParams {
+    pub n_vocab: u64
+    pub n_audio_ctx: u64
+    pub n_audio_state: u64
+    pub n_audio_head: u64
+    pub n_audio_layer: u64
+    pub n_text_ctx: u64
+    pub n_text_state: u64
+    pub n_text_head: u64
+    pub n_text_layer: u64
+    pub n_mels: u64
+    pub ftype: i32
+}
+
+@derive(Copy)
+pub struct TensorInfo {
+    pub offset: u64
+    pub nbytes: u64
+    pub ftype: u32
+    pub n_dims: u32
+    pub ne0: u64
+    pub ne1: u64
+    pub ne2: u64
+    pub ne3: u64
+}
+
+pub struct GgmlFile {
+    pub hparams: HParams
+    pub n_mel_filters: u64
+    pub n_fft_bins: u64
+    pub filters: Vec<f32>
+    pub n_vocab_tokens: u64
+    pub vocab_bytes: Vec<u8>
+    pub vocab_offsets: Vec<u64>
+    pub tensors: Map<str, TensorInfo>
+    pub data: Vec<u8>
+}
+
+@inline
+pub fn f16_to_f32(bits: u16) -> f32 {
+    std.f16.from_bits(bits).to_f32()
+}
+
+@inline
+pub fn f32_to_f16(v: f32) -> u16 {
+    std.f32.to_f16(v).to_bits()
+}
+
+/// 32-point normalized Fast Walsh-Hadamard Transform in place (`H_32 = H_2^{\otimes 5} / sqrt(32)`).
+/// Self-inverse orthogonal transform: `fwht32_inplace(fwht32_inplace(v)) == v` and
+/// `dot(H_32(w), H_32(x)) == dot(w, x)`.
+pub fn fwht32_inplace(mut v: [f32]) {
+    // Stage 1: stride = 1
+    let i: u64 = 0
+    while i < 32 {
+        let a = v[i]
+        let b = v[i + 1]
+        v[i] = a + b
+        v[i + 1] = a - b
+        i += 2
+    }
+    // Stage 2: stride = 2
+    i = 0
+    while i < 32 {
+        let a0 = v[i]
+        let b0 = v[i + 2]
+        v[i] = a0 + b0
+        v[i + 2] = a0 - b0
+        let a1 = v[i + 1]
+        let b1 = v[i + 3]
+        v[i + 1] = a1 + b1
+        v[i + 3] = a1 - b1
+        i += 4
+    }
+    // Stage 3: stride = 4
+    i = 0
+    while i < 32 {
+        for j in 0..4 {
+            let a = v[i + j]
+            let b = v[i + j + 4]
+            v[i + j] = a + b
+            v[i + j + 4] = a - b
+        }
+        i += 8
+    }
+    // Stage 4: stride = 8 (SIMD)
+    i = 0
+    while i < 32 {
+        let a = std.simd.f32x8.load_slice(v, i)
+        let b = std.simd.f32x8.load_slice(v, i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a, b), mut v, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.sub(a, b), mut v, i + 8)
+        i += 16
+    }
+    // Stage 5: stride = 16 + normalize by 1 / sqrt(32) = 0.176776695 (SIMD)
+    let scale = std.simd.f32x8.splat(0.176776695)
+    let a0 = std.simd.f32x8.load_slice(v, 0)
+    let b0 = std.simd.f32x8.load_slice(v, 16)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.add(a0, b0), scale), mut v, 0)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.sub(a0, b0), scale), mut v, 16)
+    let a1 = std.simd.f32x8.load_slice(v, 8)
+    let b1 = std.simd.f32x8.load_slice(v, 24)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.add(a1, b1), scale), mut v, 8)
+    std.simd.f32x8.store_slice(std.simd.f32x8.mul(std.simd.f32x8.sub(a1, b1), scale), mut v, 24)
+}
+
+/// Applies block-32 normalized FWHT to every 32-element chunk of `x`, writing into `dst`.
+pub fn fwht32_vec(x: [f32], mut dst: [f32]) {
+    let nb = x.len() / 32
+    for b in 0..nb {
+        let off = b * 32
+        let v0 = std.simd.f32x8.load_slice(x, off)
+        let v1 = std.simd.f32x8.load_slice(x, off + 8)
+        let v2 = std.simd.f32x8.load_slice(x, off + 16)
+        let v3 = std.simd.f32x8.load_slice(x, off + 24)
+        std.simd.f32x8.store_slice(v0, mut dst, off)
+        std.simd.f32x8.store_slice(v1, mut dst, off + 8)
+        std.simd.f32x8.store_slice(v2, mut dst, off + 16)
+        std.simd.f32x8.store_slice(v3, mut dst, off + 24)
+        fwht32_inplace(mut dst[off..off + 32])
+    }
+}
+
+/// Allocates and returns a block-32 FWHT-rotated copy of `x`.
+pub fn fwht32_vec_alloc(x: [f32]) -> Vec<f32> {
+    let n = x.len()
+    let dst = Vec.with_capacity<f32>(n)
+    for i in 0..n {
+        dst.push(x[i])
+    }
+    let nb = n / 32
+    for b in 0..nb {
+        let off = b * 32
+        fwht32_inplace(mut dst[off..off + 32])
+    }
+    dst
+}
+
+@inline
+priv fn read_u32(data: [u8], pos: u64) -> u32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail .Truncated { need: pos + 4, have: data.len() }
+    }
+    std.bytes.load_u32_le(data, pos)
+}
+
+@inline
+priv fn read_i32(data: [u8], pos: u64) -> i32 fails { Error } {
+    if pos + 4 > data.len() {
+        fail .Truncated { need: pos + 4, have: data.len() }
+    }
+    std.bytes.load_i32_le(data, pos)
+}
+
+@inline
+priv fn read_f32_unchecked(data: [u8], pos: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, pos))
+}
+
+@inline
+priv fn read_u16_unchecked(data: [u8], pos: u64) -> u16 {
+    std.bytes.load_u16_le(data, pos)
+}
+
+@inline
+priv fn read_u32_unchecked(data: [u8], pos: u64) -> u32 {
+    std.bytes.load_u32_le(data, pos)
+}
+
+pub fn ggml_type_block_size(ftype: u32) -> Option<u64> {
+    match ftype {
+        0 => .Some(1),
+        1 => .Some(1),
+        2 => .Some(32),
+        3 => .Some(32),
+        6 => .Some(32),
+        7 => .Some(32),
+        8 => .Some(32),
+        100 => .Some(32),
+        101 => .Some(32),
+        102 => .Some(32),
+        _ => .None,
+    }
+}
+
+pub fn ggml_type_size(ftype: u32) -> Option<u64> {
+    match ftype {
+        0 => .Some(4),
+        1 => .Some(2),
+        2 => .Some(18),
+        3 => .Some(20),
+        6 => .Some(22),
+        7 => .Some(24),
+        8 => .Some(34),
+        100 => .Some(14),
+        101 => .Some(10),
+        102 => .Some(14),
+        _ => .None,
+    }
+}
+
+pub fn row_nbytes(ftype: u32, ne0: u64) -> u64 {
+    match ftype {
+        0 => ne0 * 4,
+        1 => ne0 * 2,
+        2 => (ne0 / 32) * 18,
+        3 => (ne0 / 32) * 20,
+        6 => (ne0 / 32) * 22,
+        7 => (ne0 / 32) * 24,
+        8 => (ne0 / 32) * 34,
+        100 => (ne0 / 32) * 14,
+        101 => (ne0 / 32) * 10,
+        102 => (ne0 / 32) * 14,
+        _ => 0,
+    }
+}
+
+priv fn checked_pos_i32(v: i32, what: str) -> u64 fails { Error } {
+    if v < 0 {
+        fail .InvalidModel { reason: "negative header field: $what" }
+    }
+    v.to_u64()
+}
+
+pub fn parse_ggml(move data: Vec<u8>) -> GgmlFile fails { Error } {
+    let view: [u8] = data
+    let total = view.len()
+    let pos: u64 = 0
+
+    let magic = read_u32(view, pos)?
+    if magic != GGML_MAGIC {
+        fail .InvalidMagic { found: magic }
+    }
+    pos += 4
+
+    let n_vocab = checked_pos_i32(read_i32(view, pos)?, "n_vocab")?
+    pos += 4
+    let n_audio_ctx = checked_pos_i32(read_i32(view, pos)?, "n_audio_ctx")?
+    pos += 4
+    let n_audio_state = checked_pos_i32(read_i32(view, pos)?, "n_audio_state")?
+    pos += 4
+    let n_audio_head = checked_pos_i32(read_i32(view, pos)?, "n_audio_head")?
+    pos += 4
+    let n_audio_layer = checked_pos_i32(read_i32(view, pos)?, "n_audio_layer")?
+    pos += 4
+    let n_text_ctx = checked_pos_i32(read_i32(view, pos)?, "n_text_ctx")?
+    pos += 4
+    let n_text_state = checked_pos_i32(read_i32(view, pos)?, "n_text_state")?
+    pos += 4
+    let n_text_head = checked_pos_i32(read_i32(view, pos)?, "n_text_head")?
+    pos += 4
+    let n_text_layer = checked_pos_i32(read_i32(view, pos)?, "n_text_layer")?
+    pos += 4
+    let n_mels = checked_pos_i32(read_i32(view, pos)?, "n_mels")?
+    pos += 4
+    let model_ftype = read_i32(view, pos)?
+    pos += 4
+
+    let hparams = HParams {
+        n_vocab: n_vocab,
+        n_audio_ctx: n_audio_ctx,
+        n_audio_state: n_audio_state,
+        n_audio_head: n_audio_head,
+        n_audio_layer: n_audio_layer,
+        n_text_ctx: n_text_ctx,
+        n_text_state: n_text_state,
+        n_text_head: n_text_head,
+        n_text_layer: n_text_layer,
+        n_mels: n_mels,
+        ftype: model_ftype,
+    }
+
+    // Mel filterbank
+    let n_mel_filters = checked_pos_i32(read_i32(view, pos)?, "n_mel")?
+    pos += 4
+    let n_fft_bins = checked_pos_i32(read_i32(view, pos)?, "n_fft")?
+    pos += 4
+
+    let n_filter_elems = n_mel_filters * n_fft_bins
+    let filter_bytes = n_filter_elems * 4
+    if pos + filter_bytes > total {
+        fail .Truncated { need: pos + filter_bytes, have: total }
+    }
+    let filters = Vec.with_capacity<f32>(n_filter_elems)
+    for i in 0..n_filter_elems {
+        filters.push(read_f32_unchecked(view, pos + i * 4))
+    }
+    pos += filter_bytes
+
+    // Vocabulary
+    let n_vocab_tokens = checked_pos_i32(read_i32(view, pos)?, "n_vocab_tokens")?
+    pos += 4
+    let vocab_bytes = Vec.with_capacity<u8>(n_vocab_tokens * 6)
+    let vocab_offsets = Vec.with_capacity<u64>(n_vocab_tokens + 1)
+    vocab_offsets.push(0)
+    for _ in 0..n_vocab_tokens {
+        let tok_len = read_u32(view, pos)?.to_u64()
+        pos += 4
+        if pos + tok_len > total {
+            fail .Truncated { need: pos + tok_len, have: total }
+        }
+        for k in 0..tok_len {
+            vocab_bytes.push(view[pos + k])
+        }
+        pos += tok_len
+        vocab_offsets.push(vocab_bytes.len())
+    }
+
+    // Tensor directory
+    let tensors = Map.new<str, TensorInfo>()
+    while pos < total {
+        let n_dims_i = read_i32(view, pos)?
+        pos += 4
+        let name_len_i = read_i32(view, pos)?
+        pos += 4
+        let ftype_i = read_i32(view, pos)?
+        pos += 4
+
+        if n_dims_i <= 0 || n_dims_i > 4 {
+            fail .InvalidModel { reason: "invalid tensor n_dims: $n_dims_i" }
+        }
+        let n_dims = n_dims_i.to_u64()
+        let name_len = checked_pos_i32(name_len_i, "name_len")?
+        if ftype_i < 0 {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: "" }
+        }
+        let ftype = ftype_i.to_u32()
+
+        let ne0: u64 = 1
+        let ne1: u64 = 1
+        let ne2: u64 = 1
+        let ne3: u64 = 1
+        for d in 0..n_dims {
+            let dim_v = checked_pos_i32(read_i32(view, pos)?, "dim")?
+            pos += 4
+            match d {
+                0 => { ne0 = dim_v }
+                1 => { ne1 = dim_v }
+                2 => { ne2 = dim_v }
+                _ => { ne3 = dim_v }
+            }
+        }
+
+        if pos + name_len > total {
+            fail .Truncated { need: pos + name_len, have: total }
+        }
+        let name = std.text.from_utf8_lossy(view[pos..pos + name_len])
+        pos += name_len
+
+        let .Some(bs) = ggml_type_block_size(ftype) else {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: move name }
+        }
+        let .Some(ts) = ggml_type_size(ftype) else {
+            fail .UnsupportedTensorType { ftype: ftype_i, name: move name }
+        }
+        if ne0 % bs != 0 {
+            fail .InvalidShape { name: move name, expected: "ne0 multiple of block size" }
+        }
+        let n_rows = ne1 * ne2 * ne3
+        let nbytes = n_rows * (ne0 / bs) * ts
+        if pos + nbytes > total {
+            fail .Truncated { need: pos + nbytes, have: total }
+        }
+        let info = TensorInfo {
+            offset: pos,
+            nbytes: nbytes,
+            ftype: ftype,
+            n_dims: n_dims.to_u32(),
+            ne0: ne0,
+            ne1: ne1,
+            ne2: ne2,
+            ne3: ne3,
+        }
+        tensors.insert(move name, move info)
+        pos += nbytes
+    }
+
+    GgmlFile {
+        hparams: move hparams,
+        n_mel_filters: n_mel_filters,
+        n_fft_bins: n_fft_bins,
+        filters: move filters,
+        n_vocab_tokens: n_vocab_tokens,
+        vocab_bytes: move vocab_bytes,
+        vocab_offsets: move vocab_offsets,
+        tensors: move tensors,
+        data: move data,
+    }
+}
+
+pub fn read_f32_tensor(data: [u8], info: TensorInfo) -> Vec<f32> {
+    let total_elems = info.ne0 * info.ne1 * info.ne2 * info.ne3
+    let out = Vec.with_capacity<f32>(total_elems)
+    if info.ftype == GGML_TYPE_F32 {
+        let base = info.offset
+        for i in 0..total_elems {
+            out.push(read_f32_unchecked(data, base + i * 4))
+        }
+        return out
+    }
+    if info.ftype == GGML_TYPE_F16 {
+        let base = info.offset
+        for i in 0..total_elems {
+            out.push(f16_to_f32(read_u16_unchecked(data, base + i * 2)))
+        }
+        return out
+    }
+    // Quantized fallback: dequantize row by row
+    let n_rows = info.ne1 * info.ne2 * info.ne3
+    let row_buf = Vec.with_capacity<f32>(info.ne0)
+    for _ in 0..info.ne0 {
+        row_buf.push(0.0)
+    }
+    for r in 0..n_rows {
+        dequant_row(data, info, r, mut row_buf)
+        for c in 0..info.ne0 {
+            out.push(row_buf[c])
+        }
+    }
+    out
+}
+
+pub fn dequant_row(data: [u8], info: TensorInfo, row: u64, mut dst: [f32]) {
+    let k = info.ne0
+    let rb = row_nbytes(info.ftype, k)
+    let base = info.offset + row * rb
+    match info.ftype {
+        0 => dequant_row_f32(data, base, k, mut dst),
+        1 => dequant_row_f16(data, base, k, mut dst),
+        2 => dequant_row_q4_0(data, base, k, mut dst),
+        3 => dequant_row_q4_1(data, base, k, mut dst),
+        6 => dequant_row_q5_0(data, base, k, mut dst),
+        7 => dequant_row_q5_1(data, base, k, mut dst),
+        8 => dequant_row_q8_0(data, base, k, mut dst),
+        100 => dequant_row_nf3_32(data, base, k, mut dst),
+        101 => dequant_row_hnf2_32(data, base, k, mut dst),
+        102 => dequant_row_hnf3_32(data, base, k, mut dst),
+        _ => {}
+    }
+}
+
+pub fn dequant_row_f32(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    for i in 0..k {
+        dst[i] = read_f32_unchecked(data, base + i * 4)
+    }
+}
+
+pub fn dequant_row_f16(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    for i in 0..k {
+        dst[i] = f16_to_f32(read_u16_unchecked(data, base + i * 2))
+    }
+}
+
+pub fn dequant_row_q4_0(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 18
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let out_off = b * 32
+        let qs_off = off + 2
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let x0 = (byte & 0x0f).to_i32() - 8
+            let x1 = (byte >> 4).to_i32() - 8
+            dst[out_off + j] = x0.to_f32() * d
+            dst[out_off + j + 16] = x1.to_f32() * d
+        }
+    }
+}
+
+pub fn dequant_row_q4_1(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 20
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let m = f16_to_f32(read_u16_unchecked(data, off + 2))
+        let out_off = b * 32
+        let qs_off = off + 4
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let x0 = (byte & 0x0f).to_f32()
+            let x1 = (byte >> 4).to_f32()
+            dst[out_off + j] = x0 * d + m
+            dst[out_off + j + 16] = x1 * d + m
+        }
+    }
+}
+
+pub fn dequant_row_q5_0(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 22
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let qh = read_u32_unchecked(data, off + 2)
+        let out_off = b * 32
+        let qs_off = off + 6
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let ju = j.to_u32()
+            let xh0 = ((qh >> ju) << 4) & 0x10
+            let xh1 = (qh >> (ju + 12)) & 0x10
+            let x0 = ((byte & 0x0f).to_u32() | xh0).to_i32() - 16
+            let x1 = ((byte >> 4).to_u32() | xh1).to_i32() - 16
+            dst[out_off + j] = x0.to_f32() * d
+            dst[out_off + j + 16] = x1.to_f32() * d
+        }
+    }
+}
+
+pub fn dequant_row_q5_1(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 24
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let m = f16_to_f32(read_u16_unchecked(data, off + 2))
+        let qh = read_u32_unchecked(data, off + 4)
+        let out_off = b * 32
+        let qs_off = off + 8
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let ju = j.to_u32()
+            let xh0 = ((qh >> ju) << 4) & 0x10
+            let xh1 = (qh >> (ju + 12)) & 0x10
+            let x0 = ((byte & 0x0f).to_u32() | xh0).to_f32()
+            let x1 = ((byte >> 4).to_u32() | xh1).to_f32()
+            dst[out_off + j] = x0 * d + m
+            dst[out_off + j + 16] = x1 * d + m
+        }
+    }
+}
+
+pub fn dequant_row_q8_0(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 34
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let out_off = b * 32
+        let qs_off = off + 2
+        for j in 0..32 {
+            let raw = data[qs_off + j]
+            let q = if raw >= 128 { raw.to_i32() - 256 } else { raw.to_i32() }
+            dst[out_off + j] = q.to_f32() * d
+        }
+    }
+}
+
+/// Dequantizes a row of `FTYPE_NF3_32` (32 weights / 14 bytes: 2B f16 scale + 12B packed 3-bit indices).
+pub fn dequant_row_nf3_32(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 14
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let out_off = b * 32
+        let qs_off = off + 2
+        for g in 0..4 {
+            let p = qs_off + g * 3
+            let bits = data[p].to_u32()
+                | (data[p + 1].to_u32() << 8)
+                | (data[p + 2].to_u32() << 16)
+            let o = out_off + g * 8
+            dst[o] = NF3_LUT[(bits & 7).to_u64()] * d
+            dst[o + 1] = NF3_LUT[((bits >> 3) & 7).to_u64()] * d
+            dst[o + 2] = NF3_LUT[((bits >> 6) & 7).to_u64()] * d
+            dst[o + 3] = NF3_LUT[((bits >> 9) & 7).to_u64()] * d
+            dst[o + 4] = NF3_LUT[((bits >> 12) & 7).to_u64()] * d
+            dst[o + 5] = NF3_LUT[((bits >> 15) & 7).to_u64()] * d
+            dst[o + 6] = NF3_LUT[((bits >> 18) & 7).to_u64()] * d
+            dst[o + 7] = NF3_LUT[((bits >> 21) & 7).to_u64()] * d
+        }
+    }
+}
+
+/// Dequantizes a row of `FTYPE_HNF2_32` in rotated Walsh-Hadamard space (no inverse FWHT).
+/// Used by GEMM when the activation matrix `x` has already been FWHT-rotated.
+pub fn dequant_row_hnf2_32_raw(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    let nb = k / 32
+    for b in 0..nb {
+        let off = base + b * 10
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let out_off = b * 32
+        let qs_off = off + 2
+        for j in 0..8 {
+            let byte = data[qs_off + j]
+            let o = out_off + j * 4
+            dst[o] = NF2_LUT[(byte & 3).to_u64()] * d
+            dst[o + 1] = NF2_LUT[((byte >> 2) & 3).to_u64()] * d
+            dst[o + 2] = NF2_LUT[((byte >> 4) & 3).to_u64()] * d
+            dst[o + 3] = NF2_LUT[((byte >> 6) & 3).to_u64()] * d
+        }
+    }
+}
+
+/// Dequantizes a row of `FTYPE_HNF2_32` back into original weight space (LUT * scale + inverse FWHT32).
+pub fn dequant_row_hnf2_32(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    dequant_row_hnf2_32_raw(data, base, k, mut dst)
+    let nb = k / 32
+    for b in 0..nb {
+        let out_off = b * 32
+        fwht32_inplace(mut dst[out_off..out_off + 32])
+    }
+}
+
+/// Dequantizes a row of `FTYPE_HNF3_32` back into original weight space (NF3 LUT * scale + inverse FWHT32).
+pub fn dequant_row_hnf3_32(data: [u8], base: u64, k: u64, mut dst: [f32]) {
+    dequant_row_nf3_32(data, base, k, mut dst)
+    let nb = k / 32
+    for b in 0..nb {
+        let out_off = b * 32
+        fwht32_inplace(mut dst[out_off..out_off + 32])
+    }
+}
+
+pub fn dot_row(data: [u8], info: TensorInfo, row: u64, x: [f32]) -> f32 {
+    let k = info.ne0
+    let rb = row_nbytes(info.ftype, k)
+    let base = info.offset + row * rb
+    match info.ftype {
+        0 => dot_row_f32(data, base, k, x),
+        1 => dot_row_f16(data, base, k, x),
+        2 => dot_row_q4_0(data, base, k, x),
+        3 => dot_row_q4_1(data, base, k, x),
+        6 => dot_row_q5_0(data, base, k, x),
+        7 => dot_row_q5_1(data, base, k, x),
+        8 => dot_row_q8_0(data, base, k, x),
+        100 => dot_row_nf3_32(data, base, k, x),
+        101 => dot_row_hnf2_32(data, base, k, x),
+        102 => dot_row_hnf3_32(data, base, k, x),
+        _ => 0.0,
+    }
+}
+
+pub fn dot_row_f32(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= k {
+        let wv = std.simd.f32x8.load(data, base + i * 4)
+        let xv = std.simd.f32x8.load_slice(x, i)
+        acc = fma8(wv, xv, acc)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < k {
+        sum += read_f32_unchecked(data, base + i * 4) * x[i]
+        i += 1
+    }
+    sum
+}
+
+pub fn dot_row_f16(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..k {
+        sum += f16_to_f32(read_u16_unchecked(data, base + i * 2)) * x[i]
+    }
+    sum
+}
+
+pub fn dot_row_q4_0(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 18
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let x_off = b * 32
+        let qs_off = off + 2
+        let s: f32 = 0.0
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let x0 = (byte & 0x0f).to_i32() - 8
+            let x1 = (byte >> 4).to_i32() - 8
+            s += x0.to_f32() * x[x_off + j] + x1.to_f32() * x[x_off + j + 16]
+        }
+        total += d * s
+    }
+    total
+}
+
+pub fn dot_row_q4_1(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 20
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let m = f16_to_f32(read_u16_unchecked(data, off + 2))
+        let x_off = b * 32
+        let qs_off = off + 4
+        let sd: f32 = 0.0
+        let sm: f32 = 0.0
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let x0 = (byte & 0x0f).to_f32()
+            let x1 = (byte >> 4).to_f32()
+            let v0 = x[x_off + j]
+            let v1 = x[x_off + j + 16]
+            sd += x0 * v0 + x1 * v1
+            sm += v0 + v1
+        }
+        total += d * sd + m * sm
+    }
+    total
+}
+
+pub fn dot_row_q5_0(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 22
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let qh = read_u32_unchecked(data, off + 2)
+        let x_off = b * 32
+        let qs_off = off + 6
+        let s: f32 = 0.0
+        for j in 0..16 {
+            let byte = data[qs_off + j]
+            let ju = j.to_u32()
+            let xh0 = ((qh >> ju) << 4) & 0x10
+            let xh1 = (qh >> (ju + 12)) & 0x10
+            let x0 = ((byte & 0x0f).to_u32() | xh0).to_i32() - 16
+            let x1 = ((byte >> 4).to_u32() | xh1).to_i32() - 16
+            s += x0.to_f32() * x[x_off + j] + x1.to_f32() * x[x_off + j + 16]
+        }
+        total += d * s
+    }
+    total
+}
+
+/// Precomputes per-32-element block sums of `x` for fast Q5_1 / Q4_1 matrix-vector products.
+pub fn compute_block32_sums(x: [f32]) -> Vec<f32> {
+    let nb = x.len() / 32
+    let sums = Vec.with_capacity<f32>(nb)
+    for b in 0..nb {
+        let off = b * 32
+        let v0 = std.simd.f32x8.load_slice(x, off)
+        let v1 = std.simd.f32x8.load_slice(x, off + 8)
+        let v2 = std.simd.f32x8.load_slice(x, off + 16)
+        let v3 = std.simd.f32x8.load_slice(x, off + 24)
+        let s = std.simd.f32x8.add(std.simd.f32x8.add(v0, v1), std.simd.f32x8.add(v2, v3))
+        sums.push(std.simd.f32x8.reduce_add(s))
+    }
+    sums
+}
+
+/// Fast Q5_1 row dot product reusing precomputed per-block sums `x_sums[b] = sum(x[b*32..b*32+32])`.
+pub fn dot_row_q5_1_xsum(data: [u8], base: u64, k: u64, x: [f32], x_sums: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 24
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let m = f16_to_f32(read_u16_unchecked(data, off + 2))
+        let qh = read_u32_unchecked(data, off + 4)
+        let x_off = b * 32
+        let qs_off = off + 8
+        let sd0: f32 = 0.0
+        let sd1: f32 = 0.0
+        let sd2: f32 = 0.0
+        let sd3: f32 = 0.0
+        let j: u64 = 0
+        while j < 16 {
+            let b0 = data[qs_off + j]
+            let b1 = data[qs_off + j + 1]
+            let ju0 = j.to_u32()
+            let ju1 = ju0 + 1
+            let q0_lo = ((b0 & 0x0f).to_u32() | (((qh >> ju0) << 4) & 0x10)).to_f32()
+            let q0_hi = ((b0 >> 4).to_u32() | ((qh >> (ju0 + 12)) & 0x10)).to_f32()
+            let q1_lo = ((b1 & 0x0f).to_u32() | (((qh >> ju1) << 4) & 0x10)).to_f32()
+            let q1_hi = ((b1 >> 4).to_u32() | ((qh >> (ju1 + 12)) & 0x10)).to_f32()
+            sd0 = fma1(q0_lo, x[x_off + j], sd0)
+            sd1 = fma1(q0_hi, x[x_off + j + 16], sd1)
+            sd2 = fma1(q1_lo, x[x_off + j + 1], sd2)
+            sd3 = fma1(q1_hi, x[x_off + j + 17], sd3)
+            j += 2
+        }
+        let sd = (sd0 + sd1) + (sd2 + sd3)
+        total = fma1(d, sd, fma1(m, x_sums[b], total))
+    }
+    total
+}
+
+pub fn dot_row_q5_1(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 24
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let m = f16_to_f32(read_u16_unchecked(data, off + 2))
+        let qh = read_u32_unchecked(data, off + 4)
+        let x_off = b * 32
+        let qs_off = off + 8
+        let sd0: f32 = 0.0
+        let sd1: f32 = 0.0
+        let sm0: f32 = 0.0
+        let sm1: f32 = 0.0
+        let j: u64 = 0
+        while j < 16 {
+            let b0 = data[qs_off + j]
+            let b1 = data[qs_off + j + 1]
+            let ju0 = j.to_u32()
+            let ju1 = ju0 + 1
+            let q0_lo = ((b0 & 0x0f).to_u32() | (((qh >> ju0) << 4) & 0x10)).to_f32()
+            let q0_hi = ((b0 >> 4).to_u32() | ((qh >> (ju0 + 12)) & 0x10)).to_f32()
+            let q1_lo = ((b1 & 0x0f).to_u32() | (((qh >> ju1) << 4) & 0x10)).to_f32()
+            let q1_hi = ((b1 >> 4).to_u32() | ((qh >> (ju1 + 12)) & 0x10)).to_f32()
+            let v0_lo = x[x_off + j]
+            let v0_hi = x[x_off + j + 16]
+            let v1_lo = x[x_off + j + 1]
+            let v1_hi = x[x_off + j + 17]
+            sd0 = fma1(q0_lo, v0_lo, fma1(q0_hi, v0_hi, sd0))
+            sd1 = fma1(q1_lo, v1_lo, fma1(q1_hi, v1_hi, sd1))
+            sm0 += v0_lo + v0_hi
+            sm1 += v1_lo + v1_hi
+            j += 2
+        }
+        total = fma1(d, sd0 + sd1, fma1(m, sm0 + sm1, total))
+    }
+    total
+}
+
+pub fn dot_row_q8_0(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 34
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let x_off = b * 32
+        let qs_off = off + 2
+        let s: f32 = 0.0
+        for j in 0..32 {
+            let raw = data[qs_off + j]
+            let q = if raw >= 128 { raw.to_i32() - 256 } else { raw.to_i32() }
+            s += q.to_f32() * x[x_off + j]
+        }
+        total += d * s
+    }
+    total
+}
+
+/// Fast `FTYPE_NF3_32` row dot product: unpack 8 × 3-bit indices per 3 bytes -> L1 LUT -> 4-way FMA.
+pub fn dot_row_nf3_32(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 14
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let x_off = b * 32
+        let qs_off = off + 2
+        let s0: f32 = 0.0
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        let s3: f32 = 0.0
+        for g in 0..4 {
+            let p = qs_off + g * 3
+            let bits = data[p].to_u32()
+                | (data[p + 1].to_u32() << 8)
+                | (data[p + 2].to_u32() << 16)
+            let bx = x_off + g * 8
+            s0 = fma1(NF3_LUT[(bits & 7).to_u64()], x[bx], s0)
+            s1 = fma1(NF3_LUT[((bits >> 3) & 7).to_u64()], x[bx + 1], s1)
+            s2 = fma1(NF3_LUT[((bits >> 6) & 7).to_u64()], x[bx + 2], s2)
+            s3 = fma1(NF3_LUT[((bits >> 9) & 7).to_u64()], x[bx + 3], s3)
+            s0 = fma1(NF3_LUT[((bits >> 12) & 7).to_u64()], x[bx + 4], s0)
+            s1 = fma1(NF3_LUT[((bits >> 15) & 7).to_u64()], x[bx + 5], s1)
+            s2 = fma1(NF3_LUT[((bits >> 18) & 7).to_u64()], x[bx + 6], s2)
+            s3 = fma1(NF3_LUT[((bits >> 21) & 7).to_u64()], x[bx + 7], s3)
+        }
+        total = fma1(d, (s0 + s1) + (s2 + s3), total)
+    }
+    total
+}
+
+/// Fast `FTYPE_HNF2_32` row dot product against a pre-rotated input vector `x_rot = fwht32_vec(x)`.
+/// Avoids any inverse Walsh-Hadamard transform on weights.
+pub fn dot_row_hnf2_32_rot(data: [u8], base: u64, k: u64, x_rot: [f32]) -> f32 {
+    let nb = k / 32
+    let total: f32 = 0.0
+    for b in 0..nb {
+        let off = base + b * 10
+        let d = f16_to_f32(read_u16_unchecked(data, off))
+        let x_off = b * 32
+        let qs_off = off + 2
+        let s0: f32 = 0.0
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        let s3: f32 = 0.0
+        for j in 0..8 {
+            let byte = data[qs_off + j]
+            let bx = x_off + j * 4
+            s0 = fma1(NF2_LUT[(byte & 3).to_u64()], x_rot[bx], s0)
+            s1 = fma1(NF2_LUT[((byte >> 2) & 3).to_u64()], x_rot[bx + 1], s1)
+            s2 = fma1(NF2_LUT[((byte >> 4) & 3).to_u64()], x_rot[bx + 2], s2)
+            s3 = fma1(NF2_LUT[((byte >> 6) & 3).to_u64()], x_rot[bx + 3], s3)
+        }
+        total = fma1(d, (s0 + s1) + (s2 + s3), total)
+    }
+    total
+}
+
+/// Fallback `FTYPE_HNF2_32` row dot product for unrotated `x` (rotates `x` block-by-block).
+pub fn dot_row_hnf2_32(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let x_rot = fwht32_vec_alloc(x[0..k])
+    dot_row_hnf2_32_rot(data, base, k, x_rot)
+}
+
+/// Fast `FTYPE_HNF3_32` row dot product against a pre-rotated input vector `x_rot = fwht32_vec(x)`.
+@inline
+pub fn dot_row_hnf3_32_rot(data: [u8], base: u64, k: u64, x_rot: [f32]) -> f32 {
+    dot_row_nf3_32(data, base, k, x_rot)
+}
+
+/// Fallback `FTYPE_HNF3_32` row dot product for unrotated `x`.
+pub fn dot_row_hnf3_32(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
+    let x_rot = fwht32_vec_alloc(x[0..k])
+    dot_row_nf3_32(data, base, k, x_rot)
+}
