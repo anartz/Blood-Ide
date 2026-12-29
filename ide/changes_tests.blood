@@ -1,0 +1,364 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of making commits and sending them, with git itself.
+namespace ide
+
+/// The list as it is seen: the tick, what has become of each one and its name.
+fn ticked(s: Slate) -> str {
+    let out: Vec<str> = []
+    for a in s.all {
+        let (word, _) = became_text(a.became, .En)
+        out.push("${if a.on { "+" } else { "-" }}${word} ${if a.was.is_empty() { "" } else { "${a.was}>" }}${a.path}")
+    }
+    std.text.join(out, "|")
+}
+
+test "changes: what git says is understood" {
+    let s = Slate {}
+    let id = "0123456789012345678901234567890123456789"
+    s.read(std.bytes.of_str("# branch.oid ${id}\0# branch.head main\0# branch.upstream origin/main\0# branch.ab +2 -13\0"))
+    assert s.standing is .Known && s.branch == "main" && s.apart == .Some((2u64, 13u64)) && !s.newborn && s.all.is_empty()
+    let line = "100644 100644 100644 ${id} ${id}"
+    s.read(std.bytes.of_str("# branch.oid (initial)\0# branch.head (detached)\x001 .M N... ${line} a b.txt\x001 A. N... ${line} new one\x001 D. N... ${line} gone\x001 .D N... ${line} gone too\x002 R. N... ${line} R100 to here\0from there\0u UU N... 100644 ${line} ${id} both\0? docs/\0? # odd\0"))
+    assert s.newborn && s.branch.is_empty() && s.apart is .None
+    // Something was already in the next commit: at first only that goes.
+    assert ticked(s) == "-changed a b.txt|+new new one|+deleted gone|-deleted gone too|+moved from there>to here|-conflict both|-new docs/|-new # odd"
+    // What is ticked stays so when it is looked at again, wherever it is in the list.
+    s.all[0].on = true
+    s.all[1].on = false
+    s.read(std.bytes.of_str("# branch.head main\x001 .M N... ${line} 0\x001 .M N... ${line} a b.txt\0? new one\0? docs/\0"))
+    assert ticked(s) == "-changed 0|+changed a b.txt|-new new one|-new docs/"
+    // With all of them ticked, one more goes too.
+    for a in mut s.all { a.on = true }
+    s.read(std.bytes.of_str("? docs/\0? more\0"))
+    assert ticked(s) == "+new docs/|+new more"
+    let t = Slate {}
+    t.read(std.bytes.of_str("1 .M N... ${line} a\0u UU N... 100644 ${line} ${id} both\0? b\0"))
+    assert ticked(t) == "+changed a|-conflict both|+new b"
+}
+
+test "changes: what is broken does no harm" (seed: u64) {
+    verify.property(seed: seed, trials: 3000) { mut p =>
+        let text = ""
+        for _ in 0..p.pick(40) { text.push(["1 ", "2 ", "u ", "? ", "# branch.ab +", "# branch.head ", "\0", "\0", " ", ".M", "N...", "ñ", "a", "\u{fffd}", "-3"][p.pick(15)]) }
+        let s = Slate {}
+        s.read(std.bytes.of_str(text))
+        s.read(std.bytes.of_str(text))
+        s.standing is .Known && s.all.all { a => !a.path.is_empty() }
+    }
+}
+
+fn a_file(path: str, staged: bool, loose: bool, on: bool) -> Touched { Touched { path: path.clone(), became: .Edited, staged, loose, on } }
+
+/// What git is told, one thing after another.
+fn told_git(s: Slate, push: bool) -> str {
+    let out: Vec<str> = []
+    for args in s.steps("a b", push) ?? [["-"]] {
+        let line = git_line(args)
+        out.push(line[6..line.len()].clone())
+    }
+    std.text.join(out, "|")
+}
+
+test "changes: what git is told" {
+    let s = Slate { all: [a_file("x", false, true, true), a_file("y", false, true, false)], branch: "main", remote: "origin", apart: .Some((0, 0)), standing: .Known }
+    assert told_git(s, false) == "add -A -- x|commit -m \"a b\"" && told_git(s, true) == "add -A -- x|commit -m \"a b\"|push"
+    // What was ready and is not ticked stays out, and what is already in is not put in again.
+    s.all = [a_file("x", true, false, true), a_file("y", true, false, false), a_file("z", true, true, true)]
+    s.apart = .None
+    assert told_git(s, true) == "add -A -- z|commit -m \"a b\" --only -- x z|push -u origin HEAD"
+    s.all = [a_file("x", true, false, true)]
+    s.all[0].was = "w"
+    assert told_git(s, false) == "commit -m \"a b\""
+    // There are more than fit in one go.
+    s.all = []
+    for i in 0..3000u64 { s.all.push(a_file("a/long/name/for/a/file/${i}.blood", false, true, true)) }
+    let steps = s.steps("a", false) ?? []
+    let names: u64 = 0
+    for args in steps {
+        let long: u64 = 0
+        for a in args { long += a.len() + 3 }
+        assert long < 30000
+        if args[0] == "add" { names += args.len() - 3 }
+    }
+    assert steps.len() == 6 && names == 3000 && steps[5] == ["commit", "-m", "a"]
+    s.all.push(a_file("other", true, false, false))
+    assert s.steps("a", false) is .None
+}
+
+test "changes: where it is sent" {
+    assert remote_in("[core]\n\tbare = false\n") == "" && remote_in("[remote \"other\"]\n\turl = x\n[branch \"main\"]\n\tremote = other\n") == "other"
+    assert remote_in("[remote \"a\"]\r\n[remote \"origin\"]\r\n[remote \"z\"]\r\n") == "origin"
+    let s = Slate { standing: .Known, branch: "main", remote: "origin" }
+    assert s.sends()
+    for (ahead, sends) in [(0u64, false), (3, true)] { s.apart = .Some((ahead, 1)); assert s.sends() == sends }
+    s.newborn = true
+    assert !s.sends()
+}
+
+/// Waits until git has said what has changed, for at most forty seconds.
+fn hear_out(mut c: Clerk, mut app: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    while !c.tend(mut app, std.sys.Clock.now()) && std.sys.Clock.now() - begun < 40000000000 { std.sys.Clock.sleep(std.time.millis(3)) }
+}
+
+/// Asks git what has changed.
+fn look_at_changes(mut app: App) needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let c = Clerk {}
+    app.slate.due = true
+    app.slate.shown = true
+    hear_out(mut c, mut app)
+    Clerk.stop(move c)
+}
+
+/// Does what the window would do with the command that is waiting, to the end. Gives whether all of it went well.
+fn carry_out(mut app: App) -> bool needs { Native, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let .Some(work) = std.mem.take(mut app.job) else { return false }
+    let bytes = std.bytes.Bytes.with_capacity(65536)
+    loop {
+        let p = launch(work)?
+        let begun = std.sys.Clock.now()
+        let well = false
+        loop {
+            let done = p.try_wait()
+            let news = false
+            let heard = app.hear(mut p, mut bytes, mut news)
+            if done is .Some(status) && heard.is_whole() { well = status.is_success(); break }
+            if std.sys.Clock.now() - begun > 40000000000 { break }
+            std.sys.Clock.sleep(std.time.millis(3))
+        }
+        let _ = pty.Pty.kill_and_close(move p)
+        app.slate.went(work.args, well)
+        if !well || work.after.is_empty() { command_over(mut app); return well }
+        work.args = work.after.remove(0) ?? []
+    }
+}
+
+test "changes: a commit has what is ticked and nothing else, and it is sent" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (dir, far) = (in_it(t.path(), "here"), in_it(t.path(), "far away.git"))
+        std.sys.Fs.make_dir_all(dir)?
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        assert app.slate.standing is .Nowhere
+        if git(t.path().clone(), ["init", "-q", "--bare", far.clone()]) is .None { return }
+        assert git(dir, ["init", "-q"]) is .Some(_)
+        for (key, value) in [("user.name", "somebody"), ("user.email", "somebody@example.org"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { assert git(dir, ["config", key.clone(), value.clone()]) is .Some(_) }
+        std.sys.write_text(join(dir, "one.txt"), "one\n")?
+        std.sys.write_text(join(dir, "año y *.txt"), "two\n")?
+        std.sys.write_text(join(dir, "año y x.txt"), "three\n")?
+        look_at_changes(mut app)
+        assert app.slate.newborn && ticked(app.slate) == "+new año y *.txt|+new año y x.txt|+new one.txt"
+
+        // Nothing is done without saying what has changed, nor sent if there is nowhere to send it.
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert app.job is .None && !app.notice.is_empty()
+        app.slate.told.set("The first \"one\", $$HOME ñ")
+        let _ = send(mut app, .Git(.Commit { push: true }))
+        assert app.job is .None && app.notice.contains("git remote add")
+        // A name with a star is that name, and not all of those that go with it.
+        let _ = send(mut app, .Git(.Tick(1)))
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert app.running && carry_out(mut app)? && app.slate.told.value.is_empty()
+        assert git(dir, ["-c", "core.quotepath=false", "show", "--name-only", "--format=%s"]) == .Some("The first \"one\", $$HOME ñ\n\naño y *.txt\none.txt\n")
+        look_at_changes(mut app)
+        assert !app.slate.newborn && ticked(app.slate) == "+new año y x.txt"
+
+        // Sent for the first time, and once more. What is not saved goes too.
+        assert git(dir, ["remote", "add", "origin", far.clone()]) is .Some(_)
+        look_at_changes(mut app)
+        assert app.slate.sends() && open_file(mut app, join(dir, "one.txt"))
+        app.docs[0].buf.insert("more ")
+        app.slate.told.set("Second")
+        let _ = send(mut app, .Git(.Commit { push: true }))
+        // It was not in the list: it is saved, and has to be seen there first.
+        assert app.job is .None && app.slate.due && !app.docs[0].buf.dirty()
+        look_at_changes(mut app)
+        assert ticked(app.slate) == "+changed one.txt|+new año y x.txt"
+        let _ = send(mut app, .Git(.Commit { push: true }))
+        assert carry_out(mut app)?
+        assert git(far, ["log", "--format=%s", "--all"]) == .Some("Second\nThe first \"one\", $$HOME ñ\n")
+        look_at_changes(mut app)
+        assert app.slate.apart == .Some((0u64, 0u64)) && app.slate.all.is_empty() && !app.slate.sends()
+
+        // What was ready for the next one and is not ticked waits for it.
+        std.sys.write_text(join(dir, "one.txt"), "1\n")?
+        std.sys.write_text(join(dir, "año y x.txt"), "3\n")?
+        assert git(dir, ["add", "one.txt"]) is .Some(_)
+        look_at_changes(mut app)
+        assert ticked(app.slate) == "-changed año y x.txt|+changed one.txt"
+        let _ = send(mut app, .Git(.Tick(0)))
+        let _ = send(mut app, .Git(.Tick(1)))
+        app.slate.told.set("Third")
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert carry_out(mut app)?
+        assert git(dir, ["-c", "core.quotepath=false", "show", "--name-only", "--format=%s"]) == .Some("Third\n\naño y x.txt\n") && git(dir, ["diff", "--cached", "--name-only"]) == .Some("one.txt\n")
+        look_at_changes(mut app)
+        assert app.slate.sends() && app.slate.apart == .Some((1u64, 0u64))
+        let _ = send(mut app, .Git(.Push))
+        assert carry_out(mut app)? && git(far, ["log", "-1", "--format=%s", "--all"]) == .Some("Third\n")
+    }
+}
+
+test "changes: a file that two have changed only goes once it is as it has to be" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        if git(dir, ["init", "-q"]) is .None { return }
+        for (key, value) in [("user.name", "somebody"), ("user.email", "somebody@example.org"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { assert git(dir, ["config", key.clone(), value.clone()]) is .Some(_) }
+        assert commit(dir, "a.txt", "one\n")? && git(dir, ["checkout", "-q", "-b", "other"]) is .Some(_) && commit(dir, "a.txt", "two\n")?
+        assert git(dir, ["checkout", "-q", "-"]) is .Some(_) && commit(dir, "a.txt", "three\n")?
+        assert git(dir, ["merge", "-q", "other"]) is .None
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        assert ticked(app.slate) == "-conflict a.txt"
+        app.slate.told.set("Both")
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert app.job is .None
+        let _ = send(mut app, .Git(.Tick(0)))
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert app.job is .None && app.notice.contains("<<<<<<<")
+        std.sys.write_text(join(dir, "a.txt"), "two and three\n")?
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert carry_out(mut app)? && git(dir, ["log", "-1", "--format=%s %P"]) is .Some(said) && said.trim().split(" ").len() == 3
+    }
+}
+
+test "changes: a commit that does not go well keeps what was said of it, and nothing comes after" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        // The guard that says no is a script.
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        if git(dir, ["init", "-q"]) is .None { return }
+        for (key, value) in [("user.name", "somebody"), ("user.email", "somebody@example.org"), ("commit.gpgsign", "false")] { assert git(dir, ["config", key.clone(), value.clone()]) is .Some(_) }
+        assert git(dir, ["remote", "add", "origin", "/nowhere/at/all"]) is .Some(_)
+        assert git(dir, ["config", "core.hooksPath", in_it(dir, "guards")]) is .Some(_)
+        put_program(in_it(dir, "guards/pre-commit"), "#!/bin/sh\necho 'not like this'\nexit 1\n")?
+        std.sys.write_text(join(dir, "a"), "a")?
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        app.slate.told.set("No")
+        let _ = send(mut app, .Git(.Commit { push: true }))
+        assert !carry_out(mut app)? && app.slate.told.value == "No" && !app.running
+        let said = std.text.join(app.console.lines, "\n")
+        assert said.contains("not like this") && !said.contains("/nowhere")
+    }
+}
+
+test "changes: a password is asked for and not shown" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/" }, running: true }
+        app.console.feed(std.bytes.of_str("Username for 'https://example.org': "))
+        assert !app.question(true, .CanonicalEcho, 0) && !app.reads
+        assert app.question(true, .CanonicalEcho, ASKING_NS + 1) && app.reads && !app.hides && app.slate.asked
+        let _ = send(mut app, .Git(.Answer))
+        assert !app.slate.asked && !app.question(true, .CanonicalEcho, 0)
+        assert app.slate.answering
+        app.console.feed(std.bytes.of_str("me\r\nPassword for 'https://me@example.org': "))
+        assert app.question(true, .CanonicalNoEcho, 0) && app.reads && app.hides
+        // Windows does not say it: it is known by what is asked.
+        assert !app.question(true, .Unknown, 0) && app.hides
+        app.console.feed(std.bytes.of_str("\r\nWriting objects:  50% (1/2)\r"))
+        assert app.question(true, .Unknown, 0) && !app.hides && !app.reads
+        assert !app.question(true, .CanonicalEcho, ASKING_NS * 9)
+        // Of any other command only whether it hides it is looked at.
+        app.reads = true
+        assert !app.question(false, .CanonicalEcho, 0) && app.reads && app.question(false, .CanonicalNoEcho, 0) && app.hides
+        app.docs.push(Doc.new("/a.txt", "", .None))
+        command_over(mut app)
+        assert app.deck.left && !app.slate.answering && keyboard_to(mut app, .Shell(.Left)) is .Some(_) && app.typing
+        command_over(mut app)
+        assert !app.deck.left
+    }
+}
+
+/// What the list has been asked.
+fn on_slate(mut p: Pressed, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Git(deal) {
+        p.asked.push(match deal { .Tick(i) => "tick ${i} ", .TickAll => "all ", .See(i) => "see ${i} ", .Commit { push } => if push { "both " } else { "commit " }, .Push => "push ", .Write(_) => "w", .Scroll(top) => "to ${top} ", _ => "? " })
+        if deal is .Write(change) { let _ = p.app.slate.told.apply_change(change) }
+    }
+    cmds
+}
+
+test "changes: what is pressed in the list is what is under the pointer" {
+    let p = Pressed { app: App { tree: Tree { root: "/p" }, docs: [Doc.new("/p/a.txt", "one", .None)], slate: Slate { shown: true } } }
+    let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    // The place to write is there before git answers, which is when the keyboard goes to it.
+    let .Some(field) = w.rect_of(slate_field()) else { assert false; return }
+    p.app.slate.standing = .Known
+    p.app.slate.branch = "main"
+    p.app.slate.remote = "origin"
+    for i in 0..40u64 { p.app.slate.all.push(a_file("${i}.txt", false, true, true)) }
+    w.invalidate()
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    assert w.rect_of(slate_field()) is .Some(same) && same.y == field.y && same.h == field.h
+    for (x, y) in [(field.x + 20.0, field.y + 8.0)] {
+        w.input_with(mut p, .Down { x, y }, draw_whole, on_slate)
+        w.input_with(mut p, .Up { x, y }, draw_whole, on_slate)
+    }
+    assert w.eph.focus == slate_field()
+    w.input_with(mut p, .Key { key: .Enter }, draw_whole, on_slate)
+    // The first row is for all of them, and in the others the box is one thing and the name another.
+    let first = field.y - (SAYING - field.h) / 2.0 + SAYING + 2.0
+    for (dx, row) in [(6.0f32, 0u64), (6.0, 1), (60.0, 3), (24.0, 2)] {
+        let (x, y) = (field.x - 10.0 + dx, first + row.to_f32() * OUT_LINE + 9.0)
+        w.input_with(mut p, .Down { x, y }, draw_whole, on_slate)
+        w.input_with(mut p, .Up { x, y }, draw_whole, on_slate)
+    }
+    w.input_with(mut p, .Wheel { x: field.x + 100.0, y: first + 40.0, dx: 0.0, dy: 24.0 }, draw_whole, on_slate)
+    assert p.asked == "commit all tick 0 see 2 tick 1 to 3 "
+    // While a command runs, there is where to answer it.
+    p.app.slate.shown = false
+    p.app.running = true
+    p.app.reads = true
+    w.invalidate()
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    assert w.rect_of(typed_field()) is .Some(_) && w.rect_of(slate_field()) is .None
+}
+
+test "changes: the list is asked for again when the disk may be another, and only while it is seen" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (dir, other) = (in_it(t.path(), "one"), in_it(t.path(), "two"))
+        for d in [dir.clone(), other.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+            if git(d, ["init", "-q"]) is .None { return }
+            std.sys.write_text(join(d, "a.txt"), "a\n")?
+        }
+        std.sys.write_text(join(other, "b.txt"), "b\n")?
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        assert ticked(app.slate) == "+new a.txt"
+        let c = Clerk {}
+        defer Clerk.stop(move c)
+        // Nothing has happened: nothing is asked.
+        assert !c.tend(mut app, std.sys.Clock.now()) && app.slate.wake is .None
+        assert git(dir, ["config", "user.name", "somebody"]) is .Some(_) && git(dir, ["config", "user.email", "somebody@example.org"]) is .Some(_) && git(dir, ["config", "commit.gpgsign", "false"]) is .Some(_)
+        assert commit(dir, "a.txt", "a\n")? && open_file(mut app, join(dir, "a.txt"))
+        app.docs[0].buf.insert("b")
+        let _ = send(mut app, .Save)
+        hear_out(mut c, mut app)
+        assert ticked(app.slate) == "+changed a.txt"
+        // Another folder is opened while git has not answered yet: what it says of the first is not taken for it.
+        app.slate.told.set("of the first")
+        app.slate.due = true
+        assert !c.tend(mut app, std.sys.Clock.now()) && app.slate.wake is .Some(_)
+        open_folder(mut app, other)
+        assert app.slate.shown && app.slate.told.value.is_empty() && app.slate.standing is .Unknown
+        hear_out(mut c, mut app)
+        assert ticked(app.slate) == "+new a.txt|+new b.txt"
+        // Behind another of the tabs it does not matter.
+        app.show_below(false)
+        app.tree.refresh()
+        assert !c.tend(mut app, std.sys.Clock.now()) && app.slate.wake is .None
+    }
+}

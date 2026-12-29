@@ -24,7 +24,7 @@ fn glance(mut r: ui.app.Runner<ui.app.Main, Msg>, measured: bool) -> Option<Glim
     .Some(seen)
 }
 
-fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger, mut aide: Aide, mut shell: Shell) -> bool needs { Native, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
+fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger, mut aide: Aide, mut shell: Shell, mut clerk: Clerk) -> bool needs { Native, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
     app.host = r.window_handle(ui.app.MAIN)
     if follow_system(mut app, ui.WindowHost.now_ns()) { r.invalidate(ui.app.MAIN) }
     // Neither the language server, the debugger, the assistant nor a command that is running are waited for: the
@@ -32,7 +32,7 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
     // that nothing is drawn again if there is not.
     let servers = std.num.min<u64>(rest(app.insight.wake, ui.WindowHost.now_ns()), rest(app.uses_wake, ui.WindowHost.now_ns()))
     let programs = std.num.min<u64>(rest(app.watch.wake, ui.WindowHost.now_ns()), rest(app.parley.wake, ui.WindowHost.now_ns()))
-    let idle = std.num.min<u64>(std.num.min<u64>(servers, programs), std.num.min<u64>(rest(app.sky.wake, ui.WindowHost.now_ns()), rest(app.deck.wake, ui.WindowHost.now_ns())))
+    let idle = std.num.min<u64>(std.num.min<u64>(servers, programs), std.num.min<u64>(rest(app.sky.wake, ui.WindowHost.now_ns()), std.num.min<u64>(rest(app.deck.wake, ui.WindowHost.now_ns()), rest(app.slate.wake, ui.WindowHost.now_ns()))))
     r.set_idle_wait_ms(if app.running && !app.debugging() { std.num.min<u64>(idle, 40) } else { idle })
     let open = r.next(
         mut app,
@@ -50,6 +50,7 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
             if s.searching() { sh.every("busca", std.time.millis(1), .SearchTick) }
             if s.jump is .Some(j) { if !j.done() { sh.every("salta", std.time.millis(1), .JumpTick) } }
             if s.deck.left { sh.every("vuelve", std.time.millis(1), .Shell(.Left)) }
+            if s.slate.asked { sh.every("pregunta", std.time.millis(1), .Git(.Answer)) }
         } },
         { _w, s, mut v => draw(s, mut v) },
         { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds) },
@@ -66,8 +67,9 @@ fn turn(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server
     let marked = look_back(mut app)
     let (rows, cols) = room_for(app.main_width(seen.w), app.body_height(seen.h), seen.cell)
     let written = seen.cell > 0.0 && shell.tend(mut app, rows, cols, now)
+    let listed = clerk.tend(mut app, now)
     let outdated = app.outdated()
-    if serve(mut app, mut server, now) || found || gone || said || told || marked || written || outdated { r.invalidate(ui.app.MAIN) }
+    if serve(mut app, mut server, now) || found || gone || said || told || marked || written || listed || outdated { r.invalidate(ui.app.MAIN) }
     true
 }
 
@@ -170,50 +172,68 @@ pub fn command_env() -> Vec<(str, str)> needs { Native, std.sys.Env } {
 }
 
 fn launch(job: Job) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
-    let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay(command_env()), size: pty.WinSize.new(ROWS, COLS) }
-    for program in compilers() {
-        return pty.Pty.spawn(program, job.args, options) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
+    // git writes without colours nor going back over what it has written, and what it starts by name is not looked for
+    // in the folder.
+    let env: Vec<(str, str)> = if job.git { [("TERM", "dumb"), ("PATH", whole(std.sys.Env.var("PATH") ?? ""))] } else { command_env() }
+    let args: Vec<str> = if job.git { ["--literal-pathspecs", "-c", "core.quotepath=false"] } else { [] }
+    for a in job.args { args.push(a.clone()) }
+    let options = pty.SpawnOptions { cwd: job.cwd.clone(), env: .Overlay(move env), size: pty.WinSize.new(ROWS, COLS) }
+    for program in if job.git { gits() } else { compilers() } {
+        return pty.Pty.spawn(program, args, options) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
     }
-    fail std.sys.IoError { kind: .NotFound, path: "blood" }
+    fail std.sys.IoError { kind: .NotFound, path: if job.git { "git" } else { "blood" } }
 }
 
 /// Starts a command and stays with it until it ends. Returns false if the program has to quit.
-fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger, mut aide: Aide, mut shell: Shell, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
-    let begun = ui.WindowHost.now_ns()
-    let p = launch(job) catch {
-        std.sys.IoError { kind, .. } => {
-            app.console.note(if kind is .NotFound {
-                app.lang.say("Cannot find the `blood` program. Install it and check that it is in the PATH.", "No encuentro el programa `blood`. Instálalo y comprueba que está en el PATH.")
-            } else { app.lang.say("Could not start blood: ${io_text(kind, .En)}.", "No se ha podido lanzar blood: ${io_text(kind, .Es)}.") })
-            app.running = false
-            r.invalidate(ui.app.MAIN)
-            return true
-        }
-    }
+fn attend(mut r: ui.app.Runner<ui.app.Main, Msg>, mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger, mut aide: Aide, mut shell: Shell, mut clerk: Clerk, move job: Job) -> bool needs { Native, ui.WindowHost, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.ProcSys, pty.PtySys, std.os.Libc, UnixSys } {
+    let work = move job
     let bytes = std.bytes.Bytes.with_capacity(65536)
     loop {
-        if !turn(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell) {
-            let _ = pty.Pty.kill_and_close(move p)
-            return false
+        let begun = ui.WindowHost.now_ns()
+        let p = launch(work) catch {
+            std.sys.IoError { kind, .. } => {
+                app.console.note(if !(kind is .NotFound) {
+                    let name = if work.git { "git" } else { "blood" }
+                    app.lang.say("Could not start ${name}: ${io_text(kind, .En)}.", "No se ha podido lanzar ${name}: ${io_text(kind, .Es)}.")
+                } else if work.git { no_git(app.lang) } else { app.lang.say("Cannot find the `blood` program. Install it and check that it is in the PATH.", "No encuentro el programa `blood`. Instálalo y comprueba que está en el PATH.") })
+                app.running = false
+                r.invalidate(ui.app.MAIN)
+                return true
+            }
         }
-        if app.stop {
-            let _ = pty.Pty.kill_and_close(move p)
-            app.console.note(app.lang.say("Stopped.", "Detenido."))
-            break
+        let well = false
+        // Since when it writes nothing.
+        let calm = begun
+        loop {
+            if !turn(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell, mut clerk) {
+                let _ = pty.Pty.kill_and_close(move p)
+                return false
+            }
+            if app.stop {
+                let _ = pty.Pty.kill_and_close(move p)
+                app.console.note(app.lang.say("Stopped.", "Detenido."))
+                break
+            }
+            // The status is checked before reading: that way, once the process has ended, what is read is the rest.
+            let done = p.try_wait()
+            app.pass_on(mut p)
+            // At most 32 reads in a row, so that the window keeps responding.
+            let news = false
+            let heard = app.hear(mut p, mut bytes, mut news)
+            if news { calm = ui.WindowHost.now_ns() }
+            if app.question(work.git, p.line_mode(), ui.WindowHost.now_ns() - calm) || news { r.invalidate(ui.app.MAIN) }
+            if done is .Some(status) && heard.is_whole() {
+                let _ = pty.Pty.close(move p)
+                let tenths = (ui.WindowHost.now_ns() - begun) / 100000000
+                well = status.is_success()
+                if !well || work.after.is_empty() { app.console.note(ended(status, tenths, app.lang)) }
+                break
+            }
         }
-        // The status is checked before reading: that way, once the process has ended, what is read is the rest.
-        let done = p.try_wait()
-        app.pass_on(mut p)
-        // At most 32 reads in a row, so that the window keeps responding.
-        let news = false
-        let heard = app.hear(mut p, mut bytes, mut news)
-        if news { r.invalidate(ui.app.MAIN) }
-        if done is .Some(status) && heard.is_whole() {
-            let _ = pty.Pty.close(move p)
-            let tenths = (ui.WindowHost.now_ns() - begun) / 100000000
-            app.console.note(ended(status, tenths, app.lang))
-            break
-        }
+        if work.git { app.slate.went(work.args, well) }
+        if !well || work.after.is_empty() { break }
+        work.args = work.after.remove(0) ?? []
+        app.console.note(git_line(work.args))
     }
     command_over(mut app)
     // A command may have put right what kept the language server off, or brought the compiler.
@@ -270,13 +290,15 @@ fn window(mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger
     // Ended after the window has closed.
     let shell = Shell {}
     defer Shell.stop(move shell)
+    let clerk = Clerk {}
+    defer Clerk.stop(move clerk)
     let r = ui.app.Runner.open<ui.app.Main, Msg>()
     defer r.close()
     let keeper = Keeper.new(app)
     // What was being debugged in a window that was cut off.
     let builds = cache_dir()
     let leftovers = Leftovers {}
-    while turn(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell) && r.open_error_count() == 0 {
+    while turn(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell, mut clerk) && r.open_error_count() == 0 {
         keeper.look(app, ui.WindowHost.now_ns())
         if builds is .Some(dir) { leftovers.step(dir, std.sys.Clock.wall()) }
         if app.picking {
@@ -285,7 +307,7 @@ fn window(mut app: App, mut server: Server, mut scout: Server, mut bug: Debugger
             r.invalidate(ui.app.MAIN)
         }
         if std.mem.take(mut app.job) is .Some(job) {
-            if !attend(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell, move job) { break }
+            if !attend(mut r, mut app, mut server, mut scout, mut bug, mut aide, mut shell, mut clerk, move job) { break }
         }
     }
     if r.open_error_count() > 0 {
