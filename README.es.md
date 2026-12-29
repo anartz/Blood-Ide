@@ -53,7 +53,7 @@ blood build ide.main -o fleam            # la orden exacta la dice setup.sh al t
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.25 en `~/.blood`. Ese compilador oficial
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.26 en `~/.blood`. Ese compilador oficial
 necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
 lleva el suyo.
 
