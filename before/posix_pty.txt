@@ -211,8 +211,9 @@ priv fn posix_done(code: i32) fails { std.os.Errno } {
     if code != 0i32 { fail std.os.Errno { code: if code > 0i32 { code } else { std.os.EIO } } }
 }
 
-/// Starts `program` in a new terminal. Gives this program's side of it and the child's number.
-priv fn posix_start(program: str, args: [str], opts: SpawnOptions) -> (i32, i32) needs { PtySys, std.sys.ProcSys } fails { std.os.Errno } {
+/// Starts `program` in a new terminal. Gives this program's side of it, the other one if this program keeps it
+/// (`-1` if not), and the child's number.
+priv fn posix_start(program: str, args: [str], opts: SpawnOptions) -> (i32, i32, i32) needs { PtySys, std.sys.ProcSys } fails { std.os.Errno } {
     if posix_forgets_children()? { fail std.os.Errno { code: std.os.EINVAL } }
     let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
     for i: u64 in 0..(args.len() + 1u64) {
@@ -232,14 +233,21 @@ priv fn posix_start(program: str, args: [str], opts: SpawnOptions) -> (i32, i32)
     errdefer posix_close(fd)
     // This program holds the other side open until the child has it: the size can only be set there on
     // macOS, and an attempt that fails does not hang up the terminal.
-    let pid: i32 = provide { std.mem.Arena } {
+    provide { std.mem.Arena } {
         let path: std.ffi.CStr = posix_text(name)?
         let side: i32 = PtySys.posix_open(path, POSIX_RDWR | POSIX_NOCTTY | POSIX_CLOEXEC, 0u32)?
-        defer posix_close(side)
+        errdefer posix_close(side)
         posix_resize(side, opts.size)?
-        posix_spawn_in(path, opts.cwd, posix_candidates(program, env), argv, env)?
+        let pid: i32 = posix_spawn_in(path, opts.cwd, posix_candidates(program, env), argv, env)?
+        // And on macOS until the end. When the last one that has that side closes it, macOS waits 0.6
+        // seconds for what was written to be read, and then throws it away. While this program has it,
+        // the child is not over until all that it wrote has been read, however long that takes.
+        if std.os.linux() {
+            posix_close(side)
+            side = -1i32
+        }
+        (fd, side, pid)
     }
-    (fd, pid)
 }
 
 /// Tries the candidates in order, as a shell does, in a new session whose terminal is `name`.
