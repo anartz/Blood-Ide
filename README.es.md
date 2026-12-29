@@ -9,7 +9,7 @@ de la ventana. Para Linux, Windows y Mac, en español y en inglés.
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
 
-![Fleam con el código en dos mitades, lo que ha cambiado desde el último commit marcado en el margen, las pruebas en verde, y un asistente de mentira que pregunta si puede ejecutar algo](docs/captura.png)
+![Fleam con el código en dos mitades, lo que ha cambiado desde el último commit marcado en el margen, las pruebas en verde, y un asistente de mentira que pregunta si puede ejecutar algo](docs/screenshot.png)
 
 ## En qué equipos funciona
 
