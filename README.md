@@ -99,6 +99,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Z, Ctrl+Y | Undo, redo |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cut, copy, paste |
 | Ctrl+/ | Comment the lines, or take the comment away. Where `/` is typed with Shift, Ctrl+Shift+7 or Ctrl+Ç |
+| Ctrl+Shift+I | Put the code in order (format it), or what is selected. On saving, what you have changed is put in order by itself |
 | Alt+↑, Alt+↓ | Move the lines up or down |
 | Shift+Alt+↑, Shift+Alt+↓ | Copy the lines |
 | Ctrl+Shift+K | Delete the lines |
@@ -156,8 +157,17 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   already something else there, or something would be wrong, nothing changes and Fleam says why. What a
   structure has inside cannot be changed yet: Blood does not say where it is used.
 - As you type, a list suggests keywords, words from your files, what your project defines and what
-  Blood's library offers. After a dot it lists what belongs to that namespace or type. ↑ and ↓ choose,
-  Tab accepts (Enter too, once you have chosen) and Esc closes the list.
+  Blood's library offers. ↑ and ↓ choose, Tab accepts (Enter too, once you have chosen) and Esc closes
+  the list.
+- After a dot there is only what that value has, its fields first, each with its type. Fleam follows the type
+  through variables, fields, calls, loops, patterns and functions written in place, and where a case of an
+  enum is expected, as in a `match`, it offers those of that one. The types and functions of the open file
+  that you have not saved yet count too. It needs neither the compiler nor code that is complete.
+- On saving, what you have changed is put in order: the indentation, the spaces, and what is left over at the
+  end of the lines. The rest stays as it was. In the settings you can ask for the whole file, or for nothing,
+  and Ctrl+Shift+I does it whenever you want. It only changes spaces and blank lines, never what the code says,
+  and it neither splits nor joins lines. If a brace or a quote is missing, it touches nothing. Ctrl+Z undoes
+  it at once, and if you save then, it stays undone.
 - F6 builds the program with its symbols, in a folder of Fleam's own and not in your project, and runs
   it under the debugger. It stops at your breakpoints, when you pause it, and where it was about to
   fail. The column on the left then shows the functions it is in and their variables: click a function
@@ -181,7 +191,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
 - The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of the letter, the
-  language, and whether errors and suggestions show by themselves. Fleam remembers them.
+  language, whether errors and suggestions show by themselves, and what is put in order on saving. Fleam
+  remembers them.
 - “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
@@ -243,7 +254,7 @@ Each one has its own account and its own terms, and that is between you and it.
 ## What it does not do yet
 
 - Go to definitions inside Blood's library: Blood's language server does not tell.
-- Know the type of every expression: where it cannot tell, autocompletion suggests by name.
+- Know the type of every expression: where it cannot tell, autocompletion suggests by name, once there is a letter.
 - Debug the tests, change a variable, or stop only when something is true.
 - Show in the debugger the variable of a `for` that goes through texts or structures: Blood does not describe
   it to debuggers yet. Nor what is inside an `Option` or an enum that has itself inside, or a type of Blood's
@@ -278,6 +289,9 @@ The IDE's code is in `ide/`:
 | `console.blood` | Output text and links to errors |
 | `colors.blood` | What each piece of code is, for its colour |
 | `complete.blood` | Autocompletion: the names it knows and what it suggests |
+| `sleuth.blood` | What type is what comes before a dot, and which one is expected where one writes |
+| `tidy.blood` | Putting code in order: the indentation and the spaces of each line |
+| `neat.blood` | Putting in order what is open, on saving or when asked |
 | `files.blood` | Creating, renaming and deleting |
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |

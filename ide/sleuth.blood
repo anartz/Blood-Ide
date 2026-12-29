@@ -1,0 +1,1187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Finds out the type of what is written, from what the code says by itself: how each name was declared, what each
+/// function gives back, what is gone through in a loop. It does not check anything: that is for the compiler. When it
+/// does not know, it says so. Types are texts, with their names in full: `std.Vec<shop.Item>`.
+namespace ide
+
+/// How many steps are taken before giving up, whatever the code is like.
+const STEPS: u64 = 6000
+
+/// Where the type of a name comes from: written next to it, a value, each thing in a value, or what a function gives
+/// to the closure that starts at `open`. They are places among the pieces of the code.
+@derive(Copy)
+enum Whence { Nowhere, Typed { from: u64, to: u64 }, Value { from: u64, to: u64 }, Each { from: u64, to: u64 }, Given { open: u64, which: u64 } }
+
+/// What a pattern goes through until it reaches a name.
+enum Descent { Place(u64), Case { path: str, which: u64 }, Named { path: str, field: str } }
+
+/// A name declared inside a function. It can be used `from` a piece on, and `to` another one.
+struct Local { name: str, from: u64 = NONE, to: u64 = NONE, origin: Whence, steps: Vec<Descent> = [], kind: Option<str> = .None }
+
+/// Brackets that are open while the code is read. The names that `wait` can be used from the next line on, and those of
+/// `next` are for the braces that come later, which `hold` them.
+struct Bracket { open: u64 = NONE, first: u64 = 0, wait: Vec<u64> = [], next: Vec<u64> = [], hold: Vec<u64> = [], about: Option<u64> = .None, arms: Option<u64> = .None }
+
+/// What an expression turns out to be: a value of a type, a type, a namespace, or a function that is not called yet.
+enum Sense { Unknown, Value(str), Kind(str), Space(str), Act { what: Entry, known: Vec<(str, str)>, own: bool } }
+
+struct Sleuth { text: str, space: str = "", all: Vec<Chip> = [], pair: Vec<u64> = [], locals: Vec<Local> = [], frames: Vec<Bracket> = [], gives: Option<(u64, u64)> = .None, vars: Vec<str> = [], left: u64 = STEPS }
+
+const SCALARS: str = " u8 u16 u32 u64 u128 usize i8 i16 i32 i64 i128 isize f32 f64 bool str "
+/// The words before the braces that are not a body.
+const CLAUSES: str = " needs fails ensures from provide "
+/// The words that go on with the line before.
+const FOLLOWS: str = " needs fails requires ensures from else catch is in where "
+const OPENERS: str = " match if else fn while for loop catch test "
+
+// Types.
+
+fn without(text: str, words: str) -> str {
+    let t = text.trim()
+    loop {
+        let z = word_end(t, 0)
+        if z == 0 || z >= t.len() || t.byte(z) != ' ' || !in_list(words, t[0..z]) { return t.clone() }
+        t = t[z..t.len()].trim()
+    }
+}
+
+/// A type without how it is borrowed.
+fn peel(t: str) -> str { without(t, " view mut move ") }
+
+/// Where a word that is not inside brackets starts in a text, with a space before it.
+fn outside(text: str, word: str) -> Option<u64> {
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '(' || c == '[' || c == '{' || (c == '<' && i > 0 && is_word(text.byte(i - 1))) { depth += 1 }
+        if (c == ')' || c == ']' || c == '}' || (c == '>' && i > 0 && text.byte(i - 1) != '-' && text.byte(i - 1) != '=')) && depth > 0 { depth -= 1 }
+        if depth == 0 && c == ' ' && same_at(text, i + 1, word) { return .Some(i) }
+    }
+    .None
+}
+
+/// What a type is made of: `std.Vec` and `str` for `std.Vec<str>`. The name of a tuple is `()`, that of an array
+/// or a slice `[]`, and that of a function `->`, with what it takes and what it gives.
+fn shape(kind: str) -> (str, Vec<str>) {
+    let t = peel(kind)
+    if outside(t, "-> ") is .Some(i) {
+        let gives = t[i + 4..t.len()].clone()
+        for word in ["from ", "fails ", "needs "] { if outside(gives, word) is .Some(z) { gives = gives[0..z].clone() } }
+        let takes = if t.starts_with("fn(") { t[2..i].clone() } else if t.starts_with("|") && i > 1 { "(${t[1..i - 1]})" } else { t[0..i].clone() }
+        return ("->", [takes, gives])
+    }
+    if t.len() < 2 { return (t, []) }
+    let last = t.len() - 1
+    let c = t.byte(0)
+    if c == '(' {
+        if last == 1 { return ("()", []) }
+        return ("()", pieces(t[1..last]).map { p => p.trim().clone() })
+    }
+    if c == '[' {
+        let inner = t[1..last]
+        let z: u64 = 0
+        let depth: u64 = 0
+        while z < inner.len() && !(depth == 0 && inner.byte(z) == ';') {
+            if inner.byte(z) == '[' { depth += 1 }
+            if inner.byte(z) == ']' { depth = depth.saturating_sub(1) }
+            z += 1
+        }
+        return ("[]", [inner[0..z].trim().clone()])
+    }
+    let a: u64 = 0
+    while a < t.len() && t.byte(a) != '<' { a += 1 }
+    if a >= t.len() || t.byte(last) != '>' { return (t, []) }
+    (t[0..a].trim().clone(), pieces(t[a + 1..last]).map { p => p.trim().clone() })
+}
+
+/// The names of `<T: Ord, N>`.
+fn var_names(vars: str) -> Vec<str> {
+    if vars.is_empty() { return [] }
+    pieces(vars).map { p => p[skip_spaces(p, 0)..word_end(p, skip_spaces(p, 0))].clone() }
+}
+
+/// The parameters of a function, and what it gives.
+fn sides(note: str) -> (Vec<str>, str) {
+    let depth: u64 = 0
+    let z: u64 = 0
+    while z < note.len() {
+        let c = note.byte(z)
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' { depth = depth.saturating_sub(1); if depth == 0 { break } }
+        z += 1
+    }
+    if z >= note.len() || z == 0 { return ([], "") }
+    let takes = if z == 1 { [] } else { pieces(note[1..z]).filter { p => !p.trim().is_empty() } }
+    let rest = note[z + 1..note.len()]
+    if !rest.starts_with(" -> ") { return (takes, "()") }
+    let gives = rest[4..rest.len()].clone()
+    for word in ["needs ", "fails ", "requires ", "ensures ", "from ", "where ", "= "] { if outside(gives, word) is .Some(k) { gives = gives[0..k].clone() } }
+    (takes, gives.trim().clone())
+}
+
+/// The type of `mut name: Type = value`.
+fn type_in_param(p: str) -> str {
+    let i: u64 = 0
+    while i < p.len() && p.byte(i) != ':' { i += 1 }
+    if i >= p.len() { return "" }
+    let t = p[i + 1..p.len()]
+    if outside(t, "= ") is .Some(z) { t[0..z].trim().clone() } else { t.trim().clone() }
+}
+
+/// Two names of the same type, one of them perhaps not in full.
+fn same_type(a: str, b: str) -> bool { a == b || (a.len() > b.len() && a.ends_with(b) && a.byte(a.len() - b.len() - 1) == '.') || (b.len() > a.len() && b.ends_with(a) && b.byte(b.len() - a.len() - 1) == '.') }
+
+/// Whether a value of the type `given` can go where `asked` is, and what each of the `vars` is then.
+fn fits(asked: str, given: str, vars: Vec<str>, mut known: Vec<(str, str)>) -> bool {
+    let (a, g) = (peel(asked), peel(given))
+    if g.is_empty() || g == "_" { return true }
+    if vars.any({ v => v == a }) {
+        if !known.any({ k => k.0 == a }) { known.push((move a, move g)) }
+        return true
+    }
+    if a == "Self" { return true }
+    let ((head, parts), (name, its)) = (shape(a), shape(g))
+    if head != name && !same_type(head, name) && !(head == "[]" && name == "std.Vec") { return false }
+    for i in 0..std.num.min<u64>(parts.len(), its.len()) { if !fits(parts[i], its[i], vars, mut known) { return false } }
+    true
+}
+
+fn bound(known: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in known { if k == name { return .Some(v.clone()) } }
+    .None
+}
+
+/// A type or a list of parameters as it is shown: each name without where it is from, and with what each of the `vars` is.
+fn in_short(text: str, vars: Vec<str>, known: Vec<(str, str)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word(text.byte(i)) {
+            let z = i
+            while z < text.len() && !is_word(text.byte(z)) { z += 1 }
+            out.push(text[i..z])
+            i = z
+            continue
+        }
+        let z = path_end(text, i)
+        let word = text[i..z]
+        let last = word[last_part(word)..word.len()]
+        if vars.any({ v => v == word }) { out.push(if bound(known, word) is .Some(t) && t != "_" { in_short(t, [], []) } else { word.clone() }) }
+        else if !last.is_empty() && std.text.is_ascii_upper(last.byte(0)) { out.push(last) }
+        else { out.push(word) }
+        i = z
+    }
+    out
+}
+
+// What is known of the names of the project and of the library.
+
+/// The namespace that something of `owner` is written in: `shop` for what belongs to `shop.Cart`.
+fn space_in(owner: str) -> str {
+    let z = owner.len()
+    loop {
+        let a = last_part(owner[0..z])
+        if a >= z || !std.text.is_ascii_upper(owner.byte(a)) { return owner[0..z].clone() }
+        if a == 0 { return "" }
+        z = a - 1
+    }
+}
+
+fn Entry.full(e: Entry) -> str { qualify(e.owner, e.name) }
+fn Entry.is_kind(e: Entry) -> bool { !e.part && (e.note == "struct" || e.note == "enum" || e.note.starts_with("type") || e.note == "service" || e.note == "trait" || e.note == "layer") }
+fn Entry.is_act(e: Entry) -> bool { !e.part && e.note.starts_with("(") }
+
+/// Where the names of the library that are `name` start.
+fn Index.first_of(ix: Index, name: str) -> u64 {
+    let (a, z) = (0u64, ix.lib.len())
+    while a < z {
+        let m = (a + z) / 2
+        if std.text.cmp(ix.lib[m].name, name) is .Less { a = m + 1 } else { z = m }
+    }
+    a
+}
+
+fn Vec.partition_at(entries: Vec<Entry>, name: str) -> u64 {
+    let (a, z) = (0u64, entries.len())
+    while a < z {
+        let m = (a + z) / 2
+        if std.text.cmp(entries[m].name, name) is .Less { a = m + 1 } else { z = m }
+    }
+    a
+}
+
+/// What has exactly this name in full.
+fn Index.at(ix: Index, path: str) -> Option<Entry> {
+    let cut = last_part(path)
+    let name = path[cut..path.len()]
+    let owner = path[0..cut.saturating_sub(1)]
+    if name.is_empty() { return .None }
+    for s in ix.files { for e in s.entries { if e.name == name && e.owner == owner { return .Some(e.clone()) } } }
+    let i = ix.first_of(name)
+    while i < ix.lib.len() && ix.lib[i].name == name {
+        if ix.lib[i].owner == owner { return .Some(ix.lib[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// Something whose name ends like this, for when it is not known where it is.
+fn Index.ending(ix: Index, path: str) -> Option<Entry> {
+    let cut = last_part(path)
+    let name = path[cut..path.len()]
+    let owner = path[0..cut.saturating_sub(1)]
+    let dotted = ".${owner}"
+    for s in ix.files { for e in s.entries { if e.name == name && (owner.is_empty() && !e.member || owns(e.owner, owner, dotted)) { return .Some(e.clone()) } } }
+    let i = ix.first_of(name)
+    while i < ix.lib.len() && ix.lib[i].name == name {
+        if owner.is_empty() && !ix.lib[i].member || owns(ix.lib[i].owner, owner, dotted) { return .Some(ix.lib[i].clone()) }
+        i += 1
+    }
+    .None
+}
+
+/// What a name means when it is written in a namespace.
+fn Index.meant(ix: Index, path: str, space: str) -> Option<Entry> {
+    if !space.is_empty() { if ix.at("${space}.${path}") is .Some(e) { return .Some(e) } }
+    if ix.at("std.${path}") is .Some(e) { return .Some(e) }
+    ix.at(path)
+}
+
+/// A type written in a namespace, with its names in full and what each of the `vars` is.
+fn Index.typed(ix: Index, text: str, space: str, vars: Vec<str>, known: Vec<(str, str)>) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        if !is_word(text.byte(i)) {
+            let z = i
+            while z < text.len() && !is_word(text.byte(z)) { z += 1 }
+            out.push(text[i..z])
+            i = z
+            continue
+        }
+        let z = path_end(text, i)
+        let whole = text[i..z].clone()
+        let word = whole.replace("r#", "")
+        i = z
+        if vars.any({ v => v == word }) { out.push(bound(known, word) ?? "_"); continue }
+        let last = last_part(word)
+        if last >= word.len() || !std.text.is_ascii_upper(word.byte(last)) { out.push(word); continue }
+        if ix.meant(word, space) is .Some(e) { out.push(e.full()) } else if ix.ending(word) is .Some(e) { out.push(e.full()) } else { out.push(word) }
+    }
+    out
+}
+
+/// What each of the letters of a type is in `std.Map<str, u64>`.
+fn Index.letters(ix: Index, kind: str) -> (Vec<str>, Vec<(str, str)>) {
+    let (head, parts) = shape(kind)
+    let known: Vec<(str, str)> = []
+    let .Some(e) = ix.at(head) else { return ([], known) }
+    let vars = var_names(e.vars)
+    for i in 0..std.num.min<u64>(vars.len(), parts.len()) { known.push((vars[i].clone(), parts[i].clone())) }
+    (move vars, move known)
+}
+
+/// The type of a field, or of a part of a tuple.
+fn Index.field(ix: Index, kind: str, name: str) -> Option<str> {
+    let (head, parts) = shape(kind)
+    if head == "[]" && name == "len" { return .Some("u64") }
+    if head == "()" {
+        for i in 0..parts.len() { if "${i}" == name { return .Some(parts[i].clone()) } }
+        return .None
+    }
+    let e = ix.at("${head}.${name}")?
+    if !e.part || !e.note.starts_with(":") { return .None }
+    let (vars, known) = ix.letters(kind)
+    .Some(ix.typed(type_in_param(e.note), space_in(e.owner), vars, known))
+}
+
+/// What a case of an enum has inside in the place `which`, or with a name.
+fn Index.inside(ix: Index, kind: str, case: str, which: u64, field: str) -> Option<str> {
+    let (head, _) = shape(kind)
+    let e = ix.at("${head}.${case}")?
+    let note = e.note
+    if !e.part || note.len() < 2 { return .None }
+    let parts = pieces(note[1..note.len() - 1]).filter { p => !p.trim().is_empty() }
+    let (vars, known) = ix.letters(kind)
+    for i in 0..parts.len() {
+        let p = without(parts[i], " pub priv ")
+        let named = note.byte(0) == '{'
+        if if field.is_empty() { i == which } else { named && p[0..word_end(p, 0)] == field } {
+            let t = if named { type_in_param(p) } else { p.clone() }
+            return .Some(ix.typed(t, space_in(e.owner), vars, known))
+        }
+    }
+    .None
+}
+
+/// Who has the functions that can be written after a value of a type and a dot.
+fn Index.homes(ix: Index, kind: str) -> Vec<str> {
+    let (head, parts) = shape(kind)
+    if head == "str" { return ["std.text"] }
+    if head == "[]" { return if parts.len() > 0 && parts[0] == "u8" { ["std.slice", "std.bytes"] } else { ["std.slice"] } }
+    if in_list(SCALARS, head) { return ["std.${head}"] }
+    let out = [head.clone()].to_vec()
+    // `type Percent = u64 where …`
+    if ix.at(head) is .Some(e) && e.note.starts_with("type = ") { for h in ix.homes(e.note[7..path_end(e.note, 7)]) { out.push(h.clone()) } }
+    out
+}
+
+/// What every value has, with no definition that says so.
+fn common(name: str) -> Option<Entry> {
+    match name {
+        "clone" => .Some(Entry { name: "clone", owner: "std", note: "(x: T) -> T", vars: "T" })
+        "cmp" => .Some(Entry { name: "cmp", owner: "std", note: "(a: T, b: T) -> Ordering", vars: "T" })
+        "eq" => .Some(Entry { name: "eq", owner: "std", note: "(a: T, b: T) -> bool", vars: "T" })
+        _ => .None
+    }
+}
+
+/// Whether a function can be written after a value of the type `kind` and a dot, and what its letters are then.
+fn Entry.takes(e: Entry, kind: str) -> Option<Vec<(str, str)>> {
+    if !e.is_act() { return .None }
+    let (params, _) = sides(e.note)
+    if params.is_empty() { return .None }
+    let known: Vec<(str, str)> = []
+    if fits(type_in_param(params[0]), kind, var_names(e.vars), mut known) { .Some(move known) } else { .None }
+}
+
+/// The function that `value.name` is, for a value of a type.
+fn Index.method(ix: Index, kind: str, name: str) -> Sense {
+    for home in ix.homes(kind) {
+        if ix.at("${home}.${name}") is .Some(e) { if e.takes(kind) is .Some(known) { return .Act { what: e, known, own: true } } }
+    }
+    if common(name) is .Some(e) { if e.takes(kind) is .Some(known) { return .Act { what: e, known, own: true } } }
+    .Unknown
+}
+
+/// The type of each thing that a loop goes through.
+fn Index.each(ix: Index, kind: str) -> str {
+    let (head, parts) = shape(kind)
+    if (head == "[]" || head == "std.Vec" || head == "Range") && parts.len() > 0 { return parts[0].clone() }
+    if ix.method(kind, "next") is .Act { what, known, .. } {
+        let (_, gives) = sides(what.note)
+        return unboxed(ix.typed(gives, space_in(what.owner), var_names(what.vars), known))
+    }
+    if parts.len() == 1 { parts[0].clone() } else { "" }
+}
+
+/// What is inside an `Option` or a `Result`, or the type itself.
+fn unboxed(kind: str) -> str {
+    let (head, parts) = shape(kind)
+    if (head == "std.Option" || head == "std.Result") && parts.len() > 0 { parts[0].clone() } else { kind.clone() }
+}
+
+fn Entry.sense(e: Entry, ix: Index) -> Sense {
+    if e.is_act() { return .Act { what: e.clone(), known: [], own: false } }
+    if e.is_kind() { return .Kind(e.full()) }
+    // A constant, or a case of an enum.
+    if e.note.starts_with(":") { return .Value(ix.typed(type_in_param(e.note), space_in(e.owner), [], [])) }
+    if e.part { .Value(e.owner.clone()) } else { .Unknown }
+}
+
+fn Sense.kind(s: Sense) -> str { if s is .Value(t) { without(t, " fails ") } else { "" } }
+
+/// What there is after a `?`, or if there is something, before a `??`.
+fn Sense.got(s: Sense) -> str { if s is .Value(t) { if t.starts_with("fails ") { s.kind() } else { unboxed(t) } } else { "" } }
+
+// The code.
+
+fn Sleuth.is(s: Sleuth, i: u64, what: str) -> bool { i < s.all.len() && s.all[i].to - s.all[i].from == what.len() && !(s.all[i].kind is .Text) && same_at(s.text, s.all[i].from, what) }
+fn Sleuth.is_word(s: Sleuth, i: u64) -> bool { i < s.all.len() && s.all[i].kind is .Word }
+/// A word, without the `r#` of the names that are words of the language.
+fn Sleuth.word(s: Sleuth, i: u64) -> str {
+    let w = s.text[s.all[i].from..s.all[i].to]
+    if w.starts_with("r#") { w[2..w.len()].clone() } else { w.clone() }
+}
+fn Sleuth.is_one(s: Sleuth, i: u64, list: str) -> bool { s.is_word(i) && in_list(list, s.word(i)) }
+fn Sleuth.is_name(s: Sleuth, i: u64) -> bool { s.is_word(i) && !KEYWORDS.split(" ").any({ k => s.is(i, k) }) }
+fn Sleuth.is_big(s: Sleuth, i: u64) -> bool { s.is_word(i) && std.text.is_ascii_upper(s.text.byte(s.all[i].from)) }
+fn Sleuth.touches(s: Sleuth, i: u64) -> bool { i > 0 && i < s.all.len() && s.all[i - 1].to == s.all[i].from }
+/// Whether a piece is the first of its line. The one that comes after all of them is what is being written.
+fn Sleuth.is_first(s: Sleuth, i: u64) -> bool {
+    if i == 0 { return true }
+    if i < s.all.len() { s.all[i - 1].last < s.all[i].line } else { s.text[s.all[s.all.len() - 1].to..s.text.len()].contains("\n") }
+}
+fn Sleuth.slice(s: Sleuth, from: u64, to: u64) -> str { if from < to && to <= s.all.len() { s.text[s.all[from].from..s.all[to - 1].to].clone() } else { "" } }
+fn Sleuth.typed(s: Sleuth, ix: Index, from: u64, to: u64) -> str { ix.typed(s.slice(from, to), s.space, s.vars, []) }
+
+/// Whether a value can end in a piece.
+fn Sleuth.ends(s: Sleuth, i: u64) -> bool {
+    match s.all[i].kind {
+        .Number | .Text => true
+        .Word => !in_list(LEADS, s.word(i)) && !s.is_one(i, " in is try fn catch ")
+        _ => s.is(i, ")") || s.is(i, "]") || s.is(i, "}") || s.is(i, "?")
+    }
+}
+
+/// Whether something new starts in a piece, and does not go on with the line before.
+fn Sleuth.begins(s: Sleuth, i: u64) -> bool {
+    if i == 0 || s.is(i - 1, ";") || s.is(i - 1, "{") { return true }
+    if !s.is_first(i) || !s.ends(i - 1) || s.is_one(i, FOLLOWS) { return false }
+    if i >= s.all.len() { return true }
+    if s.all[i].kind is .Sign { s.is(i, "(") || s.is(i, "[") || s.is(i, "@") || (s.is(i, ".") && s.is_big(i + 1)) } else { true }
+}
+
+/// The bracket that a piece is inside of.
+fn Sleuth.around(s: Sleuth, i: u64) -> u64 {
+    let k = std.num.min<u64>(i, s.all.len())
+    while k > 0 {
+        k -= 1
+        if s.pair[k] < k { k = s.pair[k]; continue }
+        if s.is(k, "(") || s.is(k, "[") || s.is(k, "{") { return k }
+    }
+    NONE
+}
+
+/// Where the brackets that start in a piece have ended, or the end of the code.
+fn Sleuth.past(s: Sleuth, i: u64) -> u64 { if s.pair[i] == NONE { s.all.len() } else { s.pair[i] + 1 } }
+
+/// Where the angles that start in a piece have ended, or the end of the code if they are not the ones of a type.
+fn Sleuth.angles(s: Sleuth, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < s.all.len() {
+        if s.is(i, "(") || s.is(i, "[") { i = s.past(i); continue }
+        if s.is(i, "<") { depth += 1 }
+        else if s.is(i, ">") || s.is(i, ">>") {
+            depth = depth.saturating_sub(s.all[i].to - s.all[i].from)
+            if depth == 0 { return i + 1 }
+        } else if !(s.is_word(i) || s.is(i, ",") || s.is(i, ".") || s.is(i, "->") || s.all[i].kind is .Number) { break }
+        i += 1
+    }
+    s.all.len()
+}
+
+/// Where a type that starts in a piece ends.
+fn Sleuth.type_end(s: Sleuth, from: u64) -> u64 {
+    let i = from
+    let depth: u64 = 0
+    while i < s.all.len() {
+        if s.is(i, "(") || s.is(i, "[") { i = s.past(i); continue }
+        if s.is(i, "<") { depth += 1; i += 1; continue }
+        if s.is(i, ">") || s.is(i, ">>") {
+            depth = depth.saturating_sub(s.all[i].to - s.all[i].from)
+            i += 1
+            continue
+        }
+        if s.is(i, "=") || s.is(i, "=>") || s.is(i, ")") || s.is(i, "]") || s.is(i, "}") || s.is(i, "{") || s.is(i, ";") { return i }
+        if depth == 0 && (s.is(i, ",") || s.is_one(i, CLAUSES) || s.is(i, "requires") || (i > from && s.begins(i))) { return i }
+        i += 1
+    }
+    i
+}
+
+/// The brace of the body of what starts in a piece. The braces of its own values are inside other brackets.
+fn Sleuth.body(s: Sleuth, from: u64) -> u64 {
+    let i = from
+    while i < s.all.len() && !s.is(i, "{") { i = if s.is(i, "(") || s.is(i, "[") { s.past(i) } else { i + 1 } }
+    i
+}
+
+/// Where the `=>` of a closure is, if the braces that start in a piece are one.
+fn Sleuth.arrow(s: Sleuth, open: u64) -> Option<u64> {
+    let i = open + 1
+    while i < s.all.len() {
+        if s.is(i, "=>") { return .Some(i) }
+        if s.is(i, "(") || s.is(i, "[") { i = s.past(i); continue }
+        let fine = s.is_word(i) || s.is(i, ",") || s.is(i, ":") || s.is(i, ".") || s.is(i, "<") || s.is(i, ">") || s.is(i, ">>") || s.is(i, "->")
+        if !fine || (i > open + 1 && s.begins(i)) { return .None }
+        i += 1
+    }
+    .None
+}
+
+fn Sleuth.add(mut s: Sleuth, name: str, origin: Whence, steps: Vec<Descent>) { s.locals.push(Local { name: name.clone(), origin, steps: steps.clone() }) }
+
+/// Takes the names of a pattern, and says where it ends. If it is not `sure`, the braces after it may be a body.
+fn Sleuth.pattern(mut s: Sleuth, from: u64, origin: Whence, steps: Vec<Descent>, sure: bool) -> u64 {
+    let i = from
+    loop {
+        while s.is_one(i, " mut move view ") { i += 1 }
+        if i >= s.all.len() { return i }
+        if s.is(i, "(") { i = s.within(i, origin, steps, "") }
+        else if s.is(i, ".") || s.is_word(i) {
+            let a = i
+            if s.is(i, ".") { i += 1 }
+            if !s.is_word(i) { return i }
+            i += 1
+            while s.is(i, ".") && s.is_word(i + 1) { i += 2 }
+            let path = s.slice(a, i)
+            let next = if s.is(i, "{") { s.past(i) } else { 0 }
+            let braces = s.is(i, "{") && (sure || s.is(next, "{") || s.is(next, "&&") || s.is(next, "||") || s.is(next, ")"))
+            if s.is(i, "(") || braces { i = s.within(i, origin, steps, path) }
+            else if i == a + 1 && !s.is_big(a) && !s.is_one(a, " _ true false if ") { s.add(path, origin, steps) }
+        } else { i += 1 }
+        if !s.is(i, "|") { return i }
+        i += 1
+    }
+}
+
+/// Takes the names of what a pattern has between brackets.
+fn Sleuth.within(mut s: Sleuth, open: u64, origin: Whence, steps: Vec<Descent>, path: str) -> u64 {
+    let end = std.num.min<u64>(s.pair[open], s.all.len())
+    let round = s.is(open, "(")
+    let i = open + 1
+    let which: u64 = 0
+    while i < end {
+        if s.is(i, ",") { which += 1; i += 1; continue }
+        let next = steps.clone()
+        if round {
+            next.push(if path.is_empty() { .Place(which) } else { .Case { path: path.clone(), which } })
+            i = std.num.max<u64>(i + 1, s.pattern(i, origin, next, true))
+        } else if s.is_word(i) {
+            let name = s.word(i)
+            next.push(.Named { path: path.clone(), field: name.clone() })
+            if s.is(i + 1, ":") { i = std.num.max<u64>(i + 2, s.pattern(i + 2, origin, next, true)) } else { s.add(name, origin, next); i += 1 }
+        } else { i += 1 }
+    }
+    s.past(open)
+}
+
+/// Takes the names of `name: Type = value, …` up to a piece.
+fn Sleuth.params(mut s: Sleuth, from: u64, end: u64) {
+    let i = from
+    while i < end {
+        while s.is_one(i, " mut move view ") { i += 1 }
+        if !s.is_word(i) { i += 1; continue }
+        let name = s.word(i)
+        i += 1
+        let origin: Whence = .Nowhere
+        if s.is(i, ":") {
+            let z = s.type_end(i + 1)
+            origin = .Typed { from: i + 1, to: z }
+            i = z
+        }
+        if s.is(i, "=") && origin is .Nowhere { origin = .Value { from: i + 1, to: end } }
+        s.add(name, origin, [])
+        while i < end && !s.is(i, ",") { i = if s.is(i, "(") || s.is(i, "[") || s.is(i, "{") { s.past(i) } else { i + 1 } }
+        i += 1
+    }
+}
+
+/// Reads the code: which names there are, and from where to where.
+fn Sleuth.read(mut s: Sleuth) {
+    let open: Vec<u64> = []
+    s.pair = Vec.filled(s.all.len(), NONE)
+    for i in 0..s.all.len() {
+        if s.is(i, "(") || s.is(i, "[") || s.is(i, "{") { open.push(i) }
+        if s.is(i, ")") || s.is(i, "]") || s.is(i, "}") {
+            if (try open.pop()).ok() is .Some(a) { s.pair[a] = i; s.pair[i] = a }
+        }
+    }
+    s.frames.push(Bracket {})
+    let i: u64 = 0
+    while i < s.all.len() {
+        let top = s.frames.len() - 1
+        if s.begins(i) { s.settle(i) }
+        let a = s.locals.len()
+        if s.is(i, "let") || s.is(i, "const") {
+            let z = s.pattern(i + 1, .Nowhere, [], true)
+            let origin: Whence = .Nowhere
+            if s.is(z, ":") { let end = s.type_end(z + 1); origin = .Typed { from: z + 1, to: end }; z = end }
+            else if s.is(z, "=") { origin = .Value { from: z + 1, to: NONE } }
+            for k in a..s.locals.len() { s.locals[k].origin = origin; s.frames[top].wait.push(k) }
+            i = std.num.max<u64>(z, i + 1)
+        } else if s.is(i, "for") {
+            let z = s.pattern(i + 1, .Nowhere, [], true)
+            let listing = s.frames[top].open != NONE && s.is(s.frames[top].open, "[")
+            let end = if listing { std.num.min<u64>(s.pair[s.frames[top].open], s.all.len()) } else { s.body(z) }
+            for k in a..s.locals.len() {
+                s.locals[k].origin = .Each { from: z + 1, to: end }
+                // In `[x.name for x in list]` it can be used before.
+                if listing { s.locals[k].from = s.frames[top].open; s.locals[k].to = end } else { s.frames[top].next.push(k) }
+            }
+            i = std.num.max<u64>(z, i + 1)
+        } else if s.is(i, "is") {
+            let z = s.pattern(i + 1, .Value { from: s.start(i), to: i }, [], false)
+            for k in a..s.locals.len() { s.locals[k].from = z; s.frames[top].next.push(k) }
+            i = std.num.max<u64>(z, i + 1)
+        } else if (s.is(i, "fn") && s.is_word(i + 1)) || (s.is(i, "loop") && s.is(i + 1, "(")) {
+            let z = i + 1
+            while z < s.all.len() && !s.is(z, "(") { z += 1 }
+            if z >= s.all.len() { return }
+            if s.is(i, "fn") {
+                let v = i + 1
+                while v < z && !s.is(v, "<") { v += 1 }
+                s.vars = if v + 1 < z { var_names(s.slice(v + 1, z - 1)) } else { [] }
+            }
+            let end = std.num.min<u64>(s.pair[z], s.all.len())
+            s.params(z + 1, end)
+            for k in a..s.locals.len() { s.locals[k].from = end; s.frames[top].next.push(k) }
+            let after = s.past(z)
+            if s.is(i, "fn") {
+                s.gives = .None
+                if s.is(after, "->") { let t = s.type_end(after + 1); s.gives = .Some((after + 1, t)); after = t }
+            }
+            i = after
+        } else if s.is_one(i, CLAUSES) && s.is(i + 1, "{") { i = s.past(i + 1) }
+        else {
+            if s.is(i, "match") { s.frames[top].about = .Some(i) }
+            if s.is(i, "catch") { s.frames[top].about = .Some(NONE) }
+            if s.is(i, "(") || s.is(i, "[") { s.frames.push(Bracket { open: i, first: a }) }
+            if s.is(i, "{") { s.enter(i) }
+            if (s.is(i, ")") || s.is(i, "]") || s.is(i, "}")) && top > 0 { s.leave(i) }
+            if s.is(i, "=>") { if s.frames[top].arms is .Some(m) { s.arm(i, m) } }
+            i += 1
+        }
+    }
+}
+
+/// Something new starts: what the line before declared can be used, and what it tested no longer.
+fn Sleuth.settle(mut s: Sleuth, i: u64) {
+    let top = s.frames.len() - 1
+    for k in std.mem.take(mut s.frames[top].wait) { s.locals[k].from = i }
+    for k in std.mem.take(mut s.frames[top].next) { if s.locals[k].to == NONE { s.locals[k].to = i } }
+}
+
+fn Sleuth.enter(mut s: Sleuth, i: u64) {
+    let top = s.frames.len() - 1
+    let hold = std.mem.take(mut s.frames[top].next)
+    for k in hold { if s.locals[k].from == NONE { s.locals[k].from = i } }
+    let arms = std.mem.take(mut s.frames[top].about)
+    let closure = arms is .None
+    s.frames.push(Bracket { open: i, first: s.locals.len(), hold: move hold, arms })
+    if !closure { return }
+    let .Some(z) = s.arrow(i) else { return }
+    // `{ (a: T, b: T) -> bool => … }` or `{ a, b => … }`.
+    let a = s.locals.len()
+    let round = s.is(i + 1, "(")
+    s.params(if round { i + 2 } else { i + 1 }, if round { std.num.min<u64>(s.pair[i + 1], z) } else { z })
+    for k in a..s.locals.len() {
+        s.locals[k].from = z
+        if s.locals[k].origin is .Nowhere { s.locals[k].origin = .Given { open: i, which: k - a } }
+    }
+}
+
+fn Sleuth.leave(mut s: Sleuth, i: u64) {
+    let .Some(f) = (try s.frames.pop()).ok() else { return }
+    let top = s.frames.len() - 1
+    if !s.is(i, "}") {
+        for k in f.next { s.frames[top].next.push(k) }
+        return
+    }
+    for k in f.hold { if s.locals[k].to == NONE { s.locals[k].to = i } }
+    for k in f.first..s.locals.len() { if s.locals[k].to == NONE { s.locals[k].to = i } }
+}
+
+/// Takes the names of a case of a `match`, from its `=>`. Those of the case before are over.
+fn Sleuth.arm(mut s: Sleuth, i: u64, about: u64) {
+    let f = s.frames.len() - 1
+    let open = s.frames[f].open
+    let p = i
+    while p > open + 1 && !s.is(p - 1, ",") {
+        p = if s.pair[p - 1] < p - 1 { s.pair[p - 1] } else { p - 1 }
+        if p > 0 && s.is(p - 1, "}") { break }
+        if s.is_first(p) && !s.is(p, "|") && !s.is(p, "if") && !s.is(p - 1, "|") { break }
+    }
+    for k in s.frames[f].first..s.locals.len() { if s.locals[k].to == NONE { s.locals[k].to = p } }
+    let a = s.locals.len()
+    let z = s.pattern(p, if about == NONE { .Nowhere } else { .Value { from: about + 1, to: open } }, [], true)
+    for k in a..s.locals.len() { s.locals[k].from = z }
+}
+
+/// Where the value that ends before a piece starts: `a` in `a.b(c)[d]?`.
+fn Sleuth.start(s: Sleuth, end: u64) -> u64 {
+    let i = end
+    while i > 0 {
+        if s.is(i - 1, "?") { i -= 1; continue }
+        if s.is(i - 1, ")") || s.is(i - 1, "]") || s.is(i - 1, "}") {
+            let brace = s.is(i - 1, "}")
+            let a = s.pair[i - 1]
+            if a == NONE { return i }
+            i = a
+            if i == 0 { return i }
+            let more = if brace { s.is_big(i - 1) || (s.arrow(i) is .Some(_) && s.ends(i - 1)) } else { s.touches(i) && (s.ends(i - 1) || s.is(i - 1, ">")) }
+            if more { continue }
+            return i
+        }
+        if s.is(i - 1, ">") {
+            // `min<u64>(a, b)`
+            while i > 0 && !s.is(i - 1, "<") { i -= 1 }
+            if i == 0 { return i }
+            i -= 1
+            continue
+        }
+        if s.all[i - 1].kind is .Sign { return i }
+        i -= 1
+        // A dot is not left at the end of a line, unless something is still missing there.
+        if i == 0 || !s.is(i - 1, ".") || s.is_first(i) { return i }
+        i -= 1
+        if i == 0 || !s.ends(i - 1) || (s.is_first(i) && s.is_big(i + 1)) { return i }
+    }
+    i
+}
+
+/// The type of a name inside the function, as it is in a piece.
+fn Sleuth.local(mut s: Sleuth, ix: Index, name: str, at: u64) -> Option<str> {
+    let k = s.locals.len()
+    loop {
+        if k == 0 { return .None }
+        k -= 1
+        let l = s.locals[k]
+        if l.name == name && l.from <= at && at < l.to { break }
+    }
+    if s.locals[k].kind is .Some(t) { return .Some(t.clone()) }
+    // If it depends on itself, it is not known.
+    s.locals[k].kind = .Some("")
+    let kind = match s.locals[k].origin {
+        .Nowhere => ""
+        .Typed { from, to } => s.typed(ix, from, to)
+        .Value { from, to } => s.value(ix, from, std.num.min<u64>(to, s.all.len()))
+        .Each { from, to } => { let t = s.value(ix, from, std.num.min<u64>(to, s.all.len())); ix.each(t) }
+        .Given { open, which } => s.given(ix, open, which)
+    }
+    for step in s.locals[k].steps.clone() {
+        let next = match step {
+            .Place(n) => ix.field(kind, "${n}")
+            .Case { path, which } => { let (t, case) = s.cased(ix, kind, path); ix.inside(t, case, which, "") }
+            .Named { path, field } => { let (t, case) = s.cased(ix, kind, path); if case.is_empty() { ix.field(t, field) } else { ix.inside(t, case, 0, field) } }
+        }
+        kind = next ?? ""
+    }
+    s.locals[k].kind = .Some(kind.clone())
+    .Some(move kind)
+}
+
+/// The type and the case of a pattern: `.Some`, `State.Paid` or `Item`.
+fn Sleuth.cased(s: Sleuth, ix: Index, kind: str, path: str) -> (str, str) {
+    let cut = last_part(path)
+    let case = path[cut..path.len()].clone()
+    if cut == 1 { return (kind.clone(), move case) }
+    let (head, _) = shape(kind)
+    let asked = if cut == 0 { path } else { path[0..cut - 1] }
+    if ix.meant(path, s.space) is .Some(e) && e.is_kind() { return (if e.full() == head { kind.clone() } else { e.full() }, "") }
+    if same_type(head, asked) { return (kind.clone(), move case) }
+    if ix.meant(asked, s.space) is .Some(e) { return (e.full(), move case) }
+    (kind.clone(), move case)
+}
+
+/// The commas between two brackets, which say how many things there are.
+fn Sleuth.commas(s: Sleuth, open: u64, end: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let i = open + 1
+    while i < end {
+        if s.is(i, ",") { out.push(i) }
+        i = if s.is(i, "(") || s.is(i, "[") || s.is(i, "{") { s.past(i) } else { i + 1 }
+    }
+    out
+}
+
+/// What a function gives to the closure that starts in a piece, in the place `which`.
+fn Sleuth.given(mut s: Sleuth, ix: Index, open: u64, which: u64) -> str {
+    let (head, parts) = shape(s.closure_kind(ix, open))
+    if head != "->" { return "" }
+    let (group, takes) = shape(parts[0])
+    if group != "()" { return if which == 0 { peel(parts[0]) } else { ix.field(parts[0], "${which}") ?? "" } }
+    if which < takes.len() { peel(takes[which]) } else { "" }
+}
+
+/// The type of function that the closure that starts in a piece has to be.
+fn Sleuth.closure_kind(mut s: Sleuth, ix: Index, open: u64) -> str {
+    if open == 0 { return "" }
+    // It may be among the parameters, or after them.
+    let paren = if s.is(open - 1, "(") || s.is(open - 1, ",") { s.around(open) } else if s.is(open - 1, ")") { s.pair[open - 1] } else { open }
+    if paren == NONE { return "" }
+    let place = if paren == open || paren + 1 == open - 1 { 0 } else { s.commas(paren, open).len() }
+    if s.is(open - 1, ")") && paren + 1 < open - 1 { place += 1 }
+    s.asked(ix, paren, place)
+}
+
+/// The type that the function called with the bracket of a piece takes in a place.
+fn Sleuth.asked(mut s: Sleuth, ix: Index, open: u64, place: u64) -> str {
+    let from = s.start(open)
+    if from >= open { return "" }
+    // `.Some(…)`
+    if s.is(from, ".") && from + 2 == open {
+        let t = s.wanted(ix, from)
+        return ix.inside(t, s.word(from + 1), place, "") ?? ""
+    }
+    let (sense, _) = s.chain(ix, from, open)
+    if sense is .Value(_) {
+        let t = sense.kind()
+        // A case of an enum written with its type.
+        return if s.is_big(open - 1) { ix.inside(t, s.word(open - 1), place, "") ?? "" } else { "" }
+    }
+    let .Act { what, known, own } = sense else { return "" }
+    let (params, _) = sides(what.note)
+    let k = place + if own { 1 } else { 0 }
+    if k >= params.len() { return "" }
+    let vars = var_names(what.vars)
+    if s.is(open, "(") { s.learn(ix, params, vars, mut known, own, open, false) }
+    ix.typed(type_in_param(params[k]), space_in(what.owner), vars, known)
+}
+
+/// Finds out what the letters of a function are from what it is given. The closures are looked at only if they are needed.
+fn Sleuth.learn(mut s: Sleuth, ix: Index, params: Vec<str>, vars: Vec<str>, mut known: Vec<(str, str)>, own: bool, open: u64, closures: bool) {
+    let end = std.num.min<u64>(s.pair[open], s.all.len())
+    let cuts = if s.is(open, "(") { s.commas(open, end) } else { [] }
+    let a = if s.is(open, "(") { open + 1 } else { open }
+    for k in 0..cuts.len() + 1 {
+        let z = if k < cuts.len() { cuts[k] } else { end }
+        let p = k + if own { 1 } else { 0 }
+        if p >= params.len() || a >= s.all.len() { return }
+        let asked = type_in_param(params[p])
+        if s.is(a, "{") {
+            if closures {
+                let (head, parts) = shape(asked)
+                if head == "->" { if s.arrow(a) is .Some(arrow) { let t = s.block(ix, a, arrow); let _ = fits(parts[1], t, vars, mut known) } }
+            }
+        } else if a < z { let t = s.value(ix, a, z); let _ = fits(asked, t, vars, mut known) }
+        a = z + 1
+    }
+}
+
+/// What is had after calling something with the bracket of a piece.
+fn Sleuth.called(mut s: Sleuth, ix: Index, sense: Sense, open: u64) -> Sense {
+    if sense is .Value(t) {
+        let (head, parts) = shape(t)
+        return if head == "->" { .Value(parts[1].clone()) } else { .Value(t.clone()) }
+    }
+    let .Act { what, known, own } = sense else { return .Unknown }
+    let (params, gives) = sides(what.note)
+    let vars = var_names(what.vars)
+    let mine = known.clone()
+    for closures in [false, true] {
+        if !unbound(gives, vars, mine) { break }
+        s.learn(ix, params, vars, mut mine, own, open, closures)
+        // `list.fold(0) { … }`
+        let after = s.past(open)
+        if closures && s.is(open, "(") && s.is(after, "{") { s.learn_last(ix, params, vars, mut mine, after) }
+    }
+    let kind = ix.typed(gives, space_in(what.owner), vars, mine)
+    // What may fail and gives an `Option` still gives it after a `?`.
+    if outside(what.note, "fails ") is .Some(_) { .Value("fails ${kind}") } else { .Value(move kind) }
+}
+
+fn Sleuth.learn_last(mut s: Sleuth, ix: Index, params: Vec<str>, vars: Vec<str>, mut known: Vec<(str, str)>, open: u64) {
+    if params.is_empty() { return }
+    let (head, parts) = shape(type_in_param(params[params.len() - 1]))
+    if head == "->" { if s.arrow(open) is .Some(arrow) { let t = s.block(ix, open, arrow); let _ = fits(parts[1], t, vars, mut known) } }
+}
+
+fn unbound(kind: str, vars: Vec<str>, known: Vec<(str, str)>) -> bool {
+    let i: u64 = 0
+    while i < kind.len() {
+        if !is_word(kind.byte(i)) { i += 1; continue }
+        let z = path_end(kind, i)
+        let word = kind[i..z]
+        if vars.any({ v => v == word }) && bound(known, word) is .None { return true }
+        i = z
+    }
+    false
+}
+
+/// What the braces that start in a piece are worth: the last thing in them.
+fn Sleuth.block(mut s: Sleuth, ix: Index, open: u64, arrow: u64) -> str {
+    let end = std.num.min<u64>(s.pair[open], s.all.len())
+    let last = arrow + 1
+    let i = last
+    while i < end {
+        if s.begins(i) { last = i }
+        i = if s.is(i, "(") || s.is(i, "[") || s.is(i, "{") { s.past(i) } else { i + 1 }
+    }
+    if last < end { s.value(ix, last, end) } else { "()" }
+}
+
+/// What starts in a piece, and where it ends, following the dots, the calls and the brackets after it.
+fn Sleuth.chain(mut s: Sleuth, ix: Index, from: u64, end: u64) -> (Sense, u64) {
+    if s.left == 0 || from >= end { return (.Unknown, from + 1) }
+    s.left -= 1
+    let (sense, i) = s.primary(ix, from, end)
+    while i < end {
+        if s.is(i, "?") { sense = .Value(sense.got()); i += 1; continue }
+        if s.is(i, ".") && i + 1 < end && !(s.is_first(i) && s.is_big(i + 1)) && !(s.all[i + 1].kind is .Sign) {
+            let name = s.word(i + 1)
+            sense = match sense {
+                .Value(_) => { let t = sense.kind(); if t.is_empty() { .Unknown } else if ix.field(t, name) is .Some(f) { .Value(f) } else { ix.method(t, name) } }
+                .Kind(p) if name == "values" && ix.at(p) is .Some(e) && e.note == "enum" => .Act { what: Entry { name: "values", owner: "std", note: "() -> Vec<${p}>" }, known: [], own: false }
+                .Kind(p) | .Space(p) => { let path = "${p}.${name}"; if ix.at(path) is .Some(e) { e.sense(ix) } else { .Space(path) } }
+                _ => .Unknown
+            }
+            i += 2
+            continue
+        }
+        if s.is(i, "<") && s.touches(i) && (sense is .Act { .. } || sense is .Kind(_)) {
+            // `min<u64>(…)`
+            let z = s.angles(i)
+            if z >= end || !(s.is(z, "(") || s.is(z, "{") || s.is(z, ".")) { return (sense, i) }
+            let given = pieces(s.slice(i + 1, z - 1))
+            if sense is .Act { what, known, own } {
+                let (vars, mine) = (var_names(what.vars), known.clone())
+                for k in 0..std.num.min<u64>(vars.len(), given.len()) { if bound(mine, vars[k]) is .None { mine.push((vars[k].clone(), ix.typed(given[k].trim(), s.space, s.vars, []))) } }
+                sense = .Act { what: what.clone(), known: move mine, own }
+            }
+            i = z
+            continue
+        }
+        if s.is(i, "(") && s.touches(i) {
+            sense = s.called(ix, sense, i)
+            i = s.past(i)
+            if i < end && s.is(i, "{") && s.arrow(i) is .Some(_) { i = s.past(i) }
+            continue
+        }
+        if s.is(i, "{") {
+            if sense is .Act { .. } && s.arrow(i) is .Some(_) { sense = s.called(ix, sense, i); i = s.past(i); continue }
+            if !s.is_big(i - 1) { return (sense, i) }
+            if sense is .Kind(t) { sense = .Value(t.clone()) }
+            i = s.past(i)
+            continue
+        }
+        if s.is(i, "[") && s.touches(i) {
+            let close = std.num.min<u64>(s.pair[i], s.all.len())
+            let range = false
+            for k in i + 1..close { if s.is(k, "..") || s.is(k, "..=") { range = true } }
+            let t = sense.kind()
+            let (head, parts) = shape(t)
+            sense = if head == "str" { .Value(if range { "str" } else { "u8" }) }
+                else if (head == "std.Vec" || head == "[]") && parts.len() > 0 { .Value(if range { "[${parts[0]}]" } else { parts[0].clone() }) }
+                else if parts.len() == 2 { .Value(parts[1].clone()) }
+                else { .Unknown }
+            i = s.past(i)
+            continue
+        }
+        return (sense, i)
+    }
+    (sense, i)
+}
+
+fn Sleuth.primary(mut s: Sleuth, ix: Index, i: u64, end: u64) -> (Sense, u64) {
+    match s.all[i].kind {
+        .Text => return (.Value(if s.text.byte(s.all[i].from) == '\'' { "u8" } else if s.text.byte(s.all[i].from) == 'b' { "[u8]" } else { "str" }), i + 1)
+        .Number => {
+            let n = s.word(i)
+            let hex = n.starts_with("0x") || n.starts_with("0X")
+            for t in ["u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64"] { if n.ends_with(t) && !(hex && t.starts_with("f")) { return (.Value(t.clone()), i + 1) } }
+            return (.Value(if !hex && (n.contains(".") || n.contains("e")) { "f64" } else { "u64" }), i + 1)
+        }
+        _ => ()
+    }
+    if s.is(i, "(") {
+        let close = std.num.min<u64>(s.pair[i], end)
+        let cuts = s.commas(i, close)
+        if cuts.is_empty() { return (.Value(s.value(ix, i + 1, close)), s.past(i)) }
+        let out = "("
+        let a = i + 1
+        for k in 0..cuts.len() + 1 {
+            let z = if k < cuts.len() { cuts[k] } else { close }
+            if a < z {
+                let t = s.value(ix, a, z)
+                if k > 0 { out.push(", ") }
+                out.push(if t.is_empty() { "_" } else { move t })
+            }
+            a = z + 1
+        }
+        out.push(")")
+        return (.Value(move out), s.past(i))
+    }
+    if s.is(i, "[") {
+        let close = std.num.min<u64>(s.pair[i], end)
+        let cuts = s.commas(i, close)
+        let z = if cuts.len() > 0 { cuts[0] } else { close }
+        let listing = false
+        for k in i + 1..close { if s.is(k, "for") && s.around(k) == i { listing = true; z = k; break } }
+        let t = if i + 1 < z { s.value(ix, i + 1, z) } else { "" }
+        if t.is_empty() { t = "_" }
+        return (.Value(if listing { "std.Vec<${t}>" } else { "[${t}]" }), s.past(i))
+    }
+    if s.is(i, "true") || s.is(i, "false") { return (.Value("bool"), i + 1) }
+    if s.is(i, "self") || !s.is_word(i) { return (.Unknown, i + 1) }
+    let name = s.word(i)
+    if s.local(ix, name, i) is .Some(t) { return (if t.is_empty() { .Unknown } else { .Value(t) }, i + 1) }
+    // The first part of a path: something of this namespace, or of the ones that are always there.
+    if ix.meant(name, s.space) is .Some(e) { return (e.sense(ix), i + 1) }
+    if ix.knows(name) { if ix.ending(name) is .Some(e) && e.is_kind() { return (e.sense(ix), i + 1) }; return (.Space(name), i + 1) }
+    if ix.ending(name) is .Some(e) && std.text.is_ascii_upper(name.byte(0)) { return (e.sense(ix), i + 1) }
+    (.Unknown, i + 1)
+}
+
+/// The type of the expression that starts in a piece, which ends before another one, or nothing if it is not known.
+fn Sleuth.value(mut s: Sleuth, ix: Index, from: u64, end: u64) -> str {
+    let i = from
+    while s.is_one(i, " mut move view copy ") || s.is(i, "-") || s.is(i, "~") { i += 1 }
+    if i >= end || s.left == 0 { return "" }
+    s.left -= 1
+    if s.is(i, "!") { return "bool" }
+    if s.is(i, "if") {
+        let b = s.body(i + 1)
+        if b >= end { return "" }
+        let t = s.block(ix, b, b)
+        let next = s.past(b)
+        if (t.is_empty() || t == "()") && s.is(next, "else") { return if s.is(next + 1, "{") { s.block(ix, next + 1, next + 1) } else { s.value(ix, next + 1, end) } }
+        return t
+    }
+    if s.is(i, "match") {
+        let b = s.body(i + 1)
+        if b >= end { return "" }
+        let close = std.num.min<u64>(s.pair[b], end)
+        let k = b + 1
+        while k < close {
+            if s.is(k, "=>") {
+                let t = if s.is(k + 1, "{") { s.block(ix, k + 1, k + 1) } else { s.value(ix, k + 1, close) }
+                if !t.is_empty() && t != "()" { return t }
+            }
+            k = if s.is(k, "(") || s.is(k, "[") || s.is(k, "{") { s.past(k) } else { k + 1 }
+        }
+        return ""
+    }
+    let t = ""
+    // What it is if it does not fail.
+    let got = ""
+    if s.is(i, "try") {
+        if s.is(i + 1, "{") { return s.block(ix, i + 1, i + 1) }
+        let (sense, z) = s.chain(ix, i + 1, end)
+        t = sense.kind()
+        t = "std.Result<${if t.is_empty() { "_" } else { t }}, _>"
+        i = z
+    } else {
+        let (sense, z) = s.chain(ix, i, end)
+        t = sense.kind()
+        got = sense.got()
+        i = z
+    }
+    while i < end {
+        if s.is(i, "is") || s.is(i, "==") || s.is(i, "!=") || s.is(i, "<") || s.is(i, ">") || s.is(i, "<=") || s.is(i, ">=") || s.is(i, "&&") || s.is(i, "||") { return "bool" }
+        if s.is(i, "??") {
+            let o = if got.is_empty() { unboxed(t) } else { move got }
+            return if o.is_empty() || o == "_" { s.value(ix, i + 1, end) } else { o }
+        }
+        let range = s.is(i, "..") || s.is(i, "..=")
+        if !(s.all[i].kind is .Sign) || s.begins(i) || !(range || s.is_math(i)) { return t }
+        i += 1
+        while s.is(i, "-") || s.is(i, "~") { i += 1 }
+        let (sense, z) = s.chain(ix, i, end)
+        if t.is_empty() || (range && s.all[from].kind is .Number) { let other = sense.kind(); if !other.is_empty() { t = other } }
+        if range { t = "Range<${t}>" }
+        i = z
+    }
+    t
+}
+
+fn Sleuth.is_math(s: Sleuth, i: u64) -> bool { s.is(i, "+") || s.is(i, "-") || s.is(i, "*") || s.is(i, "/") || s.is(i, "%") || s.is(i, "&") || s.is(i, "|") || s.is(i, "^") || s.is(i, "<<") || s.is(i, ">>") }
+
+/// The word that the braces that start in a piece are the body of.
+fn Sleuth.header(s: Sleuth, open: u64) -> u64 {
+    let i = open
+    while i > 0 {
+        i = if s.pair[i - 1] < i - 1 { s.pair[i - 1] } else { i - 1 }
+        if s.is_one(i, OPENERS) { return i }
+        if s.is(i, "=>") || s.is(i, ",") || s.is(i, ";") || s.is(i, "=") || s.is(i, "(") && s.pair[i] == NONE || s.is(i, "{") && s.pair[i] == NONE || s.begins(i) { return NONE }
+    }
+    NONE
+}
+
+/// The type of what has to be written in a piece, for what is around it.
+fn Sleuth.wanted(mut s: Sleuth, ix: Index, at: u64) -> str {
+    if at == 0 || s.left == 0 { return "" }
+    s.left -= 1
+    let open = s.around(at)
+    let p = at - 1
+    let head = if open != NONE && s.is(open, "{") { s.header(open) } else { NONE }
+    let fresh = p == open || s.begins(at)
+    if head != NONE && s.is(head, "match") {
+        if fresh || s.is(p, ",") { return s.value(ix, head + 1, open) }
+        if s.is(p, "=>") { return s.wanted(ix, head) }
+    }
+    if s.is(p, "|") {
+        // Another case, like the one before.
+        let k = p
+        if k > 0 && s.pair[k - 1] < k - 1 { k = s.pair[k - 1] }
+        while k > 0 && !(k < p && s.begins(k)) && (s.is_word(k - 1) && !s.is(k - 1, "is") || s.is(k - 1, ".")) { k -= 1 }
+        return if k < p { s.wanted(ix, k) } else { "" }
+    }
+    if s.is(p, "is") || s.is(p, "==") || s.is(p, "!=") || s.is(p, "??") {
+        let from = s.start(p)
+        let (sense, _) = s.chain(ix, from, p)
+        return if s.is(p, "??") { sense.got() } else { sense.kind() }
+    }
+    if s.is(p, "=") {
+        let k = p
+        while k > 0 {
+            if s.is(k - 1, ":") { return s.typed(ix, k, p) }
+            if s.is(k - 1, "let") || s.is(k - 1, "const") { return "" }
+            let same = s.is_word(k - 1) || s.is(k - 1, ".") || s.is(k - 1, "<") || s.is(k - 1, ">") || s.is(k - 1, ">>") || s.is(k - 1, "->") || s.pair[k - 1] < k - 1
+            if !same || (k < p && s.begins(k)) { break }
+            k = if s.pair[k - 1] < k - 1 { s.pair[k - 1] } else { k - 1 }
+        }
+        let from = s.start(p)
+        let (sense, _) = s.chain(ix, from, p)
+        return sense.kind()
+    }
+    if s.is(p, "return") { return s.result(ix) }
+    if s.is(p, "=>") && open != NONE { let (_, parts) = shape(s.closure_kind(ix, open)); return if parts.len() == 2 { parts[1].clone() } else { "" } }
+    // What is taken out with `let` is nearly always this.
+    if s.is(p, "let") { return "std.Option<_>" }
+    if s.is(p, "else") { return "" }
+    if open == NONE { return "" }
+    if s.is(open, "(") && (p == open || s.is(p, ",")) {
+        let place = s.commas(open, at).len()
+        if s.touches(open) && (s.ends(open - 1) || s.is(open - 1, ">")) { return s.asked(ix, open, place) }
+        let t = s.wanted(ix, open)
+        return if place == 0 && !t.starts_with("(") { t } else { ix.field(t, "${place}") ?? "" }
+    }
+    if s.is(open, "[") && (p == open || s.is(p, ",")) {
+        let (name, parts) = shape(s.wanted(ix, open))
+        return if (name == "std.Vec" || name == "[]") && parts.len() > 0 { parts[0].clone() } else { "" }
+    }
+    if s.is(p, ":") && s.is(open, "{") && p > 0 && s.is_word(p - 1) {
+        let from = s.start(open)
+        if s.is(from, ".") && from + 2 == open { let t = s.wanted(ix, from); return ix.inside(t, s.word(from + 1), 0, s.word(p - 1)) ?? "" }
+        let (sense, _) = s.chain(ix, from, open)
+        return match sense {
+            .Kind(t) => ix.field(t, s.word(p - 1)) ?? ""
+            .Value(t) => if s.is_big(open - 1) { ix.inside(t, s.word(open - 1), 0, s.word(p - 1)) ?? "" } else { "" }
+            _ => ""
+        }
+    }
+    if !fresh || head == NONE { return "" }
+    // The last thing of a body is what it is worth.
+    if s.is(head, "fn") { return s.result(ix) }
+    // `if … { .A } else if … { .B } else { .C }`
+    let k = head
+    while s.is(k, "if") || s.is(k, "else") {
+        if s.is(k, "if") && !(k > 0 && s.is(k - 1, "else")) { return s.wanted(ix, k) }
+        if s.is(k, "if") { k -= 1; continue }
+        if k == 0 || !s.is(k - 1, "}") || s.pair[k - 1] == NONE { return "" }
+        k = s.header(s.pair[k - 1])
+        if k == NONE { return "" }
+    }
+    ""
+}
+
+fn Sleuth.result(s: Sleuth, ix: Index) -> str { if s.gives is .Some((a, z)) { s.typed(ix, a, z) } else { "" } }
+
+/// Whether a line starts a definition, and is not inside another one.
+fn is_top(line: str) -> bool {
+    if line.is_empty() || !is_word(line.byte(0)) { return false }
+    let h = head(line)
+    in_list(" fn test const struct enum type service trait impl layer namespace ", line[h..word_end(line, h)])
+}
+
+/// Reads the function that a place of a document is in, up to there.
+fn sleuth(d: Doc, at: Pos) -> Option<Sleuth> {
+    let a = at.line
+    while a > 0 && !is_top(d.buf.lines[a]) { a -= 1 }
+    let text = ""
+    for i in a..at.line { text.push(d.buf.lines[i]); text.push("\n") }
+    text.push(d.buf.lines[at.line][0..at.col])
+    let all = (try chips(text)).ok()?
+    let kept = all.filter { c => !(c.kind is .Note) }
+    let s = Sleuth { text: move text, space: space_of(d), all: move kept }
+    s.read()
+    .Some(move s)
+}
+
+/// Whether what comes after a dot is a case, as in `.Some`: the dot is at the start of a line and does not go on with
+/// the one before.
+fn Sleuth.begins_case(s: Sleuth, at: u64, before: str) -> bool {
+    if !before.trim().is_empty() || at == 0 { return false }
+    let open = s.around(at)
+    open != NONE && s.is(open, "{") && { let h = s.header(open); h != NONE && s.is(h, "match") }
+}
+
+/// Whether something is known of a type, to say what can be written after it.
+fn Index.has_any(ix: Index, kind: str) -> bool {
+    let (head, _) = shape(kind)
+    head == "()" || head == "[]" || in_list(SCALARS, head) || ix.at(head) is .Some(_)
+}
