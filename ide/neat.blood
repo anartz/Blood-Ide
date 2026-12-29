@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Ordenar el código que está abierto: todo, lo seleccionado o, al guardar, solo lo que se ha escrito.
+/// Los cursores, los puntos de parada y lo plegado se quedan donde estaban, y es un solo paso de deshacer.
+namespace ide
+
+/// Lo que se ordena al guardar.
+@derive(Copy, Eq)
+pub enum Tidying { Off, Mine, All }
+
+/// El código más largo que se ordena al guardar: con más, se notaría.
+const MOST_TIDIED: u64 = 4194304
+
+/// El sitio que corresponde a uno de una línea cuando han cambiado sus espacios: junto a la misma letra.
+fn by_letter(p: Pos, old: str, new: str) -> u64 {
+    let col = std.num.min<u64>(p.col, old.len())
+    let before: u64 = 0
+    for i in 0..col { if !is_gap(old.byte(i)) { before += 1 } }
+    let touches = col > 0 && !is_gap(old.byte(col - 1))
+    let i: u64 = 0
+    while i < new.len() {
+        if !is_gap(new.byte(i)) {
+            if before == 0 { return i }
+            before -= 1
+            if before == 0 && touches { return i + 1 }
+        }
+        i += 1
+    }
+    new.len()
+}
+
+/// Deja cada línea como dice `rows`, que es igual salvo en los espacios, o la quita.
+fn Buffer.set_rows(mut b: Buffer, rows: Vec<Option<str>>) -> bool {
+    let n = b.lines.len()
+    let place: Vec<u64> = []
+    let at: u64 = 0
+    let same = true
+    for i in 0..n {
+        place.push(at)
+        if rows[i] is .Some(s) { at += 1; if s != b.lines[i] { same = false } } else { same = false }
+    }
+    if same { return false }
+    b.gather()
+    let r = b.begin()
+    let there: Vec<Caret> = [Caret { at: spot_in(c.at, b.lines, rows, place), anchor: spot_in(c.anchor, b.lines, rows, place) } for c in b.more]
+    let eye: Option<Eye> = if b.other is .Some(e) { .Some(Eye { caret: spot_in(e.caret, b.lines, rows, place), anchor: spot_in(e.anchor, b.lines, rows, place), ..e }) } else { .None }
+    let folds: Vec<Fold> = [Fold { line: place[f.line], last: place[f.last] } for f in b.folds]
+    for k in 0..n {
+        let i = n - 1 - k
+        b.sealed = true
+        match rows[i] {
+            .None => {
+                let last = i + 1 == b.lines.len()
+                let from = if last && i > 0 { Pos { line: i - 1, col: b.lines[i - 1].len() } } else { Pos { line: i } }
+                b.edit(from, if last { Pos { line: i, col: b.lines[i].len() } } else { Pos { line: i + 1 } }, "", .Tidy)
+            }
+            .Some(s) => {
+                let old = b.lines[i].clone()
+                if s == old { continue }
+                let head = head_of(old, s)
+                let tail: u64 = 0
+                while tail + head < old.len() && tail + head < s.len() && old.byte(old.len() - 1 - tail) == s.byte(s.len() - 1 - tail) { tail += 1 }
+                b.edit(Pos { line: i, col: head }, Pos { line: i, col: old.len() - tail }, s[head..s.len() - tail].clone(), .Tidy)
+            }
+        }
+    }
+    b.folds = move folds
+    b.more = move there
+    if eye is .Some(_) { b.other = eye }
+    b.finish(r, false)
+    true
+}
+
+/// Adónde va un sitio cuando las líneas son `rows`, cada una en su `place`.
+fn spot_in(p: Pos, lines: Vec<str>, rows: Vec<Option<str>>, place: Vec<u64>) -> Pos { Pos { line: place[p.line], col: if rows[p.line] is .Some(s) { by_letter(p, lines[p.line], s) } else { 0 } } }
+
+/// Ordena las líneas de lo seleccionado, o todas. Falso si ya lo estaban.
+fn Buffer.tidy_held(mut b: Buffer) -> bool fails { Snag } {
+    let rows = tidy(std.text.join(b.lines, "\n"))?
+    let all = b.carets()
+    if all.any({ c => c.at != c.anchor }) {
+        let held: Vec<bool> = Vec.filled(b.lines.len(), false)
+        for (first, last) in b.rows_held(all) { for i in first..last + 1 { held[i] = true } }
+        for i in 0..rows.len() { if !held[i] { rows[i] = .Some(b.lines[i].clone()) } }
+    } else { end_well(mut rows) }
+    b.set_rows(rows)
+}
+
+/// La última línea termina como las demás.
+fn end_well(mut rows: Vec<Option<str>>) {
+    let last = rows.len() - 1
+    if rows[last] is .Some(s) { if !s.is_empty() { rows[last] = .Some("${s}\n") } }
+}
+
+/// Qué hacer con las líneas de un texto del que se han escrito algunas desde que era `old`. Lo que estaba en orden lo
+/// sigue estando: un bloque que ahora está dentro de otro se mueve con él. Y lo que no, se queda como lo quiso quien lo escribió.
+fn since_then(old: Vec<str>, new: Vec<str>) -> Vec<Option<str>> fails { Snag } {
+    let rows = tidy(std.text.join(new, "\n"))?
+    // Qué líneas tenían bien la sangría, y cuáles los espacios de dentro. Si eso no se sabe, todas.
+    let (level, clean): (Vec<bool>, Vec<bool>) = (Vec.filled(old.len(), true), Vec.filled(old.len(), true))
+    if (try tidy(std.text.join(old, "\n"))).ok() is .Some(was) {
+        for i in 0..old.len() {
+            let .Some(s) = was[i] else { level[i] = false; clean[i] = false; continue }
+            let (a, b) = (indent_of(old[i]), indent_of(s))
+            level[i] = old[i][0..a] == s[0..b]
+            clean[i] = old[i][a..old[i].len()] == s[b..s.len()]
+        }
+    }
+    // Para cada línea, cuál era, si no es nueva.
+    let came: Vec<Option<u64>> = []
+    let o: u64 = 0
+    for h in compare(old, new) {
+        while came.len() < h.now { came.push(.Some(o)); o += 1 }
+        for _ in 0..h.made { came.push(.None) }
+        o += h.lost
+    }
+    while came.len() < new.len() { came.push(.Some(o)); o += 1 }
+    let out: Vec<Option<str>> = []
+    for i in 0..new.len() {
+        // Entre líneas con otra sangría, una nueva tiene la que se le ha dado.
+        let (place, inside) = if came[i] is .Some(k) { (level[k], clean[k]) } else {
+            (!(beside(came, new, i, false) is .Some(a) && !level[a]) && !(beside(came, new, i, true) is .Some(z) && !level[z]), true)
+        }
+        let line = new[i]
+        let .Some(s) = rows[i] else { out.push(if place && inside { .None } else { .Some(line.clone()) }); continue }
+        let (a, b) = (indent_of(line), indent_of(s))
+        let done = if place { s[0..b].clone() } else { line[0..a].clone() }
+        done.push(if inside { s[b..s.len()] } else { line[a..line.len()] })
+        out.push(.Some(move done))
+    }
+    if came[new.len() - 1] is .None { end_well(mut out) }
+    out
+}
+
+/// La línea con algo más cercana que ya estaba antes, encima de una nueva o debajo: cuál era.
+fn beside(came: Vec<Option<u64>>, lines: Vec<str>, i: u64, down: bool) -> Option<u64> {
+    let k = i
+    loop {
+        if if down { k + 1 >= came.len() } else { k == 0 } { return .None }
+        k = if down { k + 1 } else { k - 1 }
+        if came[k] is .Some(o) && !lines[k].trim().is_empty() { return .Some(o) }
+    }
+}
+
+/// Antes de guardar: se ordena lo que se ha escrito, o todo el archivo. Si no se puede, porque hay algo a medio
+/// escribir, se guarda como está, y lo que queda espera a la próxima vez.
+fn App.tidy_saving(mut app: App, i: u64) needs { std.sys.Fs } {
+    if app.tidying is .Off || extension(app.docs[i].path) != "blood" { return }
+    let size: u64 = 0
+    for line in app.docs[i].buf.lines { size += line.len() + 1 }
+    if size > MOST_TIDIED { return }
+    let undone = app.docs[i].buf.undone()
+    // Quien lo ha deshecho quiere el código como está.
+    if undone is .Some(.Tidy) { app.docs[i].rough = .None; return }
+    let rows: Vec<Option<str>> = []
+    if app.tidying is .All {
+        // Cambiar algo ahora dejaría sin nada que volver a hacer.
+        if undone is .Some(_) { return }
+        let .Some(all) = (try tidy(std.text.join(app.docs[i].buf.lines, "\n"))).ok() else { return }
+        rows = move all
+        end_well(mut rows)
+    } else {
+        let old: Vec<str> = if app.docs[i].rough is .Some(was) { was.clone() } else if app.docs[i].stamp is .None { [""] } else { lines_in(load(app.docs[i].path) catch { Trouble { .. } => return }) }
+        if undone is .Some(_) { app.docs[i].rough = .Some(move old); return }
+        let .Some(some) = (try since_then(old, app.docs[i].buf.lines)).ok() else { app.docs[i].rough = .Some(move old); return }
+        rows = move some
+        app.docs[i].rough = .None
+    }
+    if app.docs[i].buf.set_rows(rows) { app.docs[i].top = std.f32.min(app.docs[i].top, (app.docs[i].buf.lines.len() - 1).to_f32()) }
+}
+
+/// Ordena el código que se ve, o dice por qué no se puede.
+fn App.tidy_here(mut app: App) {
+    let l = app.lang
+    app.notice = ""
+    if extension(app.docs[app.active].path) != "blood" { app.notice = l.say("Fleam only knows how to format Blood code.", "Fleam solo sabe ordenar código de Blood."); return }
+    let done = app.docs[app.active].buf.tidy_held() catch {
+        why => { app.notice = why.said(l); return }
+    }
+    if !done { app.notice = l.say("It was already in order.", "Ya estaba en orden.") }
+}
+
+fn Snag.said(s: Snag, l: Lang) -> str {
+    match s {
+        .Letter(i) => l.say("Line ${i + 1} has something that is not Blood, so nothing has been formatted.", "En la línea ${i + 1} hay algo que no es Blood, así que no se ha ordenado nada.")
+        .Text(i) => l.say("The text that starts on line ${i + 1} is not closed, so nothing has been formatted.", "El texto que empieza en la línea ${i + 1} no se cierra, así que no se ha ordenado nada.")
+        .Open(i) => l.say("The bracket on line ${i + 1} is not closed, so nothing has been formatted.", "El paréntesis o la llave de la línea ${i + 1} no se cierra, así que no se ha ordenado nada.")
+        .Close(i) => l.say("The bracket on line ${i + 1} closes nothing, so nothing has been formatted.", "El paréntesis o la llave de la línea ${i + 1} no cierra nada, así que no se ha ordenado nada.")
+        .Doubt(i) => l.say("Line ${i + 1} would not mean the same, so nothing has been formatted.", "La línea ${i + 1} no diría lo mismo, así que no se ha ordenado nada.")
+    }
+}

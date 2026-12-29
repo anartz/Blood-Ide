@@ -23,7 +23,7 @@ const ALL: u64 = 5000
 /// Un nombre conocido. `owner` es a qué pertenece, como `std.sys` en `std.sys.cwd`; `note` se enseña a
 /// a ella, y `member` dice que el dueño es un tipo, así que el nombre va tras un valor y un punto. `line` es
 /// donde empieza su definición, y `part`, que es un campo o una variante del anterior.
-pub struct Entry { name: str, owner: str = "", note: str = "", member: bool = false, line: u64 = 0, part: bool = false }
+pub struct Entry { name: str, owner: str = "", note: str = "", member: bool = false, line: u64 = 0, part: bool = false, vars: str = "" }
 
 struct Source { path: str, entries: Vec<Entry> }
 
@@ -34,7 +34,10 @@ pub struct Index {
     files: Vec<Source> = []
 }
 
-pub struct Hint { name: str, note: str = "" }
+/// `rank` es con qué grupo sale: los campos de un valor van antes que sus funciones.
+pub struct Hint { name: str, note: str = "", rank: u64 = 0 }
+
+fn Hint.before(a: Hint, b: Hint) -> std.Ordering { if a.rank != b.rank { a.rank.cmp(b.rank) } else { std.text.cmp(a.name, b.name) } }
 
 /// Las sugerencias en pantalla. `from` es la columna donde empieza la palabra que se está escribiendo.
 pub struct Menu { from: u64, items: Vec<Hint>, pick: u64 = 0, top: u64 = 0, moved: bool = false }
@@ -79,9 +82,35 @@ fn brief_to(text: str, most: u64) -> str {
     "${t[0..t.floor_char_boundary(most - 2)]}…"
 }
 
+/// De lo que recibe y devuelve una función, solo eso: ni lo que pide ni cómo está hecha.
+fn at_a_glance(note: str) -> view str {
+    if !note.starts_with("(") { return note }
+    let z = note.len()
+    for word in ["= ", "requires ", "ensures "] { if outside(note[0..z], word) is .Some(k) { z = k } }
+    note[0..z]
+}
+
+/// Lo que viene detrás de `@derive(Copy) @budget(3)` y similares, y de los espacios.
+fn past_marks(text: str, from: u64) -> u64 {
+    let i = from
+    loop {
+        while i < text.len() && is_gap(text.byte(i)) { i += 1 }
+        if i >= text.len() || text.byte(i) != '@' { return i }
+        i = path_end(text, i + 1)
+        if i >= text.len() || text.byte(i) != '(' { continue }
+        let depth: u64 = 0
+        while i < text.len() {
+            if text.byte(i) == '(' { depth += 1 }
+            if text.byte(i) == ')' { depth -= 1 }
+            i += 1
+            if depth == 0 { break }
+        }
+    }
+}
+
 /// Dónde empieza la palabra clave que dice qué declara una línea, después de `pub` y similares.
 fn head(line: str) -> u64 {
-    let i = skip_spaces(line, 0)
+    let i = past_marks(line, 0)
     loop {
         let z = word_end(line, i)
         let word = line[i..z]
@@ -95,15 +124,20 @@ fn pieces(text: str) -> Vec<str> {
     let out: Vec<str> = []
     let depth: u64 = 0
     let a: u64 = 0
+    // Entre las barras de `f: |A, B| -> C`.
+    let bars = false
+    let last: u8 = ' '
     for i in 0..text.len() {
         let c = text.byte(i)
         let before = if i > 0 { text.byte(i - 1) } else { ' ' }
         if c == '(' || c == '[' || c == '{' || (c == '<' && is_word(before)) { depth += 1 }
         if (c == ')' || c == ']' || c == '}' || (c == '>' && before != '-' && before != '=' && before != ' ')) && depth > 0 { depth -= 1 }
-        if c == ',' && depth == 0 {
+        if c == '|' && (bars || last == ':') { bars = !bars }
+        if c == ',' && depth == 0 && !bars {
             out.push(text[a..i].clone())
             a = i + 1
         }
+        if c != ' ' { last = c }
     }
     out.push(text[a..text.len()].clone())
     out
@@ -132,16 +166,17 @@ fn signature(rest: str) -> str {
         }
         i += 1
     }
-    brief(rest[from..i])
+    rest[from..i].trim().clone()
 }
 
-/// Los campos de un struct o las variantes de un enum, a partir del texto entre sus llaves.
-fn add_members(fields: bool, body: str, owner: str, mut out: Vec<Entry>) {
+/// Los campos de una estructura o las variantes de un enum, a partir del texto entre sus llaves. Los privados solo si
+/// son míos (`mine`): los de la biblioteca no se pueden usar.
+fn add_members(fields: bool, body: str, owner: str, mine: bool, mut out: Vec<Entry>) {
     for piece in pieces(body) {
-        let i = skip_spaces(piece, 0)
+        let i = past_marks(piece, 0)
         let z = word_end(piece, i)
-        if piece[i..z] == "priv" { continue }
-        if piece[i..z] == "pub" {
+        if !mine && piece[i..z] == "priv" { continue }
+        if piece[i..z] == "pub" || piece[i..z] == "priv" {
             i = skip_spaces(piece, z)
             z = word_end(piece, i)
         }
@@ -149,18 +184,20 @@ fn add_members(fields: bool, body: str, owner: str, mut out: Vec<Entry>) {
         let after = skip_spaces(piece, z)
         if fields && (after >= piece.len() || piece.byte(after) != ':') { continue }
         if !fields && !std.text.is_ascii_upper(piece.byte(i)) { continue }
-        out.push(Entry { name: piece[i..z].clone(), owner: owner.clone(), note: brief(piece[after..piece.len()]), member: true })
+        // Cómo guarda la biblioteca lo que tiene no es algo que se escriba.
+        if !mine && fields && piece[after + 1..piece.len()].trim().starts_with("buf<") { continue }
+        out.push(Entry { name: piece[i..z].clone(), owner: owner.clone(), note: piece[after..piece.len()].trim().clone(), member: true, part: true })
     }
 }
 
 /// Añade lo que declara una definición, que está entera en `whole[from..to]`: `fn a.b(…)`,
 /// `struct a.B { … }`, etc. `space` es el espacio de nombres donde está escrita, si su nombre no lo dice.
-fn add_item(whole: str, from: u64, to: u64, space: str, mut out: Vec<Entry>) {
+fn add_item(whole: str, from: u64, to: u64, space: str, mine: bool, mut out: Vec<Entry>) {
     let text = whole[from..to]
     let i = head(text)
     let z = word_end(text, i)
     let kind = text[i..z]
-    if !(kind == "fn" || kind == "struct" || kind == "enum" || kind == "const" || kind == "trait" || kind == "service" || kind == "type") { return }
+    if !(kind == "fn" || kind == "struct" || kind == "enum" || kind == "const" || kind == "trait" || kind == "service" || kind == "type" || kind == "layer") { return }
     let a = skip_spaces(text, z)
     let end = path_end(text, a)
     if end == a { return }
@@ -178,21 +215,24 @@ fn add_item(whole: str, from: u64, to: u64, space: str, mut out: Vec<Entry>) {
     let owner = qualify(space, local)
     let member = !owner.is_empty() && std.text.is_ascii_upper(owner.byte(last_part(owner)))
     let rest = text[end..text.len()]
+    // Las letras de `<T>`.
+    let vars = if rest.starts_with("<") { rest[1..std.num.max<u64>(1, angle_end(rest) - 1)].clone() } else { "" }
     if kind == "fn" {
-        out.push(Entry { name: name.clone(), owner: move owner, note: signature(rest), member })
+        out.push(Entry { name: name.clone(), owner: move owner, note: signature(if vars.is_empty() { rest } else { rest[vars.len() + 2..rest.len()] }), member, vars: move vars })
         return
     }
     if kind == "const" {
-        out.push(Entry { name: name.clone(), owner: move owner, note: brief(rest), member })
+        out.push(Entry { name: name.clone(), owner: move owner, note: rest.trim().clone(), member })
         return
     }
-    out.push(Entry { name: name.clone(), owner: owner.clone(), note: kind.clone(), member })
+    let note = if kind == "type" { "type ${rest[skip_spaces(rest, 0)..rest.len()]}" } else { kind.clone() }
+    out.push(Entry { name: name.clone(), owner: owner.clone(), note: move note, member, vars: move vars })
     if !(kind == "struct" || kind == "enum") { return }
     let open: u64 = 0
     while open < rest.len() && rest.byte(open) != '{' { open += 1 }
     let close = rest.len()
     while close > open && rest.byte(close - 1) != '}' { close -= 1 }
-    if close > open + 1 { add_members(kind == "struct", rest[open + 1..close - 1], qualify(owner, name), mut out) }
+    if close > open + 1 { add_members(kind == "struct", rest[open + 1..close - 1], qualify(owner, name), mine, mut out) }
 }
 
 fn line_end(text: str, from: u64) -> u64 {
@@ -212,13 +252,25 @@ fn impl_of(line: str, from: u64) -> str {
     line[a..path_end(line, a)].clone()
 }
 
+/// Justo detrás del `>` que cierra el `<` con el que empieza un texto.
+fn angle_end(text: str) -> u64 {
+    let depth: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '<' { depth += 1 }
+        if text.byte(i) == '>' && text.byte(i - 1) != '-' && text.byte(i - 1) != '=' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+    }
+    text.len()
+}
+
 /// Añade lo que declara una definición, diciendo en qué línea está.
 fn add_from(whole: str, from: u64, to: u64, space: str, line: u64, mut out: Vec<Entry>) {
     let n = out.len()
-    add_item(whole, from, to, space, mut out)
+    add_item(whole, from, to, space, true, mut out)
     for i in n..out.len() {
         out[i].line = line
-        out[i].part = i > n
     }
 }
 
@@ -234,6 +286,8 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
     let open_space = ""
     let open_depth: u64 = 0
     let open_line: u64 = 0
+    // Cuántos paréntesis de una función que sigue varias líneas están abiertos.
+    let round: u64 = 0
     let depth: u64 = 0
     let a: u64 = 0
     // Cuántas líneas se han leído.
@@ -246,6 +300,8 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
         row += 1
         spans.clear()
         syntax.lex_line(mut lexer, line, mut spans)
+        let parens: u64 = 0
+        let shuts: u64 = 0
         let opens: u64 = 0
         let closes: u64 = 0
         let lead: syntax.Tone = .Space
@@ -256,16 +312,29 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
                 for k in s.start..s.end {
                     if line.byte(k) == '{' { opens += 1 }
                     if line.byte(k) == '}' { closes += 1 }
+                    if line.byte(k) == '(' { parens += 1 }
+                    if line.byte(k) == ')' { shuts += 1 }
                 }
             }
         }
         let was = depth
         depth = (depth + opens).saturating_sub(closes)
         if depth == 0 && was == 0 { holder = "" }
+        // Sin lo que se dice detrás del código.
+        let code = if spans.len() > 0 && spans[spans.len() - 1].tone is .Comment { line[0..spans[spans.len() - 1].start] } else { line }
+        if round > 0 {
+            if !(lead is .Comment) { open.push(" "); open.push(code.trim()) }
+            round = (round + parens).saturating_sub(shuts)
+            if round == 0 {
+                add_from(open, 0, open.len(), open_space, open_line, mut out)
+                open = ""
+            }
+            continue
+        }
         if !open.is_empty() {
             if !(lead is .Comment) {
                 open.push(",")
-                open.push(line)
+                open.push(code)
             }
             if depth <= open_depth {
                 add_from(open, 0, open.len(), open_space, open_line, mut out)
@@ -273,22 +342,27 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
             }
             continue
         }
-        if !(lead is .Keyword) || was > 1 || (was == 1 && holder.is_empty()) { continue }
+        if !(lead is .Keyword || line.trim_start().starts_with("@")) || was > 1 || (was == 1 && holder.is_empty()) { continue }
         let h = head(line)
         let end = word_end(line, h)
         let kind = line[h..end]
         let inside = if was == 1 { qualify(space, holder) } else { space.clone() }
         if kind == "namespace" && was == 0 {
-            space = line[end..line.len()].trim().clone()
+            space = space_name(code[end..code.len()])
         } else if kind == "struct" || kind == "enum" {
             if opens > closes {
-                open = line.clone()
+                open = code.clone()
                 open_space = move inside
                 open_depth = was
                 open_line = row - 1
             } else { add_from(text, start, start + line.len(), inside, row - 1, mut out) }
+        } else if kind == "fn" && parens > shuts {
+            open = code.clone()
+            open_space = move inside
+            open_line = row - 1
+            round = parens - shuts
         } else if kind == "fn" || kind == "const" || kind == "type" {
-            add_from(text, start, start + line.len(), inside, row - 1, mut out)
+            add_from(text, start, start + code.trim().len() + skip_spaces(code, 0), inside, row - 1, mut out)
         } else if kind == "service" || kind == "trait" {
             let from = skip_spaces(line, end)
             if was == 0 && opens > closes { holder = line[from..path_end(line, from)].clone() }
@@ -314,7 +388,7 @@ pub fn Index.load_lib(mut ix: Index, text: str) {
     let a: u64 = 0
     while a < text.len() {
         let z = line_end(text, a)
-        if z > a && text.byte(a) != '#' { add_item(text, a, z, "", mut out) }
+        if z > a && text.byte(a) != '#' { add_item(text, a, z, "", false, mut out) }
         a = z + 1
     }
     out.sort_by({ x, y => std.text.cmp(x.name, y.name) })
@@ -419,14 +493,16 @@ fn owns(owner: str, path: str, dotted: str) -> bool { owner == path || owner.end
 
 /// Reúne sugerencias que empiezan por `prefix`, cada nombre una vez y no más de `MOST`. Las que
 /// empiezan con otras mayúsculas van a `loose`, para salir después del resto.
-struct Finder { prefix: str, most: u64 = MOST, seen: std.Set<str> = std.Set.new(), out: Vec<Hint> = [], loose: Vec<Hint> = [] }
+struct Finder { prefix: str, most: u64 = MOST, rank: u64 = 0, seen: std.Set<str> = std.Set.new(), out: Vec<Hint> = [], loose: Vec<Hint> = [] }
 
 fn Finder.full(f: Finder) -> bool { f.out.len() >= f.most }
 
 fn Finder.offer(mut f: Finder, name: str, note: str) {
     if f.full() || !starts(name, f.prefix) || name == f.prefix || f.seen.contains_str(name) { return }
     let _ = f.seen.insert(name.clone())
-    let hint = Hint { name: name.clone(), note: note.clone() }
+    // Son palabras del lenguaje, y como nombres se escriben así.
+    let bare = name == "test" || name == "region" || name == "recur"
+    let hint = Hint { name: if bare { "r#${name}" } else { name.clone() }, note: brief(at_a_glance(note)), rank: f.rank }
     if name.starts_with(f.prefix) { f.out.push(move hint) } else if f.loose.len() < f.most { f.loose.push(move hint) }
 }
 
@@ -436,8 +512,8 @@ fn Finder.result(mut f: Finder) -> Vec<Hint> {
     let rest = std.mem.take(mut f.loose)
     if f.most > MOST {
         // Se ha reunido todo lo que pertenece a algo: se enseña ordenado.
-        all.sort_by({ x, y => std.text.cmp(x.name, y.name) })
-        rest.sort_by({ x, y => std.text.cmp(x.name, y.name) })
+        all.sort_by({ x, y => x.before(y) })
+        rest.sort_by({ x, y => x.before(y) })
         all.truncate(MOST)
     }
     rest.truncate(MOST - all.len())
@@ -492,6 +568,42 @@ fn Finder.children(mut f: Finder, entries: Vec<Entry>, path: str, dotted: str, u
     }
 }
 
+/// Lo que tiene un valor de un tipo: primero sus campos, y luego lo que se puede llamar en él.
+fn Finder.of_value(mut f: Finder, ix: Index, kind: str) {
+    let (head, parts) = shape(kind)
+    if head == "()" { for i in 0..parts.len() { f.offer("${i}", in_short(parts[i], [], [])) } }
+    let (vars, known) = ix.letters(kind)
+    for s in ix.files { for e in s.entries { if e.part && e.owner == head && e.note.starts_with(":") { f.offer(e.name, in_short(e.note, vars, known)) } } }
+    for e in ix.lib { if e.part && e.owner == head && e.note.starts_with(":") { f.offer(e.name, in_short(e.note, vars, known)) } }
+    f.rank = 1
+    for home in ix.homes(kind) {
+        for s in ix.files { f.callable(s.entries, home, kind) }
+        f.callable(ix.lib, home, kind)
+    }
+    f.rank = 2
+    if common("clone") is .Some(e) { f.offer("clone", "() -> ${in_short(kind, [], [])}") }
+}
+
+fn Finder.callable(mut f: Finder, entries: Vec<Entry>, home: str, kind: str) {
+    for e in entries {
+        if e.owner != home || !starts(e.name, f.prefix) { continue }
+        let .Some(known) = e.takes(kind) else { continue }
+        // Sin lo que hay antes del punto, que ya está escrito.
+        let (params, _) = sides(e.note)
+        let i = 1 + params[0].len()
+        if e.note.byte(i) == ',' { i = skip_spaces(e.note, i + 1) }
+        f.offer(e.name, "(${in_short(e.note[i..e.note.len()], var_names(e.vars), known)}")
+    }
+}
+
+/// Los casos de un enum.
+fn Finder.cases(mut f: Finder, ix: Index, kind: str) {
+    let (head, _) = shape(kind)
+    let (vars, known) = ix.letters(kind)
+    for s in ix.files { for e in s.entries { if e.part && e.owner == head && !e.note.starts_with(":") { f.offer(e.name, in_short(e.note, vars, known)) } } }
+    for e in ix.lib { if e.part && e.owner == head && !e.note.starts_with(":") { f.offer(e.name, in_short(e.note, vars, known)) } }
+}
+
 /// Lo que va tras un valor y un punto, sea del tipo que sea.
 fn Finder.members(mut f: Finder, entries: Vec<Entry>) {
     for e in entries {
@@ -531,90 +643,17 @@ fn Index.knows(ix: Index, path: str) -> bool {
     known_in(ix.lib, path, dotted, under)
 }
 
-fn type_in(entries: Vec<Entry>, owner: str, dotted: str, field: str) -> Option<str> {
-    for e in entries {
-        if e.name == field && e.note.starts_with(":") && owns(e.owner, owner, dotted) {
-            let a = skip_spaces(e.note, 1)
-            let z = path_end(e.note, a)
-            if z > a { return .Some(e.note[a..z].clone()) }
-        }
-    }
-    .None
-}
-
-/// El tipo de un campo del tipo `owner`.
-fn Index.field_type(ix: Index, owner: str, field: str) -> Option<str> {
-    let dotted = ".${owner}"
-    for s in ix.files { if type_in(s.entries, owner, dotted, field) is .Some(t) { return .Some(t) } }
-    type_in(ix.lib, owner, dotted, field)
-}
-
 fn same_at(line: str, at: u64, word: str) -> bool {
     if at + word.len() > line.len() { return false }
     for i in 0..word.len() { if line.byte(at + i) != word.byte(i) { return false } }
     true
 }
 
-/// El tipo con que se declaró un nombre, mirando hacia arriba desde una línea: `nombre: Tipo` o `let nombre = Tipo…`.
-fn declared(d: Doc, name: str, from: u64) -> Option<str> {
-    for back in 0..std.num.min<u64>(from + 1, 500) {
-        let line = d.buf.lines[from - back]
-        let at: u64 = 0
-        while at + name.len() <= line.len() {
-            let z = at + name.len()
-            if !same_at(line, at, name) || (at > 0 && is_word(line.byte(at - 1))) || (z < line.len() && is_word(line.byte(z))) {
-                at += 1
-                continue
-            }
-            let k = skip_spaces(line, z)
-            if k < line.len() && line.byte(k) == ':' {
-                let a = skip_spaces(line, k + 1)
-                if path_end(line, a) > a { return .Some(line[a..path_end(line, a)].clone()) }
-            }
-            if k < line.len() && line.byte(k) == '=' && at >= 4 && same_at(line, at - 4, "let ") {
-                // Hasta la última parte que empieza por mayúscula: `Doc` en `let d = Doc.new(…)`.
-                let a = skip_spaces(line, k + 1)
-                let end = path_end(line, a)
-                let cut = a
-                let part = a
-                for j in a..end + 1 {
-                    if j == end || line.byte(j) == '.' {
-                        if part < j && std.text.is_ascii_upper(line.byte(part)) { cut = j }
-                        part = j + 1
-                    }
-                }
-                if cut > a { return .Some(line[a..cut].clone()) }
-            }
-            at = z
-        }
-    }
-    .None
-}
-
-/// A qué lleva una ruta antes de un punto: al tipo de una variable, siguiendo sus campos, o a un
-/// espacio de nombres o a un tipo escritos tal cual.
-fn Index.resolve(ix: Index, d: Doc, path: str, line: u64) -> Option<str> {
-    let end: u64 = 0
-    while end < path.len() && path.byte(end) != '.' { end += 1 }
-    if declared(d, path[0..end], line) is .Some(first) {
-        let kind = if first == "str" { "std.text" } else { first.clone() }
-        while end < path.len() {
-            let a = end + 1
-            end = a
-            while end < path.len() && path.byte(end) != '.' { end += 1 }
-            let .Some(next) = ix.field_type(kind, path[a..end]) else { return .None }
-            kind = if next == "str" { "std.text" } else { move next }
-        }
-        return if ix.knows(kind) { .Some(move kind) } else { .None }
-    }
-    if ix.knows(path) { .Some(path.clone()) } else { .None }
-}
-
 /// El espacio de nombres en el que un documento dice estar.
 fn space_of(d: Doc) -> str {
     for i in 0..std.num.min<u64>(d.buf.lines.len(), 200) {
         let line = d.buf.lines[i]
-        if line.starts_with("namespace ") { return line[10..line.len()].trim().clone() }
+        if line.starts_with("namespace ") { return space_name(line[10..line.len()]) }
     }
     ""
 }
@@ -660,22 +699,38 @@ pub fn suggest(ix: Index, docs: Vec<Doc>, active: u64, forced: bool) -> Option<M
     if d.role_before(at) is .Comment | .Str | .Number { return .None }
     let f = Finder { prefix: prefix.clone() }
     if dotted {
-        let a = from - 1
-        while a > 0 && is_path(line.byte(a - 1)) { a -= 1 }
-        let path = line[a..from - 1].clone()
         let found = false
-        if !path.is_empty() && !path.starts_with(".") {
-            if ix.resolve(d, path, at.line) is .Some(owner) {
-                found = true
-                f.most = ALL
-                let dot = ".${owner}"
-                let under = "${owner}."
-                for s in ix.files { f.children(s.entries, owner, dot, under) }
-                f.children(ix.lib, owner, dot, under)
+        f.most = ALL
+        if sleuth(d, Pos { line: at.line, col: from - 1 }) is .Some(s) {
+            let n = s.all.len()
+            let before = d.buf.lines[at.line][0..from - 1]
+            if n > 0 && s.ends(n - 1) && !s.begins_case(n, before) {
+                let (sense, _) = s.chain(ix, s.start(n), n)
+                match sense {
+                    .Value(t) => if !t.is_empty() && ix.has_any(t) { found = true; f.of_value(ix, t) }
+                    .Kind(p) | .Space(p) => {
+                        if ix.knows(p) {
+                            found = true
+                            let dot = ".${p}"
+                            let under = "${p}."
+                            for s in ix.files { f.children(s.entries, p, dot, under) }
+                            f.children(ix.lib, p, dot, under)
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            // Al principio de una línea puede seguir con la anterior, o ser lo último de una función.
+            if !found || before.trim().is_empty() {
+                let t = s.wanted(ix, n)
+                f.rank = 3
+                if !t.is_empty() { f.cases(ix, t); found = !f.out.is_empty() || !f.loose.is_empty() }
             }
         }
         // Sin saber qué hay antes del punto, solo por el nombre, y solo cuando ya hay una letra escrita.
         if !found && (forced || !prefix.is_empty()) {
+            f.most = MOST
+            f.rank = 0
             f.words(d, at, true)
             for s in ix.files { f.members(s.entries) }
             f.members(ix.lib)
@@ -707,4 +762,27 @@ pub fn Menu.step(mut m: Menu, down: bool) {
     if m.pick < m.top { m.top = m.pick }
     if m.pick >= m.top + MENU_ROWS { m.top = m.pick + 1 - MENU_ROWS }
     m.moved = true
+}
+
+/// El nombre de un espacio de nombres como lo escriben los demás: `a.test` para ` a.r#test;`.
+fn space_name(text: str) -> str {
+    let a = skip_spaces(text, 0)
+    let name = text[a..path_end(text, a)].clone()
+    name.replace("r#", "")
+}
+
+/// Lo que se sugiere en un documento cuyo texto no es el del disco, con lo que declara ahora.
+pub fn suggest_unsaved(mut ix: Index, docs: Vec<Doc>, active: u64, forced: bool) -> Option<Menu> {
+    let now: Vec<Entry> = []
+    scan(docs[active].buf.text(), mut now)
+    let path = docs[active].path
+    let k = ix.files.find_index({ s => s.path == path }) ?? ix.files.len()
+    let new = k == ix.files.len()
+    if new { ix.files.push(Source { path: path.clone(), entries: [] }) }
+    let saved = std.mem.replace(mut ix.files[k].entries, move now)
+    let menu = suggest(ix, docs, active, forced)
+    // Lo que se sabe de un archivo es lo que hay en el disco, para quien lo busque ahí.
+    ix.files[k].entries = move saved
+    if new { let _ = try ix.files.pop() }
+    menu
 }

@@ -1,0 +1,548 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Ordena código de Blood: la sangría, los espacios entre las cosas y las líneas vacías. No se parte ni se junta
+/// ninguna línea, y nunca cambia nada más que espacios: lo que no se puede leer como Blood se queda como estaba.
+namespace ide
+
+/// Qué es una pieza de código. Un texto, que puede seguir varias líneas, es una pieza, con todo lo que lleva dentro.
+@derive(Copy, Eq)
+enum Grain { Word, Number, Text, Note, Sign }
+
+/// Una pieza, y dónde está. `line` es la línea en la que empieza, y `last` en la que termina.
+@derive(Copy)
+struct Chip { kind: Grain, from: u64, to: u64, line: u64, last: u64 }
+
+/// Por qué no se puede ordenar el código, y en qué línea se ve.
+@derive(Copy, Eq)
+pub enum Snag { Letter(u64), Text(u64), Open(u64), Close(u64), Doubt(u64) }
+
+/// Las palabras detrás de las cuales empieza un valor, así que un `-` es su signo.
+const LEADS: str = " return break if else match while for loop let mut move view "
+/// Las palabras que dicen que una llave que viene después, quizá en otra línea, es su cuerpo.
+const HEADS: str = " if while for match fn struct enum trait impl service test loop const pub priv linear shareable extern type layer bundle else try "
+
+fn in_list(list: str, word: str) -> bool { list.contains(" ${word} ") }
+
+/// Dónde termina un texto que empieza en `at`, o nada si no termina.
+fn text_end(s: str, at: u64) -> Option<u64> {
+    let n = s.len()
+    let i = at
+    // `b"…"`, `c"…"`, `r"…"` y `r##"…"##`.
+    let raw = s.byte(i) == 'r'
+    if raw || s.byte(i) == 'b' || s.byte(i) == 'c' { i += 1 }
+    let marks: u64 = 0
+    while raw && i < n && s.byte(i) == '#' { marks += 1; i += 1 }
+    if i >= n { return .None }
+    if raw {
+        i += 1
+        while i < n {
+            if s.byte(i) == '"' {
+                let k: u64 = 0
+                while k < marks && i + 1 + k < n && s.byte(i + 1 + k) == '#' { k += 1 }
+                if k == marks { return .Some(i + 1 + k) }
+            }
+            i += 1
+        }
+        return .None
+    }
+    let quote = s.byte(i)
+    let block = quote == '"' && same_at(s, i, "\"\"\"")
+    i += if block { 3 } else { 1 }
+    while i < n {
+        let c = s.byte(i)
+        if c == '\\' { i += 2; continue }
+        if c == '$' && quote == '"' && i + 1 < n {
+            if s.byte(i + 1) == '$' { i += 2; continue }
+            if s.byte(i + 1) == '{' { i = hole_end(s, i + 2)?; continue }
+        }
+        if block { if same_at(s, i, "\"\"\"") { return .Some(i + 3) } } else if c == quote { return .Some(i + 1) }
+        // Una letra entre comillas no sigue en la línea siguiente.
+        if quote == '\'' && c == '\n' { return .None }
+        i += 1
+    }
+    .None
+}
+
+/// Dónde termina `${…}`, a partir de lo de dentro. Puede haber más textos en él.
+fn hole_end(s: str, from: u64) -> Option<u64> {
+    let i = from
+    let depth: u64 = 0
+    while i < s.len() {
+        let c = s.byte(i)
+        if starts_text(s, i) && (i == from || !is_word(s.byte(i - 1)) || c == '"') { i = text_end(s, i)?; continue }
+        if c == '{' { depth += 1 }
+        if c == '}' {
+            if depth == 0 { return .Some(i + 1) }
+            depth -= 1
+        }
+        i += 1
+    }
+    .None
+}
+
+fn starts_text(s: str, i: u64) -> bool {
+    let c = s.byte(i)
+    if c == '"' || c == '\'' { return true }
+    if i + 1 >= s.len() { return false }
+    let next = s.byte(i + 1)
+    if (c == 'b' || c == 'c' || c == 'r') && next == '"' { return true }
+    if c != 'r' || next != '#' { return false }
+    let k = i + 1
+    while k < s.len() && s.byte(k) == '#' { k += 1 }
+    k < s.len() && s.byte(k) == '"'
+}
+
+fn number_end(s: str, at: u64, after_dot: bool) -> u64 {
+    let n = s.len()
+    let i = at
+    if s.byte(i) == '0' && i + 1 < n && (s.byte(i + 1) == 'x' || s.byte(i + 1) == 'X') { return word_end(s, i) }
+    while i < n && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+    if !after_dot && i + 1 < n && s.byte(i) == '.' && std.text.is_ascii_digit(s.byte(i + 1)) {
+        i += 1
+        while i < n && (std.text.is_ascii_digit(s.byte(i)) || s.byte(i) == '_') { i += 1 }
+    }
+    // `1e-3`: el signo es parte del número.
+    if i + 2 < n && (s.byte(i) == 'e' || s.byte(i) == 'E') && (s.byte(i + 1) == '-' || s.byte(i + 1) == '+') && std.text.is_ascii_digit(s.byte(i + 2)) { i += 2 }
+    word_end(s, i)
+}
+
+/// Los signos de varias letras, los más largos primero. Los que cambian lo que se les da son uno aquí.
+const SIGNS: [str; 24] = ["...", "..=", "<<=", ">>=", "..", "==", "=>", "->", "<=", "<<", ">=", ">>", "&&", "||", "!=", "??", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^="]
+
+/// Corta el código en piezas.
+fn chips(s: str) -> Vec<Chip> fails { Snag } {
+    let out: Vec<Chip> = []
+    let i: u64 = 0
+    let line: u64 = 0
+    let n = s.len()
+    if s.starts_with("#!") { i = line_end(s, 0); out.push(Chip { kind: .Note, from: 0, to: i, line: 0, last: 0 }) }
+    while i < n {
+        let c = s.byte(i)
+        if c == '\n' { line += 1; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' || c == 11u8 || c == 12u8 { i += 1; continue }
+        let after_dot = out.len() > 0 && out[out.len() - 1].to == i && s.byte(i - 1) == '.'
+        if c == '/' && i + 1 < n && s.byte(i + 1) == '/' {
+            let z = line_end(s, i)
+            while z > i && is_gap(s.byte(z - 1)) { z -= 1 }
+            out.push(Chip { kind: .Note, from: i, to: z, line, last: line })
+            i = z
+            continue
+        }
+        if starts_text(s, i) {
+            let .Some(z) = text_end(s, i) else { fail .Text(line) }
+            let last = line
+            for k in i..z { if s.byte(k) == '\n' { last += 1 } }
+            out.push(Chip { kind: .Text, from: i, to: z, line, last })
+            line = last
+            i = z
+            continue
+        }
+        let z = i + 1
+        let kind: Grain = .Sign
+        if std.text.is_ascii_digit(c) {
+            kind = .Number
+            z = number_end(s, i, after_dot)
+        } else if is_word(c) {
+            kind = .Word
+            z = word_end(s, i)
+            // `r#type` es un nombre.
+            if z == i + 1 && c == 'r' && z + 1 < n && s.byte(z) == '#' && is_word(s.byte(z + 1)) { z = word_end(s, z + 1) }
+        } else if c == '@' && i + 1 < n && s.byte(i + 1) == '#' {
+            kind = .Text
+            z = word_end(s, i + 2)
+        } else if c == '#' || c == '\\' || c == '`' || c < 32u8 || (c == '/' && i + 1 < n && s.byte(i + 1) == '*') {
+            fail .Letter(line)
+        } else {
+            for sign in SIGNS { if same_at(s, i, sign) { z = i + sign.len(); break } }
+        }
+        out.push(Chip { kind, from: i, to: z, line, last: line })
+        i = z
+    }
+    out
+}
+
+fn is_gap(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' }
+
+/// Una llave o un paréntesis abierto: la sangría de la línea que lo cierra, y de qué clase es. `body` es lo que se sabe
+/// de la sentencia que se está escribiendo dentro.
+@derive(Copy)
+struct Nest { sign: u8, base: u64, line: u64, begun: Begun = Begun {} }
+
+/// Una sentencia que ha empezado: su sangría, la columna en la que estaba, si su primera palabra anuncia un cuerpo, si
+/// es un `if`, y si es lo que se le da a otra, en una línea aparte.
+@derive(Copy)
+struct Begun { on: bool = false, at: u64 = 0, col: u64 = 0, head: bool = false, cond: bool = false, value: bool = false }
+
+/// El código que se está ordenando.
+struct Tidier { text: str, all: Vec<Chip>, angles: Vec<bool> }
+
+fn Tidier.word(t: Tidier, i: u64) -> str { t.text[t.all[i].from..t.all[i].to].clone() }
+
+fn Tidier.is_sign(t: Tidier, i: u64, sign: str) -> bool {
+    i < t.all.len() && t.all[i].kind is .Sign && t.all[i].to - t.all[i].from == sign.len() && same_at(t.text, t.all[i].from, sign)
+}
+
+/// La primera letra de un signo, o cero si es otra cosa.
+fn Tidier.mark(t: Tidier, i: u64) -> u8 { if i < t.all.len() && t.all[i].kind is .Sign && t.all[i].to == t.all[i].from + 1 { t.text.byte(t.all[i].from) } else { 0u8 } }
+
+fn Tidier.is_word(t: Tidier, i: u64, word: str) -> bool { i < t.all.len() && t.all[i].kind is .Word && t.all[i].to - t.all[i].from == word.len() && same_at(t.text, t.all[i].from, word) }
+
+/// Aquí termina un valor, así que lo que viene detrás no es el signo de otro.
+fn Tidier.ends_value(t: Tidier, i: u64) -> bool {
+    match t.all[i].kind {
+        .Number | .Text => true
+        .Word => !in_list(LEADS, t.word(i)) || (i > 0 && t.mark(i - 1) == '.')
+        .Sign => { let c = t.mark(i); c == ')' || c == ']' || c == '}' || c == '?' || (c == '>' && t.angles[i]) }
+        .Note => false
+    }
+}
+
+/// La línea que empieza con esta pieza sigue con la anterior.
+fn Tidier.goes_on(t: Tidier, i: u64) -> bool {
+    let next_near = i + 1 < t.all.len() && t.all[i + 1].line == t.all[i].line
+    if t.all[i].kind is .Word {
+        let w = t.word(i)
+        if w == "else" || w == "catch" { return !(next_near && t.mark(i + 1) == ':') }
+        if w == "is" || w == "needs" || w == "fails" || w == "requires" || w == "ensures" || w == "where" || w == "from" || w == "as" {
+            if !next_near { return false }
+            let c = t.mark(i + 1)
+            return !(t.all[i + 1].kind is .Sign) || c == '{' || c == '[' || ((c == '.' || c == '(') && t.all[i + 1].from > t.all[i].to)
+        }
+        return false
+    }
+    if !(t.all[i].kind is .Sign) { return false }
+    let c = t.mark(i)
+    if c == '.' {
+        // Una variante o una estructura empieza algo nuevo; una llamada sigue.
+        if i + 1 >= t.all.len() { return false }
+        return t.mark(i + 1) != '{' && !(t.all[i + 1].kind is .Word && std.text.is_ascii_upper(t.text.byte(t.all[i + 1].from)))
+    }
+    if c == '-' || c == '|' { return i + 1 < t.all.len() && t.all[i + 1].from > t.all[i].to }
+    if c == '(' || c == '[' || c == '{' || c == '}' || c == ')' || c == ']' || c == '@' || c == '!' || c == '~' || c == '$' || c == ',' || c == ';' || c == ':' { return false }
+    !(t.is_sign(i, "..") || t.is_sign(i, "..=") || t.is_sign(i, "..."))
+}
+
+/// La línea que termina con esta pieza no se ha acabado.
+fn Tidier.is_left_open(t: Tidier, i: u64) -> bool {
+    if t.all[i].kind is .Word { return t.is_word(i, "in") || t.is_word(i, "is") }
+    if !(t.all[i].kind is .Sign) { return false }
+    let c = t.mark(i)
+    if c == '(' || c == '[' || c == '{' || c == '}' || c == ')' || c == ']' || c == ',' || c == ';' || c == '?' || c == '@' || c == '|' { return false }
+    if c == '>' { return !t.angles[i] }
+    !(t.is_sign(i, "..") || t.is_sign(i, "..."))
+}
+
+/// Busca qué `<` y `>` rodean tipos, porque se escriben pegados a ellos; los demás comparan. El que abre
+/// toca un nombre, y el que cierra está entre los mismos paréntesis.
+fn Tidier.find_angles(mut t: Tidier) {
+    t.angles = Vec.filled(t.all.len(), false)
+    let open: Vec<(u64, u64)> = []
+    let depth: u64 = 0
+    let i: u64 = 0
+    while i < t.all.len() {
+        let here = i
+        i += 1
+        if !(t.all[here].kind is .Sign) { continue }
+        if t.is_sign(here, "<") {
+            if here > 0 && t.all[here - 1].to == t.all[here].from && (t.all[here - 1].kind is .Word || t.mark(here - 1) == ':') { open.push((here, depth)) }
+            continue
+        }
+        let more: u64 = if t.is_sign(here, ">") || t.is_sign(here, ">=") { 1 } else if t.is_sign(here, ">>") || t.is_sign(here, ">>=") { 2 } else { 0 }
+        let shut: u64 = 0
+        while shut < more {
+            let .Some((k, at)) = (try open.pop()).ok() else { break }
+            if at != depth { open.clear(); break }
+            t.angles[k] = true
+            t.angles[here] = true
+            shut += 1
+        }
+        if more > 0 {
+            // En `let a: Vec<u64>= b` hay dos cosas juntas.
+            let c = t.all[here]
+            if shut == more && c.to - c.from > more {
+                t.all[here].to = c.from + more
+                let _ = try t.all.insert(here + 1, Chip { from: c.from + more, ..c })
+                let _ = try t.angles.insert(here + 1, false)
+                i += 1
+            }
+            continue
+        }
+        if t.opens_at(here) { depth += 1; continue }
+        if t.closes(here) {
+            depth = depth.saturating_sub(1)
+            while open.len() > 0 && open[open.len() - 1].1 > depth { let _ = try open.pop() }
+            continue
+        }
+        // Lo que puede haber dentro de los ángulos de un tipo.
+        let c = t.mark(here)
+        if !(c == '.' || c == ',' || c == ';' || c == '?' || c == ':' || c == '+' || c == '$' || c == '@' || c == '=' || t.is_sign(here, "->")) { open.clear() }
+    }
+}
+
+/// Algo de la línea de antes o de después empieza justo debajo o encima de esta pieza: están escritas en columnas.
+fn Tidier.in_column(t: Tidier, i: u64) -> bool {
+    let after = t.mark(i - 1)
+    let listed = after == ',' || after == ':'
+    if !listed && t.mark(i) != '=' && t.mark(i) != '}' && !t.is_sign(i, "=>") { return false }
+    let at = t.column(i)
+    let line = t.all[i].line
+    let k = i
+    while k > 0 && t.all[k - 1].line + 1 >= line {
+        k -= 1
+        if t.all[k].line + 1 == line && t.pairs_with(i, k, listed) && t.column(k) == at { return true }
+    }
+    k = i + 1
+    while k < t.all.len() && t.all[k].line <= line + 1 {
+        if t.all[k].line == line + 1 && t.pairs_with(i, k, listed) && t.column(k) == at { return true }
+        k += 1
+    }
+    false
+}
+
+/// Dos piezas de líneas distintas podrían estar en la misma columna de una tabla.
+fn Tidier.pairs_with(t: Tidier, i: u64, k: u64, listed: bool) -> bool {
+    if listed { k > 0 && t.mark(k - 1) == t.mark(i - 1) && t.all[k - 1].line == t.all[k].line } else { t.word(i) == t.word(k) }
+}
+
+/// A cuánto está una pieza del principio de su línea.
+fn Tidier.column(t: Tidier, i: u64) -> u64 {
+    let from = t.all[i].from
+    let k = from
+    while k > 0 && t.text.byte(k - 1) != '\n' { k -= 1 }
+    from - k
+}
+
+/// Cuántos espacios hay entre una pieza y la siguiente de su línea.
+fn Tidier.space(t: Tidier, i: u64) -> u64 {
+    let (a, b) = (t.all[i], t.all[i + 1])
+    let had = b.from - a.to
+    if b.kind is .Note { return if had == 0 { 1 } else { had } }
+    let want = t.wants(i, if had > 0 { 1 } else { 0 })
+    // Lo que está en columnas se queda en ellas.
+    if want > 0 && had > want && t.in_column(i + 1) { had } else { want }
+}
+
+/// Los espacios que van entre dos piezas. `near` es uno si había alguno, para donde valen las dos formas.
+fn Tidier.wants(t: Tidier, i: u64, near: u64) -> u64 {
+    let (a, b) = (t.all[i], t.all[i + 1])
+    let c = t.mark(i)
+    let d = t.mark(i + 1)
+    // Al principio de una línea, `- x` sigue con la anterior y `-x` no. Y así son también las barras de una función.
+    if (c == '-' || c == '|' || t.is_sign(i, "||")) && (i == 0 || t.all[i - 1].last < a.line) { return near }
+    if d == ',' || d == ';' { return 0 }
+    if c == ',' || c == ';' { return if d == ')' || d == ']' { 0 } else { 1 } }
+    if c == '(' || c == '[' || d == ')' || d == ']' { return 0 }
+    if c == '{' { return if d == '}' { 0 } else { 1 } }
+    if d == '}' { return 1 }
+    // Dos signos que estaban separados podrían ser otro si se tocaran.
+    let loose = b.kind is .Sign && !t.opens_at(i + 1)
+    if c == '!' || c == '~' || c == '@' { return if loose { near } else { 0 } }
+    if c == ':' && d == ':' { return near }
+    if d == ':' { return if c == '?' || c == '$' { near } else { 0 } }
+    if c == ':' { return if t.is_sign(i + 1, "<") { near } else { 1 } }
+    if d == '{' { return if c == '.' || c == '$' || c == '|' { near } else { 1 } }
+    if c == '.' || d == '.' || c == '$' || d == '$' || c == '|' || d == '|' || d == '?' { return near }
+    if t.is_range(i) || t.is_range(i + 1) { return near }
+    if c == '}' || ((c == ')' || c == ']') && b.kind is .Word) { return if d == '(' || d == '[' { near } else { 1 } }
+    if c == '?' && !(b.kind is .Sign) { return near }
+    if c == '-' && !t.spaced(i) { return if loose || t.may_minus(i) { near } else { 0 } }
+    if t.spaced(i) || t.spaced(i + 1) { return 1 }
+    near
+}
+
+fn Tidier.is_range(t: Tidier, i: u64) -> bool { t.is_sign(i, "..") || t.is_sign(i, "..=") || t.is_sign(i, "...") }
+
+/// No se sabe si este `-` resta o es el signo de lo que sigue, porque la palabra de antes puede ser un nombre.
+fn Tidier.may_minus(t: Tidier, i: u64) -> bool { i > 0 && t.all[i - 1].kind is .Word && t.may_lead(i - 1) }
+
+/// Un signo con un espacio a cada lado.
+fn Tidier.spaced(t: Tidier, i: u64) -> bool {
+    if !(t.all[i].kind is .Sign) || t.angles[i] { return false }
+    let c = t.mark(i)
+    // El signo de un número va con él, y las barras sin nada dentro empiezan una función.
+    if c == '-' || t.is_sign(i, "||") { return i > 0 && t.all[i - 1].last == t.all[i].line && t.ends_value(i - 1) && !(t.all[i - 1].kind is .Word && t.may_lead(i - 1)) }
+    if c == '+' || c == '*' || c == '/' || c == '%' || c == '&' || c == '^' || c == '=' || c == '<' || c == '>' { return true }
+    c == 0u8 && !t.is_range(i)
+}
+
+/// Una palabra que en unos sitios es un nombre, y en otros lleva un valor detrás.
+fn Tidier.may_lead(t: Tidier, i: u64) -> bool { in_list(" in is from where fail assert requires ensures try all race default catch as ", t.word(i)) && !(i > 0 && t.mark(i - 1) == '.') }
+
+/// Código ordenado, línea a línea: en qué se convierte cada una, o nada si desaparece.
+pub fn tidy(text: str) -> Vec<Option<str>> fails { Snag } {
+    let out = tidy_once(text)?
+    // Lo que estaba en columnas por casualidad puede no estarlo cuando lo demás está en su sitio: queda entonces algo por hacer.
+    for _ in 0..3 {
+        let kept: Vec<str> = []
+        for line in out { if line is .Some(s) { kept.push(s.clone()) } }
+        if !kept.any({ s => s.trim_start().contains("  ") }) { break }
+        let next = tidy_once(std.text.join(kept, "\n"))?
+        let k: u64 = 0
+        let same = true
+        for i in 0..out.len() {
+            if out[i] is .None { continue }
+            if next[k] != out[i] { out[i] = next[k].clone(); same = false }
+            k += 1
+        }
+        if same { break }
+    }
+    out
+}
+
+fn tidy_once(text: str) -> Vec<Option<str>> fails { Snag } {
+    let t = Tidier { text: text.clone(), all: chips(text)?, angles: [] }
+    t.find_angles()
+    let lines: Vec<str> = text.split("\n")
+    let out: Vec<Option<str>> = []
+    let nests: Vec<Nest> = [Nest { sign: 0u8, base: 0, line: 0 }]
+    // Las líneas de comentarios que esperan a saber dónde va lo que viene detrás.
+    let waiting: Vec<u64> = []
+    // La siguiente pieza, y la última línea con algo.
+    let i: u64 = 0
+    let n = t.all.len()
+    let line: u64 = 0
+    let empty = true
+    while line < lines.len() {
+        if i >= n || t.all[i].line > line {
+            // Una línea vacía: se queda una, pero no al principio de un bloque ni al final.
+            // La última dice que la línea de antes termina.
+            let more = if i < n { !empty && !t.closes(i) } else { line + 1 == lines.len() }
+            out.push(if more { .Some("") } else { .None })
+            empty = true
+            line += 1
+            continue
+        }
+        let a = i
+        // Un texto de varias líneas se lleva consigo lo que viene detrás en la última.
+        let last = line
+        while i < n && t.all[i].line <= last { last = t.all[i].last; i += 1 }
+        let note = i == a + 1 && t.all[a].kind is .Note
+        let indent: u64 = 0
+        if note {
+            waiting.push(out.len())
+        } else {
+            indent = t.enter(mut nests, a, i)?
+            // Los comentarios de encima van con ella, o dentro de lo que cierra.
+            let over = if t.closes(a) { indent + TAB } else { indent }
+            for k in waiting { if out[k] is .Some(s) { out[k] = .Some("${std.text.repeat(" ", over)}${s}") } }
+            waiting.clear()
+        }
+        let row = std.text.repeat(" ", indent)
+        for k in a..i {
+            row.push(t.text[t.all[k].from..t.all[k].to])
+            if k + 1 < i { row.push(std.text.repeat(" ", t.space(k))) }
+        }
+        empty = !note && i > a && t.opens_at(i - 1)
+        let parts: Vec<str> = row.split("\n")
+        for p in parts { out.push(.Some(p.clone())) }
+        line = last + 1
+    }
+    if nests.len() > 1 { fail .Open(nests[nests.len() - 1].line) }
+    if doubt(text, t.all, out) is .Some(at) { fail .Doubt(at) }
+    out
+}
+
+/// Busca una pieza que no sea la misma en lo que se ha hecho de un texto, o no esté en la línea en la que estaba. Si hay
+/// alguna, no se hace nada: nadie debería tener que fiarse de estas reglas más que de lo que se puede ver.
+fn doubt(text: str, before: Vec<Chip>, lines: Vec<Option<str>>) -> Option<u64> {
+    let rows: Vec<str> = []
+    for line in lines { rows.push(if line is .Some(s) { s.clone() } else { "" }) }
+    let new = std.text.join(rows, "\n")
+    let .Some(after) = (try chips(new)).ok() else { return .Some(0) }
+    for i in 0..before.len() {
+        if i >= after.len() { return .Some(before[i].line) }
+        let (a, b) = (before[i], after[i])
+        if a.kind != b.kind || a.line != b.line || a.last != b.last || text[a.from..a.to] != new[b.from..b.to] { return .Some(a.line) }
+        // Al principio de una línea, lo que toca lo siguiente no es lo mismo que lo que no.
+        let first = i == 0 || before[i - 1].last < a.line
+        let starts = same_at(text, a.from, "||") || (a.to == a.from + 1 && (text.byte(a.from) == '-' || text.byte(a.from) == '|'))
+        if first && a.kind is .Sign && i + 1 < before.len() && i + 1 < after.len() && before[i + 1].line == a.last && starts && (a.to == before[i + 1].from) != (b.to == after[i + 1].from) { return .Some(a.line) }
+    }
+    if after.len() > before.len() { .Some(after[before.len()].line) } else { .None }
+}
+
+fn Tidier.closes(t: Tidier, i: u64) -> bool { let c = t.mark(i); c == '}' || c == ')' || c == ']' }
+fn Tidier.opens_at(t: Tidier, i: u64) -> bool { let c = t.mark(i); c == '{' || c == '(' || c == '[' }
+
+/// Lee las piezas `a..z`, que son una línea, y dice cuál es su sangría.
+fn Tidier.enter(t: Tidier, mut nests: Vec<Nest>, a: u64, z: u64) -> u64 fails { Snag } {
+    let k = a
+    let indent: u64 = 0
+    let shut = false
+    // La línea es parte de una sentencia que empezó en otra.
+    let follows = false
+    while k < z && t.closes(k) {
+        indent = t.leave(mut nests, k)?
+        shut = true
+        k += 1
+    }
+    let top = nests.len() - 1
+    if !shut {
+        let b = nests[top].begun
+        let after = t.left_open(a)
+        follows = b.on && (after > 0 || t.goes_on(a) || t.is_guard(a, z))
+        if !follows { indent = if top == 0 { 0 } else { nests[top].base + TAB } }
+        else if t.mark(a) == '{' || (b.cond && t.is_word(a, "else")) || ((b.value || t.mark(a) == '|') && after == 0 && t.column(a) <= b.col) { indent = b.at }
+        else { indent = b.at + TAB }
+        // Lo que viene detrás de `=` o `=>` en una línea aparte es una sentencia dentro de la otra.
+        if !follows || after > 1 {
+            let cond = t.is_word(a, "if") || t.is_word(a, "else")
+            nests[top].begun = Begun { on: true, at: indent, col: t.column(a), head: t.all[a].kind is .Word && in_list(HEADS, t.word(a)), cond, value: follows }
+            follows = false
+        }
+    }
+    let begun = nests[top].begun
+    while k < z {
+        if t.opens_at(k) {
+            // El cuerpo de un `if` o de una función cuya cabeza ocupa varias líneas va con la primera, y lo que hace un caso también.
+            let body = follows && nests.len() == top + 1 && t.mark(k) == '{' && t.is_body(k, begun.head)
+            nests.push(Nest { sign: t.mark(k), base: if body { begun.at } else { indent }, line: t.all[k].line })
+        } else if t.closes(k) { let _ = t.leave(mut nests, k)? }
+        k += 1
+    }
+    let last = nests.len() - 1
+    if t.mark(z - 1) == ';' || t.mark(z - 1) == ',' { nests[last].begun.on = false }
+    indent
+}
+
+/// Si la última pieza antes de esta línea, sin contar comentarios, deja abierta la sentencia: con un signo que pide más,
+/// uno; con lo que dice que viene un valor, dos.
+fn Tidier.left_open(t: Tidier, i: u64) -> u64 {
+    let k = i
+    while k > 0 {
+        k -= 1
+        if t.all[k].kind is .Note { continue }
+        return if t.mark(k) == '=' || t.is_sign(k, "=>") { 2 } else if t.is_left_open(k) { 1 } else { 0 }
+    }
+    0
+}
+
+/// La línea es la condición de un caso: `if … =>`.
+fn Tidier.is_guard(t: Tidier, a: u64, z: u64) -> bool {
+    if !t.is_word(a, "if") { return false }
+    let depth: u64 = 0
+    for k in a..z {
+        if t.opens_at(k) { depth += 1 }
+        if t.closes(k) { depth = depth.saturating_sub(1) }
+        if depth == 0 && t.is_sign(k, "=>") { return true }
+    }
+    false
+}
+
+/// Esta llave es el cuerpo de lo que anuncia la sentencia, y no un valor.
+fn Tidier.is_body(t: Tidier, i: u64, head: bool) -> bool {
+    if i == 0 { return false }
+    if t.is_sign(i - 1, "=>") { return true }
+    if t.all[i - 1].kind is .Sign { return head && !(t.mark(i - 1) == '=' || t.mark(i - 1) == '.') }
+    head && !(t.is_word(i - 1, "fails") || t.is_word(i - 1, "needs") || t.is_word(i - 1, "from"))
+}
+
+/// Cierra la llave o el paréntesis de más adentro, que tiene que ser la pareja de este, y da su sangría.
+fn Tidier.leave(t: Tidier, mut nests: Vec<Nest>, i: u64) -> u64 fails { Snag } {
+    let c = t.mark(i)
+    if nests.len() < 2 { fail .Close(t.all[i].line) }
+    let .Some(last) = (try nests.pop()).ok() else { fail .Close(t.all[i].line) }
+    let pair = if last.sign == '(' { ')' } else if last.sign == '[' { ']' } else { '}' }
+    if c != pair { fail .Close(t.all[i].line) }
+    last.base
+}

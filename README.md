@@ -100,6 +100,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
 | Ctrl+X, Ctrl+C, Ctrl+V | Cortar, copiar, pegar |
 | Ctrl+/ | Comentar las líneas, o quitar el comentario. Si `/` se escribe con Mayús, Ctrl+Mayús+7 o Ctrl+Ç |
+| Ctrl+Mayús+I | Ordenar (formatear) el código, o lo seleccionado. Al guardar se ordena solo lo que has cambiado |
 | Alt+↑, Alt+↓ | Mover las líneas arriba o abajo |
 | Mayús+Alt+↑, Mayús+Alt+↓ | Copiar las líneas |
 | Ctrl+Mayús+K | Borrar las líneas |
@@ -158,8 +159,17 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. Lo que una estructura lleva dentro
   todavía no se puede cambiar: Blood no dice dónde se usa.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
-  lo que ofrece la biblioteca de Blood. Tras un punto, lo que pertenece a ese espacio de nombres o a
-  ese tipo. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc cierra la lista.
+  lo que ofrece la biblioteca de Blood. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc
+  cierra la lista.
+- Tras un punto sale solo lo que tiene ese valor, primero sus campos, cada uno con su tipo. Fleam sigue el
+  tipo por variables, campos, llamadas, bucles, patrones y funciones escritas sobre la marcha, y donde se
+  espera un caso de un enum, como en un `match`, ofrece los suyos. Cuentan también los tipos y funciones del
+  archivo abierto que aún no has guardado. No necesita el compilador, ni que el código esté completo.
+- Al guardar se ordena lo que has cambiado: la sangría, los espacios, y lo que sobra al final de las líneas.
+  Lo demás se queda como estaba. En los ajustes puedes pedir que sea todo el archivo, o nada, y Ctrl+Mayús+I
+  lo hace cuando quieras. Solo cambia espacios y líneas en blanco, nunca lo que dice el código, ni parte ni
+  junta líneas. Si a algo le falta una llave o una comilla, no toca nada. Ctrl+Z lo deshace de una vez, y si
+  guardas entonces, se queda deshecho.
 - F6 compila el programa con sus símbolos, en una carpeta de Fleam y no en tu proyecto, y lo ejecuta con
   el depurador. Se para en tus puntos de parada, cuando lo pones en pausa y donde iba a fallar. La
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
@@ -186,7 +196,7 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
 - Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de la letra, el
-  idioma, y si los errores y las sugerencias salen solos. Fleam los recuerda.
+  idioma, si los errores y las sugerencias salen solos, y qué se ordena al guardar. Fleam los recuerda.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -250,7 +260,7 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 ## Lo que aún no hace
 
 - Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
-- Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre.
+- Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre, desde la primera letra.
 - Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
   describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
@@ -285,6 +295,9 @@ El código del IDE está en `ide/`:
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `colors.blood` | Qué es cada trozo de código, para darle su color |
 | `complete.blood` | Autocompletado: los nombres que conoce y lo que sugiere |
+| `sleuth.blood` | De qué tipo es lo que hay antes de un punto, y cuál se espera donde se escribe |
+| `tidy.blood` | Ordenar el código: la sangría y los espacios de cada línea |
+| `neat.blood` | Ordenar lo que está abierto, al guardar o al pedirlo |
 | `files.blood` | Crear, renombrar y borrar |
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
