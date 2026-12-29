@@ -115,6 +115,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | F12, or Ctrl and a click | Go to where the name is defined |
 | Shift+F12 | See where the name is used, in the whole project |
 | Shift+F2 | Change the name in the whole project. Ctrl+Z undoes it in every file |
+| Ctrl+Shift+R | Take what is selected out to a function of its own |
 | Alt+← | Come back (Ctrl+- on a Mac) |
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
@@ -156,7 +157,13 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Changing a name (Shift+F2) changes it where it is that one and nowhere else, not in comments nor in
   texts. Before touching anything, Blood reads the project as it would be left: if the new name is
   already something else there, or something would be wrong, nothing changes and Fleam says why. What a
-  structure has inside cannot be changed yet: Blood does not say where it is used.
+  structure or a case of an enum has inside can be changed too, and Shift+F12 finds where it is used. Blood
+  is asked more for that: in a project as big as Fleam it takes up to a minute.
+- Ctrl+Shift+R takes what is selected out to a function of its own, under the one it was in: whole statements,
+  or a value in the middle of one. Fleam finds out what it has to be given, what it gives back, what it needs
+  and how it can fail, and leaves the call in its place. It is only done if Blood finds nothing wrong with the
+  result; if it cannot be, or it would not do the same, as with a `break` of a loop that stays outside, nothing
+  changes and it says why. Ctrl+Z undoes it at once.
 - As you type, a list suggests keywords, words from your files, what your project defines and what
   Blood's library offers. ↑ and ↓ choose, Tab accepts (Enter too, once you have chosen) and Esc closes
   the list.
@@ -309,7 +316,9 @@ The IDE's code is in `ide/`:
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
 | `uses.blood` | Where a name is used, which it asks of a language server of its own |
+| `fields.blood` | Where what a structure has inside is used, which Blood does not say by itself |
 | `rename.blood` | Changing a name wherever it is used, once Blood has seen that it can be |
+| `extract.blood` | Taking what is selected out to a function of its own |
 | `sweep.blood` | A change in many files at once, done and undone in all of them or in none |
 | `commands.blood` | The list of everything that can be done, and the keys of each |
 | `errors.blood` | The errors in the output, to mark them on the code |

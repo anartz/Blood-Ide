@@ -1,0 +1,872 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Takes what is selected out to a function of its own. What it has to be given, and what it gives back, is known by
+/// asking Blood where each name is defined. Their types are what it says when a value is not what was expected. Then the
+/// function is written, and what Blood finds wrong in it tells what is missing: what it needs, how it fails, what it
+/// changes. All of that happens in texts that only the language server is given: the document changes at the end, in one
+/// step, if there is nothing wrong.
+namespace ide
+
+/// How many times the function is written before giving up.
+const MOST_TRIES: u64 = 40
+/// The most names that are asked about.
+const MOST_MENTIONS: u64 = 2000
+/// The words that cannot be a name. The others that mean something can.
+const RESERVED: str = " break const continue else ensures enum false fn for if let loop match move mut namespace priv recur region requires return self struct test true while "
+/// How tight a sign before a value holds it.
+const SIGNED: u64 = 14
+/// What Blood says of a `?` that leaves a function with an empty value, where it cannot.
+const EARLY: str = "returns the empty or error variant early"
+
+/// How a function is given something.
+@derive(Copy, Eq, Show)
+enum Lent { View, Mut, Move }
+
+/// Something that the new function is given, or that it gives back, and where it is declared.
+struct Handed { name: str, at: Pos, lent: Lent = .View, kind: str = "" }
+
+/// A name in the code, and where Blood says that it is defined, if it is in the same file.
+struct Mention { name: str, at: Pos, to: Option<Pos> = .None }
+
+@derive(Copy, Eq, Show)
+enum Leg {
+    /// Where each name is defined.
+    Names
+    /// Of what type is what goes in and out.
+    Kinds
+    /// The function is written, and Blood says what is wrong with it.
+    Tries
+    /// It is written with another type, to see if there is something in it that would leave it before its end.
+    Leaves
+}
+
+/// A function on its way out of another.
+struct Extract {
+    name: str
+    path: str
+    lines: Vec<str>
+    returns: Vec<Pos> = []
+    /// The code in pieces, and where each line starts.
+    code: Tidier
+    starts: Vec<u64>
+    /// The pieces that are selected, from one to before another, and the bytes.
+    a: u64
+    z: u64
+    from: u64
+    to: u64
+    /// They are whole statements, and not a value in the middle of one.
+    whole: bool = false
+    /// There is nothing after them in their block, nor in the function.
+    last: bool = false
+    tail: bool = false
+    /// It has a `try` before it, or a `catch` after it; and it changes something, instead of being a value.
+    tried: bool = false
+    caught: bool = false
+    assigns: bool = false
+    /// From where the names of the function are, and the last piece of what the selection is in.
+    head: u64 = 0
+    end: u64 = 0
+    /// What the function they are in gives back, and what it leaves open: the name and how it is declared.
+    gives: str = ""
+    open: Vec<(str, str)> = []
+    /// Its namespace.
+    space: str = ""
+
+    turn: Leg = .Names
+    names: Vec<Mention> = []
+    given: Vec<Handed> = []
+    left: Vec<Handed> = []
+    /// The type of the value it ends with, if it does.
+    value: str = ""
+    /// It ends with a call that fails, and what was after it heard it: it needs its own `?`.
+    asks: bool = false
+    /// Its type is the one that was needed where it was.
+    settled: bool = false
+    types: Vec<str> = []
+    needs: Vec<str> = []
+    fails: Vec<str> = []
+
+    /// What the server has, as which version, and whether it has been asked about it.
+    text: str = ""
+    rev: u64 = SPOILED
+    ready: bool = false
+    asked: bool = false
+    tries: u64 = 0
+    done: str = ""
+    /// In the last text: the lines of each value that is asked about, where the function is called, its name, and its
+    /// lines.
+    rows: Vec<(u64, u64)> = []
+    call: Pos = Pos {}
+    named: Pos = Pos {}
+    first: u64 = 0
+    until: u64 = 0
+    /// Where Blood says that what is called is.
+    found: Option<Pos> = .None
+    fault: Option<Trouble> = .None
+}
+
+// ---- What is selected ----
+
+fn select_first() -> Trouble { Trouble { en: "Select first the code that is to go in a function of its own.", es: "Selecciona antes el código que va a ir en una función aparte." } }
+
+fn cut_short() -> Trouble { nothing_done("What is selected starts or ends in the middle of something.", "Lo seleccionado empieza o acaba en mitad de algo.") }
+
+fn leaves_there() -> Trouble { nothing_done("There is a `?` in it, and from another function it would not leave this one.", "Dentro hay un `?`, y desde otra función no saldría de esta.") }
+
+/// The next piece from one on that is not a comment, or the one before it.
+fn Tidier.next_code(t: Tidier, i: u64) -> Option<u64> {
+    let k = i
+    while k < t.all.len() { if !(t.all[k].kind is .Note) { return .Some(k) }; k += 1 }
+    .None
+}
+
+fn Tidier.code_back(t: Tidier, i: u64) -> Option<u64> {
+    let k = i
+    while k > 0 { k -= 1; if !(t.all[k].kind is .Note) { return .Some(k) } }
+    .None
+}
+
+/// Where the bracket of a piece is closed.
+fn Tidier.shut_of(t: Tidier, i: u64) -> Option<u64> {
+    let depth: u64 = 0
+    for k in i..t.all.len() {
+        if t.opens_at(k) { depth += 1 }
+        if t.closes(k) { depth -= 1; if depth == 0 { return .Some(k) } }
+    }
+    .None
+}
+
+/// A statement can start in a piece.
+fn Tidier.starts_one(t: Tidier, i: u64) -> bool {
+    let .Some(p) = t.code_back(i) else { return true }
+    let c = t.mark(p)
+    if c == '{' || c == ';' { return true }
+    if t.all[p].last == t.all[i].line { return false }
+    t.is_sign(p, "=>") || !(c == '(' || c == '[' || c == ',' || c == ':' || t.is_left_open(p) || t.goes_on(i))
+}
+
+/// A statement can end in a piece.
+fn Tidier.ends_one(t: Tidier, i: u64) -> bool {
+    let .Some(n) = t.next_code(i + 1) else { return true }
+    let c = t.mark(n)
+    if c == '}' || c == ';' { return true }
+    t.all[n].line > t.all[i].last && !(c == ')' || c == ']' || c == ',' || t.is_left_open(i) || t.goes_on(n))
+}
+
+/// It changes what is before it.
+fn Tidier.sets(t: Tidier, i: u64) -> bool { t.mark(i) == '=' || ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="].any({ s => t.is_sign(i, s) }) }
+
+/// How tight an operator holds what it has at its sides, as Blood reads it: the more, the tighter. Zero if it is not one.
+fn Tidier.hold(t: Tidier, i: u64) -> u64 {
+    if t.all[i].kind is .Word { return if i > 0 && t.mark(i - 1) == '.' { 0 } else if t.is_word(i, "is") { 5 } else if t.is_word(i, "catch") { 2 } else { 0 } }
+    if !(t.all[i].kind is .Sign) || t.angles[i] { return 0 }
+    match t.word(i) {
+        ".." | "..=" => 1
+        "??" => 2
+        "||" => 3
+        "&&" => 4
+        "==" | "!=" => 6
+        "<" | "<=" | ">" | ">=" => 7
+        "|" => 8
+        "^" => 9
+        "&" => 10
+        "<<" | ">>" => 11
+        "+" => 12
+        "-" => if t.code_back(i) is .Some(p) && t.ends_value(p) && !t.may_minus(i) { 12 } else { SIGNED }
+        "*" | "/" | "%" => 13
+        "!" | "~" => SIGNED
+        _ => 0
+    }
+}
+
+/// What is selected in the middle of a statement is a value: `b + c` is not one in `a * b + c`.
+fn Extract.is_value(e: Extract) -> bool {
+    let t = e.code
+    let least: u64 = SIGNED + 1
+    let depth: u64 = 0
+    for i in e.a..e.z {
+        if t.closes(i) { depth -= 1 }
+        if depth == 0 {
+            let c = t.mark(i)
+            if c == ',' || c == ':' || t.is_sign(i, "=>") { return false }
+            if t.hold(i) > 0 { least = std.num.min<u64>(least, t.hold(i)) }
+        }
+        if t.opens_at(i) { depth += 1 }
+    }
+    if e.assigns { least = 0 }
+    // It starts with the sign of something else, or ends with one that waits for more.
+    let (one, other) = (t.hold(t.next_code(e.a) ?? e.a), t.hold(t.code_back(e.z) ?? e.a))
+    if (one > 0 && one != SIGNED) || other > 0 { return false }
+    if t.code_back(e.a) is .Some(p) {
+        let by = t.hold(p)
+        if t.mark(p) == '.' || t.is_word(p, "is") { return false }
+        // After a value, in its line, there is no other: `f(x)`, `v[i]` and `r"…"` start before. In the next one, `.f()`.
+        let lone = t.ends_value(p) && !(t.all[p].kind is .Word && t.may_lead(p))
+        if lone && (t.all[p].last == t.all[e.a].line || (t.mark(e.a) == '.' && t.goes_on(e.a))) { return false }
+        if by == SIGNED && least < by || by > 0 && by != 2 && by < SIGNED && least <= by || by == 2 && least < by { return false }
+        if e.tried && least <= SIGNED { return false }
+    }
+    if t.next_code(e.z) is .Some(n) && (t.all[n].line == t.all[e.z - 1].last || t.goes_on(n)) {
+        let by = t.hold(n)
+        let c = t.mark(n)
+        if (c == '.' || c == '?' || ((c == '(' || c == '[') && t.all[n].from == t.all[e.z - 1].to)) && least <= SIGNED { return false }
+        if by == 2 && least <= by || by > 2 && least < by || by == 1 && least <= by || t.sets(n) { return false }
+    }
+    true
+}
+
+/// The function that what is selected would be, if it can be one as far as is seen without asking Blood.
+fn Extract.of(path: str, lines: Vec<str>, from: Pos, to: Pos, name: str) -> Extract fails { Trouble } {
+    let text = std.text.join(lines, "\n")
+    let starts: Vec<u64> = [0]
+    for i in 0..lines.len() { starts.push(starts[i] + lines[i].len() + 1) }
+    let x = starts[from.line] + from.col
+    let y = starts[to.line] + to.col
+    while x < y && (is_gap(text.byte(x)) || text.byte(x) == '\n') { x += 1 }
+    while y > x && (is_gap(text.byte(y - 1)) || text.byte(y - 1) == '\n') { y -= 1 }
+    if x == y { fail select_first() }
+    let all = chips(text) catch { _ => fail nothing_done("There is something in this file that is not code.", "Hay algo en este archivo que no es código.") }
+    let t = Tidier { text: move text, all: move all, angles: [] }
+    t.find_angles()
+    let a: u64 = 0
+    while a < t.all.len() && t.all[a].to <= x { a += 1 }
+    let z = a
+    while z < t.all.len() && t.all[z].from < y { z += 1 }
+    if a == z || t.all[a].from != x || t.all[z - 1].to != y { fail cut_short() }
+    while z > a && t.mark(z - 1) == ';' { z -= 1 }
+    let first = t.next_code(a) ?? z
+    if first >= z { fail select_first() }
+    let depth: u64 = 0
+    for k in a..z {
+        if t.opens_at(k) { depth += 1 }
+        if t.closes(k) { if depth == 0 { fail cut_short() }; depth -= 1 }
+    }
+    if depth > 0 { fail cut_short() }
+    let e = Extract { name: name.clone(), path: path.clone(), lines: lines.clone(), code: move t, starts: move starts, a, z, from: x, to: 0, space: namespace_of(lines) }
+    e.to = e.code.all[z - 1].to
+    e.whole = e.code.starts_one(first) && e.code.ends_one(e.code.code_back(z) ?? first)
+    e.settle()?
+    e
+}
+
+/// Finds out what the selection is in.
+fn Extract.settle(mut e: Extract) fails { Trouble } {
+    let t = e.code
+    let outside = nothing_done("Only what is inside a function can go in another one.", "Solo puede ir a otra función lo que está dentro de una.")
+    let top = around(e.lines, t.all[e.a].line).line
+    let k: u64 = 0
+    while k < e.a && t.all[k].line < top { k += 1 }
+    // The brackets that are open there, and the function.
+    let open: Vec<u64> = []
+    let f: Option<u64> = .None
+    while k < e.a {
+        if t.opens_at(k) { open.push(k) }
+        if t.closes(k) { let _ = open.pop() catch { NotFound {} => fail outside } }
+        if t.is_word(k, "fn") && t.all[k + 1].kind is .Word { f = .Some(k) }
+        k += 1
+    }
+    if open.is_empty() || t.mark(open[0]) != '{' { fail outside }
+    let .Some(end) = t.shut_of(open[0]) else { fail cut_short() }
+    e.end = end
+    let body = open[0]
+    e.head = body
+    if f is .Some(i) {
+        let its = open.filter { o => o > i }
+        if its.is_empty() || t.mark(its[0]) != '{' { fail outside }
+        body = its[0]
+        // Its name, what it leaves open, and what it is given.
+        let p = i + 1
+        while p < body && t.mark(p) != '(' && !(t.mark(p) == '<' && t.angles[p]) { p += 1 }
+        if t.mark(p) == '<' {
+            let (depth, start): (u64, u64) = (0, p + 1)
+            while p < body {
+                let c = t.mark(p)
+                if c == '<' && t.angles[p] { depth += 1 }
+                if c == '>' && t.angles[p] { depth -= 1 }
+                if (c == ',' && depth == 1) || depth == 0 {
+                    if p > start { e.open.push((t.word(start), t.text[t.all[start].from..t.all[p - 1].to].clone())) }
+                    start = p + 1
+                }
+                p += 1
+                if depth == 0 { break }
+            }
+        }
+        if t.mark(p) != '(' { fail outside }
+        e.head = p
+        let after = (t.shut_of(p) ?? p) + 1
+        if t.is_sign(after, "->") {
+            let q = after + 1
+            while q < body && !["needs", "fails", "requires", "ensures", "where"].any({ w => t.is_word(q, w) }) { q += 1 }
+            // `-> T {`, but also `-> { …`: there is always something.
+            if q > after + 1 { e.gives = t.text[t.all[after + 1].from..t.all[q - 1].to].clone() }
+        }
+    }
+    let inmost = open[open.len() - 1]
+    let next = t.next_code(e.z) ?? end
+    while next < end && t.mark(next) == ';' { next = t.next_code(next + 1) ?? end }
+    e.last = e.whole && t.mark(inmost) == '{' && t.closes(next)
+    e.tail = e.last && inmost == body
+    if !e.whole {
+        let before = t.code_back(e.a) ?? 0
+        e.tried = t.is_word(before, "try")
+        e.caught = t.is_word(e.z, "catch") && t.hold(before) <= 2
+        let depth: u64 = 0
+        for i in e.a..e.z {
+            if t.closes(i) { depth -= 1 }
+            if depth == 0 && t.sets(i) { e.assigns = true }
+            if t.opens_at(i) { depth += 1 }
+        }
+        if !e.is_value() { fail cut_short() }
+        if e.tried && e.code.text[e.from..e.to].contains("?") { fail leaves_there() }
+    }
+    let depth: u64 = 0
+    for i in e.a..e.z {
+        if t.opens_at(i) { depth += 1 }
+        if t.closes(i) { depth -= 1 }
+        if !(t.all[i].kind is .Word) || (i > 0 && t.mark(i - 1) == '.') { continue }
+        if t.is_word(i, "return") && !e.tail { fail nothing_done("There is a `return` in it, and from another function it would not leave this one.", "Dentro hay un `return`, y desde otra función no saldría de esta.") }
+        if depth == 0 && !e.last && (t.is_word(i, "defer") || t.is_word(i, "errdefer")) { fail nothing_done("There is a `defer` in it, and in another function it would be done before its time.", "Dentro hay un `defer`, y en otra función se haría antes de tiempo.") }
+    }
+}
+
+/// Where a byte of the text is.
+fn Extract.place(e: Extract, at: u64) -> Pos {
+    let (lo, hi): (u64, u64) = (0, e.lines.len())
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if e.starts[mid] <= at { lo = mid } else { hi = mid } }
+    Pos { line: lo, col: at - e.starts[lo] }
+}
+
+// ---- The names ----
+
+/// The names that there are in some code, from a place to another: not the words of the language, nor what comes after a
+/// dot.
+fn names_there(code: Vec<str>, from: Pos, to: Pos) -> Vec<(str, Pos)> {
+    let out: Vec<(str, Pos)> = []
+    for n in from.line..to.line + 1 {
+        let line = code[n]
+        let i = if n == from.line { from.col } else { 0 }
+        let end = if n == to.line { to.col } else { line.len() }
+        while i < end {
+            if !is_word(line.byte(i)) { i += 1; continue }
+            let z = word_end(line, i)
+            let c = line.byte(i)
+            let dotted = i > 0 && line.byte(i - 1) == '.' && !(i > 1 && line.byte(i - 2) == '.')
+            if !dotted && (std.text.is_ascii_lower(c) || c == '_') && z > i + (if c == '_' { 1 } else { 0 }) {
+                let name = line[i..z].clone()
+                if !in_list(RESERVED, name) { out.push((move name, Pos { line: n, col: i })) }
+            }
+            i = std.num.max<u64>(z, i + 1)
+        }
+    }
+    out
+}
+
+/// The names to ask about: those inside that were there before, and those after that are inside too.
+fn Extract.list_names(mut e: Extract) fails { Trouble } {
+    let code = bare(e.lines)
+    let (from, to) = (e.place(e.from), e.place(e.to))
+    let before = std.Map.new<str, bool>()
+    for (name, _) in names_there(code, e.place(e.code.all[e.head].from), from) { before.insert(name.clone(), true) }
+    let inside = std.Map.new<str, bool>()
+    for (name, at) in names_there(code, from, to) {
+        inside.insert(name.clone(), true)
+        if before.contains(name) { e.names.push(Mention { name: name.clone(), at }) }
+    }
+    for (name, at) in names_there(code, to, e.place(e.code.all[e.end].from)) { if inside.contains(name) { e.names.push(Mention { name: name.clone(), at }) } }
+    if e.names.len() > MOST_MENTIONS { fail nothing_done("It is too long for one function.", "Es demasiado para una sola función.") }
+}
+
+fn has_name(all: Vec<Handed>, name: str) -> bool { all.any({ h => h.name == name }) }
+
+/// It is known where each name is defined: what the function is given, and what it gives back.
+fn Extract.sort_names(mut e: Extract) {
+    let (from, to, head) = (e.place(e.from), e.place(e.to), e.place(e.code.all[e.head].from))
+    let given: Vec<Handed> = []
+    let left: Vec<Handed> = []
+    for n in e.names {
+        let .Some(d) = n.to else { continue }
+        if n.at.before(to) {
+            if !d.before(head) && d.before(from) && !has_name(given, n.name) { given.push(Handed { name: n.name.clone(), at: d, lent: e.lent_of(n.name) }) }
+        } else if !d.before(from) && d.before(to) && !has_name(left, n.name) { left.push(Handed { name: n.name.clone(), at: d }) }
+    }
+    given.sort_by({ x, y => x.at.line.cmp(y.at.line).then(x.at.col.cmp(y.at.col)) })
+    left.sort_by({ x, y => x.at.line.cmp(y.at.line).then(x.at.col.cmp(y.at.col)) })
+    e.given = move given
+    e.left = move left
+}
+
+/// How a name is used inside, as far as is seen: it is changed, or given away.
+fn Extract.lent_of(e: Extract, name: str) -> Lent {
+    let t = e.code
+    for i in e.a..e.z {
+        if !t.is_word(i, name) || (i > 0 && t.mark(i - 1) == '.') { continue }
+        if i > e.a && t.is_word(i - 1, "mut") { return .Mut }
+        // `a.b[c] = d`
+        let k = i + 1
+        while k < e.z {
+            if t.mark(k) == '.' && k + 1 < e.z && t.all[k + 1].kind is .Word { k += 2 } else if t.mark(k) == '[' && t.all[k].from == t.all[k - 1].to { k = (t.shut_of(k) ?? e.z) + 1 } else { break }
+        }
+        if k < e.z && t.sets(k) && !(i > 0 && t.is_word(i - 1, "let")) { return .Mut }
+    }
+    .View
+}
+
+// ---- What Blood says ----
+
+/// What there is between two marks in a text, the first time.
+fn said_between(text: str, a: str, b: str) -> Option<str> {
+    let from = (try text.find(a)).ok()? + a.len()
+    let rest = text[from..text.len()]
+    let to = (try rest.find(b)).ok()?
+    .Some(rest[0..to].clone())
+}
+
+/// A type as it is written in a namespace: Blood says all the names whole.
+fn plain_type(kind: str, space: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < kind.len() {
+        if !is_word(kind.byte(i)) { out.push(kind[i..i + 1]); i += 1; continue }
+        let z = i
+        while z < kind.len() && (is_word(kind.byte(z)) || (kind.byte(z) == '.' && z + 1 < kind.len() && is_word(kind.byte(z + 1)))) { z += 1 }
+        let name: str = kind[i..z]
+        let own = "${space}."
+        if name == "std.Vec" || name == "std.Option" { out.push(name[4..name.len()]) }
+        else if name.starts_with(own) && !name[own.len()..name.len()].contains(".") { out.push(name[own.len()..name.len()]) }
+        else { out.push(name) }
+        i = z
+    }
+    out
+}
+
+/// The name of a type, without where it is from nor what it is of.
+fn bare_type(kind: str) -> str { last_name(kind.split("<")[0]) }
+
+/// The type Blood says it found where there should be nothing, or that it does not say.
+fn type_found(text: str) -> Option<str> {
+    let kind = said_between(text, "expected `()`, found `", "`")?
+    if kind.contains("?") { .None } else { .Some(kind) }
+}
+
+// ---- The texts ----
+
+/// A text that is being written, and in which line it goes.
+struct Written { text: str = "", line: u64 = 0, col: u64 = 0 }
+
+fn Written.put(mut d: Written, part: str) {
+    d.text.push(part)
+    for i in 0..part.len() { if part.byte(i) == '\n' { d.line += 1; d.col = 0 } else { d.col += 1 } }
+}
+
+fn Written.at(d: Written) -> Pos { Pos { line: d.line, col: d.col } }
+
+/// The text with what is asked about in places where nothing goes: Blood says what it is.
+fn Extract.with_probes(mut e: Extract) -> str {
+    let t = e.code.text
+    let d = Written {}
+    e.rows = []
+    d.put(t[0..e.from])
+    let asked: Vec<str> = ["0u8"]
+    for h in e.given { asked.push(h.name.clone()) }
+    d.put(if e.whole { "\n" } else if e.tried { "{\n" } else { "(if true {\n" })
+    for x in asked { e.probe(mut d, x) }
+    let own = t[e.from..e.to]
+    if e.whole {
+        d.put(own)
+        d.put("\n")
+        for h in e.left { e.probe(mut d, h.name) }
+    } else {
+        if !e.assigns { e.probe(mut d, own) }
+        d.put("${own}\n}")
+        if !e.tried { d.put(" else {\n${own}\n})") }
+    }
+    // The `;` there was after it is over with the line.
+    let rest = e.to
+    if e.whole && !e.left.is_empty() {
+        while rest < t.len() && is_gap(t.byte(rest)) { rest += 1 }
+        if rest < t.len() && t.byte(rest) == ';' { rest += 1 }
+    }
+    d.put(t[rest..t.len()])
+    d.text
+}
+
+fn Extract.probe(mut e: Extract, mut d: Written, what: str) {
+    let from = d.line
+    d.put("let fleam_probe_${e.rows.len()}: Option<()> = .Some(${what}")
+    // It may end with a comment.
+    d.put(if e.rows.len() > e.given.len() && !e.whole { "\n)\n" } else { ")\n" })
+    e.rows.push((from, d.line))
+}
+
+/// What the function is called with, and what is done with what it gives back.
+fn Extract.calling(e: Extract) -> str {
+    let out = ""
+    let names = [h.name.clone() for h in e.left]
+    if e.whole && names.len() > 0 { out = if names.len() == 1 { "let ${names[0]} = " } else { "let (${std.text.join(names, ", ")}) = " } }
+    let args = [match h.lent { .View => h.name.clone(), .Mut => "mut ${h.name}", .Move => "move ${h.name}" } for h in e.given]
+    out.push("${e.name}(${std.text.join(args, ", ")})")
+    // `try f()`, `f() catch { … }` and `f()?` already hear how it fails.
+    if !e.fails.is_empty() && !e.tried && !e.caught && !e.asks { out.push("?") }
+    out
+}
+
+/// The type of what it gives back.
+fn Extract.result(e: Extract) -> str {
+    if e.left.is_empty() { return e.value.clone() }
+    if e.left.len() == 1 { return e.left[0].kind.clone() }
+    "(${std.text.join([h.kind.clone() for h in e.left], ", ")})"
+}
+
+/// The first line of the function, up to its brace.
+fn Extract.heading(e: Extract) -> str {
+    let args = ["${match h.lent { .View => "", .Mut => "mut ", .Move => "move " }}${h.name}: ${h.kind}" for h in e.given]
+    let out = "fn ${e.name}"
+    if !e.types.is_empty() { out.push("<${std.text.join(e.types, ", ")}>") }
+    out.push("(${std.text.join(args, ", ")})")
+    let gives = e.result()
+    if e.turn is .Leaves { gives = "(u8, ${gives})" }
+    if !gives.is_empty() && gives != "()" { out.push(" -> ${gives}") }
+    if !e.needs.is_empty() { out.push(" needs { ${std.text.join(e.needs, ", ")} }") }
+    if !e.fails.is_empty() { out.push(" fails { ${std.text.join(e.fails, ", ")} }") }
+    out
+}
+
+/// What goes between its braces: what was selected, with the indentation of a function.
+fn Extract.inside(e: Extract) -> str {
+    let (from, to) = (e.place(e.from), e.place(e.to))
+    // The lines that start inside a text between quotes are as they are.
+    let held = Vec.filled(e.lines.len(), false)
+    for c in e.code.all { if c.kind is .Text { for k in c.line + 1..c.last + 1 { held[k] = true } } }
+    let base = indent_of(e.lines[from.line])
+    if (e.whole || (e.a > 0 && e.code.is_sign(e.a - 1, "=>"))) && from.col > base && to.line > from.line {
+        // It does not start its line: the others say where it is.
+        base = MAX_FILE
+        for n in from.line + 1..to.line + 1 { if !held[n] && !e.lines[n].trim().is_empty() { base = std.num.min<u64>(base, indent_of(e.lines[n])) } }
+    }
+    let step = if e.lines[from.line].starts_with("\t") { "\t" } else { std.text.repeat(" ", TAB) }
+    let out = ""
+    for n in from.line..to.line + 1 {
+        let line = e.lines[n]
+        let start = if n == from.line { from.col } else if held[n] { 0 } else { std.num.min<u64>(base, indent_of(line)) }
+        let end = if n == to.line { to.col } else { line.len() }
+        if start < end || held[n] {
+            if !held[n] { out.push(step) }
+            out.push(line[std.num.min<u64>(start, end)..end])
+        }
+        if n == to.line && e.asks { out.push("?") }
+        out.push("\n")
+    }
+    if e.whole && !e.left.is_empty() {
+        let names = [h.name.clone() for h in e.left]
+        out.push(step)
+        out.push(if names.len() == 1 { names[0].clone() } else { "(${std.text.join(names, ", ")})" })
+        out.push("\n")
+    }
+    out
+}
+
+/// The text with the function out.
+fn Extract.with_function(mut e: Extract) -> str {
+    let t = e.code.text
+    let d = Written {}
+    d.put(t[0..e.from])
+    let call = e.calling()
+    let before = call.find("${e.name}(") ?? 0
+    let at = d.at()
+    e.call = Pos { line: at.line, col: at.col + before }
+    d.put(call)
+    let end = line_end(t, e.code.all[e.end].to)
+    d.put(t[e.to..end])
+    d.put("\n\n")
+    e.first = d.line
+    e.named = Pos { line: d.line, col: 3 }
+    d.put("${e.heading()} {\n")
+    d.put(e.inside())
+    d.put("}")
+    e.until = d.line
+    d.put(t[end..t.len()])
+    d.text
+}
+
+// ---- What is learnt ----
+
+/// The types of what goes in and out, by what Blood says of each.
+fn Extract.learn_types(mut e: Extract, flaws: Vec<Flaw>) fails { Trouble } {
+    let kinds: Vec<Option<str>> = []
+    for (from, to) in e.rows {
+        let kind: Option<str> = .Some("()")
+        for f in flaws { if f.line >= from && f.line < to && f.text.contains("type_mismatch") { kind = type_found(f.text); break } }
+        kinds.push(kind)
+    }
+    // A number is a number: if Blood has nothing against it, it has not looked, for it does not understand the rest.
+    if kinds[0] != .Some("u8") { fail nothing_done("What is selected is neither a value nor whole statements.", "Lo seleccionado no es ni un valor ni instrucciones enteras.") }
+    let n: u64 = 1
+    for h in mut e.given { h.kind = known(kinds[n], h.name, e.space)?; n += 1 }
+    if e.whole { for h in mut e.left { h.kind = known(kinds[n], h.name, e.space)?; n += 1 } }
+    if e.whole || e.assigns { return }
+    let .Some(kind) = kinds[n] else { fail nothing_done("Blood does not say of what type it is.", "Blood no dice de qué tipo es.") }
+    e.value = plain_type(kind, e.space)
+    // `f()` with something after it that hears how it fails: what it gives is known with a `?`.
+    let (from, to) = e.rows[n]
+    e.asks = flaws.any({ f => f.line >= from && f.line < to && f.text.contains("unhandled_failure") && f.text.contains(" raises ") })
+}
+
+fn known(kind: Option<str>, name: str, space: str) -> str fails { Trouble } {
+    if kind is .Some(k) { plain_type(k, space) } else { fail nothing_done("Blood does not say of what type `${name}` is.", "Blood no dice de qué tipo es `${name}`.") }
+}
+
+/// Why it cannot be.
+fn Extract.because(e: Extract, f: Flaw) -> Trouble {
+    if f.text.contains("region_escape_loop_control") { return nothing_done("There is a `break` or a `continue` in it, of a loop that would stay outside.", "Dentro hay un `break` o un `continue` de un bucle que se quedaría fuera.") }
+    if f.text.contains("duplicate_definition") { return e.is_taken() }
+    if f.text.contains(EARLY) { return leaves_there() }
+    if f.text.contains("view_escapes") { return nothing_done("It would give back a part of something that is not its own. With a `.clone()` it can be done.", "Devolvería una parte de algo que no es suyo. Con un `.clone()` sí se puede.") }
+    let why = gist_of(f.text)
+    nothing_done("In a function of its own something would be wrong: ${why}.", "En una función aparte habría algo mal: ${why}.")
+}
+
+fn Extract.is_taken(e: Extract) -> Trouble { nothing_done("There is already something called `${e.name}`.", "Ya hay algo que se llama `${e.name}`.") }
+
+/// A `?` in it would leave the new function, and not the one it was in, without Blood seeing anything wrong.
+/// There is a `?` in it that could leave the function it is in with an empty value. In a function that gives back the
+/// same type it would leave that one instead, without Blood seeing anything wrong.
+fn Extract.may_leave(e: Extract) -> bool {
+    let gives = e.result()
+    !e.tail && !gives.is_empty() && gives != "()" && e.code.text[e.from..e.to].contains("?")
+}
+
+/// What is wrong tells how the function has to be. False if it says nothing of use.
+fn Extract.heed(mut e: Extract, f: Flaw) -> bool {
+    let its = f.line >= e.first && f.line <= e.until
+    let text = f.text
+    let unsaid = e.left.is_empty() && (e.value.is_empty() || e.value == "()")
+    if its {
+        if text.contains("service_wiring") && said_between(text, "this call needs `", "`") is .Some(s) { return add_new(mut e.needs, plain_type(s, e.space)) }
+        if text.contains("unhandled_failure") {
+            if said_between(text, ": `", "` is not handled here") is .Some(s) { return add_new(mut e.fails, plain_type(s, e.space)) }
+            if !e.whole && !e.asks && text.contains(" raises ") { e.asks = true; return true }
+        }
+        if text.contains("cannot_mutate_immutable_borrow") { return e.lend(e.word_at(f), .Mut) }
+        if text.contains("moved_read_param") { return e.lend(said_between(text, "read parameter `", "`") ?? "", .Move) }
+        if text.contains("mut_place_empty") { return e.lend(said_between(text, "`mut` parameter `", "`") ?? "", .Move) }
+        if text.contains("convention_mismatch") && text.contains("by `move`") { return e.lend(e.word_at(f), .Move) }
+        if text.contains("view_escapes") {
+            // What it changes and then gives back has to be all its own.
+            let gives = e.result()
+            for h in mut e.given { if h.lent is .Mut && h.kind == gives { h.lent = .Move; return true } }
+        }
+        if unsaid && type_found(text) is .Some(kind) { e.value = plain_type(kind, e.space); return true }
+        // `for x in move xs`, and whatever else gives away what it does not have.
+        let gone = [h.name.clone() for h in e.given if h.lent != .Move && e.gives_away(f.line, h.name)]
+        if !gone.is_empty() { return e.lend(gone[0], .Move) }
+        if said_between("${text} ", "unbound_name: ", " ") is .Some(name) {
+            for (n, how) in e.open { if n == name { return add_new(mut e.types, how.clone()) } }
+        }
+        return false
+    }
+    if f.line == e.call.line && text.contains("type_mismatch") && said_between(text, "expected `", "`") is .Some(kind) && !kind.contains("?") {
+        let found = plain_type(said_between(text, "found `", "`") ?? "", e.space)
+        // A number is what it is said to be where it is needed.
+        if (unsaid && found == "()") || (!e.whole && !e.settled && found == e.value) { e.settled = true; e.value = plain_type(kind, e.space); return true }
+    }
+    false
+}
+
+fn add_new(mut all: Vec<str>, move one: str) -> bool {
+    if all.contains(one) { return false }
+    all.push(move one)
+    true
+}
+
+/// In a line of the text there is a `move` of a name.
+fn Extract.gives_away(e: Extract, n: u64, name: str) -> bool {
+    let lines: Vec<str> = e.text.split("\n")
+    if n >= lines.len() { return false }
+    let what = "move ${name}"
+    for i in 0..lines[n].len() { if same_at(lines[n], i, what) && word_end(lines[n], i + 5) == i + what.len() { return true } }
+    false
+}
+
+fn Extract.word_at(e: Extract, f: Flaw) -> str {
+    let lines: Vec<str> = e.text.split("\n")
+    if f.line >= lines.len() { return "" }
+    if word_at(lines[f.line], f.col) is .Some((from, to)) { lines[f.line][from..to].clone() } else { "" }
+}
+
+/// Gives it something in another way.
+fn Extract.lend(mut e: Extract, name: str, how: Lent) -> bool {
+    for h in mut e.given {
+        if h.name != name || h.lent == how || h.lent is .Move { continue }
+        h.lent = how
+        return true
+    }
+    false
+}
+
+// ---- Step by step ----
+
+/// Does the next thing there is to do to take a function out.
+fn Uses.step_extract(mut u: Uses, mut e: Extract, mut scout: Server) -> Pace needs { std.sys.Fs } {
+    if !e.ready {
+        if e.tries > MOST_TRIES { e.fault = .Some(nothing_done("Blood always finds something wrong with it.", "Blood siempre le encuentra algo mal.")); return .Done }
+        e.text = match e.turn { .Names => e.code.text.clone(), .Kinds => e.with_probes(), .Tries | .Leaves => e.with_function() }
+        e.tries += 1
+        let others: Vec<(str, str)> = [(path.clone(), text.clone()) for (path, text) in u.own if !u.has_own && !same_path(path, e.path)]
+        e.rev += 1
+        u.give.push((e.path.clone(), e.text.clone(), e.rev))
+        for (path, text) in others { u.give.push((path.clone(), text.clone(), ONLY)) }
+        if !others.is_empty() { u.give.push((e.path.clone(), SPOIL, SPOILED)) }
+        e.ready = true
+        e.asked = false
+        return .On(false)
+    }
+    if u.give.len() > 0 {
+        u.hand(mut scout)
+        return .On(false)
+    }
+    if !e.asked {
+        let _ = scout.open_up()
+        u.has_own = true
+        if e.turn is .Names { for n in e.names { e.ask(mut scout, n.at) } }
+        if e.turn is .Tries { e.found = .None; e.ask(mut scout, e.call) }
+        e.asked = true
+        return .On(false)
+    }
+    // It has answered all there was to ask about this text.
+    e.ready = false
+    let done = e.go_on(u.flaws_in(e)) catch { Trouble { en, es } => { e.fault = .Some(Trouble { en: move en, es: move es }); true } }
+    if done { .Done } else { .On(false) }
+}
+
+fn Extract.ask(e: Extract, mut scout: Server, at: Pos) { scout.ask(Query { hover: false, each: true, path: e.path.clone(), at, rev: e.rev, theirs: .Some(to_server(e.returns_now(), at)) }) }
+
+/// The returns on their own in the text the server has, which it counts as lines.
+fn Extract.returns_now(e: Extract) -> Vec<Pos> { if e.returns.is_empty() { [] } else { Buffer.new(e.text).returns() } }
+
+/// What is wrong in the text it has, in the places where the editor sees it.
+fn Uses.flaws_in(u: Uses, e: Extract) -> Vec<Flaw> {
+    let out: Vec<Flaw> = []
+    let returns = e.returns_now()
+    for (path, flaws) in u.flaws {
+        if !same_path(path, e.path) { continue }
+        for f in flaws {
+            let at = from_server(returns, Pos { line: f.line, col: f.col })
+            out.push(Flaw { line: at.line, col: at.col, text: f.text.clone() })
+        }
+    }
+    out
+}
+
+/// The server says where something is.
+fn Extract.hear(mut e: Extract, p: Place) {
+    if !same_path(p.path, e.path) { return }
+    let to: Option<Pos> = if p.to is .Some((path, at)) && same_path(path, e.path) { .Some(from_server(e.returns_now(), at)) } else { .None }
+    if e.turn is .Tries { e.found = to; return }
+    for n in mut e.names { if n.at == p.at { n.to = to } }
+}
+
+/// What the last text has told. True when the function is as it has to be.
+fn Extract.go_on(mut e: Extract, flaws: Vec<Flaw>) -> bool fails { Trouble } {
+    match e.turn {
+        .Names => {
+            if !flaws.is_empty() { fail nothing_done("There are errors in this file, and with them Blood does not say enough.", "Hay errores en este archivo, y con ellos Blood no dice lo suficiente.") }
+            e.sort_names()
+            if !e.whole && !e.left.is_empty() { fail nothing_done("`${e.left[0].name}` is given its value in it, and it is used after it.", "`${e.left[0].name}` recibe su valor dentro, y se usa después.") }
+            e.turn = .Kinds
+        }
+        .Kinds => {
+            e.learn_types(flaws)?
+            if e.tail && e.whole { e.value = e.gives.clone() }
+            e.turn = .Tries
+        }
+        .Tries => {
+            if flaws.is_empty() {
+                if e.found != .Some(e.named) { fail e.is_taken() }
+                if !e.may_leave() { return true }
+                e.done = e.text.clone()
+                e.turn = .Leaves
+                return false
+            }
+            let news = false
+            for f in flaws { if e.heed(f) { news = true } }
+            if !news { fail e.because(flaws[0]) }
+        }
+        .Leaves => {
+            // With another type, those are the ones that Blood finds wrong.
+            if flaws.is_empty() || flaws.any({ f => f.text.contains(EARLY) }) { fail leaves_there() }
+            e.text = e.done.clone()
+            return true
+        }
+    }
+    false
+}
+
+// ---- In the window ----
+
+/// Asks what the function is to be called.
+fn ask_extract(mut app: App, mut cmds: ui.Cmds<Msg>) {
+    app.notice = ""
+    let _ = app.to_extract("") catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let n = Naming { act: .Extract, at: "" }
+    n.field.set("extracted")
+    n.field.select_all()
+    app.naming = .Some(move n)
+    cmds.focus(name_field())
+}
+
+/// What is selected in the document in view, on its way out.
+fn App.to_extract(app: App, name: str) -> Extract fails { Trouble } {
+    if app.docs.is_empty() { fail select_first() }
+    let d = app.docs[app.active]
+    if !checked(d.path, app.insight.root ?? "") { fail Trouble { en: "Only the code of a Blood project can be taken out to a function.", es: "Solo se puede sacar a una función el código de un proyecto de Blood." } }
+    if !d.buf.has_selection() || d.buf.more.len() > 0 { fail select_first() }
+    let (from, to) = d.buf.selection()
+    let e = Extract.of(d.path, d.buf.lines, from, to, name)?
+    e.returns = d.buf.returns()
+    e.list_names()?
+    e
+}
+
+/// Starts taking it out, with a name. If it cannot be called so, says why and keeps asking.
+fn finish_extract(mut app: App, move n: Naming, mut cmds: ui.Cmds<Msg>) {
+    let name = n.field.value.trim().clone()
+    if !can_be_a_name(name) {
+        n.trouble = no_name(name, app.lang)
+        app.naming = .Some(move n)
+        cmds.focus(name_field())
+        return
+    }
+    focus_editor(mut app, mut cmds)
+    let e = app.to_extract(name) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let root = app.insight.root ?? ""
+    let u = Uses { what: name.clone(), root: root.clone(), first: e.path.clone(), from: e.place(e.from), extract: .Some(move e) }
+    for d in app.docs { if d.buf.dirty() && checked(d.path, root) { u.own.push((d.path.clone(), d.buf.text())) } }
+    // What was still being looked for is not, any more.
+    if app.search is .Some(s) && s.pending { app.search = .None; app.show_hits = false }
+    app.uses = .Some(move u)
+}
+
+/// Goes on taking it out. What had been found, and what the panel below shows, stay as they are.
+fn seek_extract(mut app: App, move u: Uses, mut scout: Server, now: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let unseen = Search { what: "" }
+    match u.step(mut unseen, mut scout, app.lang, now) {
+        .Wait(until) => { app.uses_wake = until; app.uses = .Some(move u); false }
+        .On(_) => { app.uses_wake = .Some(now); app.uses = .Some(move u); false }
+        .Done => { if std.mem.take(mut u.extract) is .Some(e) { end_extract(mut app, move e) }; true }
+        .Stopped(why) => { app.notice = move why; true }
+    }
+}
+
+/// It is over: the function goes in the document, or it is said why not.
+fn end_extract(mut app: App, move e: Extract) {
+    if e.fault is .Some(why) { app.notice = app.lang.say(why.en, why.es); return }
+    for d in mut app.docs {
+        if !same_path(d.path, e.path) { continue }
+        if d.buf.lines != e.lines { let why = changed_since(e.path); app.notice = app.lang.say(why.en, why.es); return }
+        d.buf.sealed = true
+        d.buf.become(e.text)
+        d.buf.sealed = true
+        d.buf.settle(Pos { line: e.call.line, col: e.call.col + e.name.len() }, e.call)
+        return
+    }
+}
