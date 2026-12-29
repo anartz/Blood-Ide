@@ -7,6 +7,8 @@
 - **Only if you want it.** The first time, it asks to download the voice, 87 MB. If you never press the microphone, nothing is downloaded, and Fleam is still a program of a few megabytes.
 - **You can see when it hears.** The microphone is red and moves with your voice. It stops when you finish, when you press Esc, when you close the assistant, or after two minutes.
 
+**Projects of several packages** run from anywhere: if the file that is open belongs to a package without a program, or none is open, F5 and F6 start the only program that the project has, and F7 and F8 check and test all of it.
+
 All of it is written in Blood, like the rest of Fleam: the microphone of each system, and what turns a voice into words, which is [Phonema](https://github.com/tedin7/phonema), by tedin7, with [Chiaro](https://github.com/tedin7/chiaro)’s voice, made from OpenAI’s Whisper.
 
 If you come from 1.0.3 or earlier, see [what 1.0.4 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.4.md), like suggestions that know the type, and [what 1.0.3 did](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.3.md), like the terminal and the commits. If it is your first Fleam, [what 1.0.0 did](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.0.md), like working with an AI assistant and the code in two halves.
@@ -58,6 +60,8 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **En tu idioma.** Sabe solo en cuál hablas, de los 99 que conoce. Se le dan mejor los más hablados.
 - **Solo si la quieres.** La primera vez pide descargar la voz, 87 MB. Si nunca pulsas el micrófono no se descarga nada, y Fleam sigue siendo un programa de unos pocos megas.
 - **Se ve cuándo oye.** El micrófono está rojo y se mueve con tu voz. Para cuando terminas, cuando pulsas Esc, cuando cierras el asistente, o a los dos minutos.
+
+**Los proyectos de varios paquetes** arrancan desde cualquier sitio: si el archivo abierto es de un paquete sin programa, o no hay ninguno abierto, F5 y F6 arrancan el único programa que tiene el proyecto, y F7 y F8 lo comprueban y lo prueban entero.
 
 Todo está escrito en Blood, como el resto de Fleam: el micrófono de cada sistema, y lo que pasa una voz a palabras, que es [Phonema](https://github.com/tedin7/phonema), de tedin7, con la voz de [Chiaro](https://github.com/tedin7/chiaro), hecha a partir de Whisper, de OpenAI.
 

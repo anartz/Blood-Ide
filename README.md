@@ -90,7 +90,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Shift+F7 | Look for what could be better (`blood lint`) |
 | F4, Shift+F4 | Go to the next error or advice, in whatever file it is, or to the one before |
 | Alt+F3, Shift+Alt+F3 | Go to the next change since the last commit, or to the one before |
-| F5 | Run (`blood run`), or go on when the debugger has it stopped |
+| F5 | Run (`blood run`) the program of the package, or the only one of the project, or go on when the debugger has it stopped |
 | F6 | Run it under the debugger, or pause it |
 | Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
 | F9, or a click on the margin | Put or take away a breakpoint |

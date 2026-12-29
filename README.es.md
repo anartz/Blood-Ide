@@ -91,7 +91,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Mayús+F7 | Buscar lo que se puede mejorar (`blood lint`) |
 | F4, Mayús+F4 | Ir al siguiente error o consejo, esté en el archivo que esté, o al anterior |
 | Alt+F3, Mayús+Alt+F3 | Ir al siguiente cambio desde el último commit, o al anterior |
-| F5 | Ejecutar (`blood run`), o seguir cuando el depurador lo tiene parado |
+| F5 | Ejecutar (`blood run`) el programa del paquete, o el único del proyecto, o seguir cuando el depurador lo tiene parado |
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
 | Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
 | F9, o clic en el margen | Poner o quitar un punto de parada |
