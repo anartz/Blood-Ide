@@ -96,6 +96,8 @@ pub struct Buffer {
     shut: Vec<Shut> = []
     /// From where the other half of the window sees this same text, if it has it too. It moves with the text.
     other: Option<Eye> = .None
+    /// The blocks that are folded, in order: see `folds.blood`. They move with the text.
+    folds: Vec<Fold> = []
     /// The other cursors, if there are several: see `carets.blood`.
     more: Vec<Caret> = []
     /// It is each of the cursors that is being seen to.
@@ -195,7 +197,7 @@ pub fn Buffer.selection(b: Buffer) -> (Pos, Pos) {
 fn Buffer.reach(b: Buffer) -> (u64, u64) {
     if b.rows is .Some(r) { return r }
     let (from, to) = b.selection()
-    (from.line, if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line })
+    (from.line, b.fold_end(if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line }))
 }
 
 pub fn Buffer.slice(b: Buffer, from: Pos, to: Pos) -> str {
@@ -320,6 +322,7 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Debt {
     let end = end_of(from, text)
     b.move_other(from, to, end)
     b.move_more(from, to, end)
+    b.move_folds(from, to, end)
     if b.flags.is_empty() && b.stops.is_empty() { return Debt {} }
     let grown = end.line - from.line
     let gap = Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest }
@@ -352,7 +355,13 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
     }
     let seen = b.other
     let others = b.more.clone()
+    // What is folded in lines that go together goes with them.
+    let shut: Vec<Fold> = []
+    for f in b.folds { if f.line >= t.top && f.last < t.end && (f.line >= t.mid || f.last < t.mid) { shut.push(Fold { line: t.place(f.line), last: t.place(f.last) }) } }
+    b.folds.retain { f => !(f.line >= t.top && f.last < t.end) }
     let _ = splice(mut b, from, to, text)
+    b.folds.append_move(move shut)
+    b.sort_folds()
     if seen is .Some(e) { b.other = .Some(Eye { caret: t.carry(e.caret), anchor: t.carry(e.anchor), ..e }) }
     if b.at_all { b.more = [Caret { at: t.carry(c.at), anchor: t.carry(c.anchor), goal: c.goal } for c in others] }
     b.flags.append_move(move carried)
@@ -665,30 +674,41 @@ fn step(b: Buffer, p: Pos, m: Move) -> Pos {
 
 pub fn Buffer.go(mut b: Buffer, m: Move, extend: bool) {
     let p = b.caret
-    let last = b.lines.len() - 1
+    // Up and down go by what is seen.
+    let row = b.row(p.line)
+    let last = b.row(b.lines.len() - 1)
     let target: Option<u64> = match m {
-        .Up => .Some(if p.line == 0 { 0 } else { p.line - 1 })
-        .Down => .Some(std.num.min<u64>(p.line + 1, last))
-        .PageUp(n) => .Some(p.line - std.num.min<u64>(n, p.line))
-        .PageDown(n) => .Some(std.num.min<u64>(p.line + n, last))
+        .Up => .Some(if row == 0 { 0 } else { row - 1 })
+        .Down => .Some(std.num.min<u64>(row + 1, last))
+        .PageUp(n) => .Some(row - std.num.min<u64>(n, row))
+        .PageDown(n) => .Some(std.num.min<u64>(row + n, last))
         _ => .None
     }
     b.sealed = true
-    if target is .Some(line) {
+    if target is .Some(to) {
+        let line = b.at_row(to)
         let goal = b.goal ?? visual(b.lines[p.line], p.col)
         b.caret = if line == p.line {
             // Up on the first line goes to the start; down on the last one, to the end.
-            step(b, p, if m is .Up | .PageUp(_) { .DocStart } else { .DocEnd })
+            b.around_folds(step(b, p, if m is .Up | .PageUp(_) { .DocStart } else { .DocEnd }), false)
         } else { Pos { line, col: col_at(b.lines[line], goal) } }
         b.goal = .Some(goal)
     } else {
         let (from, to) = b.selection()
         b.caret = if !extend && b.has_selection() && m is .Left { from }
             else if !extend && b.has_selection() && m is .Right { to }
-            else { step(b, p, m) }
+            else { b.around_folds(step(b, p, m), m is .Right | .WordRight) }
         b.goal = .None
     }
     if !extend { b.anchor = b.caret }
+}
+
+/// A place, or if it is not seen the end of the line that is in its place; or, going on, the start of the next one.
+fn Buffer.around_folds(b: Buffer, p: Pos, on: bool) -> Pos {
+    let line = b.fold_head(p.line)
+    if line == p.line { return p }
+    let next = b.fold_end(line) + 1
+    if on && next < b.lines.len() { Pos { line: next } } else { Pos { line, col: b.lines[line].len() } }
 }
 
 pub fn Buffer.place(mut b: Buffer, p: Pos, extend: bool) {
@@ -724,8 +744,9 @@ pub fn Buffer.select_word(mut b: Buffer, p: Pos) {
 pub fn Buffer.select_line(mut b: Buffer, line: u64) {
     b.only_one()
     let l = std.num.min<u64>(line, b.lines.len() - 1)
+    let end = b.fold_end(l)
     b.anchor = Pos { line: l }
-    b.caret = if l + 1 < b.lines.len() { Pos { line: l + 1 } } else { Pos { line: l, col: b.lines[l].len() } }
+    b.caret = if end + 1 < b.lines.len() { Pos { line: end + 1 } } else { Pos { line: end, col: b.lines[end].len() } }
     b.goal = .None
     b.sealed = true
 }

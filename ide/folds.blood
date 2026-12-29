@@ -1,0 +1,292 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Blocks of code that are folded: of each only the line where it opens is seen.
+///
+/// A block is what is further in than the line that opens it, with the line that closes it if there is nothing else
+/// on that one. What is hidden is still in the text for everything that is done with it. How far a document is
+/// scrolled counts lines of the text, as with nothing folded; what is drawn counts rows, which are the lines that are
+/// seen. No cursor is ever in a line that is not seen: it opens whatever hides it.
+namespace ide
+
+/// From the line that is seen to the last one of those that are not.
+@derive(Copy, Eq)
+pub struct Fold { line: u64, last: u64 }
+
+/// How far in a line starts, in cells. Nothing if it is blank.
+fn depth_of(line: str) -> Option<u64> {
+    let n = indent_of(line)
+    if n == line.len() { .None } else { .Some(visual(line, n)) }
+}
+
+/// Whether a line only closes what others opened.
+fn only_closes(line: str) -> bool {
+    let n = indent_of(line)
+    if n == line.len() || !is_close(line.byte(n)) { return false }
+    for i in n..line.len() { let c = line.byte(i); if !(is_close(c) || c == ',' || c == ';' || c == '?') { return false } }
+    true
+}
+
+/// Whether a block opens on a line: the next one with something on it is further in.
+fn Buffer.opens(b: Buffer, line: u64) -> bool {
+    let .Some(n) = depth_of(b.lines[line]) else { return false }
+    for i in line + 1..b.lines.len() { if depth_of(b.lines[i]) is .Some(k) { return k > n } }
+    false
+}
+
+/// The last line of the block that opens on a line, if one does.
+pub fn Buffer.block(b: Buffer, line: u64) -> Option<u64> {
+    let n = depth_of(b.lines[line])?
+    let last = line
+    for i in line + 1..b.lines.len() {
+        let .Some(k) = depth_of(b.lines[i]) else { continue }
+        if k <= n {
+            if last > line && k == n && only_closes(b.lines[i]) { last = i }
+            break
+        }
+        last = i
+    }
+    if last == line { .None } else { .Some(last) }
+}
+
+/// The line that opens the innermost block a line is in, or that line if it opens one.
+fn Buffer.block_around(b: Buffer, line: u64) -> Option<u64> {
+    if b.opens(line) { return .Some(line) }
+    let n = depth_of(b.lines[line]) ?? std.u64.MAX
+    let i = line
+    while i > 0 {
+        i -= 1
+        let .Some(k) = depth_of(b.lines[i]) else { continue }
+        if k > n { continue }
+        n = k
+        if b.block(i) is .Some(last) && last >= line { return .Some(i) }
+    }
+    .None
+}
+
+/// The block that is folded on a line, if there is one.
+pub fn Buffer.folded(b: Buffer, line: u64) -> Option<Fold> {
+    for f in b.folds { if f.line == line { return .Some(f) } }
+    .None
+}
+
+/// The last of the lines that go with one: itself, or those that are folded in it.
+fn Buffer.fold_end(b: Buffer, line: u64) -> u64 { if b.folded(line) is .Some(f) { f.last } else { line } }
+
+/// The line that is seen in place of one: itself, or the one where what hides it is folded.
+fn Buffer.fold_head(b: Buffer, line: u64) -> u64 {
+    // They are in order, and the outermost comes first.
+    for f in b.folds { if f.line < line && line <= f.last { return f.line } }
+    line
+}
+
+/// Whether a line is not seen.
+pub fn Buffer.hides(b: Buffer, line: u64) -> bool { b.fold_head(line) != line }
+
+/// How many lines are seen before one. If it is not seen, before the one that is in its place.
+pub fn Buffer.row(b: Buffer, line: u64) -> u64 {
+    let out = line
+    let next: u64 = 0
+    for f in b.folds {
+        if f.line >= line { break }
+        // What is folded in something that is folded takes nothing else away.
+        if f.line < next { continue }
+        out -= std.num.min<u64>(f.last, line) - f.line
+        next = f.last + 1
+    }
+    out
+}
+
+/// The line that has so many seen before it. It may be past the end of the text.
+pub fn Buffer.at_row(b: Buffer, row: u64) -> u64 {
+    let out = row
+    let next: u64 = 0
+    for f in b.folds {
+        if f.line < next { continue }
+        if f.line >= out { break }
+        out += f.last - f.line
+        next = f.last + 1
+    }
+    out
+}
+
+/// How far down a place of the text is, in rows, and the other way round. Both with their part of a line.
+fn Buffer.down_to(b: Buffer, top: f32) -> f32 {
+    if b.folds.is_empty() { return top }
+    let line = top.to_u64()
+    b.row(line).to_f32() + top - line.to_f32()
+}
+fn Buffer.up_from(b: Buffer, down: f32) -> f32 {
+    if b.folds.is_empty() { return down }
+    let row = down.to_u64()
+    b.at_row(row).to_f32() + down - row.to_f32()
+}
+
+/// The lines that are seen from one on, `n` at most.
+fn Buffer.seen(b: Buffer, from: u64, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let line = b.fold_head(from)
+    while line < b.lines.len() && out.len() < n {
+        out.push(line)
+        line = b.fold_end(line) + 1
+    }
+    out
+}
+
+/// Folds the block that opens on a line. False if there is none, or it is folded already.
+pub fn Buffer.fold(mut b: Buffer, line: u64) -> bool {
+    if b.folded(line) is .Some(_) || b.hides(line) { return false }
+    let .Some(last) = b.block(line) else { return false }
+    b.hide([Fold { line, last }])
+    true
+}
+
+/// Folds some blocks. The cursors that were in them, of either half, are left where the line that is seen starts.
+fn Buffer.hide(mut b: Buffer, all: Vec<Fold>) {
+    for f in all { b.folds.push(f) }
+    b.sort_folds()
+    b.caret = b.out_of_folds(b.caret)
+    b.anchor = b.out_of_folds(b.anchor)
+    for i in 0..b.more.len() { b.more[i] = Caret { at: b.out_of_folds(b.more[i].at), anchor: b.out_of_folds(b.more[i].anchor), goal: .None } }
+    b.gather()
+    if b.other is .Some(e) { b.other = .Some(Eye { caret: b.out_of_folds(e.caret), anchor: b.out_of_folds(e.anchor), ..e }) }
+    b.goal = .None
+    b.sealed = true
+}
+
+fn Buffer.out_of_folds(b: Buffer, p: Pos) -> Pos {
+    let line = b.fold_head(p.line)
+    if line == p.line { p } else { Pos { line, col: indent_of(b.lines[line]) } }
+}
+
+/// Leaves them in order. Of two that would hide a part of each other, only the first one stays.
+fn Buffer.sort_folds(mut b: Buffer) {
+    b.folds.sort_by({ x, y => if x.line < y.line { .Less } else if x.line > y.line { .Greater } else { .Equal } })
+    let kept: Vec<Fold> = []
+    for f in b.folds { if !kept.any({ g => f.line == g.line || (f.line <= g.last && f.last > g.last) }) { kept.push(f) } }
+    b.folds = move kept
+}
+
+/// Opens the block that is folded on a line.
+pub fn Buffer.unfold(mut b: Buffer, line: u64) { b.folds.retain { f => f.line != line } }
+
+/// Folds the block of a line, or opens it if it is folded.
+pub fn Buffer.turn_fold(mut b: Buffer, line: u64) { if b.folded(line) is .Some(_) { b.unfold(line) } else { let _ = b.fold(line) } }
+
+/// Folds everything, or opens everything if something is folded. Everything are the outermost blocks; if there is only
+/// one, those that are in it, and so on.
+pub fn Buffer.fold_all(mut b: Buffer) {
+    if !b.folds.is_empty() { b.folds.clear(); return }
+    let (from, to) = (0u64, b.lines.len())
+    loop {
+        let found: Vec<Fold> = []
+        let line = from
+        while line < to {
+            let .Some(last) = b.block(line) else { line += 1; continue }
+            found.push(Fold { line, last })
+            line = last + 1
+        }
+        if found.len() == 1 {
+            let f = found[0]
+            let more = for i in f.line + 1..f.last + 1 { if b.opens(i) { break true } } else { false }
+            if more { from = f.line + 1; to = f.last + 1; continue }
+        }
+        b.hide(found)
+        return
+    }
+}
+
+/// Opens whatever hides a cursor, or the other end of what it has selected.
+pub fn Buffer.open_up(mut b: Buffer) {
+    if b.folds.is_empty() { return }
+    for c in b.carets() { for p in [c.at, c.anchor] { b.folds.retain { f => !(f.line < p.line && p.line <= f.last) } } }
+}
+
+/// When `from..to` has become something else that ends at `end`: what is folded goes on so where it is now, unless the
+/// line where it was no longer opens anything, or it was joined to what it hides.
+fn Buffer.move_folds(mut b: Buffer, from: Pos, to: Pos, end: Pos) {
+    if b.folds.is_empty() { return }
+    let old = std.mem.take(mut b.folds)
+    for f in old {
+        if from.line > f.last { b.folds.push(f); continue }
+        let moved = Fold { line: f.line - std.num.min<u64>(to.line, f.line) + end.line, last: f.last - std.num.min<u64>(to.line, f.line) + end.line }
+        // In what is seen of it, or before.
+        if to.line <= f.line { if to.line < f.line || b.opens(moved.line) { b.folds.push(moved) }; continue }
+        if from.line > f.line && to.line <= f.last { if b.block(f.line) is .Some(last) { b.folds.push(Fold { line: f.line, last }) }; continue }
+        // Or in all of it, line by line, as when it goes further in.
+        if from.line <= f.line && to.line >= f.last && to.line == end.line && b.block(f.line) == .Some(f.last) { b.folds.push(f) }
+    }
+    b.sort_folds()
+}
+
+/// Leaves the view of both halves at a line that is seen.
+fn Doc.rest(mut d: Doc) {
+    if d.buf.folds.is_empty() { return }
+    let line = d.top.to_u64()
+    if d.buf.hides(line) { d.top = d.buf.fold_head(line).to_f32() }
+    if d.buf.other is .Some(e) { let at = e.top.to_u64(); if d.buf.hides(at) { d.buf.other = .Some(Eye { top: d.buf.fold_head(at).to_f32(), ..e }) } }
+}
+
+/// Folds the block the cursor is in, or opens the one that is folded there; or all of them.
+fn Doc.fold_here(mut d: Doc, all: bool) {
+    if all { d.buf.fold_all() } else if d.buf.block_around(d.buf.caret.line) is .Some(line) { d.buf.turn_fold(line) }
+    d.rest()
+}
+
+/// Where on a line that has something folded it says so: the first cell and the one after the last.
+fn Doc.chip(d: Doc, line: u64) -> (u64, u64) {
+    let from = visual(d.buf.lines[line], d.buf.lines[line].len()) + 1
+    (from, from + 3)
+}
+
+/// How many cells that takes after the line, with what closes the block.
+fn Doc.chip_cells(d: Doc, line: u64) -> u64 {
+    let last = d.buf.lines[d.buf.fold_end(line)]
+    4 + if only_closes(last) { last.trim().len() + 1 } else { 0 }
+}
+
+/// What a click does with the blocks, on the arrow of one or on what says that there is something folded. False if
+/// there was nothing of that there.
+fn Doc.click_fold(mut d: Doc, x: f32, y: f32, area: Area) -> bool {
+    let .Some(line) = d.line_under(y / area.line) else { return false }
+    let shut = d.buf.folded(line) is .Some(_)
+    if x >= 0.0 && x < ARROW && d.left == 0.0 {
+        if !shut && !d.buf.opens(line) { return false }
+        d.buf.turn_fold(line)
+    } else {
+        let (from, to) = d.chip(line)
+        let cell = (x - PAD) / area.cell + d.left
+        if !shut || cell < from.to_f32() || cell >= to.to_f32() { return false }
+        d.buf.unfold(line)
+    }
+    d.rest()
+    // There may be less text now than what was gone through.
+    d.scroll(0.0, 0.0, area)
+    d.scroll_other(0.0, 0.0, area)
+    true
+}
+
+/// How wide the place of the arrows is, before the code.
+const ARROW: f32 = 9.0
+
+/// Draws the arrow of a block: down if it is open, to the right if it is folded.
+fn draw_arrow(mut v: ui.View<Msg>, hue: Shade, shut: bool, y: f32, tall: f32) {
+    let fill = hue.rgb(if shut { 0xa1a1aau32 } else { 0x4a4a55u32 })
+    let mid = std.f32.round(y + tall / 2.0)
+    for k in 0..8u64 {
+        let (far, half) = (k.to_f32() * 0.5, 3.5 - k.to_f32() * 0.45)
+        let _ = v.paint_rect(ui.PaintRect { at: if shut { ui.Rect.new(1.5 + far, mid - half, 0.5, 2.0 * half) } else { ui.Rect.new(3.5 - half, mid - 1.5 + far, 2.0 * half, 0.5) }, fill })
+    }
+}
+
+/// Says after a line that there is something folded, in red if there is an error in it, and with what closes it.
+fn draw_chip(mut v: ui.View<Msg>, hue: Shade, d: Doc, f: Fold, s: Slot) {
+    let bad = false
+    for g in d.buf.flags { if g.line > f.line && g.line <= f.last && !g.advice { bad = true } }
+    let (from, to) = d.chip(f.line)
+    let x = PAD + from.to_f32() * s.cell - s.left
+    let wide = (to - from).to_f32() * s.cell
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, s.y + 4.0, wide, s.tall - 7.0), fill: hue.rgb(0x27272au32), radius: 4.0, border_w: 1.0, border_color: hue.rgb(if bad { 0xf47067u32 } else { 0x4a4a55u32 }) })
+    for k in 0..3u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(std.f32.round(x + wide / 2.0) - 6.0 + k.to_f32() * 5.0, std.f32.round(s.y + 4.0 + (s.tall - 7.0) / 2.0) - 1.0, 2.0, 2.0), fill: hue.rgb(0xa1a1aau32), radius: 1.0 }) }
+    let last = d.buf.lines[f.last]
+    if only_closes(last) { paint_text(mut v, last.trim(), to + 1, last.trim().len(), s, hue.rgb(0xa1a1aau32)) }
+}
