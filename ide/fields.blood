@@ -1,0 +1,659 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Dónde se usa un campo. El servidor de lenguaje no dice nada de lo que va detrás de un punto, pero el compilador sí de lo
+/// que está mal. En unos textos que solo se le dan al servidor, el campo se llama como no se llama nada más: donde Blood
+/// echa de menos el nombre de antes, es el campo, y donde no conoce el nuevo, es el de otro. Dice una sola cosa de cada
+/// función cada vez, así que se vuelve a mirar hasta que no le queda nada que decir.
+namespace ide
+
+/// Cuántas veces se miran los textos antes de dejarlo.
+const MOST_LOOKS: u64 = 80
+
+/// Cómo lo dice un sitio que puede ser el campo.
+@derive(Copy, Eq, Show)
+enum Way {
+    /// Detrás de lo que lo tiene: `p.size`.
+    Dotted
+    /// Con lo que lleva: `Dot { size: 1 }`.
+    Given
+    /// Solo: `Dot { size }`. Ahí también es una variable, que conserva su nombre.
+    Short
+    /// Donde se declara.
+    Declared
+}
+
+struct Seat {
+    page: u64
+    at: Pos
+    way: Way
+    /// Es el campo, hasta donde se sabe, y si se le ha oído a Blood.
+    yes: bool = false
+    told: bool = false
+    /// Dónde está en el texto que tiene el servidor.
+    now: Pos = Pos {}
+}
+
+@derive(Copy, Eq, Show)
+enum Lap {
+    /// Se están reuniendo los archivos que tienen la palabra.
+    Files
+    /// De qué tipo es lo que lo tiene, donde se preguntó.
+    Whose
+    /// Se están buscando en ellos los sitios donde puede estar.
+    Gather
+    /// Lo que estaba mal antes de tocar nada.
+    Before
+    /// Cuáles de los sitios lo son.
+    Places
+    /// Con el nombre que va a tener.
+    Named
+    Over
+}
+
+/// Un campo que se está buscando.
+struct Trail {
+    lap: Lap = .Files
+    /// Cómo se decía donde se preguntó.
+    way: Way
+    what: str
+    /// Cómo se llama mientras tanto.
+    probe: str = ""
+    /// La estructura que lo tiene, o el caso de un enum, y su espacio de nombres.
+    owner: str = ""
+    space: str = ""
+    pages: Vec<Page> = []
+    spots: Vec<Seat> = []
+    /// Lo que tiene el servidor: cada texto, y con qué versión. La última que se le ha dado.
+    had: Vec<(str, str, u64)> = []
+    rev: u64 = SPOILED
+    /// La siguiente de las páginas, cuando con cada una hay algo que hacer, y los textos que se han escrito esta vez.
+    next: u64 = 0
+    texts: Vec<(str, str)> = []
+    /// Dónde se declara, y si nada más en el proyecto es un campo que se llame así.
+    home: Option<(str, Pos)> = .None
+    few: bool = false
+    /// Los textos de esta mirada van de camino, y se ha preguntado por ellos.
+    ready: bool = false
+    asked: bool = false
+    /// Los textos de los que el servidor sabe algo.
+    alive: Vec<str> = []
+    /// Dónde dice el servidor que está lo que va delante de las llaves.
+    to: Option<(str, Pos)> = .None
+    /// Lo que estaba mal antes, cuando ya se sabe.
+    before: Option<Vec<(str, Vec<Flaw>)>> = .None
+    looks: u64 = 0
+    /// Por qué no puede ser otro.
+    fault: Option<Trouble> = .None
+    /// Lo que lo tiene se escribe como JSON.
+    json: bool = false
+}
+
+// ---- Lo que se escribe ----
+
+/// El nombre de delante de una llave, y dónde está: el `Dot` de `m.Dot<T> {`.
+fn owner_before(code: Vec<str>, open: Pos) -> (str, Pos) {
+    let at = open
+    if sign_back(code, at) is .Some((c, p)) && c == '>' {
+        let depth: u64 = 0
+        at = p
+        for i in 0..p.col + 1 {
+            let col = p.col - i
+            let b = code[p.line].byte(col)
+            if b == '>' { depth += 1 }
+            if b == '<' { depth -= 1 }
+            at = Pos { line: p.line, col }
+            if depth == 0 { break }
+        }
+    }
+    word_back(code, at)
+}
+
+/// Lo que tiene el nombre de un sitio, si está entre sus llaves.
+fn braces_of(code: Vec<str>, at: Pos) -> Option<(str, Pos)> {
+    let (kind, open) = bracket_of(code, at)?
+    if kind != '{' { return .None }
+    let (name, from) = owner_before(code, open)
+    if name.is_empty() || !std.text.is_ascii_upper(name.byte(0)) { return .None }
+    .Some((name, from))
+}
+
+/// Cómo dice una palabra un campo, si puede serlo.
+fn way_of(page: Page, w: Word, long: u64) -> Option<Way> {
+    let line = page.lines[w.at.line]
+    let end = w.at.col + long
+    if w.at.col > 0 && line.byte(w.at.col - 1) == '.' {
+        // `..size` no lo es, y lo que se llama es un método.
+        if w.called || (w.at.col > 1 && line.byte(w.at.col - 2) == '.') { return .None }
+        return .Some(.Dotted)
+    }
+    if is_label(line, end) {
+        if word_before(line, w.at.col) == "let" { return .None }
+        let h = around(page.lines, w.at.line)
+        let (_, from) = braces_of(page.code, w.at)?
+        if h.has(w.at) && (h.sort == "struct" || h.sort == "enum") { return if h.sort == "struct" && !(from.line == h.line && from.col >= h.from && from.col < h.to) { .None } else { .Some(.Declared) } }
+        return .Some(.Given)
+    }
+    if is_both(page.code, w.at, long) { .Some(.Short) } else { .None }
+}
+
+/// `.One` solo es un caso de un enum; pero una línea puede empezar con el punto que sigue a la de antes.
+fn names_one(code: Vec<str>, at: Pos, long: u64) -> bool {
+    if !is_case(code[at.line], at.col) { return false }
+    let .Some((before, last)) = sign_back(code, Pos { line: at.line, col: at.col - 1 }) else { return true }
+    if last.line == at.line || !(is_word(before) || before == ')' || before == ']' || before == '}' || before == '?' || before == '"') { return true }
+    let .Some((after, next)) = sign_after(code, Pos { line: at.line, col: at.col + long }) else { return false }
+    let line = code[next.line]
+    after == '{' || after == '(' || after == '|' || (after == '=' && next.col + 1 < line.len() && line.byte(next.col + 1) == '>')
+}
+
+/// El último de los nombres entre puntos.
+fn tail_of(name: str) -> str {
+    let parts = name.split(".")
+    parts[parts.len() - 1].clone()
+}
+
+/// El tipo con el que empieza un texto, sin nada alrededor: el `Dot` de `mut m.Dot<T>, `.
+fn type_in(text: str) -> str {
+    let rest = text.trim().clone()
+    for word in ["mut ", "move ", "view "] { if rest.starts_with(word) { rest = rest[word.len()..rest.len()].trim().clone() } }
+    let end = name_end(rest, 0)
+    // Uno que está en una lista, o que puede no estar, no es lo que va delante del punto.
+    if end < rest.len() && rest.byte(end) == '<' && ["Vec", "Option", "Result", "Map", "Set"].any({ w => tail_of(rest[0..end].clone()) == w }) { return "" }
+    tail_of(rest[0..end].clone())
+}
+
+/// Lo que dice la función en la que está un sitio que es el tipo de lo que va ahí delante del punto, si lo dice.
+fn type_before(page: Page, at: Pos) -> Option<str> {
+    let line = page.code[at.line]
+    let start = name_start(line, at.col)
+    if start + 1 >= at.col { return .None }
+    let name = line[start..at.col - 1].clone()
+    if name.contains(".") { return .None }
+    let first = around(page.lines, at.line).line
+    let n = at.line + 1
+    while n > first {
+        n -= 1
+        let l = page.code[n]
+        let best: Option<str> = .None
+        let from: u64 = 0
+        while next_match(l, name, true, from) is .Some(i) {
+            from = i + name.len()
+            if (n == at.line && i >= start) || (i > 0 && (is_word(l.byte(i - 1)) || l.byte(i - 1) == '.')) || (from < l.len() && is_word(l.byte(from))) { continue }
+            let rest = l[from..l.len()].trim()
+            if rest.starts_with(":") {
+                let said = type_in(rest[1..rest.len()].clone())
+                if !said.is_empty() && std.text.is_ascii_upper(said.byte(0)) { best = .Some(said) }
+            } else if word_before(l, i) == "let" && rest.starts_with("=") {
+                let what = rest[1..rest.len()].trim().clone()
+                let end = name_end(what, 0)
+                let after = what[end..what.len()].trim()
+                let said = tail_of(what[0..end].clone())
+                best = if after.starts_with("{") && !said.is_empty() && std.text.is_ascii_upper(said.byte(0)) { .Some(said) } else { .None }
+                if best is .None { return .None }
+            } else if word_before(l, i) == "for" || rest.starts_with("=>") { return .None }
+        }
+        if best is .Some(_) { return best }
+    }
+    .None
+}
+
+/// Si lo que está mal es que algo no tiene ningún campo que se llame así.
+fn misses(text: str, name: str) -> bool {
+    let line = text.split("\n")[0].clone()
+    if line.contains("no `${name}` field on ") { return true }
+    let start = "extra_struct_field: "
+    let at = std.text.find(line, start) catch { NotFound {} => return false }
+    let from = at + start.len()
+    same_at(line, from, name) && word_end(line, from) == from + name.len()
+}
+
+/// El tipo que Blood dice que no tiene ningún campo que se llame así: su espacio de nombres y su nombre.
+fn type_missing(text: str, name: str) -> Option<(str, str)> {
+    let start = "no `${name}` field on "
+    let from = (std.text.find(text, start) catch { NotFound {} => return .None }) + start.len()
+    let full = text[from..name_end(text, from)].clone()
+    let last = tail_of(full)
+    if last.len() + 1 >= full.len() || !std.text.is_ascii_upper(last.byte(0)) { return .None }
+    .Some((full[0..full.len() - last.len() - 1].clone(), last))
+}
+
+// ---- El principio ----
+
+/// El nombre por el que se ha preguntado puede ser un campo: cómo seguir, entonces.
+fn Uses.field_here(mut u: Uses) -> Option<Trail> {
+    if u.pages[0].code.is_empty() { u.pages[0].code = bare(u.pages[0].lines) }
+    let page = u.pages[0]
+    let way: Option<Way> = .None
+    for w in page.words { if w.at == u.from { way = way_of(page, w, u.what.len()) } }
+    let way = way?
+    // De uno que dice dos cosas, se pregunta por la variable.
+    if way is .Short { return .None }
+    if way is .Dotted && names_one(page.code, u.from, u.what.len()) { return .None }
+    let q = Trail { way, what: u.what.clone() }
+    q.had.push((page.path.clone(), page.text.clone(), ONLY))
+    for (path, text) in u.own { if !same_path(path, page.path) { q.had.push((path.clone(), text.clone(), ONLY)) } }
+    .Some(q)
+}
+
+/// La versión de un texto que cuenta.
+fn Uses.version(u: Uses, path: str) -> u64 {
+    if u.extract is .Some(e) { return if same_path(path, e.path) { e.rev } else { 0 } }
+    let .Some(q) = u.quest else { return ONLY }
+    for (p, _, rev) in q.had { if same_path(p, path) { return rev } }
+    0
+}
+
+/// Dónde se declaran los campos que se llaman así: la página y la palabra, lo que lo tiene, y su espacio de nombres.
+fn declared_in(pages: Vec<Page>, long: u64) -> Vec<(u64, u64, str, str)> {
+    let out: Vec<(u64, u64, str, str)> = []
+    for i in 0..pages.len() {
+        for k in 0..pages[i].words.len() {
+            let w = pages[i].words[k]
+            if !(way_of(pages[i], w, long) is .Some(.Declared)) { continue }
+            let .Some((name, _)) = braces_of(pages[i].code, w.at) else { continue }
+            let h = around(pages[i].lines, w.at.line)
+            let whole = if h.sort == "enum" { "${pages[i].lines[h.line][h.from..h.to]}.${name}" } else { name }
+            out.push((i, k, move whole, namespace_of(pages[i].lines)))
+        }
+    }
+    out
+}
+
+// ---- Mirar ----
+
+/// Lo que va en un sitio que es el campo, con ese nombre.
+fn Seat.put(s: Seat, what: str, name: str) -> Put { Put { at: s.at, with: if s.way is .Short { "${name}: ${what}" } else { name.clone() } } }
+
+/// Escribe unos cuantos textos de la siguiente mirada, los que no están como los tiene el servidor. Devuelve si eran todos.
+fn Trail.write(mut q: Trail, from: Pos, with: str) -> bool {
+    let what = q.what
+    let name = if q.lap is .Named { with.clone() } else { q.probe.clone() }
+    let done: u64 = 0
+    while q.next < q.pages.len() {
+        if done > WALK { return false }
+        let i = q.next
+        q.next += 1
+        done += q.pages[i].text.len()
+        let puts: Vec<Put> = []
+        let which: Vec<u64> = []
+        for k in 0..q.spots.len() {
+            let s = q.spots[k]
+            if s.page != i || !s.yes || q.lap is .Before { continue }
+            puts.push(s.put(what, name))
+            which.push(k)
+        }
+        if q.lap is .Whose && q.way is .Dotted { puts.push(Put { at: from, with: name.clone() }) }
+        for k in 0..q.spots.len() { if q.spots[k].page == i { q.spots[k].now = q.spots[k].at } }
+        let (text, places) = put_in(q.pages[i].text, puts, what.len())
+        for k in 0..which.len() { q.spots[which[k]].now = places[k] }
+        // Los que no lo son también se mueven, con lo que va delante de ellos en su línea.
+        for k in 0..q.spots.len() {
+            let s = q.spots[k]
+            if s.page != i || s.yes { continue }
+            for p in puts { if p.at.line == s.at.line && p.at.col < s.at.col { q.spots[k].now.col = q.spots[k].now.col + p.with.len() - what.len() } }
+        }
+        let same = q.had.any { it => same_path(it.0, q.pages[i].path) && it.1 == text }
+        if !same { q.texts.push((q.pages[i].path.clone(), move text)) }
+    }
+    q.next = 0
+    true
+}
+
+/// Deja esos textos listos para darlos. Como con cualquier otro, el primero va estropeado hasta que los tiene todos.
+fn Trail.prepare(mut q: Trail, mut give: Vec<(str, str, u64)>, own: Vec<(str, str)>) {
+    let texts = std.mem.take(mut q.texts)
+    // Los que no se han guardado y no lo tienen, si es otro servidor.
+    for (path, text) in own { if !q.had.any({ it => same_path(it.0, path) }) && !texts.any({ it => same_path(it.0, path) }) && !q.pages.any({ p => same_path(p.path, path) }) { texts.push((path.clone(), text.clone())) } }
+    q.ready = true
+    q.asked = false
+    q.alive = []
+    q.looks += 1
+    if texts.is_empty() { return }
+    let turns: Vec<(str, str, u64)> = []
+    if texts.len() > 1 { q.rev += 1; turns.push((texts[0].0.clone(), SPOIL, q.rev)) }
+    for i in 1..texts.len() + 1 {
+        let (path, text) = texts[i % texts.len()].clone()
+        q.rev += 1
+        q.had.retain { it => !same_path(it.0, path) }
+        q.had.push((path.clone(), text.clone(), q.rev))
+        turns.push((move path, move text, q.rev))
+    }
+    // El siguiente es el último.
+    while turns.len() > 0 { give.push(turns.pop() catch { NotFound {} => return }) }
+}
+
+/// Los sitios del texto que tiene el servidor donde hay algo mal, como los cuenta el editor.
+fn Trail.place(q: Trail, i: u64, p: Pos) -> Pos {
+    if q.pages[i].returns.is_empty() { return p }
+    for (path, text, _) in q.had { if same_path(path, q.pages[i].path) { return from_server(Buffer.new(text).returns(), p) } }
+    p
+}
+
+/// Lo que Blood dice que está mal en un texto es de uno de los sitios: que es el campo, o que no lo es. Devuelve falso
+/// si no es de ninguno, o si es de uno del que había dicho lo contrario.
+fn Trail.heed(mut q: Trail, i: u64, f: Flaw, what: str) -> bool {
+    let is_it = misses(f.text, what)
+    if !is_it && !misses(f.text, q.probe) { return false }
+    let long = if is_it { what.len() } else { q.probe.len() }
+    let from = q.place(i, Pos { line: f.line, col: f.col })
+    let to = q.place(i, f.to)
+    // De lo que se desmonta dice el conjunto, y solo uno de los nombres.
+    let whole = f.text.contains("` field on this type")
+    let extra = f.text.contains("extra_struct_field: ")
+    let best: Option<u64> = .None
+    for k in 0..q.spots.len() {
+        let s = q.spots[k]
+        if s.page != i { continue }
+        let here = match s.way {
+            // Detrás de un punto, es donde acaba lo que está mal.
+            .Dotted => !extra && !whole && s.now.line == to.line && s.now.col + long == to.col
+            // De lo que se da dice lo que lleva, o el nombre si solo está él.
+            .Given => if whole { !s.told && s.yes != is_it && !s.now.before(from) && s.now.before(to) } else { q.value_of(k, long) == from }
+            .Short => if whole { !s.told && s.yes != is_it && !s.now.before(from) && s.now.before(to) } else if is_it { s.now == from } else { s.now.line == from.line && s.now.col + long + 2 == from.col }
+            .Declared => false
+        }
+        if !here { continue }
+        // `at: p.at` empieza donde lo que se da con el primero: es el de detrás del punto.
+        if s.way is .Dotted { best = .Some(k); break }
+        if best is .None { best = .Some(k) }
+    }
+    let .Some(k) = best else { return false }
+    if q.spots[k].told { return q.spots[k].yes == is_it }
+    q.spots[k].yes = is_it
+    q.spots[k].told = true
+    if !(q.spots[k].way is .Dotted) { return true }
+    // Lo mismo delante del punto, en la misma función, casi seguro que es lo mismo.
+    let has = q.before_it(k)
+    let home = around(q.pages[i].lines, q.spots[k].at.line).line
+    for n in 0..q.spots.len() {
+        let s = q.spots[n]
+        if s.page != i || s.told || !(s.way is .Dotted) || has.is_empty() || around(q.pages[i].lines, s.at.line).line != home { continue }
+        if q.before_it(n) == has { q.spots[n].yes = is_it }
+    }
+    true
+}
+
+/// Dónde empieza lo que se da con un nombre, en el texto que tiene el servidor, donde el nombre es así de largo.
+fn Trail.value_of(q: Trail, k: u64, long: u64) -> Pos {
+    let s = q.spots[k]
+    let code = q.pages[s.page].code
+    let label = s.at.col + q.what.len()
+    let .Some((_, colon)) = sign_after(code, Pos { line: s.at.line, col: label }) else { return s.now }
+    let .Some((_, value)) = sign_after(code, Pos { line: colon.line, col: colon.col + 1 }) else { return s.now }
+    if value.line == s.at.line { Pos { line: value.line, col: s.now.col + long + value.col - label } } else { value }
+}
+
+/// Lo que va delante del punto en uno de los sitios, si es un nombre.
+fn Trail.before_it(q: Trail, k: u64) -> str {
+    let s = q.spots[k]
+    before_dot(q.pages[s.page].lines[s.at.line], s.at.col)
+}
+
+/// Algo mal que ya lo estaba.
+fn Trail.was_so(q: Trail, path: str, f: Flaw) -> bool {
+    let .Some(all) = q.before else { return false }
+    for (p, flaws) in all { if same_path(p, path) { return flaws.any({ o => o.line == f.line && o.text == f.text }) } }
+    false
+}
+
+/// La línea donde empieza la función en la que hay algo mal.
+fn Trail.home_of(q: Trail, i: u64, f: Flaw) -> u64 {
+    let lines = q.pages[i].lines
+    around(lines, std.num.min<u64>(q.place(i, Pos { line: f.line, col: f.col }).line, lines.len() - 1)).line
+}
+
+/// Hay sitios en una función donde ya había algo mal: Blood no lo dice de todos ellos.
+fn Trail.hides(q: Trail, i: u64, f: Flaw) -> bool {
+    let home = q.home_of(i, f)
+    q.spots.any { s => s.page == i && !(s.way is .Declared) && around(q.pages[i].lines, s.at.line).line == home }
+}
+
+/// Los sitios, cuando ya se sabe cuál es el campo: cuáles pueden serlo, y qué aspecto tienen.
+fn Trail.gather(mut q: Trail) {
+    let i = q.next
+    q.next += 1
+    for w in q.pages[i].words {
+        let .Some(way) = way_of(q.pages[i], w, q.what.len()) else { continue }
+        let here = if q.home is .Some((path, at)) { same_path(q.pages[i].path, path) && w.at == at } else { false }
+        if way is .Declared && !here { continue }
+        let yes = match way {
+            .Declared => true
+            .Given | .Short => if braces_of(q.pages[i].code, w.at) is .Some((name, _)) { name == q.owner } else { false }
+            .Dotted => !names_one(q.pages[i].code, w.at, q.what.len()) && (if type_before(q.pages[i], w.at) is .Some(name) { name == q.owner } else { q.few })
+        }
+        q.spots.push(Seat { page: i, at: w.at, way, yes, told: here })
+    }
+}
+
+/// Un nombre que no tiene nada en el proyecto.
+fn spare_name(pages: Vec<Page>, what: str) -> str {
+    let n: u64 = 0
+    loop {
+        let name = "${what}_${n}"
+        if !pages.any({ p => p.text.contains(name) }) { return name }
+        n += 1
+    }
+}
+
+/// Lo que tiene el campo se escribe como JSON, donde se llama igual.
+fn is_json(page: Page, at: Pos) -> bool {
+    // Ahí puede tener un nombre propio.
+    if page.lines[at.line].contains("rename:") { return false }
+    let n = around(page.lines, at.line).line
+    while n > 0 && (page.lines[n - 1].starts_with("@") || page.lines[n - 1].starts_with("//")) {
+        n -= 1
+        if page.lines[n].starts_with("@") && page.lines[n].contains("Json") { return true }
+    }
+    false
+}
+
+// ---- Paso a paso ----
+
+/// Hace lo siguiente que haya que hacer para saber dónde se usa un campo.
+fn Uses.step_field(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    if q.lap is .Files {
+        if u.todo.len() > 0 { u.walk(WALK); return .On(false) }
+        let done: u64 = 0
+        for i in 0..u.pages.len() {
+            if !u.pages[i].code.is_empty() { continue }
+            if done > WALK { return .On(false) }
+            done += u.pages[i].text.len()
+            u.pages[i].code = bare(u.pages[i].lines)
+        }
+        q.probe = spare_name(u.pages, u.what)
+        return u.whose(mut q, mut s, mut scout)
+    }
+    if q.lap is .Gather {
+        if q.next < q.pages.len() { q.gather() } else { q.gathered() }
+        return .On(false)
+    }
+    if !q.ready {
+        if q.looks > MOST_LOOKS { return u.not_a_field(mut q, .Alike, not_known(u.what), mut s, mut scout) }
+        if q.write(u.from, if u.recast is .Some(r) { r.with.clone() } else { "" }) { q.prepare(mut u.give, u.own) }
+        return .On(false)
+    }
+    if u.give.len() > 0 {
+        u.hand(mut scout)
+        return .On(false)
+    }
+    if !q.asked {
+        let _ = scout.open_up()
+        for p in q.pages {
+            let rev = q.had.filter({ it => same_path(it.0, p.path) }).map({ it => it.2 })
+            if p.touch is .Some(at) && !rev.is_empty() { scout.ask(Query { hover: true, each: true, path: p.path.clone(), at, rev: rev[0], theirs: .Some(to_server(p.returns, at)) }) }
+            if q.lap is .Whose && q.way is .Given && !rev.is_empty() {
+                if braces_of(p.code, u.from) is .Some((_, at)) { scout.ask(Query { hover: false, each: true, path: p.path.clone(), at, rev: rev[0], theirs: .Some(to_server(p.returns, at)) }) }
+            }
+        }
+        q.asked = true
+        return .On(false)
+    }
+    // Ha contestado a todo lo que había que preguntar de estos textos.
+    q.ready = false
+    if q.lap is .Whose { return u.told_whose(mut q, mut s, mut scout) }
+    if q.lap is .Before {
+        q.before = .Some(u.flaws.clone())
+        q.lap = .Places
+        return .On(false)
+    }
+    u.look(mut q, mut s, mut scout)
+}
+
+/// No se sabe dónde se usa el campo, y por qué: si solo era para verlo, todos los que son como él.
+fn Uses.not_a_field(mut u: Uses, mut q: Trail, how: Sought, move why: Trouble, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    q.lap = .Over
+    if u.recast is .Some(_) { q.fault = .Some(why); return .Done }
+    // Los que se habían cogido para la búsqueda vuelven a ella.
+    if u.pages.is_empty() { u.pages = std.mem.take(mut q.pages) }
+    u.todo.clear()
+    u.settle_for(how, mut s, mut scout)
+}
+
+/// Los archivos ya se saben: de quién es el campo, salvo que haya que preguntarlo.
+fn Uses.whose(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    let all = declared_in(u.pages, u.what.len())
+    if q.way is .Declared {
+        for (i, k, name, space) in all { if i == 0 && u.pages[0].words[k].at == u.from { return u.begin_places(mut q, i, k, name, space, all.len() == 1) } }
+        return u.not_a_field(mut q, .Alike, not_known(u.what), mut s, mut scout)
+    }
+    // Solo hay uno que pueda ser. Si no lo es, Blood lo dirá.
+    if all.len() == 1 { let (i, k, name, space) = all[0].clone(); return u.begin_places(mut q, i, k, name, space, true) }
+    if all.is_empty() { return u.not_a_field(mut q, .Alike, not_own(u.what), mut s, mut scout) }
+    q.lap = .Whose
+    q.pages = [u.pages[0].clone()]
+    .On(false)
+}
+
+fn not_own(what: str) -> Trouble { nothing_done("`${what}` is not of this project.", "`${what}` no es de este proyecto.") }
+
+/// El servidor ha dicho de quién es, de una manera o de otra.
+fn Uses.told_whose(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    let whose: Option<(str, str)> = .None
+    if q.way is .Dotted {
+        for (path, flaws) in u.flaws { if same_path(path, u.pages[0].path) { for f in flaws { if whose is .None { whose = type_missing(f.text, q.probe) } } } }
+    } else if q.to.clone() is .Some((path, at)) {
+        if u.there(path, at) is .Some(t) {
+            let parts = t.name.split(".")
+            let last = parts[parts.len() - 1].clone()
+            let case = if t.word == "enum" && braces_of(u.pages[0].code, u.from) is .Some((name, _)) { "${last}.${name}" } else { last }
+            whose = .Some((t.space_of(parts.len() - 1), case))
+        }
+    }
+    let all = declared_in(u.pages, u.what.len())
+    if whose is .Some((space, name)) {
+        for (i, k, its, home) in all { if its == name && home == space { return u.begin_places(mut q, i, k, name, space, false) } }
+        return u.not_a_field(mut q, .Alike, not_own(u.what), mut s, mut scout)
+    }
+    u.not_a_field(mut q, .Alike, not_known(u.what), mut s, mut scout)
+}
+
+/// Ya se sabe dónde se declara: los archivos que pueden usarlo, y los sitios que hay en ellos.
+fn Uses.begin_places(mut u: Uses, mut q: Trail, i: u64, k: u64, name: str, space: str, few: bool) -> Pace {
+    let page = u.pages[i]
+    let at = page.words[k].at
+    let h = around(page.lines, at.line)
+    let parts = name.split(".")
+    q.owner = parts[parts.len() - 1].clone()
+    q.space = space.clone()
+    q.json = is_json(page, at)
+    q.home = .Some((page.path.clone(), at))
+    q.few = few
+    u.home = .Some(Home { path: page.path.clone(), at: to_server(page.returns, at), kin: .Type, owner: q.owner.clone(), space: space.clone(), hidden: is_priv(page.lines[h.line], h.from) })
+    u.sort()
+    q.pages = std.mem.take(mut u.pages)
+    q.spots = []
+    q.next = 0
+    q.ready = false
+    q.lap = .Gather
+    .On(true)
+}
+
+/// Se han mirado todos: solo sirven los que tienen algún sitio, en el mismo orden.
+fn Trail.gathered(mut q: Trail) {
+    let pages: Vec<Page> = []
+    let spots = std.mem.take(mut q.spots)
+    for n in 0..q.pages.len() {
+        if !spots.any({ s => s.page == n }) { continue }
+        for s in spots { if s.page == n { q.spots.push(Seat { page: pages.len(), ..s }) } }
+        pages.push(q.pages[n].clone())
+    }
+    q.pages = move pages
+    q.next = 0
+    q.lap = .Places
+}
+
+/// Blood ha visto los textos: lo que dice de los sitios.
+fn Uses.look(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+    let more = false
+    let odd: Option<(u64, Flaw)> = .None
+    let hidden: Option<u64> = .None
+    for (path, flaws) in u.flaws {
+        for i in 0..q.pages.len() {
+            if !same_path(q.pages[i].path, path) { continue }
+            for f in flaws {
+                if q.was_so(path, f) { if q.hides(i, f) { hidden = .Some(i) } } else if q.lap is .Places && q.heed(i, f, u.what) { more = true } else if odd is .None { odd = .Some((i, f.clone())) }
+            }
+        }
+    }
+    if odd is .Some((i, f)) {
+        // Puede que ya fuera así antes.
+        if q.before is .None { q.lap = .Before; return .On(false) }
+        if !more {
+            let name = if u.recast is .Some(r) { r.with.clone() } else { q.probe.clone() }
+            let why = gist_of(f.text).replace(q.probe, name)
+            let where = short(q.pages[i].path)
+            return u.not_a_field(mut q, .Alike, nothing_done("With `${name}` something would be wrong in ${where}, line ${f.line + 1}: ${why}.", "Con `${name}` habría algo mal en ${where}, línea ${f.line + 1}: ${why}."), mut s, mut scout)
+        }
+    }
+    if more { return .On(false) }
+    // Algo mal en cualquier sitio puede hacer que no mire lo demás, y entonces no dice nada de ello.
+    for p in q.pages {
+        if p.touch is .None || q.alive.any({ it => same_path(it, p.path) }) || u.flaws.any({ it => same_path(it.0, p.path) }) { continue }
+        return u.not_a_field(mut q, .Blind, unreadable(), mut s, mut scout)
+    }
+    if q.lap is .Named { return u.done_places(mut q, mut s) }
+    if hidden is .Some(i) && u.recast is .Some(_) {
+        let where = short(q.pages[i].path)
+        return u.not_a_field(mut q, .Alike, nothing_done("There are errors in ${where}, and of some `${u.what}` there Blood does not say whose it is.", "Hay errores en ${where}, y de algún `${u.what}` de ahí Blood no dice de quién es."), mut s, mut scout)
+    }
+    // El sitio por el que se preguntó tiene que estar entre ellos.
+    let found = q.spots.any { it => it.yes && it.at == u.from && same_path(q.pages[it.page].path, u.first) }
+    if !found { return u.not_a_field(mut q, .Alike, not_known(u.what), mut s, mut scout) }
+    if u.recast is .None { return u.done_places(mut q, mut s) }
+    q.lap = .Named
+    .On(false)
+}
+
+/// Se saben todos los sitios, y también lo que va en cada uno.
+fn Uses.done_places(mut u: Uses, mut q: Trail, mut s: Search) -> Pace {
+    q.lap = .Over
+    s.hits.clear()
+    s.files = 0
+    s.unsure = 0
+    let with = if u.recast is .Some(r) { r.with.clone() } else { "" }
+    for i in 0..q.pages.len() {
+        let puts: Vec<Put> = []
+        let page = q.pages[i]
+        let cloudy: Vec<u64> = []
+        for (path, flaws) in u.flaws { if same_path(path, page.path) { for f in flaws { cloudy.push(q.home_of(i, f)) } } }
+        for it in q.spots {
+            if it.page != i { continue }
+            // En una función donde ya había algo mal puede serlo o no.
+            let sure = it.told || !cloudy.any({ home => home == around(page.lines, it.at.line).line })
+            if (sure && !it.yes) || s.full { continue }
+            let line = page.lines[it.at.line]
+            let h = hit(page.path, line, 0, line.len(), it.at.col, it.at.line)
+            h.sure = sure
+            if !sure { s.unsure += 1 }
+            s.hits.push(move h)
+            s.full = s.hits.len() >= MOST_FOUND
+            if it.yes { puts.push(it.put(u.what, with)) }
+        }
+        if puts.is_empty() { continue }
+        s.files += 1
+        u.puts.push((page.path.clone(), move puts))
+    }
+    .Done
+}
+
+fn unreadable() -> Trouble { nothing_done("There are errors that keep Blood from reading the project, and F7 shows them.", "Hay errores que no dejan a Blood leer el proyecto, y F7 los enseña.") }

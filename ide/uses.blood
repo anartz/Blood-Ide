@@ -10,7 +10,7 @@ namespace ide
 const ONLY: u64 = 1
 const SPOILED: u64 = 2
 /// Lo que no se puede leer.
-const SPOIL: str = "}\n"
+const SPOIL: str = "} until it has them all\n"
 /// Cuánto se le da a un mismo servidor para preguntarle por ello, en bytes, y lo que cuenta cada archivo además de lo
 /// que tiene. Cuanto más tiene más despacio va, y tarda tanto en cerrar uno como en abrirlo: otro empieza sin ninguno.
 const ARMFUL: u64 = 4194304
@@ -123,6 +123,10 @@ pub struct Uses {
     recast: Option<Recast> = .None
     puts: Vec<(str, Vec<Put>)> = []
     doubts: Vec<(str, Pos)> = []
+    /// Si es un campo: cómo va, que es de otra manera.
+    quest: Option<Trail> = .None
+    /// Si no es para buscar un nombre, sino para sacar código a una función: cómo va eso.
+    extract: Option<Extract> = .None
     /// Es la segunda mirada, a los textos como quedarían, y lo que encuentra.
     again: bool = false
     seen: Search = Search { what: "" }
@@ -481,6 +485,16 @@ fn Uses.asked(u: Uses, path: str) -> Option<u64> {
 
 /// Lo que ha dicho el servidor de una palabra.
 fn Uses.answer(mut u: Uses, p: Place) {
+    if std.mem.take(mut u.extract) is .Some(e) {
+        e.hear(p)
+        u.extract = .Some(move e)
+        return
+    }
+    if std.mem.take(mut u.quest) is .Some(q) {
+        q.to = p.to.clone()
+        u.quest = .Some(move q)
+        return
+    }
     let .Some(i) = u.asked(p.path) else { return }
     for w in mut u.pages[i].words { if w.at == p.at { w.to = p.to.clone() } }
     for w in mut u.pages[i].heads { if w.at == p.at { w.to = p.to.clone() } }
@@ -488,8 +502,13 @@ fn Uses.answer(mut u: Uses, p: Place) {
 
 /// Lo que sabe el servidor de una palabra: algo, o nada en absoluto.
 fn Uses.tells(mut u: Uses, h: Hover) {
-    let .Some(i) = u.asked(h.path) else { return }
     if h.text.is_empty() { return }
+    if std.mem.take(mut u.quest) is .Some(q) {
+        q.alive.push(h.path.clone())
+        u.quest = .Some(move q)
+        return
+    }
+    let .Some(i) = u.asked(h.path) else { return }
     if u.pages[i].touch == .Some(h.at) { u.pages[i].alive = true }
     for w in mut u.pages[i].words { if w.at == h.at { w.known = true } }
 }
@@ -497,9 +516,9 @@ fn Uses.tells(mut u: Uses, h: Hover) {
 /// Lo que ha dicho el servidor de un texto: de uno de los que se le pregunta, o de los que conserva, que otros
 /// cambian. Que no pudo leer el que iba estropeado no es ninguna noticia.
 fn Uses.judge(mut u: Uses, c: Check) {
-    if c.rev != ONLY { return }
+    if c.rev != u.version(c.path) { return }
     let flaws: Vec<Flaw> = []
-    for m in c.marks { if !m.advice { flaws.push(Flaw { line: m.from.line, col: m.from.col, text: m.text.clone() }) } }
+    for m in c.marks { if !m.advice { flaws.push(Flaw { line: m.from.line, col: m.from.col, to: m.to, text: m.text.clone() }) } }
     u.flaws.retain { it => !same_path(it.0, c.path) }
     if !flaws.is_empty() { u.flaws.push((c.path.clone(), move flaws)) }
 }
@@ -837,8 +856,24 @@ fn Uses.step(mut u: Uses, mut s: Search, mut scout: Server, l: Lang, now: u64) -
         u.load = 0
         u.sent = false
         if !u.said { u.held = 0 }
+        if std.mem.take(mut u.extract) is .Some(e) { e.ready = false; u.extract = .Some(move e) }
+        if std.mem.take(mut u.quest) is .Some(q) {
+            q.had.clear()
+            q.ready = false
+            u.quest = .Some(move q)
+        }
     }
     if !scout.client.roomy() { return .Wait(scout.wake()) }
+    if std.mem.take(mut u.extract) is .Some(e) {
+        let pace = u.step_extract(mut e, mut scout)
+        u.extract = .Some(move e)
+        return pace
+    }
+    if std.mem.take(mut u.quest) is .Some(q) {
+        let pace = u.step_field(mut q, mut s, mut scout)
+        u.quest = .Some(move q)
+        return pace
+    }
     if u.sent {
         // Ha contestado todo lo que había que preguntar de estos textos.
         u.sent = false
@@ -864,6 +899,8 @@ fn Uses.step(mut u: Uses, mut s: Search, mut scout: Server, l: Lang, now: u64) -
                 }
                 .Nowhere => {
                     u.todo.push(Todo { path: u.root.clone(), dir: true })
+                    // Puede ser un campo: eso se sabe de otra manera.
+                    if u.field_here() is .Some(q) { u.quest = .Some(move q); return .On(false) }
                     return u.settle_for(.Alike, mut s, mut scout)
                 }
             }
@@ -898,11 +935,11 @@ fn Uses.step(mut u: Uses, mut s: Search, mut scout: Server, l: Lang, now: u64) -
         u.handful()
     }
     if u.give.len() > 0 {
-        let (path, text, rev) = u.give.pop() catch { NotFound {} => return .Done }
-        scout.tell(path, text, rev)
+        u.hand(mut scout)
         s.looked = std.num.max<u64>(s.looked, u.past + u.held.saturating_sub(std.num.max<u64>(u.give.len(), 1)))
         if u.give.len() > 0 { return .On(true) }
     }
+    let _ = scout.open_up()
     u.has_own = true
     for i in 0..u.held {
         let page = u.pages[i]
@@ -914,6 +951,23 @@ fn Uses.step(mut u: Uses, mut s: Search, mut scout: Server, l: Lang, now: u64) -
     }
     u.sent = true
     .On(false)
+}
+
+/// Le da al servidor los siguientes textos que hay para él. En vez de estropear el primero, se le impide leer el
+/// proyecto hasta que los tiene todos, que es mucho más rápido, si este Blood se deja.
+fn Uses.hand(mut u: Uses, mut scout: Server) needs { std.sys.Fs } {
+    while u.give.len() > 0 && scout.client.roomy() {
+        let (path, text, rev) = u.give.pop() catch { NotFound {} => return }
+        if text == SPOIL {
+            if scout.is_shut() { continue }
+            if scout.open_up() || scout.close_off(path) {
+                u.give.push((move path, move text, rev))
+                return
+            }
+        }
+        u.flaws.retain { it => !same_path(it.0, path) }
+        scout.tell(path, text, rev)
+    }
 }
 
 /// No se sabe nada de lo que hay en él, ni siquiera de lo que seguro que es algo.
@@ -982,6 +1036,7 @@ pub fn seek_uses(mut app: App, mut scout: Server, now: u64) -> bool needs { std.
         scout.aim(.None)
         return false
     }
+    if u.extract is .Some(_) { return seek_extract(mut app, move u, mut scout, now) }
     let .Some(s) = std.mem.take(mut app.search) else {
         scout.aim(.None)
         return false

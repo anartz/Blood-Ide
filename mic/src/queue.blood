@@ -1,0 +1,110 @@
+/// Windows and Mac: blocks of memory that the system fills one after another, always in the same order, giving notice
+/// of each. Both do it alike, so what differs is only how a block is known to be full and how it is given back.
+///
+/// The blocks are outside what Blood keeps, where nothing moves them: here they are only their address.
+namespace mic
+
+/// How many blocks there are, of 50 ms: together, the five seconds that wait for whoever does not read.
+priv const BLOCKS: u64 = 100
+priv const A_SECOND: u32 = 20
+pub extern service Memory {
+    priv fn calloc(n: u64, size: u64) -> u64 = "calloc"
+    priv fn free(at: u64) = "free"
+    priv fn copy_sound(@ptr mut to: [i16], from: u64, bytes: u64) -> u64 = "memcpy"
+    priv fn copy_words(@ptr mut to: [u32], from: u64, bytes: u64) -> u64 = "memcpy"
+    priv fn copy_words_out(to: u64, @ptr from: [u32], bytes: u64) -> u64 = "memcpy"
+    priv fn copy_addresses(@ptr mut to: [u64], from: u64, bytes: u64) -> u64 = "memcpy"
+    priv fn copy_addresses_out(to: u64, @ptr from: [u64], bytes: u64) -> u64 = "memcpy"
+}
+
+priv struct Queue {
+    rate: u32
+    /// What the system calls the microphone, and what it gives notice with.
+    device: u64
+    notice: u64
+    /// What describes each block to the system.
+    blocks: Vec<u64>
+    /// All that was asked for at once, to give it back. 0 if it is the system's.
+    memory: u64
+    /// Which block comes next and, if it is already full, what is left to read of it: from where, and how many bytes.
+    turn: u64
+    from: u64
+    left: u64
+    /// Since when nothing comes, if it does not.
+    quiet: Option<u64>
+    /// Whether the person has let this program listen. Until they do, what comes is silence.
+    answered: bool
+}
+
+priv fn queue_read(mut q: Queue, mut to: [i16], ms: u64) -> u64 needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
+    let until = end_of(ms)
+    let n: u64 = 0
+    while n < to.len() {
+        if q.left == 0 && !q.next(if n == 0 { until } else { 0 })? { break }
+        let some = std.num.min<u64>(to.len() - n, q.left / 2)
+        Memory.copy_sound(mut to[n..n + some], q.from, some * 2)
+        n += some
+        q.from += some * 2
+        q.left -= some * 2
+        if q.left < 2 { q.give_back()? }
+    }
+    n
+}
+
+/// Waits for the next block to be full, until that time. False if it is not.
+priv fn Queue.next(mut q: Queue, until: u64) -> bool needs { Memory, Winmm, CoreAudio, std.sys.Clock } fails { Error } {
+    loop {
+        if !q.answered { q.hear_answer()? }
+        let now = std.sys.Clock.now()
+        let wait = if now < until { until - now } else { 0 }
+        let full = is_full(mut q, wait)
+        if full {
+            q.quiet = .None
+            if q.left >= 2 { return true }
+            // It came back empty: it is of no use, but its turn has gone.
+            q.give_back()?
+            continue
+        }
+        let since = q.quiet ?? now
+        q.quiet = .Some(since)
+        if std.sys.Clock.now() - since > GONE_NS {
+            // Unless it is that the person has not answered yet.
+            if q.answered { fail .Lost }
+            q.quiet = .None
+        }
+        if std.sys.Clock.now() >= until { return false }
+    }
+}
+
+/// Gives back to the system the block that has been read, so that it fills it again.
+priv fn Queue.give_back(mut q: Queue) needs { Memory, Winmm, CoreAudio } fails { Error } {
+    let block = q.blocks[q.turn]
+    q.left = 0
+    q.turn = (q.turn + 1) % BLOCKS
+    if std.os.target() is .Windows { if Winmm.add(q.device, block, HEADER) != 0 { fail .Lost } }
+    if std.os.target() is .MacOs { if CoreAudio.enqueue(q.device, block, 0, 0) != 0 { fail .Lost } }
+}
+
+// Each system by its name, never "and if not, the other": what is left for a third would ask its linker for functions
+// that it does not have.
+priv fn is_full(mut q: Queue, ns: u64) -> bool needs { Memory, Winmm, CoreAudio } {
+    if std.os.target() is .Windows { return windows_full(mut q, ns) }
+    if std.os.target() is .MacOs { return mac_full(mut q, ns) }
+    false
+}
+
+/// Whether the person has answered at last. If they said yes it is opened again, in case what was opened before they did
+/// stayed deaf.
+priv fn Queue.hear_answer(mut q: Queue) needs { CoreAudio } fails { Error } {
+    if std.os.target() is .MacOs {
+        if !mac_asked()? { return }
+        let fresh = mac_open(q.rate)?
+        mac_close(q)
+        q = fresh
+    }
+}
+
+priv fn queue_close(move q: Queue) needs { Memory, Winmm, CoreAudio } {
+    if std.os.target() is .Windows { windows_close(q) }
+    if std.os.target() is .MacOs { mac_close(q) }
+}

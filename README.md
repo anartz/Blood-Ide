@@ -116,6 +116,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
 | Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
 | Mayús+F2 | Cambiar el nombre en todo el proyecto. Ctrl+Z lo deshace en todos los archivos |
+| Ctrl+Mayús+R | Sacar lo seleccionado a una función aparte |
 | Alt+← | Volver (Ctrl+- en un Mac) |
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
@@ -157,8 +158,14 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   fuera los archivos ocultos, los enlaces y lo que no es texto, y se para en 5000 resultados.
 - Cambiar un nombre (Mayús+F2) lo cambia donde es ese y en ningún otro sitio, ni en los comentarios ni en
   los textos. Antes de tocar nada, Blood lee el proyecto como quedaría: si el nombre nuevo ya es otra cosa
-  ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. Lo que una estructura lleva dentro
-  todavía no se puede cambiar: Blood no dice dónde se usa.
+  ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. También se puede cambiar lo que lleva
+  dentro una estructura o un caso de un enum, y Mayús+F12 encuentra dónde se usa. Para eso hay que preguntarle
+  más a Blood: en un proyecto tan grande como Fleam tarda hasta un minuto.
+- Ctrl+Mayús+R saca lo seleccionado a una función aparte, debajo de la que lo tenía: instrucciones enteras, o
+  un valor en mitad de una. Fleam averigua qué hay que darle, qué devuelve, qué necesita y cómo puede fallar,
+  y deja la llamada en su sitio. Solo lo hace si Blood no encuentra nada mal en el resultado; si no se puede, o
+  no haría lo mismo, como con un `break` de un bucle que se queda fuera, no se cambia nada y dice por qué.
+  Ctrl+Z lo deshace de una vez.
 - Al escribir, una lista sugiere palabras clave, palabras de tus archivos, lo que define tu proyecto y
   lo que ofrece la biblioteca de Blood. ↑ y ↓ eligen, Tab acepta (Intro también, una vez elegido) y Esc
   cierra la lista.
@@ -315,7 +322,9 @@ El código del IDE está en `ide/`:
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
 | `uses.blood` | Dónde se usa un nombre, que se lo pregunta a un servidor de lenguaje propio |
+| `fields.blood` | Dónde se usa lo que una estructura lleva dentro, que Blood no dice por sí solo |
 | `rename.blood` | Cambiar un nombre allí donde se usa, cuando Blood ha visto que se puede |
+| `extract.blood` | Sacar lo seleccionado a una función aparte |
 | `sweep.blood` | Un cambio en muchos archivos a la vez, hecho y deshecho en todos o en ninguno |
 | `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
@@ -357,9 +366,10 @@ El código del IDE está en `ide/`:
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
 
-`voice/` oye el micrófono de cada sistema y `phonema/` pasa a palabras lo que oye: lo hace un programa aparte, que es el propio
-Fleam arrancado con `--voice`, para que la ventana no espere nunca. `phonema/` sale de
-[Phonema](https://github.com/tedin7/phonema).
+`mic/` oye el micrófono de cada sistema, `phonema/` pasa a palabras lo que oye y `voice/` los junta: lo hace un programa aparte, que es
+el propio Fleam arrancado con `--voice`, para que la ventana no espere nunca. `mic/` es una copia de
+[drivers-de-microfono-en-blood](https://github.com/anartz/drivers-de-microfono-en-blood), que puede usar cualquier programa en Blood, y
+`phonema/` sale de [Phonema](https://github.com/tedin7/phonema).
 
 Lo que construye Fleam también está escrito en Blood: es el programa de `forge/`, que `scripts/setup.sh`
 deja en `bin/forge`. Blood genera desde Linux el código para los otros sistemas y allí basta con clang
@@ -414,5 +424,5 @@ distribuyes, con cambios o sin ellos:
 Los paquetes de Blood que trae `forge library`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
 (`licencias/blood`).
 
-`phonema/` es de Phonema Contributors, también con la licencia MIT (`licencias/phonema`). La voz que se puede descargar es la
+`mic/` también tiene la licencia MIT (`licencias/mic`), igual que `phonema/`, de Phonema Contributors (`licencias/phonema`). La voz que se puede descargar es la
 de [Chiaro](https://github.com/tedin7/chiaro), hecha a partir de Whisper, de OpenAI, las dos MIT.
