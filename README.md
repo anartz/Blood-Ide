@@ -230,7 +230,7 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
   de un tipo de la biblioteca de Blood que Fleam no conoce.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
   igual. Lo dice.
-- Abrir en el depurador de Windows una lista de estructuras tuyas: dice cuántas tiene.
+- Abrir en el depurador de Windows una lista de estructuras tuyas, de enums o de `Option`: dice cuántos tiene.
 
 ## Desarrollo
 

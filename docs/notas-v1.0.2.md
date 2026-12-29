@@ -37,7 +37,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - Claude Agent has been tried with a real account, on Linux. On Windows and on an Intel Mac, without one: that it starts, and tells how to sign in. Codex, Gemini CLI and OpenCode, with their own programs but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Blood-Ide/issues).
 - On a Mac, debugging needs Xcode 16 or its command line tools, version 16 or later.
 - The debugger does not show the variable of a `for` that goes through texts or structures: Blood does not describe it to debuggers yet. Nor does it open an `Option` or an enum that has itself inside, or a type of Blood's library that Fleam does not know.
-- On Windows, a list of your own structures only says how many it has. Lists of numbers and of texts open.
+- On Windows, a list of your own structures, of enums or of `Option`s only says how many it has. Lists of numbers and of texts open. There the debugger only gives the names of the types: if one of yours has the name of one of a library, what is inside an `Option` of that one may be shown as if it were yours.
 - On Mac, the debugger cannot tell apart two types with the same name, and to it all tuples have the same one. It says so.
 - On Windows, LLDB itself can get stuck in the middle of a step, very rarely, and mostly with the computer very busy. LLVM has already put it right in its code, but no released version has it yet.
 - LLDB reads your own `~/.lldbinit`, as it always does. Files of that kind that a project brings are not run.
@@ -83,7 +83,7 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan firma digital,
 - Claude Agent se ha probado con una cuenta de verdad, en Linux. En Windows y en un Mac con Intel, sin cuenta: que arranca, y que dice cómo iniciar sesión. Codex, Gemini CLI y OpenCode, con sus propios programas pero sin cuenta; los demás, solo con el protocolo. Si el tuyo hace algo raro, [cuéntalo](https://github.com/anartz/Blood-Ide/issues), por favor.
 - En un Mac, depurar necesita Xcode 16 o sus herramientas de línea de comandos, versión 16 o posterior.
 - El depurador no enseña la variable de un `for` que recorre textos o estructuras: Blood aún no se la describe a los depuradores. Tampoco abre un `Option` o un enum que se tenga a sí mismo dentro, o un tipo de la biblioteca de Blood que Fleam no conozca.
-- En Windows, una lista de estructuras tuyas solo dice cuántas tiene. Las de números y textos sí se abren.
+- En Windows, una lista de estructuras tuyas, de enums o de `Option` solo dice cuántos tiene. Las de números y textos sí se abren. Ahí el depurador solo da los nombres de los tipos: si uno tuyo se llama como otro de una biblioteca, lo que hay dentro de un `Option` de ese otro puede salir como si fuera del tuyo.
 - En Mac, el depurador no distingue dos tipos con el mismo nombre, y para él todas las tuplas se llaman igual. Lo dice.
 - En Windows, el propio LLDB puede quedarse atascado a mitad de un paso, muy rara vez, y sobre todo con el equipo muy cargado. LLVM ya lo ha corregido en su código, pero todavía no hay ninguna versión publicada que lo lleve.
 - LLDB lee tu propio `~/.lldbinit`, como siempre hace. Los archivos de ese tipo que traiga un proyecto no se ejecutan.
