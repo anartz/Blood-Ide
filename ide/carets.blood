@@ -1,0 +1,385 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Several cursors at once: what is written, erased or moved is so at each of them, and is undone as one thing.
+///
+/// `Buffer.caret` is the one the rest of the editor goes by, and `Buffer.more` has the others. What is done at every
+/// cursor is what is done at one, over and over (`Doc.at_each`): meanwhile all of them are in `more`, where each change
+/// of the text moves them. Whatever knows nothing of several cursors, and moves the cursor or changes the text, leaves
+/// only one.
+namespace ide
+
+const MOST_CARETS: u64 = 1000
+
+/// A cursor and the other end of what it has selected, and the column that the arrows remember.
+@derive(Copy, Eq, Show)
+pub struct Caret { at: Pos, anchor: Pos, goal: Option<u64> = .None }
+
+fn Caret.reach(c: Caret) -> (Pos, Pos) { if c.at.before(c.anchor) { (c.at, c.anchor) } else { (c.anchor, c.at) } }
+
+fn Buffer.main_caret(b: Buffer) -> Caret { Caret { at: b.caret, anchor: b.anchor, goal: b.goal } }
+
+fn Buffer.take_caret(mut b: Buffer, c: Caret) {
+    b.caret = c.at
+    b.anchor = c.anchor
+    b.goal = c.goal
+}
+
+/// All the cursors, the main one first.
+fn Buffer.carets(b: Buffer) -> Vec<Caret> {
+    let out = [b.main_caret()]
+    for c in b.more { out.push(c) }
+    out
+}
+
+/// How many cursors there are.
+pub fn Buffer.caret_count(b: Buffer) -> u64 { b.more.len() + 1 }
+
+/// Leaves only the main cursor, unless it is each of them that is being seen to.
+fn Buffer.only_one(mut b: Buffer) { if !b.at_all && b.more.len() > 0 { b.more.clear() } }
+
+/// Leaves these cursors, in the order of the text, of which `main` is the main one. Those that have run into each
+/// other are one.
+fn Buffer.leave(mut b: Buffer, move all: Vec<Caret>, main: u64) {
+    let order: Vec<(Caret, bool)> = []
+    for i in 0..all.len() { order.push((all[i], i == main)) }
+    order.sort_by({ x, y =>
+        let (a, z) = (x.0.reach().0, y.0.reach().0)
+        if a.before(z) { .Less } else if z.before(a) { .Greater } else { .Equal }
+    })
+    let kept: Vec<(Caret, bool)> = []
+    for (c, is_main) in order {
+        let n = kept.len()
+        if n > 0 {
+            let (had, had_main) = kept[n - 1]
+            let (_, end) = had.reach()
+            let (from, to) = c.reach()
+            if from.before(end) || (from == end && (had.at == had.anchor || c.at == c.anchor)) {
+                let (first, _) = had.reach()
+                let last = if end.before(to) { to } else { end }
+                // It goes on in the direction of the one that has something selected.
+                let back = if had.at == had.anchor { c.at.before(c.anchor) } else { had.at.before(had.anchor) }
+                kept[n - 1] = (if back { Caret { at: first, anchor: last } } else { Caret { at: last, anchor: first, goal: if first == last { had.goal } else { .None } } }, had_main || is_main)
+                continue
+            }
+        }
+        kept.push((c, is_main))
+    }
+    b.more.clear()
+    for (c, is_main) in kept { if is_main { b.take_caret(c) } else { b.more.push(c) } }
+}
+
+/// Before a change of the text, or after it: where the others are then.
+fn Buffer.move_more(mut b: Buffer, from: Pos, to: Pos, end: Pos) {
+    if !b.at_all { b.more.clear(); return }
+    for i in 0..b.more.len() {
+        let c = b.more[i]
+        b.more[i] = Caret { at: b.clamp(c.at.moved(from, to, end)), anchor: b.clamp(c.anchor.moved(from, to, end)), goal: c.goal }
+    }
+}
+
+/// What it takes to do something at all the cursors: them, in the order of the text, which one is the main one, how they
+/// were before, main first, and how long the history was. `run` if what was written before was being written still.
+struct Round { all: Vec<Caret>, main: u64, before: Vec<Caret>, undone: u64, run: bool }
+
+fn Buffer.begin(mut b: Buffer) -> Round {
+    let before = b.carets()
+    let at = b.main_caret()
+    let all = before.clone()
+    all.sort_by({ x, y =>
+        let (a, z) = (x.reach().0, y.reach().0)
+        if a.before(z) { .Less } else if z.before(a) { .Greater } else { .Equal }
+    })
+    let main: u64 = 0
+    for i in 0..all.len() { if all[i] == at { main = i } }
+    b.more = all.clone()
+    b.at_all = true
+    Round { all: move all, main, before: move before, undone: b.undo.len(), run: !b.sealed }
+}
+
+/// Makes one step of all that was changed since, and part of the last one if it is more of the same being written.
+fn Buffer.finish(mut b: Buffer, r: Round, more_of_it: bool) {
+    b.at_all = false
+    let all = std.mem.take(mut b.more)
+    b.leave(move all, r.main)
+    let n = b.undo.len()
+    if n <= r.undone { return }
+    let group = b.undo[r.undone].group
+    let same = !(group is .Single)
+    for i in r.undone..n { if b.undo[i].group != group { same = false } }
+    let last = if r.undone > 0 { b.undo[r.undone - 1].step } else { 0 }
+    let joined = more_of_it && r.run && same && last != 0 && b.undo[r.undone - 1].group == group
+    if !joined { b.steps += 1 }
+    let step = if joined { last } else { b.steps }
+    for i in r.undone..n { b.undo[i].step = step }
+    b.undo[r.undone].before = r.before.clone()
+    b.undo[n - 1].after = b.carets()
+    b.sealed = !same
+}
+
+/// Does something at each cursor, in the order of the text; it is told which one it is. `more_of_it` if, being the same
+/// as before, both are undone at once.
+fn Doc.at_each(mut d: Doc, more_of_it: bool, act: (mut Doc, u64) -> ()) {
+    d.buf.gather()
+    if d.buf.more.is_empty() { act(mut d, 0); return }
+    let r = d.buf.begin()
+    for k in 0..r.all.len() {
+        d.buf.take_caret(d.buf.more[k])
+        d.buf.sealed = true
+        act(mut d, k)
+        d.buf.more[k] = d.buf.main_caret()
+    }
+    d.buf.finish(r, more_of_it)
+}
+
+/// The lines of the cursors, those that go together at once, in order.
+fn rows_held(all: Vec<Caret>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for c in all {
+        let (from, to) = c.reach()
+        let last = if to.line > from.line && to.col == 0 { to.line - 1 } else { to.line }
+        let n = out.len()
+        if n > 0 && from.line <= out[n - 1].1 + 1 { out[n - 1].1 = std.num.max<u64>(out[n - 1].1, last) } else { out.push((from.line, last)) }
+    }
+    out
+}
+
+/// What is done with whole lines.
+@derive(Copy, Eq)
+enum Rows { Carry { down: bool }, Double { down: bool }, Drop, Shift { right: bool } }
+
+/// Does something with the lines of all the cursors. `sign` is what starts a comment, and then it is that.
+fn Buffer.by_rows(mut b: Buffer, how: Option<Rows>, sign: str) {
+    b.gather()
+    if b.more.is_empty() {
+        match how {
+            .Some(.Carry { down }) => b.carry(down)
+            .Some(.Double { down }) => b.double(down)
+            .Some(.Drop) => b.drop_lines()
+            .Some(.Shift { right }) => if right { b.indent() } else { b.dedent() }
+            .None => b.comment(sign)
+        }
+        return
+    }
+    let r = b.begin()
+    let groups = rows_held(r.all)
+    // What changes how many lines there are, or goes down, from the last to the first.
+    let back = !(how is .Some(.Carry { down: false }))
+    for i in 0..groups.len() {
+        let (first, last) = groups[if back { groups.len() - 1 - i } else { i }]
+        let among: Vec<(u64, Caret)> = []
+        for k in 0..b.more.len() { if b.more[k].at.line >= first && b.more[k].at.line <= last + 1 && b.more[k].reach().0.line <= last { among.push((k, b.more[k])) } }
+        let old: Vec<str> = []
+        for line in first..last + 1 { old.push(b.lines[line].clone()) }
+        b.caret = Pos { line: last, col: b.lines[last].len() }
+        b.anchor = Pos { line: first }
+        b.rows = .Some((first, last))
+        b.sealed = true
+        match how {
+            .Some(.Carry { down }) => {
+                let rev = b.rev
+                b.carry(down)
+                if b.rev != rev { for (k, c) in among { b.more[k] = Caret { at: b.beside(c.at, down), anchor: b.beside(c.anchor, down), goal: .None } } }
+            }
+            .Some(.Double { down }) => {
+                b.double(down)
+                let n = if down { last - first + 1 } else { 0 }
+                for (k, c) in among { b.more[k] = Caret { at: Pos { line: c.at.line + n, ..c.at }, anchor: Pos { line: c.anchor.line + n, ..c.anchor }, goal: .None } }
+            }
+            .Some(.Drop) => {
+                if among.is_empty() { continue }
+                let (_, c) = among[0]
+                let goal = visual(old[c.reach().0.line - first], c.reach().0.col)
+                b.drop_lines()
+                let at = Pos { line: b.caret.line, col: col_at(b.lines[b.caret.line], goal) }
+                for (k, _) in among { b.more[k] = Caret { at, anchor: at } }
+            }
+            _ => {
+                if how is .Some(.Shift { right }) { shift_lines(mut b, right) } else { b.comment(sign) }
+                // There are as many lines as before: each cursor stays with its text.
+                for (k, c) in among {
+                    let alone = c.at == c.anchor
+                    b.more[k] = Caret { at: kept_place(c.at, first, old, b, alone, how is .Some(_)), anchor: kept_place(c.anchor, first, old, b, alone, how is .Some(_)) }
+                }
+            }
+        }
+    }
+    b.rows = .None
+    b.finish(r, false)
+}
+
+/// Where a place is after something was put or taken away at the start of its line, or near it.
+priv fn kept_place(p: Pos, first: u64, old: Vec<str>, b: Buffer, alone: bool, whole: bool) -> Pos {
+    if p.line < first || p.line - first >= old.len() { return p }
+    let was = old[p.line - first]
+    let now = b.lines[p.line]
+    if whole { return b.clamp(Pos { line: p.line, col: shifted(p.col, now.len().saturating_sub(was.len()), was.len().saturating_sub(now.len())) }) }
+    let same: u64 = 0
+    while same < was.len() && same < now.len() && was.byte(same) == now.byte(same) { same += 1 }
+    if p.col < same || (p.col == same && !alone) || was == now { return p }
+    let rest = was.len() - p.col
+    b.clamp(Pos { line: p.line, col: std.num.max<u64>(if rest > now.len() { 0 } else { now.len() - rest }, same) })
+}
+
+/// Puts one more cursor, on the line over the first of them or under the last. It is the main one from then on.
+pub fn Buffer.one_more(mut b: Buffer, down: bool) {
+    let all = b.carets()
+    if all.len() >= MOST_CARETS { return }
+    let from = all[0]
+    for c in all { if if down { from.at.before(c.at) } else { c.at.before(from.at) } { from = c } }
+    if if down { from.at.line + 1 >= b.lines.len() } else { from.at.line == 0 } { return }
+    let goal = from.goal ?? visual(b.lines[from.at.line], from.at.col)
+    let line = if down { from.at.line + 1 } else { from.at.line - 1 }
+    let at = Pos { line, col: col_at(b.lines[line], goal) }
+    for i in 0..all.len() { if all[i] == from { all[i].goal = .Some(goal) } }
+    all.push(Caret { at, anchor: at, goal: .Some(goal) })
+    let n = all.len()
+    b.leave(move all, n - 1)
+    b.sealed = true
+}
+
+/// Puts a cursor somewhere, or takes away the one there is, if it is not the only one. Whether it has put it.
+pub fn Buffer.toggle_caret(mut b: Buffer, p: Pos) -> bool {
+    let at = b.clamp(p)
+    let all = b.carets()
+    b.sealed = true
+    for i in 0..all.len() {
+        if all[i].at != at || all[i].anchor != at { continue }
+        if all.len() == 1 { return false }
+        let _ = all.remove(i) catch { NotFound {} => return false }
+        b.leave(move all, 0)
+        return false
+    }
+    if all.len() >= MOST_CARETS { return false }
+    all.push(Caret { at, anchor: at })
+    let n = all.len()
+    b.leave(move all, n - 1)
+    true
+}
+
+/// Goes on selecting with the main cursor, with the others where they are.
+pub fn Buffer.stretch(mut b: Buffer, p: Pos) {
+    b.caret = b.clamp(p)
+    b.goal = .None
+    b.sealed = true
+}
+
+/// Those that have run into each other are one.
+pub fn Buffer.gather(mut b: Buffer) { if b.more.len() > 0 { b.leave(b.carets(), 0) } }
+
+/// Whether what is there is the whole of a name, and not a piece of a longer one.
+fn is_apart(line: str, from: u64, to: u64) -> bool { (from == 0 || !is_word(line.byte(from - 1))) && (to >= line.len() || !is_word(line.byte(to))) }
+
+/// Where the text says the same as `what`, from a place on and up to the end.
+fn Buffer.same_from(b: Buffer, what: str, whole: bool, at: Pos) -> Option<Pos> {
+    let from = at.col
+    for i in at.line..b.lines.len() {
+        let line = b.lines[i]
+        while from + what.len() <= line.len() {
+            let col = std.text.find_from(line, what, from) catch { NotFound {} => break }
+            if !whole || is_apart(line, col, col + what.len()) { return .Some(Pos { line: i, col }) }
+            from = col + 1
+        }
+        from = 0
+    }
+    .None
+}
+
+/// Selects the name at each cursor that has nothing selected. False if there was none to select.
+fn Buffer.select_names(mut b: Buffer) -> bool {
+    let all = b.carets()
+    let any = false
+    for i in 0..all.len() {
+        if all[i].at != all[i].anchor { continue }
+        let line = b.lines[all[i].at.line]
+        let (a, z) = (all[i].at.col, all[i].at.col)
+        while a > 0 && is_word(line.byte(a - 1)) { a -= 1 }
+        while z < line.len() && is_word(line.byte(z)) { z += 1 }
+        if a == z { continue }
+        any = true
+        all[i] = Caret { at: Pos { line: all[i].at.line, col: z }, anchor: Pos { line: all[i].at.line, col: a } }
+    }
+    if any {
+        b.leave(move all, 0)
+        b.sealed = true
+        b.name_at = .Some(b.selection())
+    }
+    any
+}
+
+/// What is selected, if it can be looked for: it is in one line. And whether only whole names count, for it was
+/// selected as one.
+fn Buffer.sought(b: Buffer) -> Option<(str, bool)> {
+    let (from, to) = b.selection()
+    if from == to || from.line != to.line { return .None }
+    .Some((b.slice(from, to), b.name_at == .Some((from, to))))
+}
+
+/// Selects the name at the cursor; or, if there is something selected, also the next place that says the same.
+pub fn Buffer.select_same(mut b: Buffer) {
+    if !b.has_selection() { let _ = b.select_names(); return }
+    let .Some((what, whole)) = b.sought() else { return }
+    let all = b.carets()
+    if all.len() >= MOST_CARETS { return }
+    let (_, at) = b.selection()
+    let round = false
+    loop {
+        let .Some(p) = b.same_from(what, whole, at) else {
+            // From the start again, once.
+            if round { return }
+            round = true
+            at = Pos {}
+            continue
+        }
+        let end = Pos { line: p.line, col: p.col + what.len() }
+        let had = all.any({ c => let (from, to) = c.reach(); from.before(end) && p.before(to) })
+        if had {
+            at = Pos { line: p.line, col: p.col + 1 }
+            continue
+        }
+        all.push(Caret { at: end, anchor: p })
+        let n = all.len()
+        b.leave(move all, n - 1)
+        b.sealed = true
+        if whole { b.name_at = .Some((p, end)) }
+        return
+    }
+}
+
+/// Selects all the places that say the same as what is selected, or as the name at the cursor.
+pub fn Buffer.select_all_same(mut b: Buffer) {
+    if !b.has_selection() && !b.select_names() { return }
+    let .Some((what, whole)) = b.sought() else { return }
+    let main = b.main_caret()
+    let all: Vec<Caret> = [main]
+    let at = Pos {}
+    while all.len() < MOST_CARETS {
+        let .Some(p) = b.same_from(what, whole, at) else { break }
+        let end = Pos { line: p.line, col: p.col + what.len() }
+        at = end
+        let (from, to) = main.reach()
+        if !(from.before(end) && p.before(to)) { all.push(Caret { at: end, anchor: p }) }
+    }
+    b.leave(move all, 0)
+    b.sealed = true
+}
+
+/// What all the cursors have selected, a line for each in the order of the text.
+pub fn Buffer.selected_all(b: Buffer) -> str {
+    if b.more.is_empty() { return b.selected() }
+    let all: Vec<(Pos, Pos)> = []
+    for c in b.carets() { if c.at != c.anchor { all.push(c.reach()) } }
+    all.sort_by({ x, y => if x.0.before(y.0) { .Less } else if y.0.before(x.0) { .Greater } else { .Equal } })
+    let out: Vec<str> = []
+    for (from, to) in all { out.push(b.slice(from, to)) }
+    std.text.join(out, "\n")
+}
+
+/// Writes what comes from the clipboard. If it has a line for each cursor, each gets its own.
+fn Doc.paste(mut d: Doc, text: str) {
+    let parts = text.split("\n")
+    let shared = parts.len() == d.buf.caret_count() && parts.len() > 1
+    d.at_each(false, { mut d, k => if shared { d.buf.insert(parts[k]) } else { d.buf.insert(text) } })
+}
+
+/// Whether some cursor has more than one line selected.
+fn Buffer.selects_lines(b: Buffer) -> bool { b.caret.line != b.anchor.line || b.more.any({ c => c.at.line != c.anchor.line }) }
