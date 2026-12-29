@@ -118,6 +118,8 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Space | Suggest what to write (it also happens as you type) |
 | Tab | Accept the suggestion |
 | Ctrl+2, Ctrl+1 | Go to the half of the code on the right, splitting it if it is whole, or to the one on the left |
+| Ctrl+J | Open the terminal, or go to it; again, back to the code |
+| Ctrl+Shift+G | What has changed since the last commit, to commit and push it (⌃⇧G on a Mac) |
 | Ctrl+Shift+A | Open the assistant, or go to it |
 | Ctrl+, | Settings |
 | Ctrl+Q | Quit |
@@ -184,9 +186,34 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
   Click it to see what there was before and, if you want, to put it back, which Ctrl+Z undoes. Fleam reads
-  this from git's own files and never starts git, so it does not matter whether it is installed.
+  this from git's own files, without starting git, so it does not matter whether it is installed.
 - Each test has a triangle in the margin, and a click runs that one alone. It turns green or red as the test
   comes out, also with F8, until you change the code.
+
+### The terminal, and git
+
+“Terminal”, under the code, or Ctrl+J, opens your own shell in the folder of the project: the one `SHELL` says on
+Linux and Mac, and PowerShell on Windows. To use another, set the variable `FLEAM_SHELL` to its path.
+
+- The keys go to what runs in it, Ctrl+C included. Ctrl+Shift+C copies what is selected and Ctrl+Shift+V pastes;
+  on a Mac, ⌘C and ⌘V.
+- The wheel goes back over the last 5000 lines. Two clicks select a word or a path, and three, the line. If the
+  program listens to the mouse, as `vim` can, the mouse is for it, unless you hold Shift.
+- Ctrl and a click on a path with its line, like `main.blood:4:8`, opens it there.
+- Drag the upper edge of the panel to make it taller. “Close the terminal”, or `exit`, ends it, and so does
+  closing Fleam.
+
+“Changes”, or Ctrl+Shift+G, lists what is not in the last commit. Tick what goes in the next one, write what it is
+and press Enter, “Commit” or “Commit and push”.
+
+- It is the `git` that you have installed that does it, with your settings, and Fleam starts it only when you open
+  that list. What git says shows in the output.
+- What is ticked goes as it is on the disk, and Fleam saves your files first. At first everything is ticked or, if
+  you had already told git what goes (`git add`), only that. What you leave out stays as it was.
+- A file with a conflict only goes if you tick it, and not while it has both versions in it.
+- The first time, a branch is sent to `origin` or, if there is none, to the first place that git knows. If git asks for
+  a name or a password, you are taken to where to write it, and a password is not shown. Fleam does not keep it.
+- To bring what others have sent, change branch or anything else, there is the terminal.
 
 ### With an assistant
 
@@ -288,6 +315,9 @@ The IDE's code is in `ide/`:
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
 | `grid.blood` | The tables that the assistant writes |
 | `app.blood` | Window state and appearance |
+| `shell.blood`, `shell_view.blood` | The terminal in the panel below |
+| `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
+| `changes.blood` | What has changed since the last commit, committing it and sending it |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | What each system does its own way |

@@ -119,6 +119,8 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Espacio | Sugerir qué escribir (también sale solo al escribir) |
 | Tab | Aceptar la sugerencia |
 | Ctrl+2, Ctrl+1 | Ir a la mitad derecha del código, partiéndolo si está entero, o a la izquierda |
+| Ctrl+J | Abrir el terminal, o ir a él; otra vez, de vuelta al código |
+| Ctrl+Mayús+G | Lo que ha cambiado desde el último commit, para hacer commit y push (⌃⇧G en un Mac) |
 | Ctrl+Mayús+A | Abrir el asistente, o ir a él |
 | Ctrl+, | Ajustes |
 | Ctrl+Q | Salir |
@@ -190,9 +192,34 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   ellas para darle más sitio a una.
 - En una carpeta que lleva git, una marca junto al número de una línea dice que ha cambiado desde el último
   commit. Púlsala para ver qué había antes y, si quieres, devolverlo, que Ctrl+Z lo deshace. Fleam lo lee de
-  los archivos del propio git y nunca lo arranca, así que da igual si está instalado.
+  los archivos del propio git, sin arrancarlo, así que da igual si está instalado.
 - Cada prueba tiene un triángulo en el margen, y un clic ejecuta esa sola. Se pone verde o rojo según salga
   la prueba, también con F8, hasta que cambies el código.
+
+### El terminal, y git
+
+«Terminal», debajo del código, o Ctrl+J, abre tu propio intérprete de órdenes en la carpeta del proyecto: el que
+dice `SHELL` en Linux y Mac, y PowerShell en Windows. Para usar otro, pon su ruta en la variable `FLEAM_SHELL`.
+
+- Las teclas van a lo que esté en marcha en él, Ctrl+C incluida. Ctrl+Mayús+C copia lo seleccionado y
+  Ctrl+Mayús+V pega; en un Mac, ⌘C y ⌘V.
+- Con la rueda vuelves a las últimas 5000 líneas. Dos clics seleccionan una palabra o una ruta, y tres, la línea.
+  Si el programa atiende al ratón, como puede hacer `vim`, el ratón es para él, salvo con Mayús pulsada.
+- Ctrl y un clic en una ruta con su línea, como `main.blood:4:8`, la abre ahí.
+- Arrastra el borde de arriba del panel para hacerlo más alto. «Cerrar el terminal», o `exit`, acaba con él, y
+  cerrar Fleam también.
+
+«Cambios», o Ctrl+Mayús+G, enseña lo que no está en el último commit. Marca lo que va en el siguiente, escribe qué
+es y pulsa Intro, «Commit» o «Commit y push».
+
+- Lo hace el `git` que tienes instalado, con tus ajustes, y Fleam solo lo arranca cuando abres esa lista. Lo que
+  dice git sale en la salida.
+- Lo marcado va como está en el disco, y Fleam guarda antes tus archivos. Al principio está marcado todo o, si ya
+  le habías dicho a git qué va (`git add`), solo eso. Lo que dejas fuera se queda como estaba.
+- Un archivo con un conflicto solo va si lo marcas, y no mientras tenga dentro las dos versiones.
+- La primera vez, una rama se envía a `origin` o, si no lo hay, al primer sitio que conozca git. Si git pide un
+  nombre o una contraseña, te lleva a donde se escribe, y la contraseña no se ve. Fleam no la guarda.
+- Para traer lo que han enviado otros, cambiar de rama o cualquier otra cosa, está el terminal.
 
 ### Con un asistente
 
@@ -295,6 +322,9 @@ El código del IDE está en `ide/`:
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
 | `grid.blood` | Las tablas que escribe el asistente |
 | `app.blood` | Estado de la ventana y su aspecto |
+| `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
+| `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
+| `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
