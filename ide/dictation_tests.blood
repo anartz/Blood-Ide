@@ -1,0 +1,212 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Speaking to the assistant: what is seen while it listens, what becomes of what it hears, and that nothing is
+/// heard that is not seen to be heard. Who listens is a made-up program that answers as this one does.
+namespace ide
+
+/// It brings what is asked of it, or says that it listens until its input ends and then what is in `words`.
+fn an_ear(root: str) -> str {
+    "#!/bin/sh\necho $$$$ > '${root}/pid'\necho \"$$1\" >> '${root}/asked'\nif [ \"$$1\" = --voice-model ]; then\necho 'got 34000000'\nwhile [ -e '${root}/slow' ]; do sleep 0.01; done\nmkdir -p \"$$2\"\ndd if=/dev/null of=\"$$2/voice-small.phnz\" bs=1 seek=90860637 2>/dev/null\necho ready\nexit 0\nfi\nif [ -e '${root}/deaf' ]; then cat '${root}/deaf'; exit 0; fi\necho on\necho 'loud 40'\ncat > /dev/null\necho busy\ncat '${root}/words'\n"
+}
+
+/// Somebody to speak to, with that program to listen.
+fn hearing(root: str) -> App needs { std.sys.Fs } {
+    let app = talking(root)
+    app.with_chat { mut c => { let _ = hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#) } }
+    app.parley.voice.program = join(root, "bin/ear")
+    app.parley.voice.dir = join(root, "new/voice")
+    app
+}
+
+/// Sees to the voice until `done`, for at most ten seconds.
+fn wait_ear(mut app: App, mut aide: Aide, done: App -> bool from { done }) -> bool needs { std.sys.Clock, std.sys.Fs, std.sys.Process } {
+    let begun = std.sys.Clock.now()
+    while std.sys.Clock.now() - begun < 10000000000 {
+        tend_voice(mut app, mut aide, std.sys.Clock.now())
+        if done(app) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// What a screen reader finds in the window.
+fn window_says(app: App, w: f32 = 1180.0, h: f32 = 760.0) -> str needs { ui.WindowHost } {
+    let s = ui.Scene.open<Msg>(1024, w, h)
+    let sh = ui.FakeShell {}
+    let _ = s.step_with(app, mut sh, ui.OutlineText {}, draw)
+    let nodes: Vec<ui.engine.A11yNode> = []
+    let gone: Vec<u64> = []
+    let text: Vec<u8> = []
+    let _ = s.a11y.pack_full(mut nodes, mut gone, mut text)
+    std.text.from_utf8_lossy(text)
+}
+
+test "voice: it is brought once, if it is wanted, and then what is said is written to be read over" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = std.sys.Fs.resolve(t.path())?
+        put_program(join(root, "bin/ear"), an_ear(root))?
+        std.sys.write_text(join(root, "words"), "text Añade una prueba.\n")?
+        let app = hearing(root)
+        let aide = Aide.new()
+        defer Aide.stop(move aide)
+        assert window_says(app).contains("Speak to the assistant")
+        tell(mut app, .Speak)
+        assert tend_voice(mut app, mut aide, 1) && app.parley.voice.now is .Offer && aide.wake() is .None
+        assert window_says(app).contains("Download the voice") && window_says(app).contains("87 MB")
+        // Not wanted, nothing has been started.
+        tell(mut app, .LeaveVoice)
+        assert tend_voice(mut app, mut aide, 2) && app.parley.voice.now is .Off
+        assert !(std.sys.Fs.exists(join(root, "asked"))?)
+        std.sys.write_text(join(root, "slow"), "")?
+        tell(mut app, .Speak)
+        tend_voice(mut app, mut aide, 3)
+        tell(mut app, .BringVoice)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Bringing(34000000) }
+        assert aide.wake() is .Some(_) && window_says(app).contains("Downloading the voice: 32 of 87 MB")
+        // While it comes, the button does nothing, and it can still be written to.
+        tell(mut app, .Speak)
+        tend_voice(mut app, mut aide, 4)
+        assert app.parley.voice.now is .Bringing(_)
+        std.sys.Fs.remove(join(root, "slow"))?
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+        assert window_says(app).contains("The voice is ready") && !app.parley.voice.bad && aide.wake() is .None
+        tell(mut app, .Speak)
+        assert wait_ear(mut app, mut aide) { a => if a.parley.voice.now is .Listening { loud, .. } { loud == 40 } else { false } }
+        assert window_says(app).contains("Listening 0:0") && window_says(app).contains("Write what I have said")
+        // What was already written stays, and what would send it ends what is being said.
+        app.parley.field.set("Please: ")
+        tell(mut app, .Say)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+        assert app.parley.field.value == "Please: Añade una prueba." && app.parley.voice.word.is_empty()
+        assert text_in(join(root, "asked")) == "--voice-model\n--voice\n"
+        // Now it does send it.
+        tell(mut app, .Say)
+        assert out_of(mut app).contains("Please: Añade una prueba.") && app.parley.field.value.is_empty()
+        // And it hears again, this time ended with its own button.
+        app.with_chat { mut c => { let _ = hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#) } }
+        tell(mut app, .Speak)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Listening { .. } }
+        let later = std.sys.Clock.now() + 40000000
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.clock > later }
+        assert app.parley.voice.now is .Listening { .. }
+        tell(mut app, .Speak)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+        assert app.parley.field.value == "Añade una prueba."
+    }
+}
+
+test "voice: nothing is heard that is not seen to be heard" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = std.sys.Fs.resolve(t.path())?
+        put_program(join(root, "bin/ear"), an_ear(root))?
+        std.sys.write_text(join(root, "words"), "text Hello.\n")?
+        let aide = Aide.new()
+        defer Aide.stop(move aide)
+        for way in 0..6u64 {
+            let app = hearing(root)
+            if way == 0 {
+                tell(mut app, .Speak)
+                tend_voice(mut app, mut aide, 1)
+                tell(mut app, .BringVoice)
+                assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+            }
+            tell(mut app, .Speak)
+            assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Listening { .. } }
+            let pid = text_in(join(root, "pid")).trim().clone()
+            assert lives(pid)
+            match way {
+                0 => tell(mut app, .Toggle)
+                1 => app.parley.changes = true
+                2 => app.with_chat { mut c => c.end("gone", "gone") }
+                3 => app.parley.part()
+                4 => tell(mut app, .Back)
+                // A question takes the place of what is written: what was said is kept for after it.
+                _ => { app.with_chat { mut c => { let _ = c.say("do it") } }; answered(mut app, MAY_IT) }
+            }
+            if way < 5 {
+                assert tend_voice(mut app, mut aide, std.sys.Clock.now())
+                assert app.parley.voice.now is .Off && dies(pid) && app.parley.field.value.is_empty()
+            } else {
+                assert app.parley.pleas.len() == 1 && wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+                assert app.parley.field.value == "Hello."
+            }
+            // With nobody to speak to, or with a question to answer, it does not begin.
+            if way == 1 || way == 2 || way == 5 {
+                app.parley.voice.press()
+                tend_voice(mut app, mut aide, std.sys.Clock.now())
+                assert app.parley.voice.now is .Off && aide.wake() is .None
+            }
+        }
+    }
+}
+
+test "voice: what goes wrong is told, and it can be tried again" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = std.sys.Fs.resolve(t.path())?
+        put_program(join(root, "bin/ear"), an_ear(root))?
+        let app = hearing(root)
+        let aide = Aide.new()
+        defer Aide.stop(move aide)
+        tell(mut app, .Speak)
+        tend_voice(mut app, mut aide, 1)
+        tell(mut app, .BringVoice)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+        for (says, wanted, bad) in [
+            ("failed library\n", "libpulse0", true), ("failed microphone\n", "No microphone answers", true), ("failed gone\n", "stopped answering", true), ("failed mute\n", "Only silence", true)
+            ("failed room\n", "room for it", true), ("on\nbusy\ntext \n", "No words were heard", false), ("on\nloud 3\n", "stopped answering", true), ("", "stopped answering", true)
+        ] {
+            std.sys.write_text(join(root, "deaf"), says)?
+            tell(mut app, .Speak)
+            assert app.parley.voice.word.is_empty()
+            assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Off }
+            assert window_says(app).contains(wanted) && app.parley.voice.bad == bad && aide.wake() is .None && app.parley.field.value.is_empty()
+        }
+        // It is read and gone.
+        tell(mut app, .Back)
+        assert app.parley.voice.word.is_empty() && !window_says(app).contains("stopped answering")
+        // If what is on the disk is not what it was, it is brought again.
+        std.sys.write_text(join(root, "deaf"), "failed model\n")?
+        tell(mut app, .Speak)
+        assert wait_ear(mut app, mut aide) { a => a.parley.voice.now is .Offer }
+        // A program that cannot be started is told as well.
+        app.parley.voice.program = join(root, "bin/nobody")
+        tell(mut app, .BringVoice)
+        assert tend_voice(mut app, mut aide, 5) && window_says(app).contains("could not be downloaded") && app.parley.voice.now is .Off
+    }
+}
+
+test "voice: it can be drawn in every state and both languages, however small the window is" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for (w, h) in [(1180.0f32, 760.0f32), (760.0, 520.0), (400.0, 200.0), (2400.0, 1300.0)] {
+            for l in [Lang.En, Lang.Es] {
+                for (now, en, es) in [
+                    (Ears.Offer, "Not now", "Ahora no"), (.Bringing(0), "0 of 87 MB", "0 de 87 MB"), (.Bringing(voice.MODEL_BYTES), "87 of 87 MB", "87 de 87 MB"), (.Opening, "Opening", "Abriendo")
+                    (.Listening { since: 5000000000, loud: 100 }, "Listening 1:05", "Escuchando 1:05"), (.Writing, "Writing what", "Escribiendo lo"), (.Off, "Speak to", "Hablar al")
+                ] {
+                    let app = hearing(t.path())
+                    app.lang = l
+                    app.parley.voice.now = now
+                    app.parley.voice.clock = 70000000000
+                    assert h < 520.0 || window_says(app, w, h).contains(l.say(en, es))
+                }
+            }
+        }
+    }
+}
+
+test "voice: how many lines a text takes" {
+    assert said_rows("", 10) == 1 && said_rows("one two", 7) == 1 && said_rows("one two", 6) == 2
+    assert said_rows("añade más", 9) == 1 && said_rows("a b c d e f", 3) == 3 && said_rows("extraordinary", 5) == 1
+    assert megas(0) == 0 && megas(voice.MODEL_BYTES) == 87
+}

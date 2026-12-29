@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What knows how words sound: a file that is brought once, the first time the voice is used, and that stays.
+namespace voice
+
+/// Whisper small, of OpenAI, made smaller by the Chiaro project. Any other bytes are not it.
+pub const MODEL_URL: str = "https://github.com/tedin7/chiaro/releases/download/v1.1.0/ggml-small-qat-hnf2.phnz"
+pub const MODEL_BYTES: u64 = 90860637
+const MODEL_HASH: str = "a05eb8842c58bdca3a6f4da218f125b416ea994d469ded594b9182c5a310d25c"
+pub const MODEL_FILE: str = "voice-small.phnz"
+
+/// Where it is in a folder.
+pub fn model_path(dir: str) -> str { "${dir}${if std.os.windows() { "\\" } else { "/" }}${MODEL_FILE}" }
+
+/// Whether it is there. Only its size is looked at: its bytes were when it was brought.
+pub fn has_model(dir: str) -> bool needs { std.sys.Fs } { length(model_path(dir)) == MODEL_BYTES }
+
+fn length(path: str) -> u64 needs { std.sys.Fs } { match try std.sys.Fs.stat(path) { .Ok(s) => s.len, .Err(_) => 0 } }
+
+/// Bytes, written in hexadecimal.
+fn hex(bytes: [u8]) -> str {
+    let digits = b"0123456789abcdef"
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_byte(digits[(b >> 4).to_u64()]); out.push_byte(digits[(b & 15).to_u64()]) }
+    out.to_str() ?? ""
+}
+
+/// The programs that can bring it, that come with each system, and how each is asked: the first one there is.
+fn carriers(url: str, to: str) -> Vec<(str, Vec<str>)> {
+    [
+        ("curl", ["--fail", "--location", "--silent", "--show-error", "--retry", "3", "--connect-timeout", "20", "--proto", "=https", "--output", to.clone(), url.clone()]),
+        ("wget", ["--quiet", "--tries=3", "--timeout=20", "--https-only", "--output-document=${to}", url.clone()]),
+    ]
+}
+
+/// Brings it to a folder, saying how much there is of it, and leaves it there only if it is exactly the one.
+/// It ends when its input does.
+fn bring(dir: str, url: str, bytes: u64, hash: str, over: std.sync.Atomic<bool>) -> Said needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let whole = model_path(dir)
+    let part = "${whole}.part"
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return .Failed(.NoRoom) }
+    for (program, args) in carriers(url, part) {
+        std.sys.Fs.remove(part) ?? ()
+        let c = std.sys.spawn_io(std.sys.Command { program: program.clone(), args: args.clone(), cwd: dir.clone(), stdout: .Null, stderr: .Null, timeout_ns: 0 }, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { std.sys.IoError { .. } => continue }
+        let end: Option<std.sys.Exit> = .None
+        let known = u64.MAX
+        loop {
+            if over.load(.Acquire) { std.sys.IoChild.abort(move c); std.sys.Fs.remove(part) ?? (); return .Nothing }
+            end = c.wait_within(200000000) catch { std.sys.IoError { .. } => break }
+            let n = length(part)
+            if n != known { known = n; say(.Got(n)) }
+            if end is .Some(_) { break }
+        }
+        std.sys.IoChild.abort(move c)
+        if length(part) != bytes { continue }
+        let got = std.sys.Fs.read(part) catch { std.sys.IoError { .. } => continue }
+        if hex(std.crypto.sha256(got)) != hash { continue }
+        std.sys.Fs.rename(part, whole) catch { std.sys.IoError { .. } => return .Failed(.NoRoom) }
+        return .Ready
+    }
+    std.sys.Fs.remove(part) ?? ()
+    .Failed(.NoModel)
+}

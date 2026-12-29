@@ -1,0 +1,538 @@
+namespace phonema
+
+pub const SAMPLE_RATE: u64 = 16000
+pub const N_FFT: u64 = 400
+pub const HOP_LENGTH: u64 = 160
+pub const N_FRAMES: u64 = 3000
+pub const CHUNK_SAMPLES: u64 = 480000
+
+struct Fft400Tables {
+    hann: Vec<f32>
+    // W_400^(k) = cos(2*pi*k/400) - i*sin(2*pi*k/400)
+    cos400: Vec<f32>
+    sin400: Vec<f32>
+    // W_25^(k) = cos(2*pi*k/25) - i*sin(2*pi*k/25)
+    cos25: Vec<f32>
+    sin25: Vec<f32>
+    // W_16^(k) = cos(2*pi*k/16) - i*sin(2*pi*k/16)
+    cos16: Vec<f32>
+    sin16: Vec<f32>
+    // W_5^(k) = cos(2*pi*k/5) - i*sin(2*pi*k/5)
+    cos5: Vec<f32>
+    sin5: Vec<f32>
+}
+
+priv fn init_fft400_tables() -> Fft400Tables {
+    let hann = Vec.with_capacity<f32>(N_FFT)
+    for i in 0..N_FFT {
+        let angle = (std.f64.TAU * i.to_f64()) / N_FFT.to_f64()
+        hann.push((0.5 * (1.0 - std.f64.cos(angle))).to_f32())
+    }
+
+    let cos400 = Vec.with_capacity<f32>(400)
+    let sin400 = Vec.with_capacity<f32>(400)
+    for k in 0..400 {
+        let a = (std.f64.TAU * k.to_f64()) / 400.0
+        cos400.push(std.f64.cos(a).to_f32())
+        sin400.push(std.f64.sin(a).to_f32())
+    }
+
+    let cos25 = Vec.with_capacity<f32>(25)
+    let sin25 = Vec.with_capacity<f32>(25)
+    for k in 0..25 {
+        let a = (std.f64.TAU * k.to_f64()) / 25.0
+        cos25.push(std.f64.cos(a).to_f32())
+        sin25.push(std.f64.sin(a).to_f32())
+    }
+
+    let cos16 = Vec.with_capacity<f32>(16)
+    let sin16 = Vec.with_capacity<f32>(16)
+    for k in 0..16 {
+        let a = (std.f64.TAU * k.to_f64()) / 16.0
+        cos16.push(std.f64.cos(a).to_f32())
+        sin16.push(std.f64.sin(a).to_f32())
+    }
+
+    let cos5 = Vec.with_capacity<f32>(5)
+    let sin5 = Vec.with_capacity<f32>(5)
+    for k in 0..5 {
+        let a = (std.f64.TAU * k.to_f64()) / 5.0
+        cos5.push(std.f64.cos(a).to_f32())
+        sin5.push(std.f64.sin(a).to_f32())
+    }
+
+    Fft400Tables {
+        hann: move hann,
+        cos400: move cos400,
+        sin400: move sin400,
+        cos25: move cos25,
+        sin25: move sin25,
+        cos16: move cos16,
+        sin16: move sin16,
+        cos5: move cos5,
+        sin5: move sin5,
+    }
+}
+
+/// Bit-reversal permutation for N=16:
+/// [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15]
+@inline
+priv fn bitrev16(i: u64) -> u64 {
+    match i {
+        0 => 0,
+        1 => 8,
+        2 => 4,
+        3 => 12,
+        4 => 2,
+        5 => 10,
+        6 => 6,
+        7 => 14,
+        8 => 1,
+        9 => 9,
+        10 => 5,
+        11 => 13,
+        12 => 3,
+        13 => 11,
+        14 => 7,
+        _ => 15,
+    }
+}
+
+/// In-place 16-point radix-2 FFT on (re[0..16], im[0..16]).
+priv fn fft16_inplace(mut re: [f32], mut im: [f32], cos16: [f32], sin16: [f32]) {
+    // Stage 1: len = 2, stride = 1
+    let i: u64 = 0
+    while i < 16 {
+        let r0 = re[i]
+        let r1 = re[i + 1]
+        let i0 = im[i]
+        let i1 = im[i + 1]
+        re[i] = r0 + r1
+        re[i + 1] = r0 - r1
+        im[i] = i0 + i1
+        im[i + 1] = i0 - i1
+        i += 2
+    }
+    // Stage 2: len = 4, half = 2, step = 4 in W_16
+    i = 0
+    while i < 16 {
+        // j = 0: W = (1, 0)
+        let r0 = re[i]
+        let i0 = im[i]
+        let r2 = re[i + 2]
+        let i2 = im[i + 2]
+        re[i] = r0 + r2
+        im[i] = i0 + i2
+        re[i + 2] = r0 - r2
+        im[i + 2] = i0 - i2
+        // j = 1: W = (0, -1) => (r, im) * (0 - i) = (im, -r)
+        let r1 = re[i + 1]
+        let i1 = im[i + 1]
+        let r3 = re[i + 3]
+        let i3 = im[i + 3]
+        let tr = i3
+        let ti = -r3
+        re[i + 1] = r1 + tr
+        im[i + 1] = i1 + ti
+        re[i + 3] = r1 - tr
+        im[i + 3] = i1 - ti
+        i += 4
+    }
+    // Stage 3: len = 8, half = 4, step = 2 in W_16
+    i = 0
+    while i < 16 {
+        for j in 0..4 {
+            let tw = j * 2
+            let wr = cos16[tw]
+            let wi = -sin16[tw]
+            let ur = re[i + j]
+            let ui = im[i + j]
+            let vr = re[i + j + 4]
+            let vi = im[i + j + 4]
+            let tr = vr * wr - vi * wi
+            let ti = vr * wi + vi * wr
+            re[i + j] = ur + tr
+            im[i + j] = ui + ti
+            re[i + j + 4] = ur - tr
+            im[i + j + 4] = ui - ti
+        }
+        i += 8
+    }
+    // Stage 4: len = 16, half = 8, step = 1 in W_16
+    for j in 0..8 {
+        let wr = cos16[j]
+        let wi = -sin16[j]
+        let ur = re[j]
+        let ui = im[j]
+        let vr = re[j + 8]
+        let vi = im[j + 8]
+        let tr = vr * wr - vi * wi
+        let ti = vr * wi + vi * wr
+        re[j] = ur + tr
+        im[j] = ui + ti
+        re[j + 8] = ur - tr
+        im[j + 8] = ui - ti
+    }
+}
+
+/// Exact 5-point DFT: out[k] = sum_{m=0..5} in[m] * W_5^(m*k)
+@inline
+priv fn dft5(
+    r0: f32, i0: f32,
+    r1: f32, i1: f32,
+    r2: f32, i2: f32,
+    r3: f32, i3: f32,
+    r4: f32, i4: f32,
+    cos5: [f32],
+    sin5: [f32],
+    mut out_re: [f32],
+    mut out_im: [f32],
+    off: u64,
+    stride: u64,
+) {
+    // Symmetric pairing for 5-point DFT:
+    // t1 = x1 + x4, t2 = x2 + x3
+    // t3 = x1 - x4, t4 = x2 - x3
+    let c1 = cos5[1]
+    let c2 = cos5[2]
+    let s1 = sin5[1]
+    let s2 = sin5[2]
+
+    let t1r = r1 + r4
+    let t1i = i1 + i4
+    let t2r = r2 + r3
+    let t2i = i2 + i3
+    let t3r = r1 - r4
+    let t3i = i1 - i4
+    let t4r = r2 - r3
+    let t4i = i2 - i3
+
+    out_re[off] = r0 + t1r + t2r
+    out_im[off] = i0 + t1i + t2i
+
+    let m1r = r0 + c1 * t1r + c2 * t2r
+    let m1i = i0 + c1 * t1i + c2 * t2i
+    let m2r = r0 + c2 * t1r + c1 * t2r
+    let m2i = i0 + c2 * t1i + c1 * t2i
+
+    // -i * (s1 * t3 + s2 * t4) = (s1 * t3i + s2 * t4i, -(s1 * t3r + s2 * t4r))
+    let p1r = s1 * t3i + s2 * t4i
+    let p1i = -(s1 * t3r + s2 * t4r)
+    let p2r = s2 * t3i - s1 * t4i
+    let p2i = -(s2 * t3r - s1 * t4r)
+
+    out_re[off + stride] = m1r + p1r
+    out_im[off + stride] = m1i + p1i
+    out_re[off + 4 * stride] = m1r - p1r
+    out_im[off + 4 * stride] = m1i - p1i
+
+    out_re[off + 2 * stride] = m2r + p2r
+    out_im[off + 2 * stride] = m2i + p2i
+    out_re[off + 3 * stride] = m2r - p2r
+    out_im[off + 3 * stride] = m2i - p2i
+}
+
+/// 25-point FFT via 5x5 Cooley-Tukey decomposition.
+priv fn fft25(
+    in_re: [f32],
+    in_im: [f32],
+    mut mid_re: [f32],
+    mut mid_im: [f32],
+    mut out_re: [f32],
+    mut out_im: [f32],
+    cos25: [f32],
+    sin25: [f32],
+    cos5: [f32],
+    sin5: [f32],
+) {
+    // Step 1: 5 DFTs of length 5 along m1 (stride 5 in input: n2 = 5*m1 + m2)
+    for m2 in 0..5 {
+        dft5(
+            in_re[m2], in_im[m2],
+            in_re[5 + m2], in_im[5 + m2],
+            in_re[10 + m2], in_im[10 + m2],
+            in_re[15 + m2], in_im[15 + m2],
+            in_re[20 + m2], in_im[20 + m2],
+            cos5, sin5,
+            mut mid_re, mut mid_im,
+            m2 * 5, 1,
+        )
+    }
+    // Step 2: Twiddle multiply W_25^(m2 * j1)
+    for m2 in 1..5 {
+        for j1 in 1..5 {
+            let idx = m2 * 5 + j1
+            let tw = (m2 * j1) % 25
+            let wr = cos25[tw]
+            let wi = -sin25[tw]
+            let ar = mid_re[idx]
+            let ai = mid_im[idx]
+            mid_re[idx] = ar * wr - ai * wi
+            mid_im[idx] = ar * wi + ai * wr
+        }
+    }
+    // Step 3: 5 DFTs of length 5 along m2 for each j1, output at k2 = 5*j2 + j1
+    for j1 in 0..5 {
+        dft5(
+            mid_re[j1], mid_im[j1],
+            mid_re[5 + j1], mid_im[5 + j1],
+            mid_re[10 + j1], mid_im[10 + j1],
+            mid_re[15 + j1], mid_im[15 + j1],
+            mid_re[20 + j1], mid_im[20 + j1],
+            cos5, sin5,
+            mut out_re, mut out_im,
+            j1, 5,
+        )
+    }
+}
+
+/// Real-input 400-point FFT: computes complex spectrum X[0..400] (re, im).
+pub fn fft400_real(input: [f32], mut out_re: [f32], mut out_im: [f32]) {
+    let tables = init_fft400_tables()
+    let buf_re = Vec.with_capacity<f32>(400)
+    let buf_im = Vec.with_capacity<f32>(400)
+    for _ in 0..400 {
+        buf_re.push(0.0)
+        buf_im.push(0.0)
+    }
+    let tmp16_re = Vec.with_capacity<f32>(16)
+    let tmp16_im = Vec.with_capacity<f32>(16)
+    for _ in 0..16 {
+        tmp16_re.push(0.0)
+        tmp16_im.push(0.0)
+    }
+    let in25_re = Vec.with_capacity<f32>(25)
+    let in25_im = Vec.with_capacity<f32>(25)
+    let mid25_re = Vec.with_capacity<f32>(25)
+    let mid25_im = Vec.with_capacity<f32>(25)
+    let out25_re = Vec.with_capacity<f32>(25)
+    let out25_im = Vec.with_capacity<f32>(25)
+    for _ in 0..25 {
+        in25_re.push(0.0)
+        in25_im.push(0.0)
+        mid25_re.push(0.0)
+        mid25_im.push(0.0)
+        out25_re.push(0.0)
+        out25_im.push(0.0)
+    }
+    fft400_real_with_scratch(
+        input,
+        tables,
+        mut buf_re, mut buf_im,
+        mut tmp16_re, mut tmp16_im,
+        mut in25_re, mut in25_im,
+        mut mid25_re, mut mid25_im,
+        mut out25_re, mut out25_im,
+        mut out_re, mut out_im,
+    )
+}
+
+priv fn fft400_real_with_scratch(
+    input: [f32],
+    tables: Fft400Tables,
+    mut buf_re: [f32],
+    mut buf_im: [f32],
+    mut tmp16_re: [f32],
+    mut tmp16_im: [f32],
+    mut in25_re: [f32],
+    mut in25_im: [f32],
+    mut mid25_re: [f32],
+    mut mid25_im: [f32],
+    mut out25_re: [f32],
+    mut out25_im: [f32],
+    mut out_re: [f32],
+    mut out_im: [f32],
+) {
+    // Step 1: 25 radix-2 FFTs of length 16 (n = 25*n1 + n2)
+    for n2 in 0..25 {
+        for i in 0..16 {
+            let n1 = bitrev16(i)
+            tmp16_re[i] = input[25 * n1 + n2]
+            tmp16_im[i] = 0.0
+        }
+        fft16_inplace(mut tmp16_re, mut tmp16_im, tables.cos16, tables.sin16)
+        // Store into buf[k1 * 25 + n2] with twiddle W_400^(n2 * k1)
+        buf_re[n2] = tmp16_re[0]
+        buf_im[n2] = tmp16_im[0]
+        for k1 in 1..16 {
+            let tw = (n2 * k1) % 400
+            let wr = tables.cos400[tw]
+            let wi = -tables.sin400[tw]
+            let ar = tmp16_re[k1]
+            let ai = tmp16_im[k1]
+            let dst = k1 * 25 + n2
+            buf_re[dst] = ar * wr - ai * wi
+            buf_im[dst] = ar * wi + ai * wr
+        }
+    }
+
+    // Step 2: 16 FFTs of length 25 along n2 for each k1 -> X[16*k2 + k1]
+    for k1 in 0..16 {
+        let src_off = k1 * 25
+        for n2 in 0..25 {
+            in25_re[n2] = buf_re[src_off + n2]
+            in25_im[n2] = buf_im[src_off + n2]
+        }
+        fft25(
+            in25_re, in25_im,
+            mut mid25_re, mut mid25_im,
+            mut out25_re, mut out25_im,
+            tables.cos25, tables.sin25,
+            tables.cos5, tables.sin5,
+        )
+        for k2 in 0..25 {
+            let k = 16 * k2 + k1
+            out_re[k] = out25_re[k2]
+            out_im[k] = out25_im[k2]
+        }
+    }
+}
+
+/// Computes OpenAI Whisper / whisper.cpp exact log-mel spectrogram for up to 30 seconds
+/// of 16 kHz mono f32 PCM audio.
+/// Returns a flat Vec<f32> of shape [n_mels, 3000] (row-major: mel[m * 3000 + frame]).
+pub fn log_mel_spectrogram(
+    pcm16k: [f32],
+    filters: [f32],
+    n_mels: u64,
+    n_fft_bins: u64,
+) -> Vec<f32> {
+    let tables = init_fft400_tables()
+    let stage2_pad: u64 = N_FFT / 2
+    let n_samples = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
+
+    // Total padded buffer needed for N_FRAMES = 3000 frames:
+    // (3000 - 1) * 160 + 400 = 480240 <= 480400
+    let padded_len = CHUNK_SAMPLES + stage2_pad * 2
+    let padded = Vec.with_capacity<f32>(padded_len)
+    for _ in 0..padded_len {
+        padded.push(0.0)
+    }
+
+    // Copy input samples after left reflect pad
+    for i in 0..n_samples {
+        padded[stage2_pad + i] = pcm16k[i]
+    }
+    // Reflect-pad up to 200 samples on the left (matching whisper.cpp log_mel_spectrogram)
+    let n_reflect = if n_samples > 1 {
+        let avail = n_samples - 1
+        if avail < stage2_pad { avail } else { stage2_pad }
+    } else {
+        0
+    }
+    for r in 0..n_reflect {
+        padded[stage2_pad - 1 - r] = pcm16k[1 + r]
+    }
+
+    let mel_len = n_mels * N_FRAMES
+    let mel = Vec.with_capacity<f32>(mel_len)
+    for _ in 0..mel_len {
+        mel.push(0.0)
+    }
+
+    // Reusable per-frame scratch buffers
+    let windowed = Vec.with_capacity<f32>(N_FFT)
+    let fft_re = Vec.with_capacity<f32>(N_FFT)
+    let fft_im = Vec.with_capacity<f32>(N_FFT)
+    let buf_re = Vec.with_capacity<f32>(N_FFT)
+    let buf_im = Vec.with_capacity<f32>(N_FFT)
+    for _ in 0..N_FFT {
+        windowed.push(0.0)
+        fft_re.push(0.0)
+        fft_im.push(0.0)
+        buf_re.push(0.0)
+        buf_im.push(0.0)
+    }
+    let power = Vec.with_capacity<f32>(n_fft_bins)
+    for _ in 0..n_fft_bins {
+        power.push(0.0)
+    }
+    let tmp16_re = Vec.with_capacity<f32>(16)
+    let tmp16_im = Vec.with_capacity<f32>(16)
+    for _ in 0..16 {
+        tmp16_re.push(0.0)
+        tmp16_im.push(0.0)
+    }
+    let in25_re = Vec.with_capacity<f32>(25)
+    let in25_im = Vec.with_capacity<f32>(25)
+    let mid25_re = Vec.with_capacity<f32>(25)
+    let mid25_im = Vec.with_capacity<f32>(25)
+    let out25_re = Vec.with_capacity<f32>(25)
+    let out25_im = Vec.with_capacity<f32>(25)
+    for _ in 0..25 {
+        in25_re.push(0.0)
+        in25_im.push(0.0)
+        mid25_re.push(0.0)
+        mid25_im.push(0.0)
+        out25_re.push(0.0)
+        out25_im.push(0.0)
+    }
+
+    let active_limit = (n_samples + stage2_pad) / HOP_LENGTH + 1
+    let active_frames = if active_limit < N_FRAMES { active_limit } else { N_FRAMES }
+    let silent_log: f32 = -10.0
+
+    for frame in 0..active_frames {
+        let offset = frame * HOP_LENGTH
+        for j in 0..N_FFT {
+            windowed[j] = tables.hann[j] * padded[offset + j]
+        }
+        fft400_real_with_scratch(
+            windowed,
+            tables,
+            mut buf_re, mut buf_im,
+            mut tmp16_re, mut tmp16_im,
+            mut in25_re, mut in25_im,
+            mut mid25_re, mut mid25_im,
+            mut out25_re, mut out25_im,
+            mut fft_re, mut fft_im,
+        )
+        for k in 0..n_fft_bins {
+            let re = fft_re[k]
+            let im = fft_im[k]
+            power[k] = re * re + im * im
+        }
+        for m in 0..n_mels {
+            let f_off = m * n_fft_bins
+            let sum: f64 = 0.0
+            let k: u64 = 0
+            while k + 4 <= n_fft_bins {
+                sum += (power[k] * filters[f_off + k]).to_f64()
+                    + (power[k + 1] * filters[f_off + k + 1]).to_f64()
+                    + (power[k + 2] * filters[f_off + k + 2]).to_f64()
+                    + (power[k + 3] * filters[f_off + k + 3]).to_f64()
+                k += 4
+            }
+            while k < n_fft_bins {
+                sum += (power[k] * filters[f_off + k]).to_f64()
+                k += 1
+            }
+            let clamped = if sum < 1e-10 { 1e-10 } else { sum }
+            mel[m * N_FRAMES + frame] = std.f64.log10(clamped).to_f32()
+        }
+    }
+
+    // Tail zero frames
+    for frame in active_frames..N_FRAMES {
+        for m in 0..n_mels {
+            mel[m * N_FRAMES + frame] = silent_log
+        }
+    }
+
+    // Global max clamping and Whisper normalization: (clamp(x, max - 8) + 4) / 4
+    let mmax: f32 = -1.0e20
+    for i in 0..mel_len {
+        let v = mel[i]
+        if v > mmax {
+            mmax = v
+        }
+    }
+    let floor_val = mmax - 8.0
+    for i in 0..mel_len {
+        let v = mel[i]
+        let c = if v < floor_val { floor_val } else { v }
+        mel[i] = (c + 4.0) * 0.25
+    }
+
+    mel
+}

@@ -1,0 +1,1330 @@
+namespace phonema
+
+priv fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    let diff = a - b
+    let abs_d = if diff < 0.0 { -diff } else { diff }
+    abs_d <= eps
+}
+
+priv fn push_f32_le(mut b: std.bytes.Bytes, v: f32) {
+    let bits: u32 = std.f32.to_bits(v)
+    b.push_u32_le(bits)
+}
+
+priv fn push_f16_le(mut b: std.bytes.Bytes, v: f32) {
+    let bits: u16 = std.f32.to_f16(v).to_bits()
+    b.push_u16_le(bits)
+}
+
+priv fn push_i32_le(mut b: std.bytes.Bytes, v: i32) {
+    let u: u32 = v.to_u32()
+    b.push_u32_le(u)
+}
+
+test "f16_to_f32_exact_values" {
+    assert(approx_eq(f16_to_f32(0x0000), 0.0, 1e-7))
+    assert(approx_eq(f16_to_f32(0x3c00), 1.0, 1e-7))
+    assert(approx_eq(f16_to_f32(0xbc00), -1.0, 1e-7))
+    assert(approx_eq(f16_to_f32(0x4000), 2.0, 1e-7))
+    assert(approx_eq(f16_to_f32(0xc100), -2.5, 1e-7))
+    assert(approx_eq(f16_to_f32(0x3800), 0.5, 1e-7))
+}
+
+test "langs_table_and_special_tokens" {
+    assert(lang_code(0) == .Some("en"))
+    assert(lang_code(15) == .Some("it"))
+    assert(lang_code(98) == .Some("su"))
+    assert(lang_code(99) == .Some("yue"))
+    assert(lang_code(100) == .None)
+    assert(lang_id("it") == .Some(15))
+    assert(lang_id("en") == .Some(0))
+    assert(lang_id("zz") == .None)
+    assert(lang_name("it") == .Some("italian"))
+    assert(lang_name("en") == .Some("english"))
+    assert(lang_codes().len() == 100)
+
+    // Verify all 100 codes roundtrip cleanly
+    for i in 0..LANG_COUNT_V3 {
+        let .Some(c) = lang_code(i) else { assert(false); return }
+        assert(lang_id(c) == .Some(i))
+        assert(lang_name(c).is_some())
+    }
+
+    // English-only (51864)
+    let en_toks = resolve_special_tokens(51864)
+    assert(!en_toks.is_multilingual)
+    assert(en_toks.eot == 50256)
+    assert(en_toks.sot == 50257)
+    assert(en_toks.not == 50362)
+    assert(en_toks.beg == 50363)
+
+    // v1/v2 multilingual (51865)
+    let v2_toks = resolve_special_tokens(51865)
+    assert(v2_toks.is_multilingual)
+    assert(v2_toks.num_languages == 99)
+    assert(v2_toks.eot == 50257)
+    assert(v2_toks.sot == 50258)
+    assert(v2_toks.sot + 1 + 0 == 50259)   // <|en|>
+    assert(v2_toks.sot + 1 + 15 == 50274)  // <|it|>
+    assert(v2_toks.translate == 50358)
+    assert(v2_toks.transcribe == 50359)
+    assert(v2_toks.not == 50363)
+    assert(v2_toks.beg == 50364)
+
+    // v3 multilingual (51866)
+    let v3_toks = resolve_special_tokens(51866)
+    assert(v3_toks.is_multilingual)
+    assert(v3_toks.num_languages == 100)
+    assert(v3_toks.translate == 50359)
+    assert(v3_toks.transcribe == 50360)
+    assert(v3_toks.not == 50364)
+    assert(v3_toks.beg == 50365)
+}
+
+test "dequant_and_dot_all_types" {
+    let x = Vec.with_capacity<f32>(32)
+    for i in 0..32 {
+        x.push((i.to_f32() - 15.5) * 0.1)
+    }
+
+    // 1. F32
+    let b_f32 = std.bytes.Bytes.new()
+    for i in 0..32 {
+        push_f32_le(mut b_f32, (i.to_f32() * 0.25) - 3.0)
+    }
+    let v_f32 = std.bytes.Bytes.into_vec(move b_f32)
+    let dst = Vec.with_capacity<f32>(32)
+    for _ in 0..32 { dst.push(0.0) }
+    dequant_row_f32(v_f32, 0, 32, mut dst)
+    let ref_dot: f32 = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_f32(v_f32, 0, 32, x), ref_dot, 1e-4))
+
+    // 2. F16
+    let b_f16 = std.bytes.Bytes.new()
+    for i in 0..32 {
+        push_f16_le(mut b_f16, (i.to_f32() * 0.125) - 2.0)
+    }
+    let v_f16 = std.bytes.Bytes.into_vec(move b_f16)
+    dequant_row_f16(v_f16, 0, 32, mut dst)
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_f16(v_f16, 0, 32, x), ref_dot, 1e-4))
+
+    // 3. Q4_0 (2B d + 16B qs)
+    let b_q40 = std.bytes.Bytes.new()
+    push_f16_le(mut b_q40, 0.25)
+    for j in 0..16 {
+        let lo: u8 = (j % 16).to_u8()
+        let hi: u8 = ((15 - j) % 16).to_u8()
+        b_q40.push_byte((hi << 4) | lo)
+    }
+    let v_q40 = std.bytes.Bytes.into_vec(move b_q40)
+    dequant_row_q4_0(v_q40, 0, 32, mut dst)
+    assert(approx_eq(dst[0], -8.0 * 0.25, 1e-5))
+    assert(approx_eq(dst[16], 7.0 * 0.25, 1e-5))
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_q4_0(v_q40, 0, 32, x), ref_dot, 1e-4))
+
+    // 4. Q4_1 (2B d + 2B m + 16B qs)
+    let b_q41 = std.bytes.Bytes.new()
+    push_f16_le(mut b_q41, 0.5)
+    push_f16_le(mut b_q41, -1.5)
+    for j in 0..16 {
+        let lo: u8 = (j % 16).to_u8()
+        let hi: u8 = ((j + 3) % 16).to_u8()
+        b_q41.push_byte((hi << 4) | lo)
+    }
+    let v_q41 = std.bytes.Bytes.into_vec(move b_q41)
+    dequant_row_q4_1(v_q41, 0, 32, mut dst)
+    assert(approx_eq(dst[0], 0.0 * 0.5 - 1.5, 1e-5))
+    assert(approx_eq(dst[16], 3.0 * 0.5 - 1.5, 1e-5))
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_q4_1(v_q41, 0, 32, x), ref_dot, 1e-4))
+
+    // 5. Q5_0 (2B d + 4B qh + 16B qs)
+    let b_q50 = std.bytes.Bytes.new()
+    push_f16_le(mut b_q50, 0.125)
+    b_q50.push_u32_le(0xa5a55a5a)
+    for j in 0..16 {
+        b_q50.push_byte(((j * 13 + 5) & 0xff).to_u8())
+    }
+    let v_q50 = std.bytes.Bytes.into_vec(move b_q50)
+    dequant_row_q5_0(v_q50, 0, 32, mut dst)
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_q5_0(v_q50, 0, 32, x), ref_dot, 1e-4))
+
+    // 6. Q5_1 (2B d + 2B m + 4B qh + 16B qs)
+    let b_q51 = std.bytes.Bytes.new()
+    push_f16_le(mut b_q51, 0.25)
+    push_f16_le(mut b_q51, -2.0)
+    // Set bit 0 (for j=0 low half) and bit 16 (for j=0 high half)
+    b_q51.push_u32_le(0x00010001)
+    for j in 0..16 {
+        b_q51.push_byte(if j == 0 { 0x21 } else { ((j * 7) & 0xff).to_u8() })
+    }
+    let v_q51 = std.bytes.Bytes.into_vec(move b_q51)
+    dequant_row_q5_1(v_q51, 0, 32, mut dst)
+    // j=0: x0 = 1 | 16 = 17 => 17*0.25 - 2.0 = 2.25; x1 = 2 | 16 = 18 => 18*0.25 - 2.0 = 2.5
+    assert(approx_eq(dst[0], 2.25, 1e-5))
+    assert(approx_eq(dst[16], 2.5, 1e-5))
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_q5_1(v_q51, 0, 32, x), ref_dot, 1e-4))
+    let x_sums = compute_block32_sums(x)
+    assert(approx_eq(dot_row_q5_1_xsum(v_q51, 0, 32, x, x_sums), ref_dot, 1e-4))
+
+    // 7. Q8_0 (2B d + 32B signed i8 qs)
+    let b_q80 = std.bytes.Bytes.new()
+    push_f16_le(mut b_q80, 0.0625)
+    for j in 0..32 {
+        let q: i32 = (j.to_i32() - 16) * 5
+        let ub: u8 = if q < 0 { (q + 256).to_u8() } else { q.to_u8() }
+        b_q80.push_byte(ub)
+    }
+    let v_q80 = std.bytes.Bytes.into_vec(move b_q80)
+    dequant_row_q8_0(v_q80, 0, 32, mut dst)
+    assert(approx_eq(dst[0], -80.0 * 0.0625, 1e-5))
+    assert(approx_eq(dst[16], 0.0, 1e-5))
+    assert(approx_eq(dst[31], 75.0 * 0.0625, 1e-5))
+    ref_dot = 0.0
+    for i in 0..32 { ref_dot += dst[i] * x[i] }
+    assert(approx_eq(dot_row_q8_0(v_q80, 0, 32, x), ref_dot, 1e-4))
+}
+
+test "fft400_matches_naive_dft" {
+    let input = Vec.with_capacity<f32>(400)
+    for n in 0..400 {
+        let t = n.to_f64() / 400.0
+        let v = 0.7 * std.f64.cos(std.f64.TAU * 3.0 * t + 0.4)
+            - 0.4 * std.f64.sin(std.f64.TAU * 17.0 * t)
+            + 0.25 * std.f64.cos(std.f64.TAU * 73.0 * t - 0.9)
+            + (if n % 7 == 0 { 0.3 } else { -0.1 })
+        input.push(v.to_f32())
+    }
+
+    let out_re = Vec.with_capacity<f32>(400)
+    let out_im = Vec.with_capacity<f32>(400)
+    for _ in 0..400 {
+        out_re.push(0.0)
+        out_im.push(0.0)
+    }
+    fft400_real(input, mut out_re, mut out_im)
+
+    // Compare against exact naive O(N^2) DFT on selected bins across the full spectrum
+    let max_err: f32 = 0.0
+    for k in 0..201 {
+        let ref_re: f64 = 0.0
+        let ref_im: f64 = 0.0
+        for n in 0..400 {
+            let angle = (std.f64.TAU * (k * n).to_f64()) / 400.0
+            let xn = input[n].to_f64()
+            ref_re += xn * std.f64.cos(angle)
+            ref_im -= xn * std.f64.sin(angle)
+        }
+        let er = out_re[k] - ref_re.to_f32()
+        let ei = out_im[k] - ref_im.to_f32()
+        let ar = if er < 0.0 { -er } else { er }
+        let ai = if ei < 0.0 { -ei } else { ei }
+        if ar > max_err { max_err = ar }
+        if ai > max_err { max_err = ai }
+    }
+    assert(max_err < 1e-3)
+}
+
+test "log_mel_spectrogram_silence_and_tone" {
+    let n_mels: u64 = 80
+    let n_fft: u64 = 201
+    let filters = Vec.with_capacity<f32>(n_mels * n_fft)
+    for m in 0..n_mels {
+        for k in 0..n_fft {
+            // Simple synthetic filterbank peaking at bin (m * 2 + 1)
+            filters.push(if k == m * 2 + 1 { 1.0 } else { 0.0 })
+        }
+    }
+
+    // Silence -> all values should be (-10 + 4) / 4 = -1.5
+    let silence = Vec.with_capacity<f32>(1600)
+    for _ in 0..1600 { silence.push(0.0) }
+    let mel_s = log_mel_spectrogram(silence, filters, n_mels, n_fft)
+    assert(mel_s.len() == n_mels * N_FRAMES)
+    assert(approx_eq(mel_s[0], -1.5, 1e-5))
+    assert(approx_eq(mel_s[mel_s.len() - 1], -1.5, 1e-5))
+
+    // Pure tone at bin 21 (freq = 21 * 16000 / 400 = 840 Hz -> mel bin m = 10)
+    let tone = Vec.with_capacity<f32>(16000)
+    for i in 0..16000 {
+        let a = (std.f64.TAU * 840.0 * i.to_f64()) / 16000.0
+        tone.push(std.f64.sin(a).to_f32())
+    }
+    let mel_t = log_mel_spectrogram(tone, filters, n_mels, n_fft)
+    // Frame 50 (0.5s): mel bin 10 should be much stronger than mel bin 40
+    let v_target = mel_t[10 * N_FRAMES + 50]
+    let v_other = mel_t[40 * N_FRAMES + 50]
+    assert(v_target > v_other + 1.0)
+}
+
+test "layer_norm_and_gelu_and_parallel_equiv" {
+    assert(approx_eq(gelu(0.0), 0.0, 1e-6))
+    assert(approx_eq(gelu(1.0), 0.841192, 1e-4))
+    assert(approx_eq(gelu(-1.0), -0.158808, 1e-4))
+
+    let x: Vec<f32> = [1.0, 2.0, 3.0, 4.0]
+    let w: Vec<f32> = [1.0, 1.0, 1.0, 1.0]
+    let b: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    layer_norm(x, w, b, mut out, 1, 4)
+    // mean=2.5, var=1.25, inv_std=1/sqrt(1.25001) ~= 0.8944236
+    assert(approx_eq(out[0], -1.5 * 0.8944236, 1e-4))
+    assert(approx_eq(out[3], 1.5 * 0.8944236, 1e-4))
+
+    // Verify linear_proj == linear_proj_par and encoder_self_attn == encoder_self_attn_par
+    provide { std.tasks.PoolTasks } {
+        let in_dim: u64 = 32
+        let out_dim: u64 = 16
+        let n_rows: u64 = 40
+        let inp = Vec.with_capacity<f32>(n_rows * in_dim)
+        for i in 0..(n_rows * in_dim) {
+            inp.push(((i % 19).to_f32() - 9.0) * 0.1)
+        }
+        let wb = std.bytes.Bytes.new()
+        for r in 0..out_dim {
+            for c in 0..in_dim {
+                push_f32_le(mut wb, (((r * 7 + c) % 13).to_f32() - 6.0) * 0.05)
+            }
+        }
+        let wdata = std.bytes.Bytes.into_vec(move wb)
+        let winfo = TensorInfo {
+            offset: 0,
+            nbytes: wdata.len(),
+            ftype: GGML_TYPE_F32,
+            n_dims: 2,
+            ne0: in_dim,
+            ne1: out_dim,
+            ne2: 1,
+            ne3: 1,
+        }
+        let bias = Vec.with_capacity<f32>(out_dim)
+        for r in 0..out_dim { bias.push(r.to_f32() * 0.01) }
+
+        let out_seq = Vec.with_capacity<f32>(n_rows * out_dim)
+        let out_par = Vec.with_capacity<f32>(n_rows * out_dim)
+        for _ in 0..(n_rows * out_dim) {
+            out_seq.push(0.0)
+            out_par.push(0.0)
+        }
+        linear_proj(inp, wdata, winfo, bias, true, mut out_seq, n_rows)
+        linear_proj_par(inp, wdata, winfo, bias, true, mut out_par, n_rows)
+        for i in 0..out_seq.len() {
+            assert(approx_eq(out_seq[i], out_par[i], 1e-5))
+        }
+    }
+}
+
+test "parse_ggml_errors_and_utf8_detokenize" {
+    // Bad magic
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(0xdeadbeef)
+    let res = try parse_ggml(std.bytes.Bytes.into_vec(move bad))
+    assert(res.is_err())
+
+    // Build a minimal valid GGML file with multi-byte UTF-8 tokens split across token boundaries
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    // 11 hparams: n_vocab, n_audio_ctx, n_audio_state, n_audio_head, n_audio_layer,
+    //             n_text_ctx, n_text_state, n_text_head, n_text_layer, n_mels, ftype
+    push_i32_le(mut b, 51865)
+    push_i32_le(mut b, 4)
+    push_i32_le(mut b, 8)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+    push_i32_le(mut b, 8)
+    push_i32_le(mut b, 8)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+    // Filters: 2 x 2
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 2)
+    for _ in 0..4 { push_f32_le(mut b, 0.5) }
+    // Vocab: 4 tokens:
+    // tok 0 = "perch"
+    // tok 1 = 0xc3 (first byte of UTF-8 'é' = 0xc3 0xa9)
+    // tok 2 = 0xa9 (second byte of UTF-8 'é')
+    // tok 3 = "!"
+    push_i32_le(mut b, 4)
+    b.push_u32_le(5)
+    b.push_str("perch")
+    b.push_u32_le(1)
+    b.push_byte(0xc3)
+    b.push_u32_le(1)
+    b.push_byte(0xa9)
+    b.push_u32_le(1)
+    b.push_str("!")
+    // One F32 tensor "test.w" of shape (4,)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 6)
+    push_i32_le(mut b, 0)
+    push_i32_le(mut b, 4)
+    b.push_str("test.w")
+    push_f32_le(mut b, 1.5)
+    push_f32_le(mut b, -2.5)
+    push_f32_le(mut b, 3.0)
+    push_f32_le(mut b, 4.0)
+
+    let parsed = parse_ggml(std.bytes.Bytes.into_vec(move b))?
+    assert(parsed.hparams.n_vocab == 51865)
+    assert(parsed.n_vocab_tokens == 4)
+    let .Some(tw) = parsed.tensors.lookup("test.w") else { assert(false); return }
+    let vals = read_f32_tensor(parsed.data, tw)
+    assert(vals.len() == 4)
+    assert(approx_eq(vals[0], 1.5, 1e-6))
+    assert(approx_eq(vals[1], -2.5, 1e-6))
+
+    // Verify raw-byte concatenation handles split multi-byte UTF-8 ("perché!")
+    let raw = Vec.new<u8>()
+    let tids: Vec<u64> = [0, 1, 2, 3]
+    for i in 0..tids.len() {
+        let tid = tids[i]
+        let s = parsed.vocab_offsets[tid]
+        let e = parsed.vocab_offsets[tid + 1]
+        for k in s..e {
+            raw.push(parsed.vocab_bytes[k])
+        }
+    }
+    assert(std.text.from_utf8_lossy(raw) == "perché!")
+}
+
+priv fn append_f32_tensor(
+    mut b: std.bytes.Bytes,
+    name: str,
+    dims: [u64],
+    seed: u64,
+) {
+    push_i32_le(mut b, dims.len().to_i32())
+    push_i32_le(mut b, name.len().to_i32())
+    push_i32_le(mut b, GGML_TYPE_F32.to_i32())
+    let total: u64 = 1
+    for i in 0..dims.len() {
+        push_i32_le(mut b, dims[i].to_i32())
+        total *= dims[i]
+    }
+    b.push_str(name)
+    for i in 0..total {
+        let v = ((((i * 37 + seed * 13) % 201).to_f32() - 100.0) * 0.01)
+        push_f32_le(mut b, v)
+    }
+}
+
+priv fn append_f16_tensor(
+    mut b: std.bytes.Bytes,
+    name: str,
+    dims: [u64],
+    seed: u64,
+) {
+    push_i32_le(mut b, dims.len().to_i32())
+    push_i32_le(mut b, name.len().to_i32())
+    push_i32_le(mut b, GGML_TYPE_F16.to_i32())
+    let total: u64 = 1
+    for i in 0..dims.len() {
+        push_i32_le(mut b, dims[i].to_i32())
+        total *= dims[i]
+    }
+    b.push_str(name)
+    for i in 0..total {
+        let v = ((((i * 29 + seed * 17) % 199).to_f32() - 99.0) * 0.01)
+        push_f16_le(mut b, v)
+    }
+}
+
+priv fn build_synthetic_whisper_ggml() -> Vec<u8> {
+    // Tiny valid Whisper model: n_vocab=64, d=32, 1 enc layer, 1 dec layer, n_mels=4, ctx=4
+    let d: u64 = 32
+    let ffn: u64 = 64
+    let n_vocab: u64 = 64
+    let n_mels: u64 = 4
+    let n_ctx: u64 = 4
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut b, n_vocab.to_i32())
+    push_i32_le(mut b, n_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 0)
+
+    // Mel filters: n_mels x 4
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 4)
+    for _ in 0..(n_mels * 4) { push_f32_le(mut b, 0.25) }
+
+    // Vocab: 2 tokens
+    push_i32_le(mut b, 2)
+    b.push_u32_le(2)
+    b.push_str("hi")
+    b.push_u32_le(1)
+    b.push_str("!")
+
+    // Encoder stem & post norm
+    append_f32_tensor(mut b, "encoder.conv1.weight", [3, n_mels, d], 1)
+    append_f32_tensor(mut b, "encoder.conv1.bias", [d], 2)
+    append_f32_tensor(mut b, "encoder.conv2.weight", [3, d, d], 3)
+    append_f32_tensor(mut b, "encoder.conv2.bias", [d], 4)
+    append_f32_tensor(mut b, "encoder.positional_embedding", [d, n_ctx], 5)
+    append_f32_tensor(mut b, "encoder.ln_post.weight", [d], 6)
+    append_f32_tensor(mut b, "encoder.ln_post.bias", [d], 7)
+
+    // Encoder block 0 (mix F32 and F16 2D weights)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn_ln.weight", [d], 10)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn_ln.bias", [d], 11)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.query.weight", [d, d], 12)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.query.bias", [d], 13)
+    append_f16_tensor(mut b, "encoder.blocks.0.attn.key.weight", [d, d], 14)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.value.weight", [d, d], 15)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.value.bias", [d], 16)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.out.weight", [d, d], 17)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.out.bias", [d], 18)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp_ln.weight", [d], 19)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp_ln.bias", [d], 20)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.0.weight", [d, ffn], 21)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.0.bias", [ffn], 22)
+    append_f16_tensor(mut b, "encoder.blocks.0.mlp.2.weight", [ffn, d], 23)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.2.bias", [d], 24)
+
+    // Decoder embeddings & norm
+    append_f32_tensor(mut b, "decoder.token_embedding.weight", [d, n_vocab], 30)
+    append_f32_tensor(mut b, "decoder.positional_embedding", [d, n_ctx], 31)
+    append_f32_tensor(mut b, "decoder.ln.weight", [d], 32)
+    append_f32_tensor(mut b, "decoder.ln.bias", [d], 33)
+
+    // Decoder block 0
+    append_f32_tensor(mut b, "decoder.blocks.0.attn_ln.weight", [d], 40)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn_ln.bias", [d], 41)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.query.weight", [d, d], 42)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.query.bias", [d], 43)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.key.weight", [d, d], 44)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.value.weight", [d, d], 45)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.value.bias", [d], 46)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.out.weight", [d, d], 47)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.out.bias", [d], 48)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn_ln.weight", [d], 49)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn_ln.bias", [d], 50)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.query.weight", [d, d], 51)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.query.bias", [d], 52)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.key.weight", [d, d], 53)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.value.weight", [d, d], 54)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.value.bias", [d], 55)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.out.weight", [d, d], 56)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.out.bias", [d], 57)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp_ln.weight", [d], 58)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp_ln.bias", [d], 59)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.0.weight", [d, ffn], 60)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.0.bias", [ffn], 61)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.2.weight", [ffn, d], 62)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.2.bias", [d], 63)
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "shrink_q4_0_quantize_roundtrip_and_dot_accuracy" {
+    let row = Vec.with_capacity<f32>(64)
+    let x = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        // Block 0: general signed values; Block 1: all zeros
+        let w = if i < 32 { (i.to_f32() - 15.5) * 0.06 } else { 0.0 }
+        row.push(w)
+        x.push(((i % 11).to_f32() - 5.0) * 0.2)
+    }
+
+    let q_bytes = std.bytes.Bytes.new()
+    quantize_row_q4_0(row, mut q_bytes)
+    let q_vec = std.bytes.Bytes.into_vec(move q_bytes)
+    assert(q_vec.len() == 36)
+
+    let deq = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { deq.push(0.0) }
+    dequant_row_q4_0(q_vec, 0, 64, mut deq)
+
+    // Zero block stays exact zero; non-zero block stays within Q4_0 max step (amax / 8.0 ~= 0.11625)
+    for i in 0..32 {
+        assert(approx_eq(deq[i], row[i], 0.12))
+    }
+    for i in 32..64 {
+        assert(approx_eq(deq[i], 0.0, 1e-7))
+    }
+
+    let ref_dot: f32 = 0.0
+    for i in 0..64 { ref_dot += row[i] * x[i] }
+    let q_dot = dot_row_q4_0(q_vec, 0, 64, x)
+    assert(approx_eq(q_dot, ref_dot, 0.35))
+}
+
+test "shrink_ggml_q4_0_roundtrip_load_model_and_rules" {
+    // Reject invalid magic
+    let bad = std.bytes.Bytes.new()
+    bad.push_u32_le(0x12345678)
+    let bad_res = try shrink_ggml_q4_0(std.bytes.Bytes.into_vec(move bad), ShrinkOptions.default())
+    assert(bad_res.is_err())
+
+    let orig = build_synthetic_whisper_ggml()
+    let orig_len = orig.len()
+
+    // Shrink with min_elements = 1024 so 32x32 (=1024) and 32x64 (=2048) weights get quantized
+    let opts_with_emb = ShrinkOptions {
+        quantize_embeddings: true,
+        min_elements: 1024,
+    }
+    let shrunk = shrink_ggml_q4_0(orig, opts_with_emb)?
+    assert(shrunk.len() < (orig_len * 4) / 10)
+
+    // Load both original and shrunk through load_model()
+    let orig_model = load_model(orig.clone())?
+    let shrunk_model = load_model(move shrunk)?
+
+    // Sensitive tensors must remain F32 verbatim
+    assert(shrunk_model.e_conv1_w.ftype == GGML_TYPE_F32)
+    assert(shrunk_model.e_conv2_w.ftype == GGML_TYPE_F32)
+    let .Some(pos_info) = shrunk_model.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    assert(pos_info.ftype == GGML_TYPE_F32)
+    let .Some(ln_info) = shrunk_model.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    assert(ln_info.ftype == GGML_TYPE_F32)
+
+    // Large 2D F32, F16, and token_embedding matrices must now be Q4_0
+    assert(shrunk_model.e_layers[0].attn_q_w.ftype == GGML_TYPE_Q4_0)
+    assert(shrunk_model.e_layers[0].attn_k_w.ftype == GGML_TYPE_Q4_0)
+    assert(shrunk_model.e_layers[0].mlp_0_w.ftype == GGML_TYPE_Q4_0)
+    assert(shrunk_model.e_layers[0].mlp_2_w.ftype == GGML_TYPE_Q4_0)
+    assert(shrunk_model.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+
+    // Dot products on quantized weight rows stay within Q4_0 tolerance of original F32 rows
+    // (32 elements with weights in [-1, 1], step ~0.125, x in [-1, 1])
+    let x = Vec.with_capacity<f32>(32)
+    for i in 0..32 {
+        x.push(((i % 9).to_f32() - 4.0) * 0.25)
+    }
+    let orig_w = orig_model.e_layers[0].mlp_0_w
+    let shrunk_w = shrunk_model.e_layers[0].mlp_0_w
+    let mse_sum: f64 = 0.0
+    let ref_sq_sum: f64 = 0.0
+    for r in 0..16 {
+        let d_orig = dot_row(orig_model.file.data, orig_w, r, x)
+        let d_shrunk = dot_row(shrunk_model.file.data, shrunk_w, r, x)
+        assert(approx_eq(d_shrunk, d_orig, 0.6))
+        let diff = (d_shrunk - d_orig).to_f64()
+        mse_sum += diff * diff
+        ref_sq_sum += d_orig.to_f64() * d_orig.to_f64()
+    }
+    // Relative RMSE across 16 rows should be small (< 15% for 4-bit symmetric quantization)
+    assert(mse_sum < ref_sq_sum * 0.05)
+
+    // With quantize_embeddings = false and min_elements = 2048:
+    // - token_embedding (2048 elems) stays F32
+    // - 32x32 attn weights (1024 elems < 2048) stay F32/F16
+    // - 32x64 mlp weights (2048 elems >= 2048) become Q4_0
+    let opts_keep_emb = ShrinkOptions {
+        quantize_embeddings: false,
+        min_elements: 2048,
+    }
+    let shrunk_keep = shrink_ggml_q4_0(orig, opts_keep_emb)?
+    let keep_model = load_model(move shrunk_keep)?
+    assert(keep_model.d_tok_emb_w.ftype == GGML_TYPE_F32)
+    assert(keep_model.e_layers[0].attn_q_w.ftype == GGML_TYPE_F32)
+    assert(keep_model.e_layers[0].attn_k_w.ftype == GGML_TYPE_F16)
+    assert(keep_model.e_layers[0].mlp_0_w.ftype == GGML_TYPE_Q4_0)
+    assert(keep_model.e_layers[0].mlp_2_w.ftype == GGML_TYPE_Q4_0)
+}
+
+test "shrink_ggml_q4_0_requantizes_q5_1_and_preserves_misaligned" {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    // 11 hparams
+    push_i32_le(mut b, 51865)
+    push_i32_le(mut b, 4)
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+    push_i32_le(mut b, 4)
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 7)
+    // Mel filters: 2 x 2
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 2)
+    for _ in 0..4 { push_f32_le(mut b, 0.5) }
+    // Vocab: 1 token
+    push_i32_le(mut b, 1)
+    b.push_u32_le(1)
+    b.push_str("a")
+
+    // 1. Misaligned 2D F32 tensor (ne0=20, ne1=64 => 1280 >= 1024, ne0 % 32 != 0): must stay F32
+    append_f32_tensor(mut b, "misc.misaligned.weight", [20, 64], 1)
+
+    // 2. Q5_1 2D tensor (ne0=32, ne1=32 => 1024 >= 1024): must re-quantize to Q4_0
+    let q5_name = "encoder.blocks.0.attn.query.weight"
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, q5_name.len().to_i32())
+    push_i32_le(mut b, GGML_TYPE_Q5_1.to_i32())
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 32)
+    b.push_str(q5_name)
+    for r in 0..32 {
+        // 1 block of Q5_1 = 2B d + 2B m + 4B qh + 16B qs = 24 bytes
+        push_f16_le(mut b, 0.05)
+        push_f16_le(mut b, -0.75)
+        b.push_u32_le(((r * 0x10203041) & 0xffffffff).to_u32())
+        for j in 0..16 {
+            b.push_byte((((r * 7 + j * 13) & 0xff)).to_u8())
+        }
+    }
+
+    // 3. Already-Q4_0 2D tensor (ne0=32, ne1=32): must stay Q4_0 verbatim
+    let q4_name = "encoder.blocks.0.attn.value.weight"
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, q4_name.len().to_i32())
+    push_i32_le(mut b, GGML_TYPE_Q4_0.to_i32())
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 32)
+    b.push_str(q4_name)
+    for r in 0..32 {
+        push_f16_le(mut b, 0.125)
+        for j in 0..16 {
+            b.push_byte((((r * 5 + j * 3) & 0xff)).to_u8())
+        }
+    }
+
+    let raw = std.bytes.Bytes.into_vec(move b)
+    let opts = ShrinkOptions { quantize_embeddings: true, min_elements: 1024 }
+    let shrunk = shrink_ggml_q4_0(raw, opts)?
+    // Q5_1 tensor shrinks by 32 * (24 - 18) = 192 bytes exactly
+    assert(shrunk.len() + 192 == raw.len())
+
+    let orig_f = parse_ggml(move raw)?
+    let shrunk_f = parse_ggml(move shrunk)?
+
+    let .Some(mis) = shrunk_f.tensors.lookup("misc.misaligned.weight") else { assert(false); return }
+    assert(mis.ftype == GGML_TYPE_F32)
+
+    let .Some(q5_orig) = orig_f.tensors.lookup(q5_name) else { assert(false); return }
+    let .Some(q5_new) = shrunk_f.tensors.lookup(q5_name) else { assert(false); return }
+    assert(q5_new.ftype == GGML_TYPE_Q4_0)
+    assert(q5_new.nbytes == 32 * 18)
+
+    let x = Vec.with_capacity<f32>(32)
+    for i in 0..32 {
+        x.push(((i % 7).to_f32() - 3.0) * 0.2)
+    }
+    for r in 0..8 {
+        let d0 = dot_row(orig_f.data, q5_orig, r, x)
+        let d1 = dot_row(shrunk_f.data, q5_new, r, x)
+        assert(approx_eq(d1, d0, 0.4))
+    }
+
+    // Already-Q4_0 tensor must be preserved byte-for-byte
+    let .Some(q4_orig) = orig_f.tensors.lookup(q4_name) else { assert(false); return }
+    let .Some(q4_new) = shrunk_f.tensors.lookup(q4_name) else { assert(false); return }
+    assert(q4_new.ftype == GGML_TYPE_Q4_0)
+    assert(q4_new.nbytes == q4_orig.nbytes)
+    for k in 0..q4_orig.nbytes {
+        assert(shrunk_f.data[q4_new.offset + k] == orig_f.data[q4_orig.offset + k])
+    }
+}
+
+test "f32_to_f16_roundtrip_and_quantize_row_f16" {
+    let vals: Vec<f32> = [0.0, 1.0, -1.0, 0.5, -2.5, 3.25, -0.125, 16.0]
+    for i in 0..vals.len() {
+        let bits = f32_to_f16(vals[i])
+        assert(approx_eq(f16_to_f32(bits), vals[i], 1e-4))
+    }
+    let out = std.bytes.Bytes.new()
+    quantize_row_f16(vals, mut out)
+    let raw = std.bytes.Bytes.into_vec(move out)
+    assert(raw.len() == vals.len() * 2)
+    let deq = Vec.with_capacity<f32>(vals.len())
+    for _ in 0..vals.len() { deq.push(0.0) }
+    dequant_row_f16(raw, 0, vals.len(), mut deq)
+    for i in 0..vals.len() {
+        assert(approx_eq(deq[i], vals[i], 1e-4))
+    }
+}
+
+test "fwht32_orthogonality_and_self_inverse" {
+    let w = Vec.with_capacity<f32>(64)
+    let x = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        // Include a sharp outlier to verify exact transform preservation
+        let wv = if i == 5 { 7.5 } else { ((i % 13).to_f32() - 6.0) * 0.15 }
+        let xv = ((i * 7 % 17).to_f32() - 8.0) * 0.2
+        w.push(wv)
+        x.push(xv)
+    }
+
+    let orig_dot: f32 = 0.0
+    for i in 0..64 { orig_dot += w[i] * x[i] }
+
+    let w_rot = fwht32_vec_alloc(w)
+    let x_rot = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { x_rot.push(0.0) }
+    fwht32_vec(x, mut x_rot)
+
+    // Orthogonal transform preserves inner products
+    let rot_dot: f32 = 0.0
+    for i in 0..64 { rot_dot += w_rot[i] * x_rot[i] }
+    assert(approx_eq(rot_dot, orig_dot, 1e-4))
+
+    // Self-inverse: H(H(w)) == w
+    let w_rt = fwht32_vec_alloc(w_rot)
+    for i in 0..64 {
+        assert(approx_eq(w_rt[i], w[i], 1e-4))
+    }
+}
+
+test "nf3_32_quantize_dequant_and_dot" {
+    let row = Vec.with_capacity<f32>(64)
+    let x = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        // Block 0: smooth Gaussian-like values; Block 1: exact zeros
+        let w = if i < 32 {
+            let t = (i.to_f32() - 15.5) / 10.0
+            t * 0.4 * std.f32.exp(-0.2 * t * t)
+        } else {
+            0.0
+        }
+        row.push(w)
+        x.push(((i * 5 % 19).to_f32() - 9.0) * 0.15)
+    }
+
+    let qb = std.bytes.Bytes.new()
+    quantize_row_nf3_32(row, mut qb)
+    let qv = std.bytes.Bytes.into_vec(move qb)
+    assert(qv.len() == 28) // 2 blocks * 14 bytes
+
+    let deq = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { deq.push(0.0) }
+    dequant_row_nf3_32(qv, 0, 64, mut deq)
+
+    // Zero block stays exact zero
+    for i in 32..64 {
+        assert(approx_eq(deq[i], 0.0, 1e-7))
+    }
+
+    // dot_row_nf3_32 matches exact dot against dequantized weights
+    let deq_dot: f32 = 0.0
+    let ref_dot: f32 = 0.0
+    for i in 0..64 {
+        deq_dot += deq[i] * x[i]
+        ref_dot += row[i] * x[i]
+    }
+    let fast_dot = dot_row_nf3_32(qv, 0, 64, x)
+    assert(approx_eq(fast_dot, deq_dot, 1e-5))
+    assert(approx_eq(fast_dot, ref_dot, 0.25))
+
+    // Also verify HNF3_32 (Walsh-Hadamard 3-bit, 14 bytes/32 weights) on realistic uncorrelated weights
+    let hrow = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        let w = if i < 32 {
+            if i == 7 { 1.2 } else { (((i * 17 + 5) % 23).to_f32() - 11.0) * 0.04 }
+        } else {
+            0.0
+        }
+        hrow.push(w)
+    }
+    let hqb = std.bytes.Bytes.new()
+    quantize_row_hnf3_32(hrow, mut hqb)
+    let hqv = std.bytes.Bytes.into_vec(move hqb)
+    assert(hqv.len() == 28)
+    let hdeq = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { hdeq.push(0.0) }
+    dequant_row_hnf3_32(hqv, 0, 64, mut hdeq)
+    for i in 32..64 {
+        assert(approx_eq(hdeq[i], 0.0, 1e-6))
+    }
+    let hdeq_dot: f32 = 0.0
+    let href_dot: f32 = 0.0
+    for i in 0..64 {
+        hdeq_dot += hdeq[i] * x[i]
+        href_dot += hrow[i] * x[i]
+    }
+    let x_rot = fwht32_vec_alloc(x)
+    assert(approx_eq(dot_row_hnf3_32(hqv, 0, 64, x), hdeq_dot, 1e-4))
+    assert(approx_eq(dot_row_hnf3_32_rot(hqv, 0, 64, x_rot), hdeq_dot, 1e-4))
+    assert(approx_eq(hdeq_dot, href_dot, 0.25))
+}
+
+test "hnf2_32_quantize_dequant_rotated_dot_and_ops" {
+    let in_dim: u64 = 64
+    let out_dim: u64 = 12
+    let n_rows: u64 = 8
+
+    // Build 12 rows of HNF2_32 weights (with an outlier in row 0) + zero block in row 1
+    let wb = std.bytes.Bytes.new()
+    let raw_w = Vec.with_capacity<f32>(out_dim * in_dim)
+    for r in 0..out_dim {
+        let row = Vec.with_capacity<f32>(in_dim)
+        for c in 0..in_dim {
+            let v = if r == 1 && c >= 32 {
+                0.0
+            } else if r == 0 && c == 3 {
+                1.8
+            } else {
+                (((r * 17 + c * 11) % 29).to_f32() - 14.0) * 0.04
+            }
+            row.push(v)
+            raw_w.push(v)
+        }
+        quantize_row_hnf2_32(row, mut wb)
+    }
+    let wdata = std.bytes.Bytes.into_vec(move wb)
+    assert(wdata.len() == out_dim * (in_dim / 32) * 10)
+
+    let winfo = TensorInfo {
+        offset: 0,
+        nbytes: wdata.len(),
+        ftype: FTYPE_HNF2_32,
+        n_dims: 2,
+        ne0: in_dim,
+        ne1: out_dim,
+        ne2: 1,
+        ne3: 1,
+    }
+
+    // Verify dequant_row_hnf2_32 dot == dot_row_hnf2_32 == dot_row_hnf2_32_rot
+    let x = Vec.with_capacity<f32>(in_dim)
+    for c in 0..in_dim {
+        x.push(((c * 7 % 15).to_f32() - 7.0) * 0.2)
+    }
+    let x_rot = fwht32_vec_alloc(x)
+    let deq = Vec.with_capacity<f32>(in_dim)
+    for _ in 0..in_dim { deq.push(0.0) }
+    for r in 0..out_dim {
+        dequant_row(wdata, winfo, r, mut deq)
+        let d_deq: f32 = 0.0
+        for c in 0..in_dim { d_deq += deq[c] * x[c] }
+        let d_direct = dot_row(wdata, winfo, r, x)
+        let d_rot = dot_row_hnf2_32_rot(wdata, r * 20, in_dim, x_rot)
+        assert(approx_eq(d_direct, d_deq, 1e-4))
+        assert(approx_eq(d_rot, d_deq, 1e-4))
+    }
+
+    // Verify zero block in row 1 stayed exact zero
+    dequant_row(wdata, winfo, 1, mut deq)
+    for c in 32..64 {
+        assert(approx_eq(deq[c], 0.0, 1e-6))
+    }
+
+    // Verify linear_proj, linear_proj_par, matvec_proj, matvec_proj_par all agree
+    let inp = Vec.with_capacity<f32>(n_rows * in_dim)
+    for i in 0..(n_rows * in_dim) {
+        inp.push(((i * 13 % 23).to_f32() - 11.0) * 0.1)
+    }
+    let bias = Vec.with_capacity<f32>(out_dim)
+    for r in 0..out_dim { bias.push((r.to_f32() - 5.0) * 0.05) }
+
+    let out_lin = Vec.with_capacity<f32>(n_rows * out_dim)
+    let out_lin_par = Vec.with_capacity<f32>(n_rows * out_dim)
+    for _ in 0..(n_rows * out_dim) {
+        out_lin.push(0.0)
+        out_lin_par.push(0.0)
+    }
+    let out_mv = Vec.with_capacity<f32>(out_dim)
+    let out_mv_par = Vec.with_capacity<f32>(out_dim)
+    for _ in 0..out_dim {
+        out_mv.push(0.0)
+        out_mv_par.push(0.0)
+    }
+
+    provide { std.tasks.PoolTasks } {
+        linear_proj(inp, wdata, winfo, bias, true, mut out_lin, n_rows)
+        linear_proj_par(inp, wdata, winfo, bias, true, mut out_lin_par, n_rows)
+        matvec_proj(inp[0..in_dim], wdata, winfo, bias, true, mut out_mv)
+        matvec_proj_par(inp[0..in_dim], wdata, winfo, bias, true, mut out_mv_par)
+    }
+
+    for i in 0..(n_rows * out_dim) {
+        assert(approx_eq(out_lin[i], out_lin_par[i], 1e-4))
+    }
+    for r in 0..out_dim {
+        assert(approx_eq(out_lin[r], out_mv[r], 1e-4))
+        assert(approx_eq(out_mv[r], out_mv_par[r], 1e-4))
+    }
+}
+
+priv fn build_synthetic_3layer_whisper_ggml() -> Vec<u8> {
+    // 3 encoder layers, 3 decoder layers, d=64, ffn=256 (64*256 = 16384), ctx=256 (64*256 = 16384), vocab=256 (64*256 = 16384)
+    let d: u64 = 64
+    let ffn: u64 = 256
+    let n_vocab: u64 = 256
+    let n_mels: u64 = 4
+    let n_ctx: u64 = 256
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut b, n_vocab.to_i32())
+    push_i32_le(mut b, n_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 3)
+    push_i32_le(mut b, n_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 3)
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 0)
+
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 4)
+    for _ in 0..(n_mels * 4) { push_f32_le(mut b, 0.25) }
+
+    push_i32_le(mut b, 2)
+    b.push_u32_le(2)
+    b.push_str("hi")
+    b.push_u32_le(1)
+    b.push_str("!")
+
+    append_f32_tensor(mut b, "encoder.conv1.weight", [3, n_mels, d], 1)
+    append_f32_tensor(mut b, "encoder.conv1.bias", [d], 2)
+    append_f32_tensor(mut b, "encoder.conv2.weight", [3, d, d], 3)
+    append_f32_tensor(mut b, "encoder.conv2.bias", [d], 4)
+    append_f32_tensor(mut b, "encoder.positional_embedding", [d, n_ctx], 5)
+    append_f32_tensor(mut b, "encoder.ln_post.weight", [d], 6)
+    append_f32_tensor(mut b, "encoder.ln_post.bias", [d], 7)
+
+    for il in 0..3 {
+        let p = "encoder.blocks.$il"
+        let s = 10 + il * 20
+        append_f32_tensor(mut b, "$p.attn_ln.weight", [d], s)
+        append_f32_tensor(mut b, "$p.attn_ln.bias", [d], s + 1)
+        append_f32_tensor(mut b, "$p.attn.query.weight", [d, ffn], s + 2)
+        append_f32_tensor(mut b, "$p.attn.query.bias", [ffn], s + 3)
+        append_f32_tensor(mut b, "$p.attn.key.weight", [d, ffn], s + 4)
+        append_f32_tensor(mut b, "$p.attn.value.weight", [d, ffn], s + 5)
+        append_f32_tensor(mut b, "$p.attn.value.bias", [ffn], s + 6)
+        append_f32_tensor(mut b, "$p.attn.out.weight", [d, ffn], s + 7)
+        append_f32_tensor(mut b, "$p.attn.out.bias", [ffn], s + 8)
+        append_f32_tensor(mut b, "$p.mlp_ln.weight", [d], s + 9)
+        append_f32_tensor(mut b, "$p.mlp_ln.bias", [d], s + 10)
+        append_f32_tensor(mut b, "$p.mlp.0.weight", [d, ffn], s + 11)
+        append_f32_tensor(mut b, "$p.mlp.0.bias", [ffn], s + 12)
+        append_f32_tensor(mut b, "$p.mlp.2.weight", [ffn, d], s + 13)
+        append_f32_tensor(mut b, "$p.mlp.2.bias", [d], s + 14)
+    }
+
+    append_f32_tensor(mut b, "decoder.token_embedding.weight", [d, n_vocab], 90)
+    append_f32_tensor(mut b, "decoder.positional_embedding", [d, n_ctx], 91)
+    append_f32_tensor(mut b, "decoder.ln.weight", [d], 92)
+    append_f32_tensor(mut b, "decoder.ln.bias", [d], 93)
+
+    for il in 0..3 {
+        let p = "decoder.blocks.$il"
+        let s = 100 + il * 25
+        append_f32_tensor(mut b, "$p.attn_ln.weight", [d], s)
+        append_f32_tensor(mut b, "$p.attn_ln.bias", [d], s + 1)
+        append_f32_tensor(mut b, "$p.attn.query.weight", [d, ffn], s + 2)
+        append_f32_tensor(mut b, "$p.attn.query.bias", [ffn], s + 3)
+        append_f32_tensor(mut b, "$p.attn.key.weight", [d, ffn], s + 4)
+        append_f32_tensor(mut b, "$p.attn.value.weight", [d, ffn], s + 5)
+        append_f32_tensor(mut b, "$p.attn.value.bias", [ffn], s + 6)
+        append_f32_tensor(mut b, "$p.attn.out.weight", [d, ffn], s + 7)
+        append_f32_tensor(mut b, "$p.attn.out.bias", [ffn], s + 8)
+        append_f32_tensor(mut b, "$p.cross_attn_ln.weight", [d], s + 9)
+        append_f32_tensor(mut b, "$p.cross_attn_ln.bias", [d], s + 10)
+        append_f32_tensor(mut b, "$p.cross_attn.query.weight", [d, ffn], s + 11)
+        append_f32_tensor(mut b, "$p.cross_attn.query.bias", [ffn], s + 12)
+        append_f32_tensor(mut b, "$p.cross_attn.key.weight", [d, ffn], s + 13)
+        append_f32_tensor(mut b, "$p.cross_attn.value.weight", [d, ffn], s + 14)
+        append_f32_tensor(mut b, "$p.cross_attn.value.bias", [ffn], s + 15)
+        append_f32_tensor(mut b, "$p.cross_attn.out.weight", [d, ffn], s + 16)
+        append_f32_tensor(mut b, "$p.cross_attn.out.bias", [ffn], s + 17)
+        append_f32_tensor(mut b, "$p.mlp_ln.weight", [d], s + 18)
+        append_f32_tensor(mut b, "$p.mlp_ln.bias", [d], s + 19)
+        append_f32_tensor(mut b, "$p.mlp.0.weight", [d, ffn], s + 20)
+        append_f32_tensor(mut b, "$p.mlp.0.bias", [ffn], s + 21)
+        append_f32_tensor(mut b, "$p.mlp.2.weight", [ffn, d], s + 22)
+        append_f32_tensor(mut b, "$p.mlp.2.bias", [d], s + 23)
+    }
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "shrink_ggml_compact_ultra_and_zstd_container_roundtrip" {
+    let orig = build_synthetic_3layer_whisper_ggml()
+    let q4 = shrink_ggml(orig, .Q4Balanced)?
+    let compact = shrink_ggml(orig, .Compact)?
+    let ultra = shrink_ggml(orig, .Ultra)?
+
+    // Strictly decreasing raw model sizes: orig > q4 > compact > ultra
+    assert(q4.len() < orig.len())
+    assert(compact.len() < q4.len())
+    assert(ultra.len() < compact.len())
+
+    // Inspect Compact layer assignments through load_model()
+    let m_compact = load_model(compact.clone())?
+    let .Some(pos_e) = m_compact.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    assert(pos_e.ftype == GGML_TYPE_F16)
+    let .Some(ln_e) = m_compact.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    assert(ln_e.ftype == GGML_TYPE_F32)
+    // Edge mlp.0 (0 and 2) & all mlp.2 (down_proj) in HNF3_32; interior mlp.0 (1) in HNF2_32
+    assert(m_compact.e_layers[0].mlp_0_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_compact.e_layers[1].mlp_2_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.e_layers[2].mlp_0_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.d_layers[0].mlp_0_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.d_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_compact.d_layers[1].mlp_2_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.d_layers[2].mlp_0_w.ftype == FTYPE_HNF3_32)
+    // Attention in HNF3_32; token_embedding in Q4_0 for d <= 512 (synthetic d=64)
+    assert(m_compact.e_layers[1].attn_q_w.ftype == FTYPE_HNF3_32)
+    assert(m_compact.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+
+    // Inspect Ultra layer assignments: all mlp.0 + enc q/k/v + interior dec k/v in HNF2_32; mlp.2 in HNF3_32; tok_emb in NF3_32
+    let m_ultra = load_model(ultra.clone())?
+    assert(m_ultra.e_layers[0].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_ultra.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_ultra.e_layers[2].mlp_2_w.ftype == FTYPE_HNF3_32)
+    assert(m_ultra.e_layers[0].attn_q_w.ftype == FTYPE_HNF2_32)
+    assert(m_ultra.e_layers[0].attn_out_w.ftype == FTYPE_HNF3_32)
+    assert(m_ultra.d_layers[0].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_ultra.d_layers[1].attn_k_w.ftype == FTYPE_HNF2_32)
+    assert(m_ultra.d_tok_emb_w.ftype == FTYPE_NF3_32)
+
+    // Pure-Blood Zstd container round-trip + transparent load_model() auto-decompress
+    assert(!is_compressed_model(compact))
+    let archived = compress_model(compact)
+    assert(is_compressed_model(archived))
+    let restored = decompress_model(archived)?
+    assert(restored.len() == compact.len())
+    for i in 0..compact.len() {
+        assert(restored[i] == compact[i])
+    }
+
+    // load_model transparently auto-decompresses archived bytes
+    let m_from_archive = load_model(move archived)?
+    assert(m_from_archive.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
+    assert(m_from_archive.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+
+    // Truncated / bad archive fails cleanly
+    let bad_arch = try decompress_model([1, 2, 3, 4])
+    assert(bad_arch.is_err())
+}
+
+test "shrink_ggml_hnf3_clean_zero_25bit_profile" {
+    let orig = build_synthetic_3layer_whisper_ggml()
+    let q4 = shrink_ggml(orig, .Q4Balanced)?
+    let hnf3 = shrink_ggml(orig, .Hnf3Clean)?
+    let compact = shrink_ggml(orig, .Compact)?
+
+    // Strictly ordered sizes: orig > q4 > hnf3 > compact
+    assert(q4.len() < orig.len())
+    assert(hnf3.len() < q4.len())
+    assert(compact.len() < hnf3.len())
+
+    let m = load_model(move hnf3)?
+    // Large F32 positional_embedding -> F16; 1D norms stay F32
+    let .Some(pos_e) = m.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    assert(pos_e.ftype == GGML_TYPE_F16)
+    let .Some(ln_e) = m.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    assert(ln_e.ftype == GGML_TYPE_F32)
+
+    // Zero 2.5-bit (FTYPE_HNF2_32) anywhere: all large 2D encoder/decoder linear layers use HNF3_32
+    for il in 0..3 {
+        assert(m.e_layers[il].attn_q_w.ftype == FTYPE_HNF3_32)
+        assert(m.e_layers[il].attn_k_w.ftype == FTYPE_HNF3_32)
+        assert(m.e_layers[il].attn_v_w.ftype == FTYPE_HNF3_32)
+        assert(m.e_layers[il].attn_out_w.ftype == FTYPE_HNF3_32)
+        assert(m.e_layers[il].mlp_0_w.ftype == FTYPE_HNF3_32)
+        assert(m.e_layers[il].mlp_2_w.ftype == FTYPE_HNF3_32)
+        assert(m.d_layers[il].attn_q_w.ftype == FTYPE_HNF3_32)
+        assert(m.d_layers[il].cross_attn_k_w.ftype == FTYPE_HNF3_32)
+        assert(m.d_layers[il].mlp_0_w.ftype == FTYPE_HNF3_32)
+        assert(m.d_layers[il].mlp_2_w.ftype == FTYPE_HNF3_32)
+    }
+
+    // For d <= 512 (synthetic d=64), token_embedding uses Q4_0; for d > 512, select_target_ftype picks NF3_32
+    assert(m.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    assert(
+        select_target_ftype(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_Q5_1,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf3Clean,
+        ) == .Some(FTYPE_NF3_32)
+    )
+    assert(
+        select_target_ftype(
+            "encoder.blocks.4.mlp.0.weight",
+            2,
+            GGML_TYPE_Q5_1,
+            768,
+            768 * 3072,
+            768,
+            12,
+            12,
+            .Hnf3Clean,
+        ) == .Some(FTYPE_HNF3_32)
+    )
+}
+
+test "detect_loop_and_truncate_sentence_and_short_repeats" {
+    // 1. Normal non-repeating text has zero false positives
+    let normal: Vec<u64> = [
+        101, 202, 303, 404, 505, 606, 707, 808,
+        909, 1010, 1111, 1212, 1313, 1414, 1515, 1616,
+        202, 303, 404, 1717, 1818, 1919, 2020, 2121,
+    ]
+    assert(detect_loop(normal) == 0)
+
+    // 2. Short period (p=2) repeated only 2x is NOT a loop; repeated 3x IS a loop (truncates 2*p = 4)
+    let short2: Vec<u64> = [10, 20, 30, 40, 30, 40]
+    assert(detect_loop(short2) == 0)
+    let short3: Vec<u64> = [10, 20, 30, 40, 30, 40, 30, 40]
+    let d_short = detect_loop(short3)
+    assert(d_short == 4)
+    truncate_loop_tail(mut short3, d_short)
+    assert(short3.len() == 4)
+    assert(short3[0] == 10 && short3[1] == 20 && short3[2] == 30 && short3[3] == 40)
+
+    // 3. Single token (p=1) repeated 3x triggers and leaves one copy
+    let single3: Vec<u64> = [5, 6, 99, 99, 99]
+    let d_single = detect_loop(single3)
+    assert(d_single == 2)
+    truncate_loop_tail(mut single3, d_single)
+    assert(single3.len() == 3)
+    assert(single3[2] == 99)
+
+    // 4. Sentence-level repetition (period = 15 repeated 2x) triggers and truncates duplicate tail cleanly
+    let sent = Vec.new<u64>()
+    // Leading prefix tokens before the repeated sentence
+    sent.push(1)
+    sent.push(2)
+    for _ in 0..2 {
+        for j in 0..15 {
+            sent.push(500 + j)
+        }
+    }
+    assert(sent.len() == 32)
+    let dup = detect_loop(sent)
+    assert(dup == 15)
+    truncate_loop_tail(mut sent, dup)
+    assert(sent.len() == 17)
+    assert(sent[0] == 1 && sent[1] == 2 && sent[2] == 500 && sent[16] == 514)
+    assert(detect_loop(sent) == 0)
+
+    // 5. Truncating when pending has fewer tokens than dup_len (cross-segment repeat) safely empties pending
+    let partial: Vec<u64> = [510, 511, 512, 513, 514]
+    truncate_loop_tail(mut partial, 15)
+    assert(partial.is_empty())
+}
+
+test "compute_enc_ctx_disables_dynamic_for_v3_128_mels" {
+    let hp_v2 = HParams {
+        n_vocab: 51865,
+        n_audio_ctx: 1500,
+        n_audio_state: 768,
+        n_audio_head: 12,
+        n_audio_layer: 12,
+        n_text_ctx: 448,
+        n_text_state: 768,
+        n_text_head: 12,
+        n_text_layer: 12,
+        n_mels: 80,
+        ftype: 7,
+    }
+    let hp_v3 = HParams {
+        n_vocab: 51866,
+        n_audio_ctx: 1500,
+        n_audio_state: 1280,
+        n_audio_head: 20,
+        n_audio_layer: 32,
+        n_text_ctx: 448,
+        n_text_state: 1280,
+        n_text_head: 20,
+        n_text_layer: 4,
+        n_mels: 128,
+        ftype: 6,
+    }
+    let opts_dyn = TranscribeOptions {
+        lang: "auto",
+        translate_to_en: false,
+        timestamps: true,
+        max_tokens: 0,
+        audio_ctx: 0,
+        dynamic_audio_ctx: true,
+    }
+    // 5 seconds of 16 kHz audio = 80,000 samples (250 enc frames)
+    let ctx_v2 = compute_enc_ctx(hp_v2, 80000, opts_dyn)
+    assert(ctx_v2 < 1500 && ctx_v2 >= 320)
+
+    // v3 / 128-mel ignores dynamic_audio_ctx when audio_ctx == 0 and uses full 1500
+    let ctx_v3 = compute_enc_ctx(hp_v3, 80000, opts_dyn)
+    assert(ctx_v3 == 1500)
+
+    // Explicit non-zero audio_ctx override is still honored on v3
+    let opts_explicit = TranscribeOptions {
+        lang: "auto",
+        translate_to_en: false,
+        timestamps: true,
+        max_tokens: 0,
+        audio_ctx: 512,
+        dynamic_audio_ctx: true,
+    }
+    assert(compute_enc_ctx(hp_v3, 80000, opts_explicit) == 512)
+}
+
+test "shrink_ggml_hnf2_qat_profile" {
+    // Hnf2Qat puts Q4_0 on token_embedding (protects all 99 langs) and HNF2_32 on every encoder/decoder 2D linear
+    assert(
+        select_target_ftype(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_F16,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+        ) == .Some(GGML_TYPE_Q4_0)
+    )
+    assert(
+        select_target_ftype(
+            "encoder.blocks.0.mlp.2.weight",
+            2,
+            GGML_TYPE_F16,
+            3072,
+            3072 * 768,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+        ) == .Some(FTYPE_HNF2_32)
+    )
+    assert(
+        select_target_ftype(
+            "decoder.blocks.11.cross_attn.out.weight",
+            2,
+            GGML_TYPE_F16,
+            768,
+            768 * 768,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+        ) == .Some(FTYPE_HNF2_32)
+    )
+}

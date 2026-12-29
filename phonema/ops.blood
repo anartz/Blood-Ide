@@ -1,0 +1,821 @@
+namespace phonema
+
+/// Whisper/GGML exact GELU activation (tanh approximation).
+@inline
+pub fn gelu(x: f32) -> f32 {
+    let c: f32 = 0.7978845608
+    0.5 * x * (1.0 + std.f32.tanh(c * (x + 0.044715 * x * x * x)))
+}
+
+pub fn gelu_inplace(mut xs: [f32]) {
+    for x in mut xs {
+        x = gelu(x)
+    }
+}
+
+pub fn add_inplace(mut dst: [f32], src: [f32]) {
+    let n = dst.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a = std.simd.f32x8.load_slice(dst, i)
+        let b = std.simd.f32x8.load_slice(src, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.add(a, b), mut dst, i)
+        i += 8
+    }
+    while i < n {
+        dst[i] += src[i]
+        i += 1
+    }
+}
+
+/// Fast SIMD dot product of two contiguous f32 slices.
+@inline
+pub fn dot_f32_simd(a: [f32], a_off: u64, b: [f32], b_off: u64, len: u64) -> f32 {
+    let acc0 = std.simd.f32x8.splat(0.0)
+    let acc1 = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 16 <= len {
+        let a0 = std.simd.f32x8.load_slice(a, a_off + i)
+        let b0 = std.simd.f32x8.load_slice(b, b_off + i)
+        let a1 = std.simd.f32x8.load_slice(a, a_off + i + 8)
+        let b1 = std.simd.f32x8.load_slice(b, b_off + i + 8)
+        acc0 = fma8(a0, b0, acc0)
+        acc1 = fma8(a1, b1, acc1)
+        i += 16
+    }
+    let acc = std.simd.f32x8.add(acc0, acc1)
+    while i + 8 <= len {
+        let av = std.simd.f32x8.load_slice(a, a_off + i)
+        let bv = std.simd.f32x8.load_slice(b, b_off + i)
+        acc = fma8(av, bv, acc)
+        i += 8
+    }
+    let sum = std.simd.f32x8.reduce_add(acc)
+    while i < len {
+        sum += a[a_off + i] * b[b_off + i]
+        i += 1
+    }
+    sum
+}
+
+/// LayerNorm over [n_rows, d] with eps = 1e-5.
+pub fn layer_norm(
+    x: [f32],
+    w: [f32],
+    b: [f32],
+    mut out: [f32],
+    n_rows: u64,
+    d: u64,
+) {
+    let inv_d = 1.0 / d.to_f64()
+    for r in 0..n_rows {
+        let off = r * d
+        let sum: f64 = 0.0
+        for j in 0..d {
+            sum += x[off + j].to_f64()
+        }
+        let mean = sum * inv_d
+        let var_sum: f64 = 0.0
+        for j in 0..d {
+            let diff = x[off + j].to_f64() - mean
+            var_sum += diff * diff
+        }
+        let inv_std = (1.0 / std.f64.sqrt(var_sum * inv_d + 1.0e-5)).to_f32()
+        let mean32 = mean.to_f32()
+        for j in 0..d {
+            out[off + j] = (x[off + j] - mean32) * inv_std * w[j] + b[j]
+        }
+    }
+}
+
+/// Dequantizes a single weight row for GEMM, skipping inverse FWHT when `raw_rot` is true.
+@inline
+priv fn dequant_row_gemm(data: [u8], w_info: TensorInfo, row: u64, mut dst: [f32], raw_rot: bool) {
+    if raw_rot {
+        let k = w_info.ne0
+        let rb = row_nbytes(w_info.ftype, k)
+        if w_info.ftype == FTYPE_HNF2_32 {
+            dequant_row_hnf2_32_raw(data, w_info.offset + row * rb, k, mut dst)
+        } else {
+            dequant_row_nf3_32(data, w_info.offset + row * rb, k, mut dst)
+        }
+    } else {
+        dequant_row(data, w_info, row, mut dst)
+    }
+}
+
+/// Core 4-output-row tiled SIMD GEMM for a contiguous block of input rows [t_start .. t_start + local_t].
+/// Amortizes weight dequantization across all `local_t` frames and reuses each loaded x vector 4x.
+priv fn linear_gemm_core(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out_chunk: [f32],
+    t_start: u64,
+    local_t: u64,
+    raw_hnf2: bool,
+) {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let w_tile = Vec.with_capacity<f32>(in_dim * 4)
+    for _ in 0..(in_dim * 4) {
+        w_tile.push(0.0)
+    }
+
+    let n: u64 = 0
+    while n + 4 <= out_dim {
+        dequant_row_gemm(data, w_info, n, mut w_tile[0..in_dim], raw_hnf2)
+        dequant_row_gemm(data, w_info, n + 1, mut w_tile[in_dim..in_dim * 2], raw_hnf2)
+        dequant_row_gemm(data, w_info, n + 2, mut w_tile[in_dim * 2..in_dim * 3], raw_hnf2)
+        dequant_row_gemm(data, w_info, n + 3, mut w_tile[in_dim * 3..in_dim * 4], raw_hnf2)
+
+        let b0 = if has_bias { bias[n] } else { 0.0 }
+        let b1 = if has_bias { bias[n + 1] } else { 0.0 }
+        let b2 = if has_bias { bias[n + 2] } else { 0.0 }
+        let b3 = if has_bias { bias[n + 3] } else { 0.0 }
+
+        let off1 = in_dim
+        let off2 = in_dim * 2
+        let off3 = in_dim * 3
+
+        let lt: u64 = 0
+        while lt + 2 <= local_t {
+            let x_off0 = (t_start + lt) * in_dim
+            let x_off1 = (t_start + lt + 1) * in_dim
+            let a00 = std.simd.f32x8.splat(0.0)
+            let a01 = std.simd.f32x8.splat(0.0)
+            let a02 = std.simd.f32x8.splat(0.0)
+            let a03 = std.simd.f32x8.splat(0.0)
+            let a10 = std.simd.f32x8.splat(0.0)
+            let a11 = std.simd.f32x8.splat(0.0)
+            let a12 = std.simd.f32x8.splat(0.0)
+            let a13 = std.simd.f32x8.splat(0.0)
+            let k: u64 = 0
+            while k + 8 <= in_dim {
+                let xv0 = std.simd.f32x8.load_slice(x, x_off0 + k)
+                let xv1 = std.simd.f32x8.load_slice(x, x_off1 + k)
+                let w0 = std.simd.f32x8.load_slice(w_tile, k)
+                a00 = fma8(xv0, w0, a00)
+                a10 = fma8(xv1, w0, a10)
+                let w1 = std.simd.f32x8.load_slice(w_tile, off1 + k)
+                a01 = fma8(xv0, w1, a01)
+                a11 = fma8(xv1, w1, a11)
+                let w2 = std.simd.f32x8.load_slice(w_tile, off2 + k)
+                a02 = fma8(xv0, w2, a02)
+                a12 = fma8(xv1, w2, a12)
+                let w3 = std.simd.f32x8.load_slice(w_tile, off3 + k)
+                a03 = fma8(xv0, w3, a03)
+                a13 = fma8(xv1, w3, a13)
+                k += 8
+            }
+            let s00 = std.simd.f32x8.reduce_add(a00) + b0
+            let s01 = std.simd.f32x8.reduce_add(a01) + b1
+            let s02 = std.simd.f32x8.reduce_add(a02) + b2
+            let s03 = std.simd.f32x8.reduce_add(a03) + b3
+            let s10 = std.simd.f32x8.reduce_add(a10) + b0
+            let s11 = std.simd.f32x8.reduce_add(a11) + b1
+            let s12 = std.simd.f32x8.reduce_add(a12) + b2
+            let s13 = std.simd.f32x8.reduce_add(a13) + b3
+            while k < in_dim {
+                let xv0 = x[x_off0 + k]
+                let xv1 = x[x_off1 + k]
+                let w0 = w_tile[k]
+                let w1 = w_tile[off1 + k]
+                let w2 = w_tile[off2 + k]
+                let w3 = w_tile[off3 + k]
+                s00 += xv0 * w0
+                s01 += xv0 * w1
+                s02 += xv0 * w2
+                s03 += xv0 * w3
+                s10 += xv1 * w0
+                s11 += xv1 * w1
+                s12 += xv1 * w2
+                s13 += xv1 * w3
+                k += 1
+            }
+            let o_off0 = lt * out_dim + n
+            out_chunk[o_off0] = s00
+            out_chunk[o_off0 + 1] = s01
+            out_chunk[o_off0 + 2] = s02
+            out_chunk[o_off0 + 3] = s03
+            let o_off1 = (lt + 1) * out_dim + n
+            out_chunk[o_off1] = s10
+            out_chunk[o_off1 + 1] = s11
+            out_chunk[o_off1 + 2] = s12
+            out_chunk[o_off1 + 3] = s13
+            lt += 2
+        }
+        while lt < local_t {
+            let x_off = (t_start + lt) * in_dim
+            let a0 = std.simd.f32x8.splat(0.0)
+            let a1 = std.simd.f32x8.splat(0.0)
+            let a2 = std.simd.f32x8.splat(0.0)
+            let a3 = std.simd.f32x8.splat(0.0)
+            let k: u64 = 0
+            while k + 8 <= in_dim {
+                let xv = std.simd.f32x8.load_slice(x, x_off + k)
+                a0 = fma8(xv, std.simd.f32x8.load_slice(w_tile, k), a0)
+                a1 = fma8(xv, std.simd.f32x8.load_slice(w_tile, off1 + k), a1)
+                a2 = fma8(xv, std.simd.f32x8.load_slice(w_tile, off2 + k), a2)
+                a3 = fma8(xv, std.simd.f32x8.load_slice(w_tile, off3 + k), a3)
+                k += 8
+            }
+            let s0 = std.simd.f32x8.reduce_add(a0) + b0
+            let s1 = std.simd.f32x8.reduce_add(a1) + b1
+            let s2 = std.simd.f32x8.reduce_add(a2) + b2
+            let s3 = std.simd.f32x8.reduce_add(a3) + b3
+            while k < in_dim {
+                let xv = x[x_off + k]
+                s0 += xv * w_tile[k]
+                s1 += xv * w_tile[off1 + k]
+                s2 += xv * w_tile[off2 + k]
+                s3 += xv * w_tile[off3 + k]
+                k += 1
+            }
+            let o_off = lt * out_dim + n
+            out_chunk[o_off] = s0
+            out_chunk[o_off + 1] = s1
+            out_chunk[o_off + 2] = s2
+            out_chunk[o_off + 3] = s3
+            lt += 1
+        }
+        n += 4
+    }
+
+    while n < out_dim {
+        dequant_row_gemm(data, w_info, n, mut w_tile[0..in_dim], raw_hnf2)
+        let bn = if has_bias { bias[n] } else { 0.0 }
+        for lt in 0..local_t {
+            let x_off = (t_start + lt) * in_dim
+            let s = dot_f32_simd(x, x_off, w_tile, 0, in_dim) + bn
+            out_chunk[lt * out_dim + n] = s
+        }
+        n += 1
+    }
+}
+
+priv fn linear_gemm_chunk(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out_chunk: [f32],
+    t_start: u64,
+    local_t: u64,
+) {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    // For Hadamard-rotated formats (HNF2_32, HNF3_32), pre-rotate the input activation chunk
+    // ONCE when local_t < out_dim, avoiding inverse FWHT on every output weight row.
+    if (w_info.ftype == FTYPE_HNF2_32 || w_info.ftype == FTYPE_HNF3_32) && local_t < out_dim {
+        let start_elem = t_start * in_dim
+        let chunk_elems = local_t * in_dim
+        let x_rot = fwht32_vec_alloc(x[start_elem..start_elem + chunk_elems])
+        linear_gemm_core(x_rot, data, w_info, bias, has_bias, mut out_chunk, 0, local_t, true)
+        return
+    }
+    linear_gemm_core(x, data, w_info, bias, has_bias, mut out_chunk, t_start, local_t, false)
+}
+
+/// Sequential quantized linear projection: out[n_rows, out_dim] = x[n_rows, in_dim] @ W^T + bias.
+pub fn linear_proj(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    n_rows: u64,
+) {
+    linear_gemm_chunk(x, data, w_info, bias, has_bias, mut out, 0, n_rows)
+}
+
+/// Parallel quantized linear projection across frame chunks.
+pub fn linear_proj_par(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    n_rows: u64,
+) needs { std.tasks.Tasks } {
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || n_rows < 32 {
+        linear_gemm_chunk(x, data, w_info, bias, has_bias, mut out, 0, n_rows)
+        return
+    }
+    let out_dim = w_info.ne1
+    // Choose chunk size so each worker gets a substantial frame block (amortizing dequant)
+    let target_chunks = w * 2
+    let chunk_rows = (n_rows + target_chunks - 1) / target_chunks
+    let chunk_rows_clamped = if chunk_rows < 16 { 16 } else { chunk_rows }
+    let chunk_elems = chunk_rows_clamped * out_dim
+
+    std.tasks.par_for_chunks_mut(mut out[0..n_rows * out_dim], chunk_elems) { chunk_idx, mut out_chunk =>
+        let t_start = chunk_idx * chunk_rows_clamped
+        let local_t = out_chunk.len() / out_dim
+        linear_gemm_chunk(x, data, w_info, bias, has_bias, mut out_chunk, t_start, local_t)
+    }
+}
+
+/// Single-vector quantized linear projection: out[out_dim] = W @ x + bias.
+pub fn matvec_proj(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+) {
+    let out_dim = w_info.ne1
+    let k = w_info.ne0
+    if w_info.ftype == GGML_TYPE_Q5_1 {
+        let x_sums = compute_block32_sums(x)
+        let rb = row_nbytes(GGML_TYPE_Q5_1, k)
+        for n in 0..out_dim {
+            let s = dot_row_q5_1_xsum(data, w_info.offset + n * rb, k, x, x_sums)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    if w_info.ftype == FTYPE_HNF2_32 {
+        let x_rot = fwht32_vec_alloc(x[0..k])
+        let rb = row_nbytes(FTYPE_HNF2_32, k)
+        for n in 0..out_dim {
+            let s = dot_row_hnf2_32_rot(data, w_info.offset + n * rb, k, x_rot)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    if w_info.ftype == FTYPE_HNF3_32 {
+        let x_rot = fwht32_vec_alloc(x[0..k])
+        let rb = row_nbytes(FTYPE_HNF3_32, k)
+        for n in 0..out_dim {
+            let s = dot_row_hnf3_32_rot(data, w_info.offset + n * rb, k, x_rot)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    for n in 0..out_dim {
+        let s = dot_row(data, w_info, n, x)
+        out[n] = if has_bias { s + bias[n] } else { s }
+    }
+}
+
+/// Parallel single-vector quantized linear projection (vocab logits and decoder projections).
+pub fn matvec_proj_par(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+) needs { std.tasks.Tasks } {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || out_dim < 256 || in_dim * out_dim < 131072 {
+        matvec_proj(x, data, w_info, bias, has_bias, mut out)
+        return
+    }
+    let target_chunks = w * 4
+    let chunk_n = (out_dim + target_chunks - 1) / target_chunks
+    let chunk_clamped = if chunk_n < 64 { 64 } else { chunk_n }
+
+    if w_info.ftype == GGML_TYPE_Q5_1 {
+        let x_sums = compute_block32_sums(x)
+        let rb = row_nbytes(GGML_TYPE_Q5_1, in_dim)
+        std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+            let n0 = chunk_idx * chunk_clamped
+            let cnt = out_chunk.len()
+            for j in 0..cnt {
+                let n = n0 + j
+                let s = dot_row_q5_1_xsum(data, w_info.offset + n * rb, in_dim, x, x_sums)
+                out_chunk[j] = if has_bias { s + bias[n] } else { s }
+            }
+        }
+        return
+    }
+
+    if w_info.ftype == FTYPE_HNF2_32 {
+        let x_rot = fwht32_vec_alloc(x[0..in_dim])
+        let rb = row_nbytes(FTYPE_HNF2_32, in_dim)
+        std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+            let n0 = chunk_idx * chunk_clamped
+            let cnt = out_chunk.len()
+            for j in 0..cnt {
+                let n = n0 + j
+                let s = dot_row_hnf2_32_rot(data, w_info.offset + n * rb, in_dim, x_rot)
+                out_chunk[j] = if has_bias { s + bias[n] } else { s }
+            }
+        }
+        return
+    }
+
+    if w_info.ftype == FTYPE_HNF3_32 {
+        let x_rot = fwht32_vec_alloc(x[0..in_dim])
+        let rb = row_nbytes(FTYPE_HNF3_32, in_dim)
+        std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+            let n0 = chunk_idx * chunk_clamped
+            let cnt = out_chunk.len()
+            for j in 0..cnt {
+                let n = n0 + j
+                let s = dot_row_hnf3_32_rot(data, w_info.offset + n * rb, in_dim, x_rot)
+                out_chunk[j] = if has_bias { s + bias[n] } else { s }
+            }
+        }
+        return
+    }
+
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+        let n0 = chunk_idx * chunk_clamped
+        let cnt = out_chunk.len()
+        for j in 0..cnt {
+            let n = n0 + j
+            let s = dot_row(data, w_info, n, x)
+            out_chunk[j] = if has_bias { s + bias[n] } else { s }
+        }
+    }
+}
+
+/// Helper: rearrange [T, n_head * d_head] -> [n_head, T, d_head]
+pub fn split_heads(src: [f32], mut dst: [f32], n_ctx: u64, n_head: u64, d_head: u64) {
+    let n_state = n_head * d_head
+    for t in 0..n_ctx {
+        let t_off = t * n_state
+        for h in 0..n_head {
+            let s_off = t_off + h * d_head
+            let d_off = (h * n_ctx + t) * d_head
+            let j: u64 = 0
+            while j + 8 <= d_head {
+                let v = std.simd.f32x8.load_slice(src, s_off + j)
+                std.simd.f32x8.store_slice(v, mut dst, d_off + j)
+                j += 8
+            }
+            while j < d_head {
+                dst[d_off + j] = src[s_off + j]
+                j += 1
+            }
+        }
+    }
+}
+
+/// Helper: rearrange [n_head, T, d_head] -> [T, n_head * d_head]
+pub fn merge_heads(src: [f32], mut dst: [f32], n_ctx: u64, n_head: u64, d_head: u64) {
+    let n_state = n_head * d_head
+    for t in 0..n_ctx {
+        let t_off = t * n_state
+        for h in 0..n_head {
+            let s_off = (h * n_ctx + t) * d_head
+            let d_off = t_off + h * d_head
+            let j: u64 = 0
+            while j + 8 <= d_head {
+                let v = std.simd.f32x8.load_slice(src, s_off + j)
+                std.simd.f32x8.store_slice(v, mut dst, d_off + j)
+                j += 8
+            }
+            while j < d_head {
+                dst[d_off + j] = src[s_off + j]
+                j += 1
+            }
+        }
+    }
+}
+
+/// Computes attention for a contiguous range of (head, query_pos) rows in head-major layout [n_head * T, d_head].
+/// Fast register-resident path for d_head == 64 (used by all Whisper models).
+priv fn attn_chunk(
+    q_h: [f32],
+    k_h: [f32],
+    v_h: [f32],
+    mut out_h_chunk: [f32],
+    row_start: u64,
+    n_rows: u64,
+    n_ctx: u64,
+    d_head: u64,
+    scale: f32,
+) {
+    let scores = Vec.with_capacity<f32>(n_ctx)
+    for _ in 0..n_ctx {
+        scores.push(0.0)
+    }
+
+    if d_head == 64 {
+        let sv = std.simd.f32x8.splat(scale)
+        for lr in 0..n_rows {
+            let global_row = row_start + lr
+            let h = global_row / n_ctx
+            let t = global_row % n_ctx
+            let q_off = (h * n_ctx + t) * 64
+            let kv_head_off = h * n_ctx * 64
+
+            // Keep pre-scaled query vector (64 floats = 8 f32x8) in registers across all keys
+            let q0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off), sv)
+            let q1 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 8), sv)
+            let q2 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 16), sv)
+            let q3 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 24), sv)
+            let q4 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 32), sv)
+            let q5 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 40), sv)
+            let q6 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 48), sv)
+            let q7 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 56), sv)
+
+            let max_s: f32 = -1.0e30
+            for s in 0..n_ctx {
+                let k_off = kv_head_off + s * 64
+                let a0 = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k_h, k_off))
+                let a1 = std.simd.f32x8.mul(q1, std.simd.f32x8.load_slice(k_h, k_off + 8))
+                a0 = fma8(q2, std.simd.f32x8.load_slice(k_h, k_off + 16), a0)
+                a1 = fma8(q3, std.simd.f32x8.load_slice(k_h, k_off + 24), a1)
+                a0 = fma8(q4, std.simd.f32x8.load_slice(k_h, k_off + 32), a0)
+                a1 = fma8(q5, std.simd.f32x8.load_slice(k_h, k_off + 40), a1)
+                a0 = fma8(q6, std.simd.f32x8.load_slice(k_h, k_off + 48), a0)
+                a1 = fma8(q7, std.simd.f32x8.load_slice(k_h, k_off + 56), a1)
+                let dot = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a0, a1))
+                scores[s] = dot
+                if dot > max_s {
+                    max_s = dot
+                }
+            }
+
+            let sum_exp: f32 = 0.0
+            let cut = max_s - 18.0
+            for s in 0..n_ctx {
+                let sc = scores[s]
+                if sc > cut {
+                    let e = std.f32.exp(sc - max_s)
+                    scores[s] = e
+                    sum_exp += e
+                } else {
+                    scores[s] = 0.0
+                }
+            }
+            let inv_sum = 1.0 / sum_exp
+
+            // Keep 8 output f32x8 accumulators in registers; skip negligible attention weights
+            let o0 = std.simd.f32x8.splat(0.0)
+            let o1 = std.simd.f32x8.splat(0.0)
+            let o2 = std.simd.f32x8.splat(0.0)
+            let o3 = std.simd.f32x8.splat(0.0)
+            let o4 = std.simd.f32x8.splat(0.0)
+            let o5 = std.simd.f32x8.splat(0.0)
+            let o6 = std.simd.f32x8.splat(0.0)
+            let o7 = std.simd.f32x8.splat(0.0)
+            for s in 0..n_ctx {
+                let w = scores[s]
+                if w > 0.0 {
+                    let pv = std.simd.f32x8.splat(w * inv_sum)
+                    let v_off = kv_head_off + s * 64
+                    o0 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off), o0)
+                    o1 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 8), o1)
+                    o2 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 16), o2)
+                    o3 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 24), o3)
+                    o4 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 32), o4)
+                    o5 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 40), o5)
+                    o6 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 48), o6)
+                    o7 = fma8(pv, std.simd.f32x8.load_slice(v_h, v_off + 56), o7)
+                }
+            }
+            let out_off = lr * 64
+            std.simd.f32x8.store_slice(o0, mut out_h_chunk, out_off)
+            std.simd.f32x8.store_slice(o1, mut out_h_chunk, out_off + 8)
+            std.simd.f32x8.store_slice(o2, mut out_h_chunk, out_off + 16)
+            std.simd.f32x8.store_slice(o3, mut out_h_chunk, out_off + 24)
+            std.simd.f32x8.store_slice(o4, mut out_h_chunk, out_off + 32)
+            std.simd.f32x8.store_slice(o5, mut out_h_chunk, out_off + 40)
+            std.simd.f32x8.store_slice(o6, mut out_h_chunk, out_off + 48)
+            std.simd.f32x8.store_slice(o7, mut out_h_chunk, out_off + 56)
+        }
+        return
+    }
+
+    for lr in 0..n_rows {
+        let global_row = row_start + lr
+        let h = global_row / n_ctx
+        let t = global_row % n_ctx
+        let q_off = (h * n_ctx + t) * d_head
+        let kv_head_off = h * n_ctx * d_head
+
+        let max_s: f32 = -1.0e30
+        for s in 0..n_ctx {
+            let dot = dot_f32_simd(q_h, q_off, k_h, kv_head_off + s * d_head, d_head) * scale
+            scores[s] = dot
+            if dot > max_s {
+                max_s = dot
+            }
+        }
+
+        let sum_exp: f32 = 0.0
+        for s in 0..n_ctx {
+            let e = std.f32.exp(scores[s] - max_s)
+            scores[s] = e
+            sum_exp += e
+        }
+        let inv_sum = 1.0 / sum_exp
+        for s in 0..n_ctx {
+            scores[s] *= inv_sum
+        }
+
+        let out_off = lr * d_head
+        for j in 0..d_head {
+            out_h_chunk[out_off + j] = 0.0
+        }
+        for s in 0..n_ctx {
+            let p = scores[s]
+            let pv = std.simd.f32x8.splat(p)
+            let v_off = kv_head_off + s * d_head
+            let j: u64 = 0
+            while j + 8 <= d_head {
+                let acc = std.simd.f32x8.load_slice(out_h_chunk, out_off + j)
+                let vv = std.simd.f32x8.load_slice(v_h, v_off + j)
+                std.simd.f32x8.store_slice(fma8(pv, vv, acc), mut out_h_chunk, out_off + j)
+                j += 8
+            }
+            while j < d_head {
+                out_h_chunk[out_off + j] += p * v_h[v_off + j]
+                j += 1
+            }
+        }
+    }
+}
+
+/// Full bidirectional multi-head self-attention for the Whisper encoder (sequential).
+pub fn encoder_self_attn(
+    q_h: [f32],
+    k_h: [f32],
+    v_h: [f32],
+    mut out_h: [f32],
+    n_ctx: u64,
+    n_head: u64,
+    d_head: u64,
+) {
+    let scale = 1.0 / std.f32.sqrt(d_head.to_f32())
+    attn_chunk(q_h, k_h, v_h, mut out_h, 0, n_head * n_ctx, n_ctx, d_head, scale)
+}
+
+/// Full bidirectional multi-head self-attention for the Whisper encoder (parallel).
+pub fn encoder_self_attn_par(
+    q_h: [f32],
+    k_h: [f32],
+    v_h: [f32],
+    mut out_h: [f32],
+    n_ctx: u64,
+    n_head: u64,
+    d_head: u64,
+) needs { std.tasks.Tasks } {
+    let scale = 1.0 / std.f32.sqrt(d_head.to_f32())
+    let total_rows = n_head * n_ctx
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || total_rows < 64 {
+        attn_chunk(q_h, k_h, v_h, mut out_h, 0, total_rows, n_ctx, d_head, scale)
+        return
+    }
+    let target_chunks = w * 4
+    let chunk_rows = (total_rows + target_chunks - 1) / target_chunks
+    let chunk_clamped = if chunk_rows < 32 { 32 } else { chunk_rows }
+    let chunk_elems = chunk_clamped * d_head
+
+    std.tasks.par_for_chunks_mut(mut out_h[0..total_rows * d_head], chunk_elems) { chunk_idx, mut out_chunk =>
+        let row_start = chunk_idx * chunk_clamped
+        let local_rows = out_chunk.len() / d_head
+        attn_chunk(q_h, k_h, v_h, mut out_chunk, row_start, local_rows, n_ctx, d_head, scale)
+    }
+}
+
+/// Single-query multi-head attention (used by decoder self-attention and cross-attention).
+/// q: [n_state], k_cache: [kv_len, n_state] (stride n_state), v_cache: [kv_len, n_state]
+/// out: [n_state]
+pub fn single_query_mha(
+    q: [f32],
+    k_cache: [f32],
+    v_cache: [f32],
+    kv_base: u64,
+    kv_len: u64,
+    n_head: u64,
+    d_head: u64,
+    mut scores: [f32],
+    mut out: [f32],
+) {
+    let n_state = n_head * d_head
+    let scale = 1.0 / std.f32.sqrt(d_head.to_f32())
+
+    if d_head == 64 {
+        let sv = std.simd.f32x8.splat(scale)
+        for h in 0..n_head {
+            let h_off = h * 64
+            let q0 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off), sv)
+            let q1 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 8), sv)
+            let q2 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 16), sv)
+            let q3 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 24), sv)
+            let q4 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 32), sv)
+            let q5 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 40), sv)
+            let q6 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 48), sv)
+            let q7 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 56), sv)
+
+            let max_s: f32 = -1.0e30
+            for s in 0..kv_len {
+                let k_off = kv_base + s * n_state + h_off
+                let a0 = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k_cache, k_off))
+                let a1 = std.simd.f32x8.mul(q1, std.simd.f32x8.load_slice(k_cache, k_off + 8))
+                a0 = fma8(q2, std.simd.f32x8.load_slice(k_cache, k_off + 16), a0)
+                a1 = fma8(q3, std.simd.f32x8.load_slice(k_cache, k_off + 24), a1)
+                a0 = fma8(q4, std.simd.f32x8.load_slice(k_cache, k_off + 32), a0)
+                a1 = fma8(q5, std.simd.f32x8.load_slice(k_cache, k_off + 40), a1)
+                a0 = fma8(q6, std.simd.f32x8.load_slice(k_cache, k_off + 48), a0)
+                a1 = fma8(q7, std.simd.f32x8.load_slice(k_cache, k_off + 56), a1)
+                let dot = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a0, a1))
+                scores[s] = dot
+                if dot > max_s {
+                    max_s = dot
+                }
+            }
+            let sum_exp: f32 = 0.0
+            let cut = max_s - 18.0
+            for s in 0..kv_len {
+                let sc = scores[s]
+                if sc > cut {
+                    let e = std.f32.exp(sc - max_s)
+                    scores[s] = e
+                    sum_exp += e
+                } else {
+                    scores[s] = 0.0
+                }
+            }
+            let inv_sum = 1.0 / sum_exp
+            let o0 = std.simd.f32x8.splat(0.0)
+            let o1 = std.simd.f32x8.splat(0.0)
+            let o2 = std.simd.f32x8.splat(0.0)
+            let o3 = std.simd.f32x8.splat(0.0)
+            let o4 = std.simd.f32x8.splat(0.0)
+            let o5 = std.simd.f32x8.splat(0.0)
+            let o6 = std.simd.f32x8.splat(0.0)
+            let o7 = std.simd.f32x8.splat(0.0)
+            for s in 0..kv_len {
+                let w = scores[s]
+                if w > 0.0 {
+                    let pv = std.simd.f32x8.splat(w * inv_sum)
+                    let v_off = kv_base + s * n_state + h_off
+                    o0 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off), o0)
+                    o1 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 8), o1)
+                    o2 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 16), o2)
+                    o3 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 24), o3)
+                    o4 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 32), o4)
+                    o5 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 40), o5)
+                    o6 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 48), o6)
+                    o7 = fma8(pv, std.simd.f32x8.load_slice(v_cache, v_off + 56), o7)
+                }
+            }
+            std.simd.f32x8.store_slice(o0, mut out, h_off)
+            std.simd.f32x8.store_slice(o1, mut out, h_off + 8)
+            std.simd.f32x8.store_slice(o2, mut out, h_off + 16)
+            std.simd.f32x8.store_slice(o3, mut out, h_off + 24)
+            std.simd.f32x8.store_slice(o4, mut out, h_off + 32)
+            std.simd.f32x8.store_slice(o5, mut out, h_off + 40)
+            std.simd.f32x8.store_slice(o6, mut out, h_off + 48)
+            std.simd.f32x8.store_slice(o7, mut out, h_off + 56)
+        }
+        return
+    }
+
+    for h in 0..n_head {
+        let h_off = h * d_head
+        let max_s: f32 = -1.0e30
+        for s in 0..kv_len {
+            let k_off = kv_base + s * n_state + h_off
+            let dot = dot_f32_simd(q, h_off, k_cache, k_off, d_head) * scale
+            scores[s] = dot
+            if dot > max_s {
+                max_s = dot
+            }
+        }
+        let sum_exp: f32 = 0.0
+        for s in 0..kv_len {
+            let e = std.f32.exp(scores[s] - max_s)
+            scores[s] = e
+            sum_exp += e
+        }
+        let inv_sum = 1.0 / sum_exp
+        for j in 0..d_head {
+            out[h_off + j] = 0.0
+        }
+        for s in 0..kv_len {
+            let p = scores[s] * inv_sum
+            let pv = std.simd.f32x8.splat(p)
+            let v_off = kv_base + s * n_state + h_off
+            let j: u64 = 0
+            while j + 8 <= d_head {
+                let acc = std.simd.f32x8.load_slice(out, h_off + j)
+                let vv = std.simd.f32x8.load_slice(v_cache, v_off + j)
+                std.simd.f32x8.store_slice(fma8(pv, vv, acc), mut out, h_off + j)
+                j += 8
+            }
+            while j < d_head {
+                out[h_off + j] += p * v_cache[v_off + j]
+                j += 1
+            }
+        }
+    }
+}

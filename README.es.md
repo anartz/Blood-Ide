@@ -123,6 +123,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+J | Abrir el terminal, o ir a él; otra vez, de vuelta al código |
 | Ctrl+Mayús+G | Lo que ha cambiado desde el último commit, para hacer commit y push (⌃⇧G en un Mac) |
 | Ctrl+Mayús+A | Abrir el asistente, o ir a él |
+| Ctrl+Mayús+M | Hablar al asistente |
 | Ctrl+, | Ajustes |
 | Ctrl+Q | Salir |
 
@@ -257,6 +258,18 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
   y se devuelve si Fleam puede saber con seguridad qué había antes; si no, no toca el archivo y lo dice. Lo que hacen
   con órdenes no está ahí: eso lo tiene git.
 
+### Hablarle
+
+El micrófono que hay junto a «Enviar», o Ctrl+Mayús+M, escribe lo que dices: púlsalo, habla y pulsa Intro. Las palabras
+salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las envía. Esc lo deja.
+
+- Tu voz no sale de tu equipo: las palabras se sacan ahí mismo, sin conexión y sin cuenta. Al asistente solo le llega
+  el texto, cuando lo envías.
+- La primera vez pide descargar la voz, 87 MB. Si no la usas nunca, Fleam no trae nada.
+- Sabe solo en qué idioma hablas, de los 99 que conoce la voz. Se le dan mejor los más hablados.
+- Solo escucha mientras el micrófono está rojo, dos minutos seguidos como mucho. Al cerrar la columna termina.
+- En Linux oye por PulseAudio o PipeWire. En un Mac, el sistema te pregunta una vez si Fleam puede.
+
 ## Lo que aún no hace
 
 - Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
@@ -335,6 +348,7 @@ El código del IDE está en `ide/`:
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
 | `grid.blood` | Las tablas que escribe el asistente |
+| `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
@@ -342,6 +356,10 @@ El código del IDE está en `ide/`:
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
+
+`voice/` oye el micrófono de cada sistema y `phonema/` pasa a palabras lo que oye: lo hace un programa aparte, que es el propio
+Fleam arrancado con `--voice`, para que la ventana no espere nunca. `phonema/` sale de
+[Phonema](https://github.com/tedin7/phonema).
 
 Lo que construye Fleam también está escrito en Blood: es el programa de `forge/`, que `scripts/setup.sh`
 deja en `bin/forge`. Blood genera desde Linux el código para los otros sistemas y allí basta con clang
@@ -355,6 +373,7 @@ para terminarlo:
 | `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
 | `forge package` | Junta el IDE y el compilador |
 | `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
+| `forge voice` | Trae la voz con el IDE, como quien lo usa, y prueba el micrófono |
 | `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia y pide permiso |
 | `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
 
@@ -394,3 +413,6 @@ distribuyes, con cambios o sin ellos:
 
 Los paquetes de Blood que trae `forge library`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
 (`licenses/blood`).
+
+`phonema/` es de Phonema Contributors, también con la licencia MIT (`licenses/phonema`). La voz que se puede descargar es la
+de [Chiaro](https://github.com/tedin7/chiaro), hecha a partir de Whisper, de OpenAI, las dos MIT.
