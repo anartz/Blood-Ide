@@ -14,7 +14,7 @@ On a Mac it is ⌘ instead of Ctrl.
 
 An assistant is a program with your permissions, like any other that you run: it can read your files, run commands and send what it reads to its company. What each one asks before doing depends on its mode and its own settings, and some start without asking.
 
-**Fleam comes with Blood 0.0.25,** the latest one. The packages for Windows, Linux and Intel Macs have it inside, and Fleam itself is built with it. On a Mac with Apple Silicon you install the official one.
+**Fleam comes with Blood 0.0.25.** The packages for Windows, Linux and Intel Macs have it inside, and Fleam itself is built with it. On a Mac with Apple Silicon you install the official one. Blood 0.0.26 came out while this version was being finished: Fleam has been tried with it too, on Linux, and the next one will have it inside.
 
 The debugger is GDB on Linux and LLDB on Windows and Mac: Fleam talks to them, it does not include them.
 
@@ -60,7 +60,7 @@ En un Mac es ⌘ en vez de Ctrl.
 
 Un asistente es un programa con tus permisos, como cualquier otro que ejecutes: puede leer tus archivos, ejecutar órdenes y enviar a su empresa lo que lee. Lo que cada uno pregunta antes de hacer algo depende de su modo y de sus propios ajustes, y algunos arrancan sin preguntar.
 
-**Fleam trae Blood 0.0.25,** la última. Los paquetes de Windows, Linux y los Mac con Intel la llevan dentro, y el propio Fleam está construido con ella. En un Mac con Apple Silicon instalas la oficial.
+**Fleam trae Blood 0.0.25.** Los paquetes de Windows, Linux y los Mac con Intel la llevan dentro, y el propio Fleam está construido con ella. En un Mac con Apple Silicon instalas la oficial. La 0.0.26 salió mientras se terminaba esta versión: Fleam también se ha probado con ella, en Linux, y la próxima la llevará dentro.
 
 El depurador es GDB en Linux y LLDB en Windows y Mac: Fleam habla con ellos, no los incluye.
 
