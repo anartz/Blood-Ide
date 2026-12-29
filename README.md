@@ -1,5 +1,7 @@
 # Fleam Code Editor
 
+[![BloodPkg](https://bloodpkg.org/badge/anartz/blood-ide.svg)](https://bloodpkg.org/pkg/anartz/blood-ide/)
+
 **English** · [Castellano](README.es.md)
 
 A development environment for the [Blood](https://github.com/anomalyco/blood) language, written in
