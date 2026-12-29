@@ -123,6 +123,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+J | Abrir el terminal, o ir a él; otra vez, de vuelta al código |
 | Ctrl+Mayús+G | Lo que ha cambiado desde el último commit, para hacer commit y push (⌃⇧G en un Mac) |
 | Ctrl+Mayús+A | Abrir el asistente, o ir a él |
+| Ctrl+Mayús+M | Hablarle al asistente por el micrófono, o parar |
 | Ctrl+, | Ajustes |
 | Ctrl+Q | Salir |
 
@@ -196,7 +197,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
 - Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de la letra, el
-  idioma, si los errores y las sugerencias salen solos, y qué se ordena al guardar. Fleam los recuerda.
+  idioma, si los errores y las sugerencias salen solos, qué se ordena al guardar, y si el dictado es rápido o preciso.
+  Fleam los recuerda.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -256,6 +258,24 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - Algunos asistentes escriben en el disco por su cuenta, y cuentan lo que han cambiado. Eso también está en «Cambios»,
   y se devuelve si Fleam puede saber con seguridad qué había antes; si no, no toca el archivo y lo dice. Lo que hacen
   con órdenes no está ahí: eso lo tiene git.
+
+#### Hablándole
+
+El botón del micrófono, junto a «Enviar», o Ctrl+Mayús+M: habla, y lo que dices se va escribiendo en la caja, detrás de
+lo que hubiera. Intro lo envía cuando está escrito del todo, y el mismo botón o Esc paran y lo dejan ahí para repasarlo.
+Si escribes algo a mano, se para.
+
+- **Tu voz no sale del ordenador.** La convierte en texto [Whisper](https://github.com/openai/whisper), el modelo libre
+  de OpenAI, que aquí funciona escrito en Blood y con el procesador. No se guarda lo que oye.
+- Necesita un archivo que sabe cómo suenan las palabras. La primera vez, Fleam pregunta y lo trae de huggingface.co:
+  «Rápido» (82 MB) o «Preciso» (264 MB), que se equivoca algo menos y tarda más. Se cambia en los ajustes.
+- Queda en `~/.local/share/fleam/voice` en Linux, `~/Library/Application Support/Fleam/voice` en un Mac y
+  `%LOCALAPPDATA%\Fleam\voice` en Windows. Para usar otro que ya tengas, en el formato de whisper.cpp, pon su ruta en
+  la variable `FLEAM_VOICE`.
+- Entiende el idioma en el que esté Fleam, español o inglés. Las palabras de programar en inglés, dichas en medio de
+  una frase en español, a veces las escribe mal: repásalas antes de enviar.
+- El micrófono solo está abierto mientras el botón está en rojo, y se cierra solo si la caja deja de verse. Windows y macOS
+  pueden preguntar la primera vez si Fleam puede usarlo.
 
 ## Lo que aún no hace
 
@@ -335,6 +355,8 @@ El código del IDE está en `ide/`:
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
 | `grid.blood` | Las tablas que escribe el asistente |
+| `voice.blood` | Hablarle al asistente: el botón, lo que se escribe en la caja y lo que se pregunta |
+| `scribe.blood` | El proceso que oye y escribe, aparte de la ventana, y el que trae lo que necesita |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
@@ -349,7 +371,7 @@ para terminarlo:
 
 | Orden | Qué hace |
 |---|---|
-| `forge library` | Trae los paquetes de Blood que usa el IDE |
+| `forge library` | Trae los paquetes que usa el IDE: los de Blood y los de la voz |
 | `forge generate` | En Linux, genera el código del IDE para Windows y Mac |
 | `forge finish` | En Windows o Mac, lo convierte en programa |
 | `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
@@ -370,6 +392,9 @@ El IDE está escrito en Blood. La ventana la hace con la biblioteca del propio B
 este repositorio: `forge library` la trae de Blood 0.0.19 a `pkg/`. La parte que dibuja la ventana
 y habla con el sistema es `host/`, también en Blood, para Linux, Windows y Mac. La de la biblioteca, en
 C y Objective-C, se deja fuera, y `patches/ui-package.blood` es su lista de piezas sin ella.
+
+El micrófono y lo que convierte la voz en texto son dos paquetes para cualquier programa en Blood, `mic` y `speech`, y
+tienen [su propio repositorio](https://github.com/anartz/drivers-de-microfono-en-blood).
 
 `patches/mac-intel.patch` se aplica al compilador para los Mac con Intel, y `patches/windows-debug.patch`
 al de Windows, para que sus programas se puedan depurar.
@@ -393,4 +418,4 @@ distribuyes, con cambios o sin ellos:
 - indica que la has modificado, si es el caso.
 
 Los paquetes de Blood que trae `forge library`, `patches/` y `pty/`, que sale de uno de ellos, siguen con la licencia MIT de Blood
-(`licenses/blood`).
+(`licenses/blood`), y los de la voz, `mic` y `speech`, con la suya, también MIT (`licenses/voice`).

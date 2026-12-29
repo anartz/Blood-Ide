@@ -1,0 +1,218 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What writes down what is said to the microphone. It is Fleam itself in a process of its own, with no window: the
+/// one there is never waits for it, and what it takes of memory goes with it. `--dictate` listens and writes, and
+/// `--bring` brings what it needs to know how words sound, which is a file that does not come with Fleam.
+///
+/// It says what it does a line at a time:
+///
+///     ready         it is listening
+///     voice yes     somebody is speaking, or `no`
+///     text WORDS    all that has been said so far: the end of it can still change
+///     got BYTES     how much of the file has come
+///     fail WHY      it cannot go on
+///
+/// Once its input closes it writes down what was left, and ends.
+namespace ide
+
+/// How it hears: `Accurate` makes fewer mistakes and takes longer.
+@derive(Copy, Eq, Show)
+pub enum Voicing { Light, Accurate }
+
+/// A file with how words sound: Whisper's, of OpenAI, as the project whisper.cpp publishes it.
+struct Sounds { name: str, size: u64, sum: str }
+
+const SOUNDS_FROM: str = "https://huggingface.co/ggerganov/whisper.cpp/resolve/5359861c739e955e79d9a303bcbc70fb988958b1/"
+
+fn Voicing.sounds(v: Voicing) -> Sounds {
+    match v {
+        .Light => Sounds { name: "ggml-base-q8_0.bin", size: 81768585, sum: "" }
+        .Accurate => Sounds { name: "ggml-small-q8_0.bin", size: 264464607, sum: "" }
+    }
+}
+
+/// So many times the file is asked for again from where it was cut.
+const ATTEMPTS: u64 = 6
+
+/// What it is told that is being talked about, for the words of the trade to be written as they are.
+fn trade(language: str) -> str {
+    if language == "es" { "Programación con la IA: haz un commit, renombra la variable, abre el archivo, explícame qué hace este bucle, arregla la función, ejecuta los tests, crea una clase." }
+    else { "Programming with the AI: make a commit, rename the variable, open the file, explain what this loop does, fix the function, run the tests, create a class." }
+}
+
+/// Does what the arguments ask for, if it is any of this. What it ends with.
+pub fn scribe(args: Vec<str>) -> Option<u8> needs { mic.Mic, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    if args.len() != 3 { return .None }
+    if args[0] == "--dictate" { return .Some(dictate(args[1], args[2])) }
+    if args[0] != "--bring" { return .None }
+    let s = (if args[1] == "accurate" { Voicing.Accurate } else { Voicing.Light }).sounds()
+    let why = try fetch_sounds(curls(), "${SOUNDS_FROM}${s.name}", s.size, s.sum, args[2])
+    if why is .Err(e) { let _ = say_line("fail ${e.why}"); return .Some(1u8) }
+    .Some(0u8)
+}
+
+/// Says a line. Gives false if there is nobody to hear it any more.
+fn say_line(line: str) -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str("${line.replace("\n", " ")}\n").view_of()) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+// ---- What is said ----
+
+fn dictate(path: str, language: str) -> u8 needs { mic.Mic, std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    std.sys.Process.ignore_sigpipe()
+    let model = speech.Model.open(path) catch {
+        speech.Error.File(_) => { let _ = say_line("fail missing"); return 1u8 }
+        speech.Error.Damaged => { let _ = say_line("fail damaged"); return 1u8 }
+        speech.Error.Unknown => { let _ = say_line("fail damaged"); return 1u8 }
+    }
+    let over = std.sync.Atomic.new<bool>(false)
+    let from = std.perf.thread_id()
+    let code = scope {
+        let waits = fork { until_closed(over, from) }
+        let how = try write_down(model, speech.Options { language: .Some(language.clone()), before: trade(language) }, over)
+        let code = 0u8
+        if how is .Err(e) { let _ = say_line("fail ${reason(e)}"); code = 1u8 }
+        // Its input may be open yet, and whoever waits for it to close would never come back.
+        if !over.load(.Acquire) { std.sys.Process.exit(code) }
+        std.tasks.Task.cancel(move waits)
+        code
+    }
+    speech.Model.close(move model)
+    code
+}
+
+/// Waits for the input to close, in a thread of its own. With none to be had it goes back, and then whoever started
+/// this has to end it.
+fn until_closed(over: std.sync.Atomic<bool>, from: u64) needs { std.sys.Stdio } {
+    if std.perf.thread_id() == from { return }
+    let lost = std.bytes.Bytes.new()
+    loop {
+        lost.clear()
+        if (std.sys.Stdio.read_in(mut lost) ?? 0) == 0 { break }
+    }
+    over.store(true, .Release)
+}
+
+fn reason(e: mic.Error) -> str {
+    match e {
+        mic.Error.NoMicrophone => "none"
+        mic.Error.NotAllowed => "forbidden"
+        mic.Error.NoServer => "silent"
+        mic.Error.Lost => "lost"
+        mic.Error.BadRate => "rate"
+        mic.Error.Unsupported => "unsupported"
+        mic.Error.System(n) => "system ${n}"
+    }
+}
+
+fn write_down(model: speech.Model, options: speech.Options, over: std.sync.Atomic<bool>) needs { mic.Mic, std.tasks.Tasks, std.sys.Clock, std.sys.Stdio } fails { mic.Error } {
+    let m = mic.Mic.open(mic.Options { app: "Fleam" })?
+    defer mic.Mic.close(move m)
+    let d = speech.Dictation.new(options)
+    let there = say_line("ready")
+    let (shown, voice) = ("", false)
+    while there {
+        let ends = over.load(.Acquire)
+        if !ends { hear_more(mut m, mut d)? }
+        if d.speaking() != voice {
+            voice = !voice
+            there = say_line(if voice { "voice yes" } else { "voice no" })
+        }
+        if (if ends { d.last() } else { d.next() }) is .Some(p) {
+            let lost: Option<mic.Error> = .None
+            // What is said while it writes is not lost, unless it has been told that it is enough.
+            let heard = model.hear_while(p.sound, p.options) { => if over.load(.Acquire) { std.sys.Clock.sleep(std.time.millis(5)) } else { hear_more(mut m, mut d) catch { e => { lost = .Some(e) } } } }
+            d.wrote(p, heard)
+            if lost is .Some(e) { let _ = say_line("text ${d.text()}"); fail e }
+        } else if ends { return }
+        let text = d.text()
+        if text != shown {
+            there = say_line("text ${text}")
+            shown = move text
+        }
+    }
+}
+
+/// Hears what has been said since the last time.
+fn hear_more(mut m: mic.Line, mut d: speech.Dictation) needs { mic.Mic } fails { mic.Error } {
+    let part = Vec.filled<i16>(1600, 0)
+    let n = mic.Mic.read(mut m, mut part, 50)?
+    d.listen(part[..n])
+}
+
+// ---- What it needs for that ----
+
+/// Why the file is not here.
+struct Unbrought { why: str }
+
+/// What brings files from the network in every system: Windows 10 has it, and so does a Mac.
+fn curls(windows: bool = std.os.windows()) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    if windows { if std.sys.Env.var("SystemRoot") is .Some(dir) { add_file(mut out, "${dir}\\System32\\curl.exe") } } else { add_file(mut out, "/usr/bin/curl") }
+    for file in in_path(std.sys.Env.var("PATH") ?? "", if windows { "curl.exe" } else { "curl" }) { add_file(mut out, file) }
+    out
+}
+
+/// Where a file is kept while it is brought.
+fn meanwhile_at(to: str) -> str { "${to}.part" }
+
+/// Brings a file whole to `to`, or nothing: what has come is kept aside until it is known to be the one that was asked for.
+fn fetch_sounds(programs: Vec<str>, url: str, size: u64, sum: str, to: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Unbrought } {
+    if programs.is_empty() { fail Unbrought { why: "curl" } }
+    let part = meanwhile_at(to)
+    let whole_: std.Result<(), Unbrought> = try {
+        std.sys.Fs.make_dir_all(parent(to) ?? ".") catch { std.sys.IoError { kind, .. } => fail by_disk(kind) }
+        let fd = std.sys.Fs.open(part, .Truncate) catch { std.sys.IoError { kind, .. } => fail by_disk(kind) }
+        let how = try fetched(programs[0], url, size, sum, fd)
+        std.sys.Fs.close_quiet(move fd)
+        how?
+        std.sys.Fs.rename(part, to) catch { std.sys.IoError { kind, .. } => fail by_disk(kind) }
+    }
+    if whole_ is .Err(_) { let _ = unmade(part) }
+    whole_?
+}
+
+fn by_disk(kind: std.sys.IoKind) -> Unbrought { Unbrought { why: "disk ${kind}" } }
+
+/// Puts in `fd` what the network gives, and looks at whether it is what it has to be.
+fn fetched(program: str, url: str, size: u64, sum: str, fd: std.os.Fd) needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } fails { Unbrought } {
+    let h = std.crypto.Sha256.new()
+    let piece = std.bytes.Bytes.new()
+    let (got, last, note) = (0u64, 0u64, "")
+    for time in 0..ATTEMPTS {
+        if got >= size { break }
+        if time > 0 { std.sys.Clock.sleep(std.time.millis(1000)) }
+        let args: Vec<str> = ["--fail", "--silent", "--show-error", "--location", "--proto", "=https", "--proto-redir", "=https", "--connect-timeout", "20", "--speed-limit", "500", "--speed-time", "40"]
+        if got > 0 { args.push("--continue-at"); args.push("${got}") }
+        args.push(url.clone())
+        let cmd = std.sys.Command { program: program.clone(), args: move args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { .. } => fail Unbrought { why: "curl" } }
+        defer std.sys.IoChild.abort(move c)
+        c.close_stdin()
+        while got < size {
+            piece.clear()
+            let n = c.read_stdout_within(mut piece, 1000000000) catch { std.sys.IoError { kind: .TimedOut, .. } => continue, std.sys.IoError { .. } => break }
+            if n == 0 { break }
+            // More than there has to be is not what was asked for either.
+            if got + n > size { fail Unbrought { why: "other" } }
+            std.sys.Fs.write_all(fd, piece.view_of()) catch { std.sys.IoError { kind, .. } => fail by_disk(kind) }
+            h.update(piece.view_of())
+            got += n
+            if got - last >= 262144 || got == size {
+                last = got
+                if !say_line("got ${got}") { fail Unbrought { why: "left" } }
+            }
+        }
+        piece.clear()
+        if (c.read_stderr_within(mut piece, 1000000000) ?? 0) > 0 { note = brief_to(std.text.from_utf8_lossy(piece.view_of()).trim().replace("\n", " "), 160) }
+    }
+    if got < size { fail Unbrought { why: if note.is_empty() { "cut" } else { "net ${note}" } } }
+    if hex_of(h.finish()) != sum { fail Unbrought { why: "other" } }
+}
+
+fn hex_of(bytes: [u8]) -> str {
+    let all: Vec<u8> = []
+    for b in bytes { all.push(b) }
+    std.text.to_hex(all)
+}

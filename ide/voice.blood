@@ -1,0 +1,429 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Telling the assistant things by voice: what is said to the microphone is written where it would be typed, while it
+/// is being said. Who hears it is a process of its own, which is in `scribe.blood`; here it is started, what it says
+/// is taken down, and it is ended.
+///
+/// The microphone is only open while the box is in view and says so. Nothing of what is heard is kept, nor does it go
+/// anywhere: only the text is left, and it is sent when whoever uses the editor sends it.
+namespace ide
+
+/// How things are between the microphone and the box.
+@derive(Copy, Eq, Show)
+pub enum Take {
+    Off
+    /// Whether the file that it needs may be brought.
+    Asking
+    Bringing
+    /// It has been started, and it does not hear yet.
+    Opening
+    Hearing
+    /// It hears no more, and what was said last is being written.
+    Ending
+}
+
+/// What the window wants of the process, for the loop to do it.
+@derive(Copy, Eq)
+enum Bid { Nothing, Listen, Bring, End, Quit }
+
+/// Telling it things by voice, as the window keeps it.
+pub struct Voice {
+    take: Take = .Off
+    bid: Bid = .Nothing
+    /// What was in the box when it began, and what the box says because of it.
+    before: str = ""
+    shown: str = ""
+    speaking: bool = false
+    /// What there is has to be sent as soon as the last of it is written.
+    sends: bool = false
+    /// How much of the file has come.
+    got: u64 = 0
+    /// What there is to know about it, and whether it is something that went wrong.
+    note: str = ""
+    bad: bool = false
+    /// When the loop has to come back for it.
+    wake: Option<u64> = .None
+}
+
+/// How often it is looked at whether it has written something, and how long it has to finish once it is told to.
+const TAKE_NS: u64 = 30000000
+const LAST_WORDS_NS: u64 = 8000000000
+
+/// The microphone is open, or about to be, or what it heard is still being written.
+pub fn Voice.on(v: Voice) -> bool { v.take is .Opening | .Hearing | .Ending }
+
+/// Has it say nothing more of what there was to know.
+fn Voice.hush(mut v: Voice) { v.note = ""; v.bad = false }
+
+fn Voice.tell(mut v: Voice, move note: str, bad: bool) { v.note = move note; v.bad = bad }
+
+/// Begins, after what there is in the box.
+fn Voice.begin(mut v: Voice, before: str) {
+    v.hush()
+    v.bid = .Listen
+    v.take = .Opening
+    v.before = before.clone()
+    v.shown = before.clone()
+    v.speaking = false
+    v.sends = false
+}
+
+/// It is enough: the microphone closes, and the last of what was said is written.
+fn Voice.finish(mut v: Voice) {
+    if !(v.take is .Opening | .Hearing) { return }
+    v.take = .Ending
+    v.bid = .End
+    v.speaking = false
+}
+
+/// Leaves it as it is, now.
+fn Voice.quit(mut v: Voice) {
+    v.take = .Off
+    v.bid = .Quit
+    v.speaking = false
+    v.sends = false
+}
+
+/// The box where it is written to the assistant can be seen.
+fn App.box_in_view(app: App) -> bool {
+    let p = app.parley
+    if !p.open || p.changes || !p.pleas.is_empty() { return false }
+    if p.chat is .Some(c) { !(c.mood is .Over | .Locked) } else { false }
+}
+
+/// Opens the microphone or, if it is open, closes it.
+fn dictate_it(mut app: App, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost } {
+    app.notice = ""
+    match app.voice.take {
+        .Opening | .Hearing => app.voice.finish()
+        .Ending | .Bringing => ()
+        .Asking => app.voice.take = .Off
+        .Off => {
+            if !app.parley.open { app.parley.open = true; app.parley.unveil(ui.WindowHost.now_ns()) }
+            app.parley.changes = false
+            if app.parley.chat is .None { app.parley.look = true }
+            if !app.box_in_view() {
+                app.notice = if app.parley.pleas.is_empty() { app.lang.say("To speak to the assistant, start one first.", "Para hablarle al asistente, primero arranca uno.") }
+                    else { app.lang.say("The assistant is waiting for an answer: that goes first.", "El asistente espera una respuesta: eso va primero.") }
+                return
+            }
+            app.voice.begin(app.parley.field.value)
+        }
+    }
+    write_to_it(mut app, mut cmds)
+}
+
+/// The file that it needs may be brought: the one of this voice, which is from now on the one that it hears with.
+fn App.bring_voice(mut app: App, v: Voicing) {
+    app.voicing = v
+    app.voice.hush()
+    app.voice.got = 0
+    app.voice.take = .Bringing
+    app.voice.bid = .Bring
+}
+
+/// It is told to send what is in the box. Gives whether it has to wait: what is being said is not all written yet.
+fn Voice.holds_back(mut v: Voice) -> bool {
+    if !(v.take is .Opening | .Hearing) { return false }
+    v.finish()
+    v.sends = true
+    true
+}
+
+// ---- The process ----
+
+/// The process that hears, or that brings what it needs for that.
+pub struct Scribe {
+    priv link: Link
+    priv back: std.bytes.Bytes
+    running: bool = false
+    /// Until when it is waited for, once it has been told that it is enough.
+    priv until: Option<u64> = .None
+    /// What it has half brought, which is of no use without it.
+    priv half: str = ""
+}
+
+pub fn Scribe.new() -> Scribe { Scribe { link: Link.new(), back: std.bytes.Bytes.new() } }
+
+fn Scribe.start(mut s: Scribe, program: str, move args: Vec<str>) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    s.drop()
+    let cmd = std.sys.Command { program: program.clone(), args: move args, cwd: "", stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+    let c = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped())?
+    s.link.put(.Some(move c))
+    s.running = true
+}
+
+/// Ends it at once, if there is one.
+fn Scribe.drop(mut s: Scribe) needs { std.sys.Fs, std.sys.Process } {
+    if s.running { s.link.put(.None) }
+    s.running = false
+    s.until = .None
+    s.back.clear()
+    if !s.half.is_empty() { let _ = unmade(s.half) }
+    s.half = ""
+}
+
+/// Tells it that it is enough. It has a while to write what is left.
+fn Scribe.leave(mut s: Scribe, now: u64) {
+    if !s.running || s.until is .Some(_) { return }
+    s.link.shut()
+    s.until = .Some(now + LAST_WORDS_NS)
+}
+
+/// The lines that it has said since the last time, and whether it is still there.
+fn Scribe.lines(mut s: Scribe, now: u64) -> (Vec<str>, bool) needs { std.sys.Fs, std.sys.Process } {
+    let note = ""
+    let left = s.link.take(mut s.back, mut note)
+    let out: Vec<str> = []
+    let text = s.back.view_of()
+    let from = 0u64
+    for i in 0..text.len() {
+        if text[i] != '\n' { continue }
+        out.push(std.text.from_utf8_lossy(text[from..i]).trim_end().clone())
+        from = i + 1
+    }
+    s.back.consume(from)
+    let late = if s.until is .Some(t) { now >= t } else { false }
+    let there = left.alive && !late
+    if !there { s.drop() }
+    (move out, there)
+}
+
+/// Ends it, and gives back what it had.
+pub fn Scribe.stop(move s: Scribe) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Scribe { link, half, .. } = move s
+    Link.stop(move link, false, 0)
+    if !half.is_empty() { let _ = unmade(half) }
+}
+
+/// Where the files with how words sound are kept, if there is anywhere to.
+pub fn voice_dir() -> Option<str> needs { std.sys.Env } {
+    if std.os.windows() {
+        let base = std.sys.Env.var("LOCALAPPDATA")?
+        return if is_abs(base) { .Some(join(join(base, "Fleam"), "voice")) } else { .None }
+    }
+    let home = std.sys.home_dir()?
+    if !is_abs(home) { return .None }
+    if std.os.macos() { return .Some("${home}/Library/Application Support/Fleam/voice") }
+    let base = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    .Some(if is_abs(base) { "${base}/fleam/voice" } else { "${home}/.local/share/fleam/voice" })
+}
+
+/// Sees to the microphone: starts and ends who hears it, and writes in the box what it says. Returns whether the
+/// window has to be drawn for it.
+pub fn take_down(mut app: App, mut s: Scribe, now: u64) -> bool needs { Native, std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let news = false
+    if app.voice.on() {
+        // What is typed by hand counts for more: the box stays as it is.
+        if app.parley.field.value != app.voice.shown { app.voice.quit(); news = true }
+        // Nobody hears without it being seen.
+        else if !app.box_in_view() { app.voice.finish() }
+    }
+    if app.voice.take is .Asking && !app.box_in_view() { app.voice.take = .Off }
+    match std.mem.replace(mut app.voice.bid, .Nothing) {
+        .Nothing => ()
+        .Quit => s.drop()
+        .End => s.leave(now)
+        .Listen => {
+            news = true
+            // `FLEAM_VOICE` is a file of one's own to hear with.
+            let own = std.sys.Env.var("FLEAM_VOICE") ?? ""
+            let file = if own.is_empty() { join(voice_dir() ?? "", app.voicing.sounds().name) } else { move own }
+            if !is_there(file) { app.voice.take = .Asking } else { app.start_scribe(mut s, ["--dictate", file, if app.lang is .Es { "es" } else { "en" }]) }
+        }
+        .Bring => {
+            news = true
+            if voice_dir() is .Some(dir) {
+                let to = join(dir, app.voicing.sounds().name)
+                app.start_scribe(mut s, ["--bring", if app.voicing is .Accurate { "accurate" } else { "light" }, to.clone()])
+                s.half = meanwhile_at(to)
+            } else {
+                app.voice.take = .Off
+                app.voice.tell(app.lang.say("There is no folder of yours to keep the voice in.", "No hay una carpeta tuya donde guardar la voz."), true)
+            }
+        }
+    }
+    if !s.running {
+        // It was enough before it had begun.
+        if app.voice.on() || app.voice.take is .Bringing { app.scribe_gone(); news = true }
+        app.voice.wake = .None
+        return news
+    }
+    let (lines, there) = s.lines(now)
+    for line in lines { if app.scribe_says(line) { news = true } }
+    if !there && (app.voice.on() || app.voice.take is .Bringing) { app.scribe_gone(); news = true }
+    app.voice.wake = if s.running { .Some(now + TAKE_NS) } else { .None }
+    news
+}
+
+fn is_there(file: str) -> bool needs { std.sys.Fs } {
+    let st = follow(file) catch { std.sys.IoError { .. } => return false }
+    st.kind is .File
+}
+
+fn App.start_scribe(mut app: App, mut s: Scribe, move args: Vec<str>) needs { Native, std.sys.Fs, std.sys.Process } {
+    let program = Native.exe_path() ?? ""
+    s.start(program, move args) catch {
+        std.sys.IoError { kind, .. } => {
+            app.voice.take = .Off
+            app.voice.tell(app.lang.say("The microphone could not be started: ${io_text(kind, .En)}.", "No se ha podido arrancar el micrófono: ${io_text(kind, .Es)}."), true)
+        }
+    }
+}
+
+/// It has said a line. Gives whether there is something new to see.
+fn App.scribe_says(mut app: App, line: str) -> bool {
+    let at = line.find(" ") catch { std.NotFound { .. } => line.len() }
+    let (word, rest) = (line[0..at].clone(), line[std.num.min<u64>(at + 1, line.len())..line.len()].clone())
+    if app.voice.take is .Off { return false }
+    if word == "ready" { if app.voice.take is .Opening { app.voice.take = .Hearing } }
+    else if word == "voice" { app.voice.speaking = rest == "yes" && app.voice.take is .Hearing }
+    else if word == "text" && app.voice.on() {
+        let gap = if app.voice.before.is_empty() || app.voice.before.ends_with(" ") || rest.is_empty() { "" } else { " " }
+        app.parley.field.set("${app.voice.before}${gap}${rest}")
+        app.voice.shown = app.parley.field.value.clone()
+    }
+    else if word == "got" { app.voice.got = count_in(rest) ?? app.voice.got }
+    else if word == "fail" { app.scribe_failed(rest) }
+    else { return false }
+    true
+}
+
+/// The process is gone, having said all it had to.
+fn App.scribe_gone(mut app: App) {
+    let l = app.lang
+    let was = app.voice.take
+    app.voice.take = .Off
+    app.voice.speaking = false
+    match was {
+        .Bringing => if app.voice.got == app.voicing.sounds().size { app.voice.tell(l.say("The voice is here. Press the microphone and speak.", "La voz ya está. Pulsa el micrófono y habla."), false) }
+            else { app.voice.tell(l.say("The voice has not come: what was bringing it has stopped by itself.", "La voz no ha llegado: lo que la traía se ha parado solo."), true) }
+        .Opening | .Hearing => app.voice.tell(l.say("The microphone has stopped by itself. Press it to go on.", "El micrófono se ha parado solo. Púlsalo para seguir."), true)
+        .Ending => if std.mem.take(mut app.voice.sends) { say_it(mut app) }
+        .Off | .Asking => ()
+    }
+}
+
+fn App.scribe_failed(mut app: App, why: str) {
+    let l = app.lang
+    let what = why.split(" ")[0].clone()
+    let more = if what.len() < why.len() { why[what.len() + 1..why.len()].clone() } else { "" }
+    let brought = app.voice.take is .Bringing
+    app.voice.take = .Off
+    app.voice.speaking = false
+    app.voice.sends = false
+    if what == "missing" || what == "damaged" {
+        // It is not what it should be: it can be brought again.
+        app.voice.take = .Asking
+        app.voice.tell(l.say("The voice file cannot be read: it has to be brought again.", "El archivo de la voz no se puede leer: hay que traerlo otra vez."), true)
+        return
+    }
+    let note = if what == "none" { l.say("There is no microphone. Connect one and press again.", "No hay ningún micrófono. Conecta uno y pulsa otra vez.") }
+        else if what == "forbidden" {
+            if std.os.windows() { l.say("Windows does not let Fleam listen. In its Settings: Privacy, Microphone, and let desktop apps use it.", "Windows no deja que Fleam escuche. En su Configuración: Privacidad, Micrófono, y permitirlo a las aplicaciones de escritorio.") }
+            else if std.os.macos() { l.say("macOS does not let Fleam listen. In its Settings: Privacy, Microphone, and turn Fleam on.", "macOS no deja que Fleam escuche. En sus Ajustes: Privacidad, Micrófono, y activa Fleam.") }
+            else { l.say("The system does not let Fleam listen.", "El sistema no deja que Fleam escuche.") }
+        }
+        else if what == "silent" { l.say("The sound of the system is not working: neither PipeWire nor PulseAudio answers.", "El sonido del sistema no funciona: no responden ni PipeWire ni PulseAudio.") }
+        else if what == "lost" { l.say("The microphone is not there any more. What you had said is written.", "El micrófono ya no está. Lo que habías dicho está escrito.") }
+        else if what == "curl" { l.say("The voice cannot be brought: the program `curl` is missing.", "No se puede traer la voz: falta el programa `curl`.") }
+        else if what == "other" { l.say("What has come is not the voice that it had to be, and it has been thrown away.", "Lo que ha llegado no es la voz que tenía que ser, y se ha tirado.") }
+        else if what == "disk" { l.say("The voice could not be saved. Is there room on the disk?", "No se ha podido guardar la voz. ¿Queda sitio en el disco?") }
+        else if brought { l.say("The voice has not come: is there a network? ${more}", "La voz no ha llegado: ¿hay red? ${more}") }
+        else { l.say("The microphone does not work (${why}).", "El micrófono no funciona (${why}).") }
+    app.voice.tell(note.trim().clone(), true)
+}
+
+// ---- How it is seen ----
+
+/// How tall is what is asked before anything is brought, and a note that takes more than a line.
+const ASKING_H: f32 = 176.0
+/// Of what has been said, at most this many lines are in view at once: the last ones.
+const MOST_SAID: u64 = 6
+const MIC: f32 = 30.0
+
+/// What there is of it is more than fits in the box: it is shown whole over it, in this many rows.
+fn App.said_rows(app: App, cols: u64) -> Vec<Piece> {
+    let v = app.voice
+    if v.shown.is_empty() || v.shown != app.parley.field.value || v.shown.len() * 5 < cols * 4 { return [] }
+    let none: Vec<Uttered> = []
+    fold_lines([Uttered { text: v.shown.clone() }], cols, mut none)
+}
+
+fn said_height(rows: u64) -> f32 { if rows == 0 { 0.0 } else { std.num.min<u64>(rows, MOST_SAID).to_f32() * OUT_LINE + 10.0 } }
+
+/// In how many lines a note fits: its letters are narrower than the ones of the code.
+fn note_lines(note: str, cols: u64) -> f32 { std.num.min<u64>(note.char_count() / std.num.max<u64>(cols, 20) + 1, 5).to_f32() }
+
+/// How tall all that goes over the box because of the voice is.
+fn App.voice_height(app: App, cols: u64) -> f32 {
+    let v = app.voice
+    let said = said_height(app.said_rows(cols).len())
+    if v.take is .Asking { return ASKING_H + (if v.note.is_empty() { 0.0 } else { note_lines(v.note, cols) * 17.0 }) }
+    if !(v.take is .Off) { return said + GOING }
+    said + (if v.note.is_empty() { 0.0 } else { note_lines(v.note, cols) * 17.0 + 12.0 })
+}
+
+/// So many bytes, in millions.
+fn millions(bytes: u64) -> u64 { (bytes + 500000) / 1000000 }
+
+fn draw_voice(app: App, mut v: ui.View<Msg>, w: f32, cols: u64, cell: f32) {
+    let l = app.lang
+    let d = app.voice
+    if d.take is .Asking { draw_voice_asks(app, mut v, cols); return }
+    let rows = app.said_rows(cols)
+    if rows.len() > 0 {
+        let tall = said_height(rows.len())
+        v.stack("said", ui.Box { w: .Fill, h: .Fixed { pt: tall }, style: v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x1d1d22u32)) }) }) { mut v => paint_lines(mut v, app.shade, [Uttered { text: d.shown.clone() }], [], rows, rows.len().saturating_sub(MOST_SAID), w, tall, cell) }
+    }
+    if d.take is .Off {
+        if d.note.is_empty() { return }
+        v.row("told", ui.Box { w: .Fill, h: .Fixed { pt: note_lines(d.note, cols) * 17.0 + 12.0 }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 2.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            v.text_box("note", d.note, .Fill, .Hug, label_style(mut v, app.shade, if d.bad { 0xf47067u32 } else { 0x9ecb8bu32 }, 12.0))
+            tool(mut v, app.shade, "close", "×", false, .Aid(.Unvoice))
+        }
+        return
+    }
+    v.row("hears", ui.Box { w: .Fill, h: .Fixed { pt: GOING }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        let (how, color) = match d.take {
+            .Bringing => (l.say("Bringing the voice: ${millions(d.got)} of ${millions(app.voicing.sounds().size)} MB", "Trayendo la voz: ${millions(d.got)} de ${millions(app.voicing.sounds().size)} MB"), 0xc8c8ceu32)
+            .Opening => (l.say("Opening the microphone…", "Abriendo el micrófono…"), 0xc8c8ceu32)
+            .Ending => (l.say("Writing the last of it…", "Escribiendo lo último…"), 0xc8c8ceu32)
+            _ => if d.speaking { (l.say("I hear you. Enter sends it, Esc stops.", "Te oigo. Intro lo envía, Esc para."), 0x9ecb8bu32) } else { (l.say("Listening: speak. Enter sends it, Esc stops.", "Escuchando: habla. Intro lo envía, Esc para."), 0xc8c8ceu32) }
+        }
+        v.text_box("how", how, .Fill, .Hug, label_style(mut v, app.shade, color, 12.0))
+        if d.take is .Bringing { tool(mut v, app.shade, "stop", l.say("Leave it", "Dejarlo"), false, .Aid(.Unvoice)) }
+    }
+}
+
+/// What it needs, where it comes from and what becomes of what is said, before anything is brought.
+fn draw_voice_asks(app: App, mut v: ui.View<Msg>, cols: u64) {
+    let l = app.lang
+    let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, fill: true }
+    v.col("asks", ui.Box { w: .Fill, h: .Fixed { pt: app.voice_height(cols) }, gap: 5.0, pad: ui.Insets.xy(12.0, 6.0), style: v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x1d1d22u32)) }) }) { mut v =>
+        if !app.voice.note.is_empty() { v.text("note", app.voice.note, label_style(mut v, app.shade, 0xf47067u32, 12.0)) }
+        v.text("what", l.say("To write what you say, Fleam needs a file that knows how words sound (Whisper). It is brought once from huggingface.co. After that everything happens on this computer: your voice does not leave it.",
+            "Para escribir lo que dices, Fleam necesita un archivo que sabe cómo suenan las palabras (Whisper). Se trae una sola vez de huggingface.co. Después todo se hace en este ordenador: tu voz no sale de él."), label_style(mut v, app.shade, 0xc8c8ceu32, 12.0))
+        v.space()
+        ui.kit.button(mut v, "light", l.say("Quick · ${millions(Voicing.Light.sounds().size)} MB", "Rápido · ${millions(Voicing.Light.sounds().size)} MB"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, fill: true }, app.shade.kit(), .Aid(.Bring(.Light)))
+        ui.kit.button(mut v, "accurate", l.say("Precise, and slower · ${millions(Voicing.Accurate.sounds().size)} MB", "Preciso, y más lento · ${millions(Voicing.Accurate.sounds().size)} MB"), kind, app.shade.kit(), .Aid(.Bring(.Accurate)))
+        ui.kit.button(mut v, "no", l.say("Not now", "Ahora no"), kind, app.shade.kit(), .Aid(.Unvoice))
+    }
+}
+
+/// The button with the microphone: red while it hears.
+fn draw_mic(app: App, mut v: ui.View<Msg>) {
+    let l = app.lang
+    let open = app.voice.take is .Opening | .Hearing
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(app.shade.rgb(if open { 0xb3363fu32 } else { 0x35353du32 })), hover_bg: .Some(app.shade.rgb(if open { 0xc9434du32 } else { 0x3f3f46u32 })) })
+    let name = if open { l.say("Stop listening (${Deed.Dictate.shown(l)})", "Dejar de escuchar (${Deed.Dictate.shown(l)})") } else { l.say("Speak (${Deed.Dictate.shown(l)})", "Hablar (${Deed.Dictate.shown(l)})") }
+    v.stack("mic", ui.Box { w: .Fixed { pt: MIC }, h: .Fixed { pt: MIC } }) { mut v =>
+        v.button_box("press", "", .Fill, .Fill, st, .Aid(.Dictate))
+        v.describe(if open { ui.SELECTED | ui.SELECTABLE } else { ui.SELECTABLE }, name)
+        v.col("over", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+            v.space()
+            v.icon("picture", if open || app.shade is .Dark { "microphone" } else { "microphone.dark" }, ui.Size { w: 16.0, h: 16.0 }, ui.IconSpec { tint: .Native })
+            v.space()
+        }
+    }
+}

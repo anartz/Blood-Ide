@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Telling the assistant things by voice: what goes in the box and when it is sent, what is brought and what is thrown
+/// away, and how it is seen. Nobody speaks here: those who hear are programs of the test's own that say what is wanted.
+namespace ide
+
+/// Sees to it, with no program to start.
+fn seen_to(mut app: App, mut s: Scribe, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc, UnixSys } { provide { Windowless } { take_down(mut app, mut s, now) } }
+
+/// It is being heard, by a program that says `text` and does what `then` says.
+fn heard_by(mut app: App, mut s: Scribe, dir: str, text: str, then: str) needs { std.sys.Fs, std.sys.Process, ui.WindowHost } fails { std.sys.IoError } {
+    let program = join(dir, "hears")
+    let _ = unmade(program)
+    put_program(program, "#!/bin/sh\nprintf '${text}'\n${then}\n")?
+    tell(mut app, .Dictate)
+    assert app.voice.take is .Opening && app.voice.bid is .Listen
+    app.voice.bid = .Nothing
+    s.start(program, [])?
+}
+
+/// Until something is so, or for ten seconds.
+fn until(mut app: App, mut s: Scribe, now: u64, so: App -> bool from { so }) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.os.Libc, UnixSys } {
+    for _ in 0..1000 {
+        let _ = seen_to(mut app, mut s, now)
+        if so(app) { return true }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+test "voice: what is said is written after what there was, while it is said" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        let s = Scribe.new()
+        defer Scribe.stop(move s)
+        app.parley.field.set("Look:")
+        heard_by(mut app, mut s, t.path(), "ready\\nvoice yes\\ntext open the\\ntext open the file\\ntext open the file, ple", "sleep 0.2; printf 'ase\\n'; cat >/dev/null; printf 'text open the file, please. Now\\n'")?
+        assert until(mut app, mut s, 1) { a => a.parley.field.value == "Look: open the file" }
+        assert app.voice.take is .Hearing && app.voice.speaking && app.voice.wake is .Some(_)
+        // Half a line is not a line yet.
+        assert until(mut app, mut s, 1) { a => a.parley.field.value == "Look: open the file, please" }
+        // Pressed again, what was said last comes, and nothing is sent.
+        tell(mut app, .Dictate)
+        assert app.voice.take is .Ending && !app.voice.speaking
+        assert until(mut app, mut s, 1) { a => a.voice.take is .Off }
+        assert app.parley.field.value == "Look: open the file, please. Now" && app.voice.note.is_empty() && !s.running && app.voice.wake is .None
+        assert out_of(mut app).is_empty()
+    }
+}
+
+test "voice: Enter sends all that was said, and a second one does not wait" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for twice in [false, true] {
+            let app = talking(t.path())
+            hears_end(mut app)
+            let s = Scribe.new()
+            defer Scribe.stop(move s)
+            heard_by(mut app, mut s, t.path(), "ready\\ntext run the\\n", if twice { "sleep 60" } else { "cat >/dev/null; printf 'text run the tests\\n'" })?
+            assert until(mut app, mut s, 1) { a => a.parley.field.value == "run the" }
+            tell(mut app, .Say)
+            assert app.voice.take is .Ending && out_of(mut app).is_empty() && app.parley.field.value == "run the"
+            if twice { tell(mut app, .Say) }
+            assert until(mut app, mut s, 1) { a => a.voice.take is .Off }
+            assert app.parley.field.value.is_empty() && !s.running
+            let sent = out_of(mut app)
+            assert sent.contains("run the") && sent.contains("run the tests") != twice
+        }
+    }
+}
+
+/// What it was told is done, so that it can be told something else.
+fn hears_end(mut app: App) { app.with_chat { mut c => { hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#); let _ = posted(mut c) } } }
+
+test "voice: what is typed by hand counts for more, and nobody hears without it being seen" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        for how in 0..4u64 {
+            let app = talking(t.path())
+            let s = Scribe.new()
+            defer Scribe.stop(move s)
+            heard_by(mut app, mut s, t.path(), "ready\\ntext one two\\n", "cat >/dev/null; printf 'text one two three\\n'")?
+            assert until(mut app, mut s, 1) { a => a.parley.field.value == "one two" }
+            match how {
+                0 => app.parley.field.set("one")
+                1 => tell(mut app, .Toggle)
+                2 => { let _ = answered(mut app, MAY_IT) }
+                _ => tell(mut app, .Back)
+            }
+            assert until(mut app, mut s, 1) { a => a.voice.take is .Off }
+            // The rest of it stays where it was said, unless it had been changed by hand.
+            assert !s.running && app.parley.field.value == (if how == 0 { "one" } else { "one two three" })
+        }
+    }
+}
+
+test "voice: one that does not end when it is told is ended, and one that goes by itself is told of" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(t.path())
+        let s = Scribe.new()
+        defer Scribe.stop(move s)
+        heard_by(mut app, mut s, t.path(), "ready\\n", "sleep 60")?
+        assert until(mut app, mut s, 1) { a => a.voice.take is .Hearing }
+        tell(mut app, .Dictate)
+        let _ = seen_to(mut app, mut s, 1)
+        assert s.running && app.voice.take is .Ending
+        assert seen_to(mut app, mut s, 1 + LAST_WORDS_NS) && !s.running && app.voice.take is .Off && app.voice.note.is_empty()
+        heard_by(mut app, mut s, t.path(), "ready\\n", "exit 3")?
+        assert until(mut app, mut s, 1) { a => a.voice.take is .Off } && app.voice.bad && app.voice.note.contains("by itself")
+        // Why it cannot hear is said by itself, in both languages, and goes away with a click.
+        for l in [Lang.En, Lang.Es] {
+            let notes: Vec<str> = []
+            for why in ["none", "forbidden", "silent", "lost", "rate", "unsupported", "system -50"] {
+                app.lang = l
+                heard_by(mut app, mut s, t.path(), "fail ${why}\\n", "")?
+                assert until(mut app, mut s, 1) { a => a.voice.take is .Off } && app.voice.bad && !notes.contains(app.voice.note)
+                notes.push(app.voice.note.clone())
+                tell(mut app, .Unvoice)
+                assert app.voice.note.is_empty()
+            }
+        }
+        // A file that is not good can be brought again.
+        heard_by(mut app, mut s, t.path(), "fail damaged\\n", "")?
+        assert until(mut app, mut s, 1) { a => a.voice.take is .Asking } && app.voice.bad
+        let _ = seen_to(mut app, mut s, 1)
+        assert app.voice.take is .Asking
+        tell(mut app, .Unvoice)
+        assert app.voice.take is .Off
+    }
+}
+
+test "voice: what was half brought is thrown away with who was bringing it" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let program = join(t.path(), "brings")
+        let half = meanwhile_at(join(t.path(), "voice.bin"))
+        for how in 0..2u64 {
+            let _ = unmade(program)
+            put_program(program, "#!/bin/sh\nprintf 'got 7\\n'\n${if how == 0 { "sleep 60" } else { "exit 1" }}\n")?
+            std.sys.write_text(half, "half of")?
+            let app = talking(t.path())
+            let s = Scribe.new()
+            defer Scribe.stop(move s)
+            app.bring_voice(.Light)
+            app.voice.bid = .Nothing
+            s.start(program, [])?
+            s.half = half.clone()
+            // It says that it is here only if all of it has come.
+            assert until(mut app, mut s, 1) { a => a.voice.got == 7 }
+            if how == 0 { tell(mut app, .Unvoice); let _ = seen_to(mut app, mut s, 1) }
+            assert until(mut app, mut s, 1) { a => a.voice.take is .Off }
+            assert !s.running && !std.sys.Fs.exists(half)? && app.voice.bad == (how > 0) && app.voice.note.is_empty() == (how == 0)
+        }
+    }
+}
+
+test "voice: without what it needs it asks first, and brings nothing by itself" {
+    provide { std.sys.Host, ui.WindowHost, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        provide { std.sys.Env.Test } {
+            for name in ["HOME", "LOCALAPPDATA", "USERPROFILE"] { std.sys.Env.TestControl.set(name, t.path()) }
+            let app = talking(t.path())
+            let s = Scribe.new()
+            defer Scribe.stop(move s)
+            tell(mut app, .Dictate)
+            assert seen_to(mut app, mut s, 1) && app.voice.take is .Asking && !s.running && app.voice.bid is .Nothing
+            // It goes away with its button, with the keys that asked for it or with Escape.
+            for how in 0..3u64 {
+                tell(mut app, if how == 0 { .Unvoice } else if how == 1 { .Dictate } else { .Back })
+                assert app.voice.take is .Off
+                tell(mut app, .Dictate)
+                let _ = seen_to(mut app, mut s, 1)
+                assert app.voice.take is .Asking
+            }
+            tell(mut app, .Bring(.Accurate))
+            assert app.voice.take is .Bringing && app.voice.bid is .Bring && app.voicing is .Accurate && app.tastes().voicing is .Accurate
+            // With nobody talking to an assistant there is nothing to write in.
+            let none = App { tree: Tree { root: t.path().clone() } }
+            tell(mut none, .Dictate)
+            assert none.voice.take is .Off && none.voice.bid is .Nothing && none.parley.open && !none.notice.is_empty()
+        }
+    }
+}
+
+/// Brings a file with this program, and says to nobody but the test how much has come.
+fn quietly(program: str, size: u64, sum: str, to: str) -> std.Result<(), Unbrought> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    provide { std.sys.Stdio.Capture } {
+        let how = try fetch_sounds([program.clone()], "https://nowhere.invalid/x", size, sum, to)
+        assert !(how is .Ok(_)) || (std.sys.Stdio.Capture.stdout_text() ?? "").ends_with("got ${size}\n")
+        how
+    }
+}
+
+test "voice: a file is only kept whole, and the one that was asked for" {
+    if std.os.windows() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let to = join(t.path(), "voice/file.bin")
+        let good = hex_of(std.crypto.sha256(std.bytes.of_str("0123456789").view_of()))
+        // From where it was cut it goes on: only the rest is asked for.
+        let cut = "case \"$*\" in *'--continue-at 4 '*) printf 456789;; *--continue-at*) exit 9;; *) printf 0123; exit 18;; esac"
+        for (what, size, sum, why) in [
+            ("printf 0123456789", 10u64, good.clone(), ""), (cut, 10u64, good.clone(), ""), ("printf 0123456789", 10u64, good.replace("a", "b"), "other")
+            ("printf 0123456789", 9u64, good.clone(), "other"), ("printf 9876543210", 10u64, good.clone(), "other")
+        ] {
+            let program = join(t.path(), "brings")
+            let _ = unmade(program)
+            put_program(program, "#!/bin/sh\n${what}\n")?
+            let how = quietly(program, size, sum, to)
+            assert (if how is .Err(e) { e.why.clone() } else { "" }) == why
+            assert text_in(to) == (if why.is_empty() { "0123456789" } else { "" }) && !std.sys.Fs.exists("${to}.part")?
+            let _ = unmade(to)
+        }
+        let none: Vec<str> = []
+        assert (try fetch_sounds(none, "https://nowhere.invalid/x", 1, good, to)) is .Err(e) && e.why == "curl"
+        // Where there is a file there cannot be a folder.
+        std.sys.write_text(join(t.path(), "taken"), "x")?
+        assert quietly(join(t.path(), "brings"), 10, good, join(t.path(), "taken/file.bin")) is .Err(d) && d.why.starts_with("disk")
+    }
+}
+
+test "voice: each file that can be brought is told by its name, its size and its sum" {
+    let (a, b) = (Voicing.Light.sounds(), Voicing.Accurate.sounds())
+    assert a.name != b.name && a.size < b.size && a.sum != b.sum && SOUNDS_FROM.starts_with("https://") && SOUNDS_FROM.ends_with("/")
+    for s in [a, b] {
+        assert s.name.ends_with(".bin") && s.size > 50000000 && s.sum.len() == 64
+        for i in 0..64 { assert "0123456789abcdef".contains(s.sum[i..i + 1]) }
+    }
+}
+
+test "voice: it is seen in every state, however small the window is" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let long = "word ".repeat(60).trim().clone()
+        for (w, h) in [(1180.0f32, 760.0f32), (760.0, 520.0), (400.0, 200.0), (2400.0, 1300.0)] {
+            for l in [Lang.En, Lang.Es] {
+                for (take, bad, wanted, es) in [
+                    (Take.Off, false, "Speak (", "Hablar ("), (.Off, true, "It broke", "It broke"), (.Asking, false, "82 MB", "82 MB"), (.Asking, true, "Not now", "Ahora no"), (.Bringing, false, "12 of 82 MB", "12 de 82 MB")
+                    (.Opening, false, "Opening the microphone", "Abriendo el micrófono"), (.Hearing, false, "Listening: speak", "Escuchando: habla"), (.Hearing, true, "I hear you", "Te oigo"), (.Ending, false, "Writing the last", "Escribiendo lo último")
+                ] {
+                    let app = talking(t.path())
+                    app.lang = l
+                    app.voice.take = take
+                    app.voice.speaking = bad
+                    app.voice.got = 12000000
+                    if bad && !(take is .Hearing) { app.voice.tell("It broke", true) }
+                    if take is .Hearing | .Ending { app.parley.field.set(long); app.voice.shown = long.clone() }
+                    let s = ui.Scene.open<Msg>(1024, w, h)
+                    let sh = ui.FakeShell {}
+                    let _ = s.step_with(app, mut sh, ui.OutlineText {}, draw)
+                    let nodes: Vec<ui.engine.A11yNode> = []
+                    let gone: Vec<u64> = []
+                    let text: Vec<u8> = []
+                    let _ = s.a11y.pack_full(mut nodes, mut gone, mut text)
+                    let shown = std.text.from_utf8_lossy(text)
+                    assert h < 520.0 || shown.contains(if l is .Es { es } else { wanted })
+                }
+            }
+        }
+    }
+}

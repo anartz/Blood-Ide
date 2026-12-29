@@ -122,6 +122,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+J | Open the terminal, or go to it; again, back to the code |
 | Ctrl+Shift+G | What has changed since the last commit, to commit and push it (⌃⇧G on a Mac) |
 | Ctrl+Shift+A | Open the assistant, or go to it |
+| Ctrl+Shift+M | Speak to the assistant through the microphone, or stop |
 | Ctrl+, | Settings |
 | Ctrl+Q | Quit |
 
@@ -191,8 +192,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
 - The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of the letter, the
-  language, whether errors and suggestions show by themselves, and what is put in order on saving. Fleam
-  remembers them.
+  language, whether errors and suggestions show by themselves, what is put in order on saving, and whether
+  dictation is quick or precise. Fleam remembers them.
 - “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
@@ -250,6 +251,24 @@ Each one has its own account and its own terms, and that is between you and it.
 - Some assistants write to the disk on their own, and tell what they have changed. That is in “Changes” too, and it is
   put back if Fleam can tell for sure what there was before; if not, it leaves the file alone and says so. What they do
   with commands is not there: git has that.
+
+#### Speaking to it
+
+The button with the microphone, beside “Send”, or Ctrl+Shift+M: speak, and what you say is written in the box as you say it,
+after whatever there was. Enter sends it once it is all written, and the same button or Esc stop and leave it there for you to
+look over. If you type anything by hand, it stops.
+
+- **Your voice does not leave the computer.** What turns it into text is [Whisper](https://github.com/openai/whisper), OpenAI's
+  free model, which here runs written in Blood and on the processor. What it hears is not kept.
+- It needs a file that knows how words sound. The first time, Fleam asks, and brings it from huggingface.co: “Quick” (82 MB) or
+  “Precise” (264 MB), which gets a little less wrong and takes longer. It can be changed in the settings.
+- It is kept in `~/.local/share/fleam/voice` on Linux, `~/Library/Application Support/Fleam/voice` on a Mac and
+  `%LOCALAPPDATA%\Fleam\voice` on Windows. To use another one that you have, in the format of whisper.cpp, put its path in the
+  variable `FLEAM_VOICE`.
+- It understands the language that Fleam is in, English or Spanish. English words of programming said inside a sentence in
+  Spanish are sometimes written wrong: look it over before sending.
+- The microphone is only open while the button is red, and closes by itself if the box cannot be seen any more. Windows and
+  macOS may ask the first time whether Fleam can use it.
 
 ## What it does not do yet
 
@@ -329,6 +348,8 @@ The IDE's code is in `ide/`:
 | `errands.blood` | What an assistant asks to be done with the files, and putting it back |
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
 | `grid.blood` | The tables that the assistant writes |
+| `voice.blood` | Speaking to the assistant: the button, what is written in the box and what is asked |
+| `scribe.blood` | The process that hears and writes, apart from the window, and the one that brings what it needs |
 | `app.blood` | Window state and appearance |
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
 | `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
@@ -343,7 +364,7 @@ finish it:
 
 | Command | What it does |
 |---|---|
-| `forge library` | Brings Blood's own packages that the IDE uses |
+| `forge library` | Brings the packages that the IDE uses: Blood's own and those of the voice |
 | `forge generate` | On Linux, generates the IDE's code for Windows and Mac |
 | `forge finish` | On Windows or a Mac, turns it into a program |
 | `forge compiler` | The same with the Blood compiler itself, for computers with no official download |
@@ -364,6 +385,9 @@ The IDE is written in Blood. Its window is made with Blood's own library, `ui`, 
 repository: `forge library` brings it from Blood 0.0.19 to `pkg/`. The part that draws the window
 and talks to the system is `host/`, in Blood too, for Linux, Windows and Mac. The library's own, in C
 and Objective-C, is left out, and `patches/ui-package.blood` is its list of parts without it.
+
+The microphone and what turns the voice into text are two packages for any program in Blood, `mic` and `speech`, with
+[a repository of their own](https://github.com/anartz/drivers-de-microfono-en-blood).
 
 `patches/mac-intel.patch` is applied to the compiler for Intel Macs, and `patches/windows-debug.patch`
 to the one for Windows, so that its programs can be debugged.
@@ -388,4 +412,4 @@ distribute it, with or without changes:
 
 The packages of Blood that `forge library` brings, `patches/` and `pty/`, which comes from one of
 them, keep Blood's MIT licence
-(`licenses/blood`).
+(`licenses/blood`), and those of the voice, `mic` and `speech`, theirs, which is also MIT (`licenses/voice`).
