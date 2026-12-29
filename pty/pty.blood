@@ -585,11 +585,19 @@ pub fn Pty.read_some(mut p: Pty, mut into: std.bytes.Bytes) -> u64 needs { PtySy
     if p.eof { return 0u64 }
     let eof_flag: bool = false
     let n: u64 = match p.backend {
-        .Posix { fd, .. } => {
+        .Posix { fd, side, child_pid } => {
             if std.os.target_os() >= 2u8 {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
-            posix_read_some(fd, p.program, mut into, mut eof_flag)?
+            if side < 0i32 {
+                posix_read_some(fd, p.program, mut into, mut eof_flag)?
+            } else {
+                let most: u64 = if posix_never_waits(fd) { 0u64 } else { std.u64.MAX }
+                let got: Option<u64> = p.hear(fd, side, child_pid, mut into, most)?
+                let n: u64 = got ?? fail std.sys.io_of(std.os.EAGAIN, p.program)
+                eof_flag = n == 0u64
+                n
+            }
         },
         .Windows { state } => {
             if std.os.target_os() != 2u8 {
@@ -602,6 +610,49 @@ pub fn Pty.read_some(mut p: Pty, mut into: std.bytes.Bytes) -> u64 needs { PtySy
     n
 }
 
+/// Cuánto espera una lectura en macOS antes de volver a mirar si el hijo ha acabado.
+priv const LOOK_NS: u64 = 10_000_000u64
+
+/// Lee de la terminal mientras este programa tiene también el otro lado, que es así solo en macOS: `None` si no
+/// llegó nada en `timeout_ns`.
+///
+/// Mientras ese lado está abierto, que acabe el hijo es el final de la terminal solo si ella controla su
+/// sesión. Es así con un intérprete de órdenes, que vuelve a abrir la terminal al arrancar, y no con cualquier
+/// programa: `posix_spawn` la abre antes de crear la sesión. Así que, cuando el hijo ha acabado y se ha leído
+/// todo lo que escribió, este programa cierra ese lado, y llega el final.
+priv fn Pty.hear(mut p: Pty, fd: i32, side: i32, child_pid: i32, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> needs { PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let deadline: u64 = std.perf.now_ns().saturating_add(timeout_ns)
+    loop {
+        // Se mira antes de leer: lo que se lee cuando ya ha acabado es todo lo que había.
+        let ended: bool = p.try_wait() is .Some(_)
+        let left: u64 = deadline.saturating_sub(std.perf.now_ns())
+        let step: u64 = if ended { 0u64 } else { std.num.min<u64>(left, LOOK_NS) }
+        let got: Option<u64> = posix_read_for(fd, p.program, mut into, step)?
+        if got is .Some(_) { return got }
+        if ended {
+            posix_close(side)
+            p.backend = .Posix { fd, side: -1i32, child_pid }
+            return posix_read_for(fd, p.program, mut into, left)?
+        }
+        if step == left { return .None }
+    }
+}
+
+/// `std.sys.read_fd_within`, con `None` si se acaba el tiempo.
+priv fn posix_read_for(fd: i32, program: str, mut into: std.bytes.Bytes, timeout_ns: u64) -> Option<u64> needs { std.os.Libc } fails { std.sys.IoError } {
+    let n: u64 = std.sys.read_fd_within(fd, program, mut into, timeout_ns, true) catch {
+        std.sys.IoError { kind: .TimedOut, .. } => return .None,
+        _ => ?,
+    }
+    .Some(n)
+}
+
+/// Si las lecturas de `fd` fallan en vez de esperar.
+priv fn posix_never_waits(fd: i32) -> bool needs { std.os.Libc } {
+    let flags: i32 = std.os.Libc.fcntl(fd, std.os.F_GETFL, 0) catch { std.os.Errno { .. } => 0i32 }
+    (flags & std.os.O_NONBLOCK) != 0i32
+}
+
 /// Like `Pty.read_some`, waiting at most `timeout` for readable bytes or hangup.
 /// Non-positive durations poll once. Fails `IoKind.TimedOut` on timeout without modifying `into`;
 /// returns `0` on EOF and marks `Pty.is_eof` true. On Windows, buffered output drained during
@@ -611,7 +662,7 @@ pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.
     if p.eof { return 0u64 }
     let timeout_ns: u64 = duration_to_ns(timeout)
     match p.backend {
-        .Posix { fd, .. } => {
+        .Posix { fd, side, child_pid } => {
             if std.os.target_os() >= 2u8 {
                 fail std.sys.io_of(std.os.ENOSYS, p.program)
             }
@@ -619,7 +670,12 @@ pub fn Pty.read_within(mut p: Pty, mut into: std.bytes.Bytes, timeout: std.time.
                 p.eof = true
                 return 0u64
             }
-            let n: u64 = std.sys.read_fd_within(fd, p.program, mut into, timeout_ns, true)?
+            let n: u64 = if side < 0i32 {
+                std.sys.read_fd_within(fd, p.program, mut into, timeout_ns, true)?
+            } else {
+                let got: Option<u64> = p.hear(fd, side, child_pid, mut into, timeout_ns)?
+                got ?? fail std.sys.io(std.sys.IoKind.TimedOut, p.program)
+            }
             if n == 0u64 { p.eof = true }
             n
         },
@@ -865,6 +921,9 @@ pub fn Pty.echo_state(p: Pty) -> EchoState needs { PtySys } {
 /// `WindowsPipe` on Windows, a raw synchronous anonymous ConPTY output pipe handle for
 /// `PeekNamedPipe`, NOT waitable with `WaitForSingleObject`). Remains owned by `p` until
 /// `close` or `kill_and_close`.
+///
+/// On macOS the end of a program that is not a shell may not show there: `read_some` and `read_within`
+/// find it.
 pub fn Pty.wait_handle(p: Pty) -> WaitHandle {
     match p.backend {
         .Posix { fd, .. } => .PosixFd(fd),
