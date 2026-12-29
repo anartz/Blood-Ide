@@ -1,0 +1,521 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que ha cambiado desde el último commit, en el panel de abajo: qué archivos van en el siguiente, qué se dice de
+/// él, y enviarlo a donde lo ven los demás. Todo lo hace git, y solo se arranca cuando se pide esto: sus ajustes,
+/// que vienen con la carpeta, pueden decir qué hay que ejecutar.
+namespace ide
+
+/// Cuánto se espera a que git diga qué ha cambiado, y cuánto de lo que dice se escucha.
+const LISTING_NS: u64 = 60000000000
+const MOST_LISTED: u64 = 16777216
+/// Lo largos que pueden ser los nombres de los archivos que se dan a un programa: lo que cabe en Windows, con sitio para lo demás.
+const MOST_NAMED: u64 = 24000
+/// Cuánto puede dejar una orden una línea sin acabar antes de tomarla por una pregunta.
+const ASKING_NS: u64 = 400000000
+/// Lo alto que es lo que hay encima de la lista, y lo ancho que es el sitio de las marcas.
+const SAYING: f32 = 38.0
+const TICKS: f32 = 30.0
+
+@derive(Copy, Eq)
+pub enum Became { New, Edited, Gone, Moved, Torn }
+
+/// Un archivo que ha cambiado. `staged` es que git ya tenía algo suyo para el siguiente commit, `loose` que hay
+/// algo que no tenía, y `on` que va.
+pub struct Touched { path: str, was: str = "", became: Became, staged: bool = false, loose: bool = false, on: bool = false }
+
+/// Lo que se sabe de la carpeta: nada todavía, que git no la lleva, que no hay git, que ha fallado y por qué,
+/// o qué ha cambiado.
+@derive(Eq)
+pub enum Standing { Unknown, Nowhere, NoGit, Failed(str), Known }
+
+/// Algo sobre los cambios.
+pub enum Deal {
+    /// Va a ellos o, si el teclado ya está ahí y es `back`, al código.
+    Open { back: bool }
+    Tick(u64)
+    TickAll
+    Scroll(u64)
+    /// Abre uno de los archivos.
+    See(u64)
+    Write(ui.FieldChange)
+    Commit { push: bool }
+    Push
+    /// Una orden pregunta algo: el teclado va a donde se contesta.
+    Answer
+}
+
+/// Los cambios, hasta donde sabe la ventana.
+pub struct Slate {
+    /// El panel de abajo los enseña.
+    shown: bool = false
+    /// Hay que volver a pedirlos, y cuándo se había mirado el disco la última vez que se pidieron.
+    due: bool = false
+    seen: u64 = 0
+    standing: Standing = .Unknown
+    /// La carpeta que lleva git, desde la que empiezan las rutas.
+    work: str = ""
+    all: Vec<Touched> = []
+    /// La rama, si está en alguna, si hay ya algún commit, y cuántos hay aquí que no están
+    /// en el sitio al que se envía, y al revés. Nada si no se ha enviado a ninguno.
+    branch: str = ""
+    newborn: bool = false
+    apart: Option<(u64, u64)> = .None
+    /// A dónde se puede enviar.
+    remote: str = ""
+    /// Lo que se dice del commit.
+    told: ui.TextField = ui.TextField {}
+    top: u64 = 0
+    wake: Option<u64> = .None
+    /// Hay una pregunta por contestar, y todavía no se ha llevado a nadie a ella.
+    asked: bool = false
+    /// El teclado se llevó a donde se contesta, así que hay que devolverlo.
+    answering: bool = false
+}
+
+/// Dónde puede estar git, en orden: en el PATH, y donde se suele poner.
+fn gits(windows: bool = std.os.windows()) -> Vec<str> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<str> = []
+    for file in in_path(std.sys.Env.var("PATH") ?? "", if windows { "git.exe" } else { "git" }) { add_file(mut out, file) }
+    if windows {
+        for (key, rest) in [("ProgramFiles", "/Git/cmd/git.exe"), ("LOCALAPPDATA", "/Programs/Git/cmd/git.exe")] { if std.sys.Env.var(key) is .Some(dir) { add_file(mut out, "${dir}${rest}") } }
+    } else { for file in ["/opt/homebrew/bin/git", "/usr/local/bin/git", "/usr/bin/git"] { add_file(mut out, file) } }
+    out
+}
+
+fn no_git(l: Lang) -> str { l.say("Cannot find the `git` program. Install it and check that it is in the PATH.", "No encuentro el programa `git`. Instálalo y comprueba que está en el PATH.") }
+
+/// Lo que sigue a tantos espacios.
+fn after_spaces(text: str, n: u64) -> str {
+    let left = n
+    for i in 0..text.len() {
+        if text.byte(i) != ' ' { continue }
+        left -= 1
+        if left == 0 { return text[i + 1..text.len()].clone() }
+    }
+    ""
+}
+
+/// Recoge lo que git dice de la carpeta: una línea por cada cosa, que acaban en un cero porque un nombre puede tener
+/// cualquier otra cosa. Las marcas se quedan como estaban. Al principio va lo que git ya tenía para el siguiente commit
+/// o, si no tenía nada, todo; pero nunca lo que han cambiado dos a la vez, hasta que alguien diga que está bien.
+fn Slate.read(mut s: Slate, bytes: [u8]) {
+    let before = std.mem.take(mut s.all)
+    s.branch = ""
+    s.newborn = false
+    s.apart = .None
+    let parts = std.text.from_utf8_lossy(bytes).split("\0")
+    let i: u64 = 0
+    while i < parts.len() {
+        let p = parts[i]
+        i += 1
+        if p.len() < 3 || p.byte(1) != ' ' { continue }
+        let sign = p.byte(0)
+        if sign == '#' {
+            if p == "# branch.oid (initial)" { s.newborn = true }
+            if p.starts_with("# branch.head ") && !p.ends_with(" (detached)") { s.branch = after_spaces(p, 2) }
+            if p.starts_with("# branch.ab +") {
+                let n = after_spaces(p, 2).split(" ")
+                if n.len() == 2 { s.apart = .Some((count_in(n[0].replace("+", "")) ?? 0, count_in(n[1].replace("-", "")) ?? 0)) }
+            }
+            continue
+        }
+        if sign == '?' { s.all.push(Touched { path: p[2..p.len()].clone(), became: .New, loose: true }); continue }
+        if p.len() < 4 { continue }
+        let (x, y) = (p.byte(2), p.byte(3))
+        let a = Touched { path: "", became: if x == 'D' || y == 'D' { .Gone } else if x == 'A' { .New } else { .Edited }, staged: x != '.', loose: y != '.' }
+        match sign {
+            '1' => { a.path = after_spaces(p, 8) }
+            '2' => {
+                a.path = after_spaces(p, 9)
+                a.became = .Moved
+                if i < parts.len() { a.was = parts[i].clone() }
+                i += 1
+            }
+            'u' => {
+                a.path = after_spaces(p, 10)
+                a.became = .Torn
+            }
+            _ => ()
+        }
+        if !a.path.is_empty() { s.all.push(move a) }
+    }
+    let some = s.all.any { a => a.staged && a.became != .Torn }
+    let every = before.all { a => a.on || a.became == .Torn }
+    // Las dos listas están en el mismo orden, o casi.
+    let k: u64 = 0
+    for a in mut s.all {
+        let old: Option<bool> = .None
+        for step in 0..before.len() {
+            let at = (k + step) % before.len()
+            if before[at].path == a.path {
+                old = .Some(before[at].on)
+                k = at + 1
+                break
+            }
+        }
+        a.on = old ?? (a.became != .Torn && (if before.is_empty() { !some || a.staged } else { every }))
+    }
+    s.top = std.num.min<u64>(s.top, s.all.len())
+    s.standing = .Known
+}
+
+/// El primero de los sitios a los que se envía un repositorio, o el que se suele llamar así.
+fn remote_in(settings: str) -> str {
+    let out = ""
+    for line in settings.split("\n") {
+        let t = line.trim()
+        if !t.starts_with("[remote \"") || !t.ends_with("\"]") { continue }
+        let name = t[9..t.len() - 2].clone()
+        if out.is_empty() || name == "origin" { out = move name }
+    }
+    out
+}
+
+/// Si se puede enviar ahora, y hay algo que enviar o no se ha enviado nunca.
+fn Slate.sends(s: Slate) -> bool {
+    if s.branch.is_empty() || s.remote.is_empty() || s.newborn || !(s.standing is .Known) { return false }
+    if s.apart is .Some((ahead, _)) { ahead > 0 } else { true }
+}
+
+fn Slate.push_words(s: Slate) -> Vec<str> { if s.apart is .Some(_) { ["push"] } else { ["push", "-u", s.remote.clone(), "HEAD"] } }
+
+/// Lo que hay que decirle a git, una cosa tras otra, para que lo marcado vaya en un commit como está en el disco. Nada
+/// si son demasiados nombres para decírselos.
+fn Slate.steps(s: Slate, what: str, push: bool) -> Option<Vec<Vec<str>>> {
+    let out: Vec<Vec<str>> = []
+    let some: Vec<str> = ["add", "-A", "--"]
+    let only: Vec<str> = ["commit", "-m", what.clone(), "--only", "--"]
+    let (long, whole): (u64, u64) = (0, what.len())
+    // Ya había otra cosa en el siguiente commit: se queda ahí, y espera.
+    let others = false
+    for a in s.all {
+        if !a.on {
+            others = others || a.staged
+            continue
+        }
+        if a.loose {
+            if long + a.path.len() > MOST_NAMED && some.len() > 3 {
+                out.push(std.mem.replace(mut some, ["add", "-A", "--"]))
+                long = 0
+            }
+            some.push(a.path.clone())
+            long += a.path.len() + 3
+        }
+        only.push(a.path.clone())
+        if !a.was.is_empty() { only.push(a.was.clone()) }
+        whole += a.path.len() + a.was.len() + 6
+    }
+    if some.len() > 3 { out.push(move some) }
+    if others && whole > MOST_NAMED { return .None }
+    out.push(if others { move only } else { ["commit", "-m", what.clone()] })
+    if push { out.push(s.push_words()) }
+    .Some(out)
+}
+
+/// Una orden de git como se escribiría en un terminal.
+fn git_line(args: Vec<str>) -> str {
+    let out = "$$ git"
+    for a in args { out.push(if a.contains(" ") || a.is_empty() { " \"${a}\"" } else { " ${a}" }) }
+    brief_to(out, 200)
+}
+
+/// Si un archivo tiene aún las marcas que deja git donde dos han cambiado lo mismo.
+fn is_torn(path: str) -> bool needs { std.sys.Fs } {
+    let text = (try std.sys.Fs.read_text(path)).ok() ?? ""
+    text.starts_with("<<<<<<< ") || text.contains("\n<<<<<<< ")
+}
+
+fn App.run_git(mut app: App, move steps: Vec<Vec<str>>) {
+    if steps.is_empty() { return }
+    let first = steps.remove(0) ?? []
+    app.kept = .None
+    app.console = Console {}
+    app.show_below(false)
+    app.console.note(git_line(first))
+    app.out_follow = true
+    app.cwd = app.slate.work.clone()
+    app.ran = ""
+    app.job = .Some(Job { cwd: app.slate.work.clone(), args: move first, git: true, after: move steps })
+    app.running = true
+    app.stop = false
+    app.reads = false
+}
+
+/// La ruta que da git a un archivo, si está en su carpeta.
+fn Slate.path_in(s: Slate, path: str) -> Option<str> {
+    let rest = relative(s.work, path)
+    if rest == path { .None } else { .Some(if std.os.windows() { rest.replace("\\", "/") } else { rest }) }
+}
+
+/// Si un archivo está en la lista, por sí mismo o en una carpeta que es nueva.
+fn Slate.lists(s: Slate, name: str) -> bool { s.all.any { a => a.path == name || (a.path.ends_with("/") && name.starts_with(a.path)) } }
+
+fn commit_ticked(mut app: App, push: bool) needs { std.sys.Fs } {
+    if app.running || !(app.slate.standing is .Known) || app.slate.all.is_empty() { return }
+    let l = app.lang
+    let what = app.slate.told.value.trim().clone()
+    if !app.slate.all.any({ a => a.on }) { app.notice = l.say("Tick what has to go in the commit.", "Marca lo que tiene que ir en el commit."); return }
+    if what.is_empty() {
+        app.notice = l.say("Write first what has changed.", "Escribe antes qué ha cambiado.")
+        return
+    }
+    if push && (app.slate.remote.is_empty() || app.slate.branch.is_empty()) { app.notice = nowhere_to(app.slate, l); return }
+    // Lo que no se ha guardado va también, pero no va nada que no se haya visto en la lista.
+    let unseen = false
+    for d in app.docs { if d.buf.dirty() && app.slate.path_in(d.path) is .Some(name) && !app.slate.lists(name) { unseen = true } }
+    if !save_all(mut app, false) { return }
+    if unseen {
+        app.slate.due = true
+        app.notice = l.say("There was something not saved, and now it is in the list. Look at it and try again.", "Había algo sin guardar, y ahora está en la lista. Míralo y repítelo.")
+        return
+    }
+    for a in app.slate.all {
+        if a.became != .Torn { continue }
+        if !a.on { app.notice = l.say("${a.path} has been changed by two people at once. Leave it as it has to be, and tick it.", "${a.path} lo han cambiado dos a la vez. Déjalo como tiene que quedar, y márcalo."); return }
+        if is_torn(join(app.slate.work, a.path)) { app.notice = l.say("${a.path} still has both versions in it: look for <<<<<<<", "${a.path} aún tiene dentro las dos versiones: busca <<<<<<<"); return }
+    }
+    let .Some(steps) = app.slate.steps(what, push) else {
+        app.notice = l.say("These are too many files to choose from. Tick them all, or make the commit in the terminal.", "Son demasiados archivos para elegir entre ellos. Márcalos todos, o haz el commit en el terminal.")
+        return
+    }
+    app.run_git(move steps)
+}
+
+fn nowhere_to(s: Slate, l: Lang) -> str {
+    if s.branch.is_empty() { l.say("There is no branch to send: what is here is a commit by itself.", "No hay ninguna rama que enviar: lo que hay aquí es un commit suelto.") }
+        else { l.say("It has nowhere to go yet. In the terminal: git remote add origin ADDRESS", "Todavía no tiene adónde ir. En el terminal: git remote add origin DIRECCIÓN") }
+}
+
+/// El sitio de lo que se dice del commit, y el de contestar a una orden.
+fn slate_field() -> ui.Id { ui.key("root").child("app").child("body").child("main").child("saying").child("line") }
+fn typed_field() -> ui.Id { ui.key("root").child("app").child("body").child("main").child("typed").child("line") }
+
+pub fn App.dealt(mut app: App, move deal: Deal, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
+    match move deal {
+        .Open { back } => {
+            app.notice = ""
+            if back && app.slate.shown && !app.typing && app.docs.len() > 0 { focus_editor(mut app, mut cmds); return }
+            app.show_below(false)
+            app.slate.shown = true
+            app.slate.due = true
+            app.typing = false
+            cmds.focus(slate_field())
+        }
+        .Tick(i) => {
+            if i < app.slate.all.len() { app.slate.all[i].on = !app.slate.all[i].on }
+            cmds.focus(slate_field())
+        }
+        .TickAll => {
+            let every = app.slate.all.all { a => a.on || a.became == .Torn }
+            for a in mut app.slate.all { if a.became != .Torn { a.on = !every } }
+            cmds.focus(slate_field())
+        }
+        .Scroll(top) => { app.slate.top = top }
+        .See(i) => {
+            if i >= app.slate.all.len() { return }
+            app.notice = ""
+            let path = join(app.slate.work, app.slate.all[i].path)
+            if app.slate.all[i].became == .Gone { app.notice = app.lang.say("It is no longer there.", "Ya no está.") } else if !is_dir(path) && open_file(mut app, path, true) {
+                app.picked = app.docs[app.active].path.clone()
+                focus_editor(mut app, mut cmds)
+            }
+        }
+        .Write(change) => { let _ = app.slate.told.apply_change(change) }
+        .Commit { push } => {
+            app.notice = ""
+            commit_ticked(mut app, push)
+            // A seguir con el código, o con lo que falta.
+            if app.running && app.docs.len() > 0 { focus_editor(mut app, mut cmds) } else { cmds.focus(slate_field()) }
+        }
+        .Push => {
+            app.notice = ""
+            if app.running { return }
+            if app.slate.sends() {
+                app.run_git([app.slate.push_words()])
+                if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
+            } else { app.notice = nowhere_to(app.slate, app.lang) }
+        }
+        .Answer => {
+            app.slate.asked = false
+            app.slate.answering = app.can_type()
+            if app.slate.answering { cmds.focus(typed_field()) }
+        }
+    }
+}
+
+/// Ha acabado un paso. Una vez en un commit, lo que se dijo de él ya no sirve.
+pub fn Slate.went(mut s: Slate, args: Vec<str>, well: bool) {
+    if !well || args.is_empty() || args[0] != "commit" { return }
+    s.told = ui.TextField {}
+    s.all.clear()
+    s.top = 0
+}
+
+/// Quien le pregunta a git qué ha cambiado.
+pub struct Clerk { priv link: Link = Link.new(), priv busy: bool = false, priv root: str = "", priv begun: u64 = 0, priv heard: std.bytes.Bytes = std.bytes.Bytes.new(), priv note: str = "" }
+
+/// Pregunta qué ha cambiado si se tiene que ver, y recoge lo que contesta git, sin esperarlo. Devuelve si
+/// hay algo nuevo.
+pub fn Clerk.tend(mut c: Clerk, mut app: App, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    // Solo se pregunta mientras se ve: al enseñarlo, y cada vez que puede haber cambiado algo en el disco.
+    let again = app.slate.shown && (app.slate.due || app.slate.seen != app.tree.looked)
+    if again && !app.running && (!c.busy || c.root != app.tree.root) {
+        app.slate.seen = app.tree.looked
+        c.root = app.tree.root.clone()
+        app.slate.due = false
+        app.slate.wake = .None
+        if c.busy { c.link.put(.None) }
+        c.busy = false
+        c.heard.clear()
+        c.note = ""
+        let .Some(place) = commits_of(join(app.tree.root, "-")) else { app.slate.standing = .Nowhere; return true }
+        app.slate.work = place.work.clone()
+        app.slate.remote = remote_in(note_in(join(place.common, "config"), MOST_LISTED) ?? "")
+        app.slate.standing = c.ask(place.work) ?? app.slate.standing.clone()
+        c.begun = now
+        app.slate.wake = if c.busy { .Some(now) } else { .None }
+        return !c.busy
+    }
+    if !c.busy { return false }
+    let left = c.link.take(mut c.heard, mut c.note)
+    let much = c.heard.len() > MOST_LISTED
+    if left.alive && !much && now.saturating_sub(c.begun) < LISTING_NS {
+        app.slate.wake = .Some(now + (if now.saturating_sub(c.begun) < SOON_NS { NEAR_NS } else { FAR_NS }))
+        return false
+    }
+    c.link.put(.None)
+    c.busy = false
+    app.slate.wake = if again { .Some(now) } else { .None }
+    if c.root != app.tree.root { return false }
+    let l = app.lang
+    if left.alive || much { app.slate.standing = .Failed(l.say("There is too much here to be shown.", "Aquí hay demasiado para enseñarlo.")) }
+        else if left.exit is .Some(.Code { code: 0 }) { app.slate.read(c.heard.view_of()) }
+        else { app.slate.standing = .Failed(if c.note.is_empty() { l.say("git has failed.", "git ha fallado.") } else { c.note.clone() }) }
+    c.heard = std.bytes.Bytes.new()
+    true
+}
+
+/// Arranca git en una carpeta. Da lo que se sabe si no se puede.
+fn Clerk.ask(mut c: Clerk, work: str) -> Option<Standing> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    let args: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"]
+    for program in gits() {
+        let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: work.clone(), env: .Some(tool_env([])), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let p = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind: .NotFound, .. } => continue, std.sys.IoError { kind, .. } => return .Some(.Failed("git: ${io_text(kind, .En)}")) }
+        c.link.put(.Some(move p))
+        c.link.shut()
+        c.busy = true
+        return .None
+    }
+    .Some(.NoGit)
+}
+
+/// Acaba con lo que estuviera preguntando.
+pub fn Clerk.stop(move c: Clerk) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Clerk { link, .. } = move c
+    Link.stop(move link, false, 0)
+}
+
+fn became_text(b: Became, l: Lang) -> (str, u32) {
+    match b {
+        .New => (l.say("new", "nuevo"), 0x9ecb8bu32)
+        .Edited => (l.say("changed", "cambiado"), 0xe6c66cu32)
+        .Gone => (l.say("deleted", "borrado"), 0xf47067u32)
+        .Moved => (l.say("moved", "movido"), 0x6cb6ffu32)
+        .Torn => (l.say("conflict", "conflicto"), 0xf47067u32)
+    }
+}
+
+/// Una casilla para marcar, en mitad de una fila.
+fn draw_tick(mut v: ui.View<Msg>, hue: Shade, y: f32, on: bool) {
+    let (x, top) = (10.0f32, y + 5.0)
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, top, 12.0, 12.0), fill: hue.rgb(if on { 0x3b82d6u32 } else { 0x77777fu32 }), radius: 3.0 })
+    if !on {
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 1.0, top + 1.0, 10.0, 10.0), fill: hue.rgb(0x111113u32), radius: 2.0 })
+        return
+    }
+    let white = ui.Color.from_rgb(0xffffffu32, 1.0)
+    for k in 0..5u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 2.5 + k.to_f32() * 0.5, top + 5.5 + k.to_f32() * 0.5, 1.5, 1.5), fill: white }) }
+    for k in 0..10u64 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x + 4.5 + k.to_f32() * 0.5, top + 7.5 - k.to_f32() * 0.5, 1.5, 1.5), fill: white }) }
+}
+
+/// La rama y lo que hay por enviar, a la derecha de la cabecera del panel, con sitio para tantas letras.
+fn draw_branch(app: App, mut v: ui.View<Msg>, room: u64) {
+    let s = app.slate
+    if !(s.standing is .Known) { return }
+    let (ahead, behind) = s.apart ?? (0, 0)
+    let text = if s.branch.is_empty() { app.lang.say("no branch", "sin rama") } else { brief_to(s.branch, room) }
+    if ahead > 0 { text.push("  ↑${ahead}") }
+    if behind > 0 { text.push("  ↓${behind}") }
+    v.text("branch", text, v.style(ui.Style { color: .Some(app.shade.rgb(0x8b8b95u32)), font: ui.Font.sized(12.0, ui.FACE_REGULAR) }))
+    if s.sends() { ui.kit.button(mut v, "push", "Push", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm, disabled: app.running }, app.shade.kit(), .Git(.Push)) }
+}
+
+/// Los cambios: encima, lo que se dice del commit y los botones para hacerlo.
+fn draw_slate(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32) {
+    let s = app.slate
+    let l = app.lang
+    let clip = v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x111113u32)) })
+    let why = match s.standing {
+        .Known => if s.all.is_empty() { l.say("Nothing has changed since the last commit.", "No ha cambiado nada desde el último commit.") } else { "" }
+        .Unknown => l.say("Looking…", "Mirando…")
+        .Nowhere => l.say("git does not keep this folder yet. To begin, in the terminal: git init", "git todavía no guarda esta carpeta. Para empezar, en el terminal: git init")
+        .NoGit => no_git(l)
+        .Failed(text) => text.clone()
+    }
+    // Sin git no hay nada que decir. Hasta que conteste sí, y el teclado ya está esperando ahí.
+    let told = s.standing is .Known | .Unknown
+    let going: u64 = 0
+    for a in s.all { if a.on { going += 1 } }
+    if told { v.row("saying", ui.Box { w: .Fill, h: .Fixed { pt: SAYING }, align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: clip }) { mut v =>
+        let st = input_style(mut v, app.shade, v.scope_id().child("line"), s.told.value.is_empty())
+        v.text_field("line", l.say("What has changed?", "¿Qué ha cambiado?"), s.told, ui.FieldSpec { h: .Fixed { pt: 28.0 }, style: st }) { move change => .Git(.Write(move change)) }
+        v.on_key(.Enter, ui.Mods {}, .Git(.Commit { push: false }))
+        let off = app.running || going == 0
+        ui.kit.button(mut v, "commit", "Commit", ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: off }, app.shade.kit(), .Git(.Commit { push: false }))
+        ui.kit.button(mut v, "both", l.say("Commit and push", "Commit y push"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: off }, app.shade.kit(), .Git(.Commit { push: true }))
+    } }
+    let tall = if told { h - SAYING } else { h }
+    if !why.is_empty() {
+        v.row("why", ui.Box { w: .Fill, h: .Fixed { pt: tall }, pad: ui.Insets.xy(12.0, 8.0), style: clip }) { mut v => v.text("text", why, v.style(ui.Style { color: .Some(app.shade.rgb(0x8b8b95u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })) }
+        return
+    }
+    // La primera fila es para todos.
+    let fit = ((tall - 6.0) / OUT_LINE).to_u64()
+    let count = s.all.len() + 1
+    let max = count.saturating_sub(fit)
+    let top = std.num.min<u64>(s.top, max)
+    let wide = std.f32.max((w - TICKS) / cell, 1.0).to_u64() + 1
+    v.row("out", ui.Box { w: .Fill, h: .Fixed { pt: tall } }) { mut v =>
+        v.stack("text", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
+            for i in top..std.num.min<u64>(top + fit + 1, count) {
+                let y = (i - top).to_f32() * OUT_LINE + 2.0
+                let line = Slot { y: y - (LINE - OUT_LINE) / 2.0, left: PAD - TICKS, first: 0, last: wide, cell }
+                if i == 0 {
+                    draw_tick(mut v, app.shade, y, going == s.all.len())
+                    let text = l.say("${going} of ${s.all.len()} go in the commit", "${going} de ${s.all.len()} van en el commit")
+                    let _ = paint_span(mut v, text, 0, text.len(), 0, line, app.shade.rgb(0x8b8b95u32))
+                    continue
+                }
+                let a = s.all[i - 1]
+                draw_tick(mut v, app.shade, y, a.on)
+                let (word, color) = became_text(a.became, l)
+                let _ = paint_span(mut v, word, 0, word.len(), 0, line, app.shade.rgb(color))
+                let at = paint_span(mut v, a.path, 0, a.path.len(), 11, line, app.shade.rgb(if a.on { 0xd4d4d8u32 } else { 0x8b8b95u32 }))
+                let more = if !a.was.is_empty() { "← ${a.was}" } else if a.staged && a.loose && a.became != .Torn { l.say("only a part was staged: all of it goes", "solo estaba preparada una parte: va todo") } else { "" }
+                if !more.is_empty() { let _ = paint_span(mut v, more, 0, more.len(), at + 2, line, app.shade.rgb(0x77777fu32)) }
+            }
+        }
+    }
+    let blocked = app.busy()
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        match e.kind {
+            .Wheel { dy, .. } => .Send(.Git(.Scroll(wheel_to(top, dy, max))))
+            .Down { button: .Left, .. } => {
+                let i = top + (std.f32.max(e.y - 2.0, 0.0) / OUT_LINE).to_u64()
+                if i >= count { .Pass } else if i == 0 { .Send(.Git(.TickAll)) } else if e.x < TICKS { .Send(.Git(.Tick(i - 1))) } else { .Send(.Git(.See(i - 1))) }
+            }
+            _ => .Pass
+        }
+    }
+}

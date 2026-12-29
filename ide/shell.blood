@@ -1,0 +1,448 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// El terminal del panel de abajo: el intérprete de órdenes de quien usa el editor, en la carpeta que está abierta, con
+/// el compilador a mano. Lo que escribe va a un `Teletype`, y lo que se teclea le llega como es.
+namespace ide
+
+/// Cuánto se tarda en volver a mirarlo: enseguida después de que diga algo o se le diga, y luego
+/// cada vez menos a menudo. La segunda es para cuando no lo mira nadie.
+const PROMPT_NS: u64 = 4000000
+const LOOKED_AT_NS: u64 = 40000000
+const UNSEEN_NS: u64 = 250000000
+/// Cuánto se le escucha seguido. La ventana tiene que seguir mientras tanto.
+const LISTEN_NS: u64 = 8000000
+
+/// Una letra del terminal, con su línea contada desde la primera que hubo.
+@derive(Copy, Eq, Show)
+pub struct Peg { line: u64, col: u64 }
+
+/// Lo que está seleccionado: desde dónde hasta dónde ha ido el ratón, y por letras, palabras o líneas.
+@derive(Copy, Eq)
+pub struct Grip { from: Peg, to: Peg, clicks: u32 = 1 }
+
+/// Algo sobre el terminal.
+pub enum Tap {
+    /// Va a él, o vuelve al código si el teclado ya está ahí.
+    Toggle
+    Show
+    Typing(bool)
+    /// Algo para el intérprete, como viene del teclado.
+    Send(str)
+    /// Algo que ha hecho el ratón, para un programa que lo pidió.
+    Mouse { code: u32, down: bool, row: u64, col: u64 }
+    Press { row: u64, col: u64, clicks: u32, extend: bool }
+    Drag { row: u64, col: u64 }
+    Release
+    /// Va al sitio de un archivo que está escrito ahí.
+    Follow { row: u64, col: u64 }
+    Wheel(i64)
+    Copy
+    Paste
+    /// El intérprete ha acabado solo, y el teclado estaba en él.
+    Left
+    /// Acaba con el intérprete y con lo que estuviera haciendo.
+    Kill
+}
+
+/// Lo que sabe de él la ventana.
+pub struct Deck {
+    /// El panel de abajo lo enseña.
+    shown: bool = false
+    /// El teclado está ahí.
+    typing: bool = false
+    /// Hay una mientras hay un intérprete.
+    screen: Option<Teletype> = .None
+    /// Hay que arrancar un intérprete, o acabar con el que hay.
+    start: bool = false
+    kill: bool = false
+    /// Lo que espera a que se le dé.
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Cuántas líneas más arriba está la vista.
+    back: u64 = 0
+    grip: Option<Grip> = .None
+    held: bool = false
+    /// El botón que un programa sabe pulsado.
+    button: Option<u32> = .None
+    /// La celda en la que se dijo por última vez que estaba el ratón.
+    mouse: Option<(u64, u64)> = .None
+    /// La carpeta en la que está, hasta donde se sabe.
+    folder: str = ""
+    wake: Option<u64> = .None
+    left: bool = false
+    /// El teclado estuvo por última vez en el terminal, y no en el código.
+    last: bool = false
+}
+
+/// El propio intérprete, que guarda el bucle principal.
+pub struct Shell { priv pty: Option<pty.Pty> = .None, priv bytes: std.bytes.Bytes = std.bytes.Bytes.new(), priv pause: u64 = PROMPT_NS, priv begun: u64 = 0 }
+
+/// Los intérpretes que se prueban, en orden, con lo que se da a cada uno.
+priv fn shells(windows: bool = std.os.windows(), mac: bool = std.os.macos()) -> Vec<(str, Vec<str>)> needs { std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, Vec<str>)> = []
+    if std.sys.Env.var("FLEAM_SHELL") is .Some(own) && !own.is_empty() { out.push((own, [])) }
+    if windows {
+        let newer: Vec<str> = []
+        for file in in_path(std.sys.Env.var("PATH") ?? "", "pwsh.exe") { add_file(mut newer, file) }
+        for file in newer { out.push((file.clone(), ["-NoLogo"])) }
+        let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        out.push(("${system}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe", ["-NoLogo"]))
+        out.push((std.sys.Env.var("ComSpec") ?? "${system}\\System32\\cmd.exe", []))
+        return out
+    }
+    // Un Mac los arranca como si alguien acabara de iniciar sesión: un programa que se abre desde el escritorio sabe poco.
+    let how: Vec<str> = if mac { ["-l"] } else { [] }
+    if std.sys.Env.var("SHELL") is .Some(own) && own.starts_with("/") { out.push((own, how.clone())) }
+    out.push((if mac { "/bin/zsh" } else { "/bin/bash" }, move how))
+    out.push(("/bin/sh", []))
+    out
+}
+
+/// Lo que encuentra el intérprete a su alrededor, además de lo que tiene el editor: qué terminal es este, y dónde
+/// está Blood. Si hay otro en el PATH, ese va antes.
+fn shell_env(l: Lang) -> Vec<(str, str)> needs { Native, std.sys.Fs, std.sys.Env } {
+    let out: Vec<(str, str)> = [("TERM", "xterm-256color"), ("COLORTERM", "truecolor"), ("TERM_PROGRAM", "Fleam")]
+    let all = compilers()
+    if all.len() > 0 && parent(all[0]) is .Some(dir) {
+        let path = std.sys.Env.var("PATH") ?? ""
+        let sign = if std.os.windows() { ";" } else { ":" }
+        let there = path.split(sign).contains(dir)
+        if !there { out.push(("PATH", if path.is_empty() { dir } else { "${path}${sign}${dir}" })) }
+    }
+    // Sin ella, los programas de un Mac no escriben más que ASCII.
+    if std.os.macos() && std.sys.Env.var("LANG") is .None { out.push(("LANG", l.say("en_US.UTF-8", "es_ES.UTF-8"))) }
+    out
+}
+
+fn open_shell(dir: str, l: Lang, rows: u64, cols: u64) -> pty.Pty needs { Native, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } fails { std.sys.IoError } {
+    let options = pty.SpawnOptions { cwd: dir.clone(), env: .Overlay(shell_env(l)), size: win_size(rows, cols) }
+    for (program, args) in shells() {
+        return pty.Pty.spawn(program, args, options) catch { std.sys.IoError { kind: .NotFound, .. } => continue, _ => ? }
+    }
+    fail std.sys.IoError { kind: .NotFound, path: "sh" }
+}
+
+fn win_size(rows: u64, cols: u64) -> pty.WinSize { pty.WinSize.new(std.num.min<u64>(rows, 1000).to_u16(), std.num.min<u64>(cols, 1000).to_u16()) }
+
+fn told_size(mut p: pty.Pty, rows: u64, cols: u64) -> bool needs { pty.PtySys, std.os.Libc } {
+    p.resize(win_size(rows, cols)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Atiende al intérprete sin esperarlo: lo arranca, le da lo que se ha tecleado y recoge lo que
+/// ha escrito. `rows` y `cols` son lo que cabe. Devuelve si hay algo nuevo que ver.
+pub fn Shell.tend(mut s: Shell, mut app: App, rows: u64, cols: u64, now: u64) -> bool needs { Native, ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.ProcSys, pty.PtySys, std.os.Libc } {
+    if std.mem.take(mut app.deck.kill) { s.close(true); return app.lose_shell() }
+    let old = std.mem.replace(mut s.pty, .None)
+    let p = match move old {
+        .Some(p) => move p
+        .None => {
+            if !std.mem.take(mut app.deck.start) { return false }
+            let made = try open_shell(app.tree.root, app.lang, rows, cols)
+            match move made {
+                .Ok(p) => {
+                    app.deck.screen = .Some(Teletype.new(rows, cols))
+                    app.deck.folder = app.tree.root.clone()
+                    app.deck.back = 0
+                    s.pause = PROMPT_NS
+                    s.begun = now
+                    move p
+                }
+                .Err(why) => {
+                    let _ = app.lose_shell()
+                    app.notice = app.lang.say("The terminal cannot be opened: ${io_text(why.kind, .En)}.", "No se puede abrir el terminal: ${io_text(why.kind, .Es)}.")
+                    return true
+                }
+            }
+        }
+    }
+    let .Some(t) = std.mem.take(mut app.deck.screen) else { let _ = pty.Pty.kill_and_close(move p); return false }
+    let news = false
+    t.ink = if app.shade is .Light { light_of(0xd4d4d8) } else { 0xd4d4d8 }
+    t.paper = if app.shade is .Light { light_of(0x111113) } else { 0x111113 }
+    if rows != t.rows || cols != t.cols {
+        t.resize(rows, cols)
+        // No se le puede decir una vez que ha acabado, y eso se ve más abajo.
+        let _ = told_size(mut p, rows, cols)
+        app.deck.back = std.num.min<u64>(app.deck.back, t.above())
+        app.deck.grip = .None
+        news = true
+    }
+    // Se mira antes de leer: lo que se lee cuando ha acabado es todo lo que había.
+    let done = p.try_wait()
+    let above = t.above() + t.gone
+    let busy = false
+    let over = false
+    loop {
+        s.bytes.clear()
+        let n = p.read_within(mut s.bytes, std.time.millis(0)) catch {
+            std.sys.IoError { kind: .TimedOut, .. } => break
+            std.sys.IoError { .. } => 0
+        }
+        if n == 0 { over = true; break }
+        t.feed(s.bytes.view_of())
+        news = true
+        if ui.WindowHost.now_ns() - now > LISTEN_NS { busy = true; break }
+    }
+    if t.answers.len() > 0 { app.deck.out.push_bytes(t.answers.view_of()); t.answers.clear() }
+    let had = app.deck.out.len()
+    if had > 0 {
+        let n = p.write_some(app.deck.out.view_of()) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => had
+        }
+        app.deck.out.consume(n)
+    }
+    // Quien mira más arriba sigue viendo lo mismo.
+    if app.deck.back > 0 { app.deck.back = std.num.min<u64>(app.deck.back + (t.above() + t.gone - above), t.above()) }
+    if (done is .Some(_) && !busy) || over {
+        let _ = if done is .Some(_) { pty.Pty.close(move p) } else { pty.Pty.kill_and_close(move p) }
+        // Uno que acaba nada más arrancar es que no ha podido: lo que dijo, si dijo algo, merece leerse.
+        let last = std.text.trim(t.line(t.above()).text(0, cols)).clone()
+        if now - s.begun < 1000000000 && !(done is .Some(st) && st.is_success()) { app.notice = app.lang.say("The shell ended as soon as it started. ${last}", "El intérprete de órdenes ha terminado nada más empezar. ${last}") }
+        return app.lose_shell()
+    }
+    app.deck.screen = .Some(move t)
+    let before = std.mem.replace(mut s.pty, .Some(move p))
+    if move before is .Some(lost) { let _ = pty.Pty.kill_and_close(move lost) }
+    let most = if app.deck.shown && app.focused { LOOKED_AT_NS } else { UNSEEN_NS }
+    s.pause = if news || had > 0 { PROMPT_NS } else { std.num.min<u64>(s.pause + s.pause / 2, most) }
+    app.deck.wake = .Some(now + if busy { 0 } else { s.pause })
+    news
+}
+
+fn Shell.close(mut s: Shell, now: bool) needs { pty.PtySys, std.os.Libc } {
+    let old = std.mem.replace(mut s.pty, .None)
+    if move old is .Some(p) { let _ = if now { pty.Pty.kill_and_close(move p) } else { pty.Pty.close(move p) } }
+}
+
+/// Con la ventana cerrada. Se le pide que acabe, para que guarde lo que recuerda, antes de obligarlo.
+pub fn Shell.stop(move s: Shell) needs { pty.PtySys, std.os.Libc } {
+    s.close(false)
+    let Shell { pty: left, .. } = move s
+    if move left is .Some(p) { let _ = pty.Pty.kill_and_close(move p) }
+}
+
+/// Ya no hay intérprete. El panel vuelve a la salida.
+fn App.lose_shell(mut app: App) -> bool {
+    app.deck = Deck { left: app.deck.typing }
+    true
+}
+
+/// El panel de abajo enseña la salida o lo encontrado, y no el terminal.
+pub fn App.show_below(mut app: App, hits: bool) {
+    app.show_hits = hits
+    app.deck.shown = false
+    app.slate.shown = false
+}
+
+/// Lo que es una tecla para un programa en un terminal. Nada si es solo una letra, que llega por su cuenta, o una tecla que es
+/// del editor: las que van con Ctrl y Mayús, las que no dicen nada con Ctrl y, salvo que un programa tenga toda la
+/// pantalla, las que llevan número.
+priv fn key_bytes(key: ui.KeyIn, mods: ui.Mods, arrows: bool, taken: bool, mac: bool = std.os.macos()) -> Option<str> {
+    let ctrl = if mac { mods.ctrl } else { mods.cmd }
+    // La que lleva ⌘ en un Mac, y la de la tecla de Windows en los demás.
+    if if mac { mods.cmd } else { mods.ctrl } { return .None }
+    let n = 1 + if mods.shift { 1 } else { 0 } + if mods.opt { 2 } else { 0 } + if ctrl { 4 } else { 0 }
+    let meta = if mods.opt { "\x1b" } else { "" }
+    let letter = match key {
+        .Enter => return .Some("${meta}\r")
+        .Tab => return if ctrl { .None } else { .Some(if mods.shift { "\x1b[Z" } else { "${meta}\t" }) }
+        .Escape => return .Some("${meta}\x1b")
+        .Backspace => return .Some("${meta}${if ctrl { "\x08" } else { "\x7f" }}")
+        .Space => return .Some("${meta}${if ctrl { "\0" } else { " " }}")
+        .Delete => return .Some(tilde(3, n))
+        .PageUp => return .Some(tilde(5, n))
+        .PageDown => return .Some(tilde(6, n))
+        .Up => "A"
+        .Down => "B"
+        .Right => { if mac && n == 3 { return .Some("\x1bf") }; "C" }
+        .Left => { if mac && n == 3 { return .Some("\x1bb") }; "D" }
+        .End => "F"
+        .Home => "H"
+        .F { n: f } => {
+            if !taken || f == 0u8 || f > 12u8 { return .None }
+            if f > 4u8 { return .Some(tilde([15u64, 17, 18, 19, 20, 21, 23, 24][(f - 5u8).to_u64()], n)) }
+            let sign = ["P", "Q", "R", "S"][(f - 1u8).to_u64()]
+            return .Some(if n == 1 { "\x1bO${sign}" } else { "\x1b[1;${n}${sign}" })
+        }
+        .Char { ch } => {
+            if !ctrl || mods.shift { return .None }
+            // Ctrl+J va al código. Un Mac tiene otra tecla para eso.
+            if ch == 106u32 && !mac { return .None }
+            let low = if ch >= 97u32 && ch <= 122u32 { ch - 96u32 } else if ch >= 91u32 && ch <= 95u32 { ch - 64u32 } else if ch == 47u32 { 31u32 } else { return .None }
+            return .Some("${meta}${std.text.from_utf8_lossy([low.to_u8()])}")
+        }
+        _ => return .None
+    }
+    .Some(if n > 1 { "\x1b[1;${n}${letter}" } else if arrows { "\x1bO${letter}" } else { "\x1b[${letter}" })
+}
+
+fn tilde(code: u64, n: u64) -> str { if n > 1 { "\x1b[${code};${n}~" } else { "\x1b[${code}~" } }
+
+/// Lo que hace el ratón, como lo oye un programa. La manera antigua no tiene sitio para lo que está muy lejos.
+priv fn mouse_text(code: u32, down: bool, row: u64, col: u64, exact: bool) -> str {
+    if exact { return "\x1b[<${code};${col + 1};${row + 1}${if down { "M" } else { "m" }}" }
+    if row > 93 || col > 93 { return "" }
+    let what = if down { code } else { 3u32 }
+    "\x1b[M${std.text.from_utf8_lossy([(what + 32u32).to_u8(), (col + 33).to_u8(), (row + 33).to_u8()])}"
+}
+
+/// Lo que se pega, listo para enviarse. Lo que traiga que no sea texto se queda fuera: podría hacer algo más que escribir.
+fn paste_text(text: str, told: bool) -> str {
+    let out: Vec<u8> = []
+    let clean = text.replace("\r\n", "\r").replace("\n", "\r")
+    for i in 0..clean.len() { let b = clean.byte(i); if b >= 32u8 && b != 127u8 || b == '\r' || b == '\t' { out.push(b) } }
+    let body = std.text.from_utf8_lossy(out)
+    if told { "\x1b[200~${body}\x1b[201~" } else { body }
+}
+
+/// Una letra que tiene una palabra de un terminal: las rutas y las direcciones se cogen enteras.
+fn joins(c: u32) -> bool {
+    if c <= 32u32 { return false }
+    for b in [34u32, 39u32, 40u32, 41u32, 44u32, 59u32, 60u32, 62u32, 91u32, 93u32, 96u32, 123u32, 124u32, 125u32, 0x2502u32] { if b == c { return false } }
+    true
+}
+
+/// La primera letra seleccionada y la que va después de la última.
+pub fn Teletype.ends(t: Teletype, g: Grip) -> (Peg, Peg) {
+    let back = g.to.line < g.from.line || (g.to.line == g.from.line && g.to.col < g.from.col)
+    let (a, z) = if back { (g.to, g.from) } else { (g.from, g.to) }
+    if g.clicks >= 3u32 { return (Peg { line: a.line, col: 0 }, Peg { line: z.line, col: t.cols }) }
+    if g.clicks == 2u32 {
+        let first = t.line_at(a.line)
+        while a.col > 0 && a.col <= first.cells.len() && joins_at(first, a.col - 1) { a.col -= 1 }
+        let last = t.line_at(z.line)
+        while z.col < last.cells.len() && joins_at(last, z.col) { z.col += 1 }
+    }
+    (a, z)
+}
+
+/// Una línea contada desde la primera que hubo, o la más antigua si ya se ha olvidado.
+fn Teletype.line_at(t: Teletype, line: u64) -> view Strip from { t } { t.line(std.num.min<u64>(line.saturating_sub(t.gone), t.len() - 1)) }
+
+fn joins_at(s: Strip, col: u64) -> bool { let c = s.cells[col].c; c == 0u32 || joins(c) }
+
+/// Lo seleccionado, con las líneas que solo se cortaron porque no cabían, en una.
+pub fn Teletype.chosen(t: Teletype, g: Grip) -> str {
+    let (a, z) = t.ends(g)
+    let out = ""
+    for i in std.num.max<u64>(a.line, t.gone)..std.num.min<u64>(z.line + 1, t.gone + t.len()) {
+        let s = t.line_at(i)
+        let piece = s.text(if i == a.line { a.col } else { 0 }, if i == z.line { z.col } else { t.cols })
+        if s.on && i < z.line { out.push(piece) } else {
+            out.push(std.text.trim_end(piece))
+            if i < z.line { out.push("\n") }
+        }
+    }
+    out
+}
+
+/// La línea de texto entera de la que es parte una línea de la pantalla, y dónde empieza esta en ella.
+fn Teletype.whole_line(t: Teletype, i: u64) -> str {
+    let from = i
+    while from > 0 && t.line(from - 1).on { from -= 1 }
+    let out = ""
+    loop {
+        let s = t.line(from)
+        out.push(s.text(0, t.cols))
+        if !s.on || from + 1 >= t.len() { return out }
+        from += 1
+    }
+}
+
+/// La línea que es una fila de la vista, contada desde la más antigua que se recuerda.
+pub fn Deck.line_of_row(d: Deck, t: Teletype, row: u64) -> u64 { std.num.min<u64>(t.above() - std.num.min<u64>(d.back, t.above()) + row, t.len() - 1) }
+
+fn shell_view() -> ui.Id { ui.key("root").child("app").child("body").child("main").child("shell") }
+
+pub fn App.tapped(mut app: App, move tap: Tap, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let toggle = tap is .Toggle
+    match move tap {
+        .Toggle | .Show => {
+            if toggle && app.deck.shown && app.deck.typing {
+                app.deck.typing = false
+                // Sin código al que volver, el panel vuelve a la salida.
+                if app.docs.len() > 0 { focus_editor(mut app, mut cmds) } else { app.deck.shown = false }
+                return
+            }
+            app.notice = ""
+            app.deck.shown = true
+            app.slate.shown = false
+            if app.deck.screen is .None { app.deck.start = true }
+            app.deck.typing = true
+            app.deck.last = true
+            app.typing = false
+            cmds.focus(shell_view())
+        }
+        .Typing(on) => {
+            app.deck.typing = on
+            if on { app.deck.last = true }
+            if app.deck.screen is .Some(t) && t.minds { app.deck.out.push_str(if on { "\x1b[I" } else { "\x1b[O" }) }
+        }
+        .Send(text) => {
+            app.deck.back = 0
+            app.deck.grip = .None
+            app.deck.out.push_str(text)
+        }
+        .Mouse { code, down, row, col } => {
+            let .Some(t) = app.deck.screen else { return }
+            // Se mueve muchas veces dentro de una celda.
+            if code & 32u32 != 0u32 && app.deck.mouse == .Some((row, col)) { return }
+            app.deck.mouse = .Some((row, col))
+            if code & 96u32 == 0u32 { app.deck.button = if down { .Some(code & 3u32) } else { .None } }
+            app.deck.out.push_str(mouse_text(code, down, row, col, t.exact))
+        }
+        .Press { row, col, clicks, extend } => {
+            let .Some(t) = app.deck.screen else { return }
+            let at = Peg { line: t.gone + app.deck.line_of_row(t, row), col }
+            app.deck.grip = if extend && app.deck.grip is .Some(g) { .Some(Grip { to: at, ..g }) } else { .Some(Grip { from: at, to: at, clicks: std.num.min<u32>(clicks, 3) }) }
+            app.deck.held = true
+        }
+        .Drag { row, col } => {
+            let .Some(t) = app.deck.screen else { return }
+            if !app.deck.held { return }
+            if app.deck.grip is .Some(g) { app.deck.grip = .Some(Grip { to: Peg { line: t.gone + app.deck.line_of_row(t, row), col }, ..g }) }
+        }
+        .Release => {
+            app.deck.button = .None
+            app.deck.held = false
+            if app.deck.grip is .Some(g) && g.from == g.to && g.clicks == 1u32 { app.deck.grip = .None }
+        }
+        .Follow { row, col } => {
+            let .Some(t) = app.deck.screen else { return }
+            let .Some(at) = spot(t.whole_line(app.deck.line_of_row(t, row))) else { return }
+            let _ = col
+            let path = normalize(if is_abs(at.path) { at.path.clone() } else { join(app.deck.folder, at.path) })
+            if open_file(mut app, path) {
+                app.picked = app.docs[app.active].path.clone()
+                app.docs[app.active].jump(at.line - 1, at.col - 1)
+                app.deck.typing = false
+                focus_editor(mut app, mut cmds)
+            }
+        }
+        .Wheel(lines) => {
+            let .Some(t) = app.deck.screen else { return }
+            app.deck.back = std.num.min<u64>(if lines < 0 { app.deck.back + (-lines).to_u64() } else { app.deck.back.saturating_sub(lines.to_u64()) }, t.above())
+        }
+        .Copy => {
+            if app.deck.screen is .Some(t) && app.deck.grip is .Some(g) {
+                let text = t.chosen(g)
+                app.copied(ui.engine.host_clipboard_write(app.host, text))
+                app.deck.grip = .None
+            }
+        }
+        .Paste => {
+            let .Some(t) = app.deck.screen else { return }
+            if ui.engine.host_clipboard_read(app.host) is .Some(text) {
+                app.deck.back = 0
+                app.deck.grip = .None
+                app.deck.out.push_str(paste_text(text, t.pastes))
+            }
+        }
+        .Left => {
+            app.deck.left = false
+            if app.docs.len() > 0 && !app.busy() { focus_editor(mut app, mut cmds) }
+        }
+        .Kill => { app.deck.kill = app.deck.screen is .Some(_) }
+    }
+}

@@ -1,0 +1,743 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La pantalla de un terminal: lo que un programa escribe en él, letras y órdenes mezcladas, se pone aquí en su sitio,
+/// como hace un `xterm`. No sabe nada de ventanas ni de procesos: entran bytes, y hay líneas con
+/// sus colores para mirar, y a veces algo que contestar.
+namespace ide
+
+/// Un color como lo pide un programa: 0 es el de siempre; uno de los 256 que tienen número lleva la primera
+/// de estas, y uno que se dice por su rojo, su verde y su azul, la segunda.
+pub const NUMBERED: u32 = 0x1000000
+pub const MIXED: u32 = 0x2000000
+
+/// Cómo se escribe una letra, además de sus colores.
+pub const BOLD: u16 = 1
+pub const DIM: u16 = 2
+pub const SLANT: u16 = 4
+pub const UNDER: u16 = 8
+pub const SWAPPED: u16 = 16
+pub const HIDDEN: u16 = 32
+pub const STRUCK: u16 = 64
+
+/// Cuántas líneas de las que han salido por arriba se recuerdan.
+const PAST_LINES: u64 = 5000
+
+@derive(Copy, Eq, Show)
+pub struct Tint { fg: u32 = 0, bg: u32 = 0, how: u16 = 0 }
+
+/// Lo que hay en una celda: una letra, y lo que va encima, como un acento que llegó aparte. Una letra que
+/// ocupa dos celdas está en la primera, y la segunda tiene un cero.
+@derive(Copy, Eq, Show)
+pub struct Glyph { c: u32 = 32, mark: u32 = 0, look: Tint = Tint {} }
+
+/// Una línea de la pantalla. Las celdas a las que no llega están vacías, y `on` dice que sigue en la siguiente:
+/// solo se cortó porque no cabía.
+@derive(Eq, Show, std.Default)
+pub struct Strip { cells: Vec<Glyph> = [], on: bool = false }
+
+/// Dónde estaba el cursor, y cómo escribía, para volver a él.
+@derive(Copy)
+struct Parked { row: u64 = 0, col: u64 = 0, look: Tint = Tint {}, drawn: [bool; 2] = [false, false], set: u64 = 0, origin: bool = false, full: bool = false }
+
+/// Las líneas que se ven y el cursor. Con `full`, se ha escrito la última celda y la siguiente letra va a la
+/// línea de abajo.
+struct Screen { lines: Vec<Strip>, row: u64 = 0, col: u64 = 0, full: bool = false, parked: Parked = Parked {} }
+
+/// De qué es parte el siguiente byte. Las palabras de una orden se guardan para mirarlas, o se dejan pasar.
+@derive(Copy, Eq)
+enum Hearing { Text, Start, Set(u64), Order, Words(bool), WordsEnd(bool) }
+
+/// Qué movimientos del ratón quiere oír un programa.
+@derive(Copy, Eq)
+pub enum Hears { Nothing, Clicks, Drags, All }
+
+pub struct Teletype {
+    rows: u64
+    cols: u64
+    priv here: Screen
+    /// La pantalla de siempre, mientras un programa tiene la otra, que no recuerda nada.
+    priv aside: Option<Screen> = .None
+    /// Las líneas que salieron por arriba. Cuando hay tantas como puede haber, la más antigua está en `first` y deja
+    /// su sitio a la siguiente. `gone` es cuántas se han olvidado.
+    priv past: Vec<Strip> = []
+    priv first: u64 = 0
+    gone: u64 = 0
+    priv look: Tint = Tint {}
+    priv top: u64 = 0
+    priv bottom: u64
+    /// De los dos juegos de letras, cuáles son para dibujar, y el que se usa.
+    priv drawn: [bool; 2] = [false, false]
+    priv set: u64 = 0
+    priv last: u32 = 0
+    priv origin: bool = false
+    priv folds: bool = true
+    priv inserts: bool = false
+    priv newlines: bool = false
+    shows: bool = true
+    /// De 0 a 2 es un bloque, 3 y 4 una raya debajo, 5 y 6 una barra.
+    shape: u32 = 0
+    /// Las flechas se envían como las quiere un programa que ocupa toda la pantalla.
+    arrows: bool = false
+    /// Lo que se pega se distingue de lo que se teclea.
+    pastes: bool = false
+    hears: Hears = .Nothing
+    /// El ratón se cuenta con números, y no con letras que acaban en la columna 223.
+    exact: bool = false
+    /// Quiere saber cuándo viene y se va el teclado.
+    minds: bool = false
+    title: str = ""
+    /// Lo que hay que devolver.
+    answers: std.bytes.Bytes = std.bytes.Bytes.new()
+    /// Los colores de siempre de las letras y de lo de detrás, para los programas que preguntan.
+    ink: u32 = 0xd4d4d8
+    paper: u32 = 0x111113
+    priv reading: Hearing = .Text
+    priv code: u32 = 0
+    priv need: u8 = 0
+    priv least: u32 = 0
+    priv args: [u32; 32] = [0u32; 32]
+    priv count: u64 = 0
+    /// Qué números venían después de dos puntos: son parte del anterior.
+    priv joined: u32 = 0
+    priv lead: u8 = 0
+    priv mid: u8 = 0
+    priv words: Vec<u8> = []
+}
+
+pub fn Teletype.new(rows: u64, cols: u64) -> Teletype {
+    let tall = std.num.max<u64>(rows, 1)
+    let wide = std.num.max<u64>(cols, 2)
+    Teletype { rows: tall, cols: wide, here: Screen { lines: bare_lines(tall) }, bottom: tall - 1 }
+}
+
+fn bare_lines(n: u64) -> Vec<Strip> {
+    let out: Vec<Strip> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(Strip {}) }
+    out
+}
+
+/// Cuántas líneas hay que mirar: las que salieron por arriba y las que se ven.
+pub fn Teletype.len(t: Teletype) -> u64 { t.past.len() + t.here.lines.len() }
+
+/// Cuántas de ellas salieron por arriba.
+pub fn Teletype.above(t: Teletype) -> u64 { t.past.len() }
+
+pub fn Teletype.line(t: Teletype, i: u64) -> view Strip from { t } {
+    if i < t.past.len() { t.past[(t.first + i) % t.past.len()] } else { t.here.lines[i - t.past.len()] }
+}
+
+/// Un programa tiene toda la pantalla.
+pub fn Teletype.taken(t: Teletype) -> bool { t.aside is .Some(_) }
+
+/// Dónde está el cursor, en las líneas que se ven.
+pub fn Teletype.at(t: Teletype) -> (u64, u64) { (t.here.row, t.here.col) }
+
+/// Las letras de una celda a otra.
+pub fn Strip.text(s: Strip, from: u64, to: u64) -> str {
+    let out: Vec<u8> = []
+    for i in from..std.num.min<u64>(to, s.cells.len()) {
+        let g = s.cells[i]
+        if g.c == 0u32 { continue }
+        let _ = out.push_scalar(g.c)
+        if g.mark != 0u32 { let _ = out.push_scalar(g.mark) }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+fn Strip.reach(mut s: Strip, n: u64) { while s.cells.len() < n { s.cells.push(Glyph {}) } }
+
+/// Una letra de dos celdas que se cortaría ahí se va.
+fn Strip.part(mut s: Strip, at: u64, bare: Glyph) {
+    if at == 0 || at >= s.cells.len() || s.cells[at].c != 0u32 { return }
+    s.cells[at - 1] = bare
+    s.cells[at] = bare
+}
+
+fn Strip.place(mut s: Strip, at: u64, g: Glyph) { if at < s.cells.len() { s.cells[at] = g } else { s.reach(at); s.cells.push(g) } }
+
+fn Strip.put(mut s: Strip, at: u64, g: Glyph, wide: bool) {
+    let bare = Glyph { look: Tint { bg: g.look.bg } }
+    s.part(at, bare)
+    s.part(at + if wide { 2 } else { 1 }, bare)
+    s.place(at, g)
+    if wide { s.place(at + 1, Glyph { c: 0, look: g.look }) }
+}
+
+/// Vacía las celdas de una a otra. Una celda vacía conserva el color que tiene detrás.
+fn Strip.wipe(mut s: Strip, from: u64, to: u64, cols: u64, bare: Glyph) {
+    s.part(from, bare)
+    s.part(to, bare)
+    if to >= cols {
+        s.on = false
+        s.cells.truncate(std.num.min<u64>(from, s.cells.len()))
+    }
+    if bare.look.bg != 0u32 { s.reach(to) }
+    for i in from..std.num.min<u64>(to, s.cells.len()) { s.cells[i] = bare }
+}
+
+/// Hace sitio para `n` celdas, y lo que no cabe se pierde.
+fn Strip.open(mut s: Strip, at: u64, n: u64, cols: u64, bare: Glyph) {
+    s.part(at, bare)
+    if at >= s.cells.len() && bare.look.bg == 0u32 { return }
+    s.reach(at)
+    for _ in 0..std.num.min<u64>(n, cols - at) { s.cells.insert(at, bare) ?? () }
+    s.part(cols, bare)
+    s.cells.truncate(std.num.min<u64>(cols, s.cells.len()))
+}
+
+/// Quita `n` celdas, y lo que sigue ocupa su sitio.
+fn Strip.close(mut s: Strip, at: u64, n: u64, cols: u64, bare: Glyph) {
+    // Con un color detrás, las celdas que entran por la derecha no son como las que había.
+    if bare.look.bg != 0u32 { s.reach(cols) }
+    s.part(at, bare)
+    s.part(at + n, bare)
+    let len = s.cells.len()
+    if at >= len { return }
+    let last = std.num.min<u64>(at + n, len)
+    for i in last..len { s.cells[at + i - last] = s.cells[i] }
+    s.cells.truncate(len - (last - at))
+    if bare.look.bg != 0u32 { while s.cells.len() < cols { s.cells.push(bare) } }
+}
+
+fn Strip.is_bare(s: Strip) -> bool { !s.on && s.cells.all({ g => g == Glyph {} }) }
+
+fn Teletype.bare(t: Teletype) -> Glyph { Glyph { look: Tint { bg: t.look.bg } } }
+
+fn Teletype.bare_line(t: Teletype) -> Strip { if t.look.bg == 0u32 { Strip {} } else { Strip { cells: Vec.filled(t.cols, t.bare()) } } }
+
+fn Teletype.wipe_all(mut t: Teletype) { for i in 0..t.rows { t.here.lines[i] = t.bare_line() } }
+
+/// Guarda una línea que sale por arriba.
+fn Teletype.keep(mut t: Teletype, move s: Strip) {
+    // El final de una línea que se cortó sigue siendo parte de ella, aunque solo sea un espacio.
+    let least: u64 = if t.past.len() > 0 && t.line(t.past.len() - 1).on { 1 } else { 0 }
+    if !s.on { while s.cells.len() > least && s.cells[s.cells.len() - 1] == (Glyph {}) { s.cells.truncate(s.cells.len() - 1) } }
+    if t.past.len() < PAST_LINES { t.past.push(move s); return }
+    t.past[t.first] = move s
+    t.first = (t.first + 1) % PAST_LINES
+    t.gone += 1
+}
+/// Mueve las líneas que hay entre dos, un sitio arriba o abajo.
+fn Teletype.roll(mut t: Teletype, from: u64, to: u64, up: bool, n: u64) {
+    for _ in 0..std.num.min<u64>(n, to - from + 1) {
+        let new = t.bare_line()
+        let old = t.here.lines.remove(if up { from } else { to }) ?? Strip {}
+        t.here.lines.insert(if up { to } else { from }, move new) ?? ()
+        if up && from == 0 && t.aside is .None { t.keep(move old) }
+    }
+}
+
+fn Teletype.down(mut t: Teletype) {
+    if t.here.row == t.bottom { t.roll(t.top, t.bottom, true, 1) } else if t.here.row + 1 < t.rows { t.here.row += 1 }
+}
+
+fn Teletype.up(mut t: Teletype) {
+    if t.here.row == t.top { t.roll(t.top, t.bottom, false, 1) } else if t.here.row > 0 { t.here.row -= 1 }
+}
+
+fn Teletype.go(mut t: Teletype, row: u64, col: u64) {
+    t.here.row = std.num.min<u64>(row, t.rows - 1)
+    t.here.col = std.num.min<u64>(col, t.cols - 1)
+    t.here.full = false
+}
+
+/// Las letras para dibujar que van en el sitio de las últimas de ASCII, del acento en adelante.
+const DRAWN: [u32; 31] = [
+    0x25c6, 0x2592, 0x2409, 0x240c, 0x240d, 0x240a, 0xb0, 0xb1, 0x2424, 0x240b, 0x2518, 0x2510, 0x250c, 0x2514, 0x253c, 0x23ba
+    0x23bb, 0x2500, 0x23bc, 0x23bd, 0x251c, 0x2524, 0x2534, 0x252c, 0x2502, 0x2264, 0x2265, 0x3c0, 0x2260, 0xa3, 0xb7
+]
+
+fn Teletype.letter(mut t: Teletype, given: u32) {
+    let c = if t.drawn[t.set] && given >= 0x60u32 && given <= 0x7eu32 { DRAWN[(given - 0x60u32).to_u64()] } else { given }
+    let w = ui.tokens.scalar_width(c)
+    if w == 0 {
+        // Va sobre la letra anterior. Solo una: bastante para los acentos que llegan aparte.
+        if c < 0xa0u32 || (t.here.col == 0 && !t.here.full) { return }
+        let at = if t.here.full { t.here.col } else { t.here.col - 1 }
+        let row = t.here.row
+        if at >= t.here.lines[row].cells.len() { return }
+        let to = if t.here.lines[row].cells[at].c == 0u32 && at > 0 { at - 1 } else { at }
+        if t.here.lines[row].cells[to].mark == 0u32 { t.here.lines[row].cells[to].mark = c }
+        return
+    }
+    if t.here.full && t.folds { t.fold() }
+    if w == 2 && t.here.col + 2 > t.cols {
+        if t.folds {
+            let col = t.here.col
+            let bare = t.bare()
+            t.here.lines[t.here.row].part(col, bare)
+            t.here.lines[t.here.row].wipe(col, t.cols, t.cols, Glyph {})
+            t.here.lines[t.here.row].reach(col)
+            t.fold()
+        } else { return }
+    }
+    let bare = t.bare()
+    let row = t.here.row
+    if t.inserts { t.here.lines[row].open(t.here.col, w, t.cols, bare) }
+    t.here.lines[row].put(t.here.col, Glyph { c, look: t.look }, w == 2)
+    t.last = given
+    t.here.col += w
+    t.here.full = t.here.col >= t.cols
+    if t.here.full { t.here.col = t.cols - 1 }
+}
+
+/// Sigue en la línea siguiente porque esta está llena.
+fn Teletype.fold(mut t: Teletype) {
+    t.here.lines[t.here.row].on = true
+    t.here.col = 0
+    t.here.full = false
+    t.down()
+}
+
+pub fn Teletype.feed(mut t: Teletype, bytes: [u8]) { for i in 0..bytes.len() { t.take(bytes[i]) } }
+
+fn Teletype.take(mut t: Teletype, b: u8) {
+    match t.reading {
+        .Text => t.read(b)
+        .Start => t.start(b)
+        // Qué letras tiene un juego: de todos los que hay, solo usa alguien las de dibujar.
+        .Set(i) => { t.reading = .Text; if i < 2 { t.drawn[i] = b == '0' } }
+        .Order => t.number(b)
+        .Words(kept) => {
+            if b == 27u8 { t.reading = .WordsEnd(kept) } else if b == 24u8 || b == 26u8 { t.reading = .Text } else if b == 7u8 && kept { t.told(); t.reading = .Text } else if kept && t.words.len() < 4096 { t.words.push(b) }
+        }
+        .WordsEnd(kept) => {
+            if kept { t.told() }
+            t.reading = .Text
+            // Cualquier otra cosa después del escape es una orden por sí misma.
+            if b != '\\' { t.begin(); t.start(b) }
+        }
+    }
+}
+
+fn Teletype.begin(mut t: Teletype) {
+    t.reading = .Start
+    t.args = [0u32; 32]
+    t.count = 0
+    t.joined = 0
+    t.lead = 0
+    t.mid = 0
+    t.words.clear()
+}
+
+fn Teletype.read(mut t: Teletype, b: u8) {
+    if t.need > 0u8 {
+        if b >= 128u8 && b < 192u8 {
+            t.code = (t.code << 6u32) | (b & 63u8).to_u32()
+            t.need -= 1u8
+            if t.need == 0u8 { t.letter(if t.code < t.least || t.code > 0x10ffffu32 || (t.code >= 0xd800u32 && t.code < 0xe000u32) { 0xfffd } else { t.code }) }
+            return
+        }
+        t.need = 0
+        t.letter(0xfffd)
+    }
+    if b < 32u8 { t.control(b); return }
+    if b < 127u8 { t.letter(b.to_u32()); return }
+    if b == 127u8 { return }
+    if b < 0xc2u8 || b > 0xf4u8 { t.letter(0xfffd); return }
+    if b < 0xe0u8 { t.need = 1; t.least = 0x80; t.code = (b & 31u8).to_u32() } else if b < 0xf0u8 { t.need = 2; t.least = 0x800; t.code = (b & 15u8).to_u32() } else { t.need = 3; t.least = 0x10000; t.code = (b & 7u8).to_u32() }
+}
+
+/// Los bytes que son órdenes ellos solos.
+fn Teletype.control(mut t: Teletype, b: u8) {
+    if b == 27u8 { t.begin() }
+    else if b == '\r' { t.here.col = 0; t.here.full = false }
+    else if b == '\n' || b == 11u8 || b == 12u8 { if t.newlines { t.here.col = 0 }; t.here.full = false; t.down() }
+    else if b == 8u8 { t.here.col = t.here.col.saturating_sub(1); t.here.full = false }
+    else if b == '\t' { t.tab(1) }
+    else if b == 14u8 { t.set = 1 }
+    else if b == 15u8 { t.set = 0 }
+}
+
+/// A la siguiente columna que sea múltiplo de ocho, tantas veces.
+fn Teletype.tab(mut t: Teletype, n: u64) {
+    t.here.full = false
+    t.here.col = std.num.min<u64>((t.here.col / 8 + std.num.min<u64>(n, t.cols)) * 8, t.cols - 1)
+}
+
+/// Lo que viene después de un escape.
+fn Teletype.start(mut t: Teletype, b: u8) {
+    t.reading = .Text
+    if b == '[' { t.reading = .Order }
+    else if b == ']' { t.reading = .Words(true) }
+    else if b == 'P' || b == '_' || b == '^' || b == 'X' { t.reading = .Words(false) }
+    else if b == '(' || b == ')' { t.reading = .Set((b - '(').to_u64()) }
+    else if b == '*' || b == '+' || b == '-' || b == '.' || b == '/' || b == ' ' || b == '%' || b == '#' { t.reading = .Set(9) }
+    else if b == '7' { t.park() }
+    else if b == '8' { t.unpark() }
+    else if b == 'D' { t.here.full = false; t.down() }
+    else if b == 'E' { t.here.col = 0; t.here.full = false; t.down() }
+    else if b == 'M' { t.here.full = false; t.up() }
+    else if b == 'c' { t.renew() }
+    else if b == 'Z' { t.answer("\x1b[?62;22c") }
+    else if b < 32u8 { t.control(b) }
+}
+
+/// Como si se acabara de abrir. Lo que salió por arriba se queda.
+fn Teletype.renew(mut t: Teletype) {
+    let new = Teletype.new(t.rows, t.cols)
+    new.past = std.mem.take(mut t.past)
+    new.first = t.first
+    new.gone = t.gone
+    new.ink = t.ink
+    new.paper = t.paper
+    new.answers = std.mem.take(mut t.answers)
+    t = move new
+}
+
+fn Teletype.park(mut t: Teletype) { t.here.parked = Parked { row: t.here.row, col: t.here.col, look: t.look, drawn: t.drawn, set: t.set, origin: t.origin, full: t.here.full } }
+
+fn Teletype.unpark(mut t: Teletype) {
+    let p = t.here.parked
+    t.look = p.look
+    t.drawn = p.drawn
+    t.set = p.set
+    t.origin = p.origin
+    t.go(if t.origin { std.num.clamp<u64>(p.row, t.top, t.bottom) } else { p.row }, p.col)
+    t.here.full = p.full && p.col == t.cols - 1
+}
+
+fn Teletype.answer(mut t: Teletype, text: str) { if t.answers.len() < 65536 { t.answers.push_str(text) } }
+
+/// Los números de una orden, hasta la letra que dice cuál es.
+fn Teletype.number(mut t: Teletype, b: u8) {
+    if b < 32u8 { t.control(b); return }
+    if std.text.is_ascii_digit(b) {
+        if t.count == 0 { t.count = 1 }
+        if t.count <= 32 { t.args[t.count - 1] = std.num.min<u32>(t.args[t.count - 1] * 10u32 + (b - '0').to_u32(), 99999) }
+    } else if b == ';' || b == ':' {
+        t.count = std.num.max<u64>(t.count, 1) + 1
+        if b == ':' && t.count <= 32 { t.joined |= 1u32 << (t.count - 1).to_u32() }
+    } else if b >= 0x3cu8 && b <= 0x3fu8 { t.lead = b } else if b < 0x40u8 { t.mid = b } else if b < 127u8 {
+        t.reading = .Text
+        t.count = std.num.min<u64>(t.count, 32)
+        t.order(b)
+    }
+}
+
+/// Cuántas veces se hace una orden: una, si no lo dice.
+fn Teletype.times(t: Teletype) -> u64 { std.num.max<u64>(t.args[0].to_u64(), 1) }
+
+fn Teletype.order(mut t: Teletype, b: u8) {
+    if t.mid != 0u8 {
+        if t.mid == ' ' && b == 'q' { t.shape = t.args[0] }
+        if t.mid == '!' && b == 'p' { t.calm() }
+        if t.mid == '$' && b == 'p' && t.lead == '?' { t.answer("\x1b[?${t.args[0]};${t.standing(t.args[0])}$$y") }
+        return
+    }
+    if t.lead == '?' && (b == 'h' || b == 'l') { for i in 0..t.count { t.mode(t.args[i], b == 'h') }; return }
+    if t.lead == '?' && b == 'n' && t.args[0] == 6u32 { t.answer("\x1b[?${t.seen_row() + 1};${t.here.col + 1}R") }
+    if t.lead == '>' && b == 'c' { t.answer("\x1b[>0;10;0c") }
+    // Algunos programas escriben estas dos también con el signo, y quieren decir lo mismo.
+    if t.lead != 0u8 && !(t.lead == '?' && (b == 'J' || b == 'K')) { return }
+    let n = t.times()
+    let row = t.here.row
+    let col = t.here.col
+    let bare = t.bare()
+    // El cursor no sale de la parte que se mueve, si está en ella.
+    let ceiling = if row >= t.top { t.top } else { 0 }
+    let floor = if row <= t.bottom { t.bottom } else { t.rows - 1 }
+    let inside = row >= t.top && row <= t.bottom
+    if b == 'm' { t.dye() }
+    else if b == 'A' { t.go(std.num.max<u64>(row.saturating_sub(n), ceiling), col) }
+    else if b == 'B' || b == 'e' { t.go(std.num.min<u64>(row + n, floor), col) }
+    else if b == 'C' || b == 'a' { t.go(row, col + n) }
+    else if b == 'D' { t.go(row, col.saturating_sub(n)) }
+    else if b == 'E' { t.go(std.num.min<u64>(row + n, floor), 0) }
+    else if b == 'F' { t.go(std.num.max<u64>(row.saturating_sub(n), ceiling), 0) }
+    else if b == 'G' || b == '`' { t.go(row, n - 1) }
+    else if b == 'd' { t.go_from(n - 1, col) }
+    else if b == 'H' || b == 'f' { t.go_from(n - 1, std.num.max<u64>(t.args[1].to_u64(), 1) - 1) }
+    else if b == 'I' { t.tab(n) }
+    else if b == 'Z' { t.go(row, ((col + 7) / 8).saturating_sub(n) * 8) }
+    else if b == 'J' { t.clear(t.args[0]) }
+    else if b == 'K' { let (from, to) = cells_of(t.args[0], col, t.cols); t.here.lines[row].wipe(from, to, t.cols, bare); t.here.full = false }
+    else if b == 'X' { t.here.lines[row].wipe(col, std.num.min<u64>(col + n, t.cols), t.cols, bare); t.here.full = false }
+    else if b == '@' { t.here.lines[row].open(col, n, t.cols, bare); t.here.full = false }
+    else if b == 'P' { t.here.lines[row].close(col, n, t.cols, bare); t.here.full = false }
+    else if b == 'L' { if inside { t.roll_from(row, false, n) } }
+    else if b == 'M' { if inside { t.roll_from(row, true, n) } }
+    else if b == 'S' { t.roll(t.top, t.bottom, true, n) }
+    else if b == 'T' { if t.count <= 1 { t.roll(t.top, t.bottom, false, n) } }
+    else if b == 'b' { let c = t.last; if c != 0u32 { for _ in 0..n { t.letter(c) } } }
+    else if b == 'r' {
+        let from = n - 1
+        let to = if t.args[1] == 0u32 { t.rows - 1 } else { std.num.min<u64>(t.args[1].to_u64(), t.rows) - 1 }
+        if from < to { t.top = from; t.bottom = to; t.go_from(0, 0) }
+    }
+    else if b == 'h' || b == 'l' { for i in 0..t.count { if t.args[i] == 4u32 { t.inserts = b == 'h' }; if t.args[i] == 20u32 { t.newlines = b == 'h' } } }
+    else if b == 's' { t.park() }
+    else if b == 'u' { t.unpark() }
+    else if b == 'c' { t.answer("\x1b[?62;22c") }
+    else if b == 'n' { if t.args[0] == 5u32 { t.answer("\x1b[0n") }; if t.args[0] == 6u32 { t.answer("\x1b[${t.seen_row() + 1};${col + 1}R") } }
+}
+
+/// La fila del cursor como la cuentan los programas.
+fn Teletype.seen_row(t: Teletype) -> u64 { if t.origin { t.here.row.saturating_sub(t.top) } else { t.here.row } }
+
+/// Va a una fila contada desde la primera de la parte que se mueve, si así se ha pedido.
+fn Teletype.go_from(mut t: Teletype, row: u64, col: u64) { t.go(if t.origin { std.num.min<u64>(t.top + row, t.bottom) } else { row }, col) }
+
+/// Qué celdas de una línea se vacían: del cursor en adelante, hasta él, o todas.
+fn cells_of(what: u32, col: u64, cols: u64) -> (u64, u64) { if what == 0u32 { (col, cols) } else if what == 1u32 { (0, col + 1) } else { (0, cols) } }
+
+/// Las líneas de debajo de esta suben o bajan, dentro de la parte que se mueve. No se guarda ninguna: es el programa quien la quita.
+fn Teletype.roll_from(mut t: Teletype, row: u64, up: bool, n: u64) {
+    for _ in 0..std.num.min<u64>(n, t.bottom - row + 1) {
+        let new = t.bare_line()
+        let _ = t.here.lines.remove(if up { row } else { t.bottom }) ?? Strip {}
+        t.here.lines.insert(if up { t.bottom } else { row }, move new) ?? ()
+    }
+    t.here.col = 0
+    t.here.full = false
+}
+
+/// Vacía la pantalla del cursor en adelante, hasta él o entera; u olvida lo que salió por arriba.
+fn Teletype.clear(mut t: Teletype, what: u32) {
+    if what > 3u32 { return }
+    if what == 3u32 {
+        t.gone += t.past.len()
+        t.past = []
+        t.first = 0
+        return
+    }
+    let row = t.here.row
+    if what < 2u32 {
+        let (from, to) = cells_of(what, t.here.col, t.cols)
+        let bare = t.bare()
+        t.here.lines[row].wipe(from, to, t.cols, bare)
+    }
+    for i in 0..t.rows { if what == 2u32 || (what == 0u32 && i > row) || (what == 1u32 && i < row) { t.here.lines[i] = t.bare_line() } }
+    t.here.full = false
+}
+
+/// Lo que puede hacer falta para arreglar lo que un programa dejó a medias, sin tocar lo escrito.
+fn Teletype.calm(mut t: Teletype) {
+    t.look = Tint {}
+    t.top = 0
+    t.bottom = t.rows - 1
+    t.drawn = [false, false]
+    t.set = 0
+    t.origin = false
+    t.folds = true
+    t.inserts = false
+    t.shows = true
+    t.arrows = false
+    t.here.parked = Parked {}
+}
+
+fn Teletype.mode(mut t: Teletype, n: u32, on: bool) {
+    if n == 1u32 { t.arrows = on }
+    else if n == 6u32 { t.origin = on; t.go_from(0, 0) }
+    else if n == 7u32 { t.folds = on }
+    else if n == 25u32 { t.shows = on }
+    else if n == 1000u32 { t.hears = if on { .Clicks } else { .Nothing } }
+    else if n == 1002u32 { t.hears = if on { .Drags } else { .Nothing } }
+    else if n == 1003u32 { t.hears = if on { .All } else { .Nothing } }
+    else if n == 1004u32 { t.minds = on }
+    else if n == 1006u32 { t.exact = on }
+    else if n == 1048u32 { if on { t.park() } else { t.unpark() } }
+    else if n == 2004u32 { t.pastes = on }
+    else if n == 47u32 || n == 1047u32 || n == 1049u32 { t.switch(on, n == 1049u32) }
+}
+
+/// Si algo que se puede encender lo está: 1 es encendido, 2 apagado, y 0 que aquí no se sabe.
+fn Teletype.standing(t: Teletype, n: u32) -> u32 {
+    let on = match n {
+        1u32 => t.arrows
+        6u32 => t.origin
+        7u32 => t.folds
+        25u32 => t.shows
+        1000u32 => t.hears is .Clicks
+        1002u32 => t.hears is .Drags
+        1003u32 => t.hears is .All
+        1004u32 => t.minds
+        1006u32 => t.exact
+        2004u32 => t.pastes
+        47u32 | 1047u32 | 1049u32 => t.taken()
+        _ => return 0
+    }
+    if on { 1 } else { 2 }
+}
+
+/// Le da a un programa toda la pantalla, vacía, o de nuevo la de siempre como estaba.
+priv fn Teletype.switch(mut t: Teletype, on: bool, whole: bool) {
+    if on == t.taken() { if whole { if on { t.park(); t.wipe_all() } else { t.unpark() } }; return }
+    if on {
+        if whole { t.park() }
+        let new = Screen { lines: bare_lines(t.rows), row: t.here.row, col: t.here.col, full: t.here.full }
+        t.aside = .Some(std.mem.replace(mut t.here, move new))
+        return
+    }
+    if std.mem.take(mut t.aside) is .Some(old) {
+        let (row, col, full) = (t.here.row, t.here.col, t.here.full)
+        t.here = move old
+        if whole { t.unpark() } else { t.go(row, col); t.here.full = full }
+    }
+}
+
+/// Los colores y la manera de escribir.
+fn Teletype.dye(mut t: Teletype) {
+    let i: u64 = 0
+    while i < std.num.max<u64>(t.count, 1) {
+        let n = t.args[i]
+        let end = i + 1
+        while end < t.count && (t.joined >> end.to_u32()) & 1u32 == 1u32 { end += 1 }
+        let next = end
+        if n == 38u32 || n == 48u32 || n == 58u32 {
+            // Los números del color vienen con dos puntos, y entonces puede haber uno más que no sirve, o sin ellos.
+            let apart = end == i + 1
+            let kind = if i + 1 < t.count { t.args[i + 1] } else { 0u32 }
+            let at = if kind == 2u32 && !apart && end - i >= 6 { i + 3 } else { i + 2 }
+            if apart { next = i + if kind == 2u32 { 5 } else if kind == 5u32 { 3 } else { 2 } }
+            let color: Option<u32> = if kind == 5u32 && at < t.count { .Some(NUMBERED | (t.args[at] & 255u32)) } else if kind == 2u32 && at + 2 < t.count { .Some(MIXED | ((t.args[at] & 255u32) << 16u32) | ((t.args[at + 1] & 255u32) << 8u32) | (t.args[at + 2] & 255u32)) } else { .None }
+            if color is .Some(c) { if n == 38u32 { t.look.fg = c } else if n == 48u32 { t.look.bg = c } }
+        } else if n == 4u32 && end > i + 1 { t.how(UNDER, t.args[i + 1] != 0u32) } else { t.write_as(n) }
+        i = next
+    }
+}
+
+fn Teletype.how(mut t: Teletype, what: u16, on: bool) { if on { t.look.how |= what } else { t.look.how &= 65535u16 - what } }
+
+fn Teletype.write_as(mut t: Teletype, n: u32) {
+    match n {
+        0u32 => { t.look = Tint {} }
+        1u32 => t.how(BOLD, true)
+        2u32 => t.how(DIM, true)
+        3u32 => t.how(SLANT, true)
+        4u32 | 21u32 => t.how(UNDER, true)
+        7u32 => t.how(SWAPPED, true)
+        8u32 => t.how(HIDDEN, true)
+        9u32 => t.how(STRUCK, true)
+        22u32 => t.how(BOLD | DIM, false)
+        23u32 => t.how(SLANT, false)
+        24u32 => t.how(UNDER, false)
+        27u32 => t.how(SWAPPED, false)
+        28u32 => t.how(HIDDEN, false)
+        29u32 => t.how(STRUCK, false)
+        39u32 => { t.look.fg = 0 }
+        49u32 => { t.look.bg = 0 }
+        _ => {
+            if n >= 30u32 && n < 38u32 { t.look.fg = NUMBERED | (n - 30u32) }
+            if n >= 40u32 && n < 48u32 { t.look.bg = NUMBERED | (n - 40u32) }
+            if n >= 90u32 && n < 98u32 { t.look.fg = NUMBERED | (n - 82u32) }
+            if n >= 100u32 && n < 108u32 { t.look.bg = NUMBERED | (n - 92u32) }
+        }
+    }
+}
+
+/// Algo dicho con palabras: el nombre de la ventana, o una pregunta sobre sus colores.
+fn Teletype.told(mut t: Teletype) {
+    let said = std.text.from_utf8_lossy(t.words)
+    let .Some(at) = index_of(said, ";") else { return }
+    let what = said[0..at]
+    let rest = said[at + 1..said.len()]
+    if what == "0" || what == "2" { t.title = rest[0..rest.floor_char_boundary(std.num.min<u64>(rest.len(), 200))].clone() }
+    if rest != "?" || !(what == "10" || what == "11") { return }
+    let c = if what == "10" { t.ink } else { t.paper }
+    let hex: Vec<u8> = []
+    for part in [16u32, 8u32, 0u32] {
+        if part != 16u32 { hex.push('/') }
+        for _ in 0..2 { hex.push_hex(((c >> part) & 255u32).to_u64(), 2, .Lower) }
+    }
+    t.answer("\x1b]${what};rgb:${std.text.from_utf8_lossy(hex)}\x1b\\")
+}
+
+/// Da otro tamaño a la pantalla. Las líneas que se habían cortado porque no cabían se vuelven a cortar
+/// donde toca, y lo que salió por arriba vuelve si hay sitio. Windows hace todo eso por su cuenta, y
+/// luego vuelve a escribir la pantalla.
+pub fn Teletype.resize(mut t: Teletype, tall: u64, wide: u64, windows: bool = std.os.windows()) {
+    let rows = std.num.max<u64>(tall, 1)
+    let cols = std.num.max<u64>(wide, 2)
+    if rows == t.rows && cols == t.cols { return }
+    if std.mem.take(mut t.aside) is .Some(usual) {
+        // El programa que tiene toda la pantalla la vuelve a escribir. La de siempre espera, ya con su tamaño nuevo.
+        let whole = std.mem.replace(mut t.here, move usual)
+        t.settle(rows, cols, windows)
+        for s in mut whole.lines {
+            s.part(cols, Glyph {})
+            s.cells.truncate(std.num.min<u64>(s.cells.len(), cols))
+        }
+        whole.lines.truncate(std.num.min<u64>(whole.lines.len(), rows))
+        whole.lines.append_move(bare_lines(rows - whole.lines.len()))
+        t.aside = .Some(std.mem.replace(mut t.here, move whole))
+    } else { t.settle(rows, cols, windows) }
+    t.rows = rows
+    t.cols = cols
+    t.top = 0
+    t.bottom = rows - 1
+    let full = t.here.full && t.here.col == cols - 1
+    t.go(t.here.row, t.here.col)
+    t.here.full = full
+}
+
+/// Pone las líneas de la pantalla de siempre, y las que salieron por arriba, en otro tamaño.
+fn Teletype.settle(mut t: Teletype, rows: u64, cols: u64, windows: bool) {
+    let above = t.past.len()
+    let last = t.here.row + 1 == t.rows
+    let all: Vec<Strip> = Vec.with_capacity(above + t.here.lines.len())
+    let old = std.mem.take(mut t.past)
+    // En orden, la más antigua primero.
+    for i in 0..above { all.push(std.mem.take(mut old[(t.first + i) % above])) }
+    all.append_move(std.mem.take(mut t.here.lines))
+    let top = above
+    let row = above + t.here.row
+    let col = t.here.col + if t.here.full { 1 } else { 0 }
+    if !windows && cols != t.cols { let (a, b, c) = refold(mut all, cols, top, row, col); top = a; row = b; col = c }
+    // Lo que salió por arriba solo vuelve si el cursor estaba abajo del todo: después de vaciar la pantalla, no.
+    let used = all.len()
+    while used > row + 1 && all[used - 1].is_bare() { used -= 1 }
+    let least = used.saturating_sub(rows)
+    let most = if windows || !last { top } else { all.len().saturating_sub(rows) }
+    let from = std.num.min<u64>(std.num.max<u64>(std.num.min<u64>(top, most), least), row)
+    t.first = 0
+    let i: u64 = 0
+    let lines: Vec<Strip> = Vec.with_capacity(rows)
+    for s in move all {
+        if i < from { t.keep(move s) } else if lines.len() < rows { lines.push(move s) }
+        i += 1
+    }
+    lines.append_move(bare_lines(rows - lines.len()))
+    if windows {
+        // Lo que ya no cabe está a punto de volver a escribirse.
+        for s in mut lines { s.part(cols, Glyph {}); s.cells.truncate(std.num.min<u64>(s.cells.len(), cols)) }
+    }
+    t.here.lines = move lines
+    t.here.row = std.num.min<u64>(row - from, rows - 1)
+    t.here.full = col >= cols
+    t.here.col = std.num.min<u64>(col, cols - 1)
+}
+
+/// Junta las líneas que se habían cortado y las vuelve a cortar. Devuelve dónde están ahora tres cosas: la primera línea que
+/// se veía, y la fila y la columna del cursor.
+fn refold(mut all: Vec<Strip>, cols: u64, top: u64, row: u64, col: u64) -> (u64, u64, u64) {
+    let out: Vec<Strip> = Vec.with_capacity(all.len())
+    let now: (u64, u64, u64) = (0, 0, 0)
+    let text: Vec<Glyph> = []
+    let mark: Option<u64> = .None
+    let caret: Option<u64> = .None
+    let n = all.len()
+    for i in 0..n {
+        if i == top { mark = .Some(text.len()) }
+        if i == row { caret = .Some(text.len() + col) }
+        text.append_copy(all[i].cells)
+        // Aquella en la que seguía puede haberse vaciado o quitado.
+        if all[i].on && i + 1 < n && !all[i + 1].cells.is_empty() { continue }
+        let from: u64 = 0
+        loop {
+            let to = std.num.min<u64>(from + cols, text.len())
+            if to < text.len() && text[to].c == 0u32 { to -= 1 }
+            let more = to < text.len()
+            if mark is .Some(at) && (at < to || !more) { now.0 = out.len(); mark = .None }
+            if caret is .Some(at) && (at < to || !more) { now.1 = out.len(); now.2 = at - from; caret = .None }
+            let piece: Vec<Glyph> = Vec.with_capacity(to - from)
+            for k in from..to { piece.push(text[k]) }
+            out.push(Strip { cells: move piece, on: more })
+            if !more { break }
+            from = to
+        }
+        text.clear()
+    }
+    all = move out
+    now
+}

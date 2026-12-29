@@ -1,0 +1,252 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Los tipos de un programa de Windows, leídos de archivos inventados para esto.
+namespace ide
+
+/// Las fichas de un programa como se escriben, una detrás de otra, cada una con su número.
+struct Ledger { body: Vec<u8> = [], count: u64 = 0 }
+
+/// Apunta una ficha y da su número.
+fn Ledger.put(mut l: Ledger, what: u64, data: Vec<u8>) -> u64 {
+    let whole = data.clone()
+    // Todas empiezan donde cuatro divide, y lo que sobra dice cuánto es.
+    while (whole.len() + 4) % 4 != 0 { whole.push((0xf0 + 4 - (whole.len() + 4) % 4).to_u8()) }
+    put_number(mut l.body, whole.len() + 2, 2)
+    put_number(mut l.body, what, 2)
+    l.body.append_move(whole)
+    l.count += 1
+    FIRST_RECORD + l.count - 1
+}
+
+fn put_name_z(mut out: Vec<u8>, name: str) {
+    for i in 0..name.len() { out.push(name.byte(i)) }
+    out.push(0u8)
+}
+
+/// Un número tan corto como se puede escribir.
+fn put_leaf(mut out: Vec<u8>, n: u64) {
+    if n < 0x8000 { put_number(mut out, n, 2) } else if n < 65536 { put_number(mut out, 0x8002, 2); put_number(mut out, n, 2) } else { put_number(mut out, 0x8004, 2); put_number(mut out, n, 4) }
+}
+
+/// Los campos de una estructura, detrás de los de `rest` si no es cero.
+fn Ledger.fields(mut l: Ledger, all: Vec<(str, u64)>, rest: u64) -> u64 {
+    let d: Vec<u8> = []
+    for (name, place) in all {
+        put_number(mut d, 0x150d, 2)
+        put_number(mut d, 3, 2)
+        put_number(mut d, 0x23, 4)
+        put_leaf(mut d, place)
+        put_name_z(mut d, name)
+        while d.len() % 4 != 0 { d.push((0xf0 + 4 - d.len() % 4).to_u8()) }
+    }
+    if rest != 0 { put_number(mut d, 0x1404, 2); put_number(mut d, 0, 2); put_number(mut d, rest, 4) }
+    l.put(LF_FIELDS, d)
+}
+
+/// Una estructura de tantos bytes. Sin campos, es una de la que solo se dice cuánto ocupa.
+fn Ledger.record(mut l: Ledger, name: str, size: u64, count: u64, fields: u64, mark: str) -> u64 {
+    // La que dice que hay una va primero.
+    for ahead in [true, false] {
+        let d: Vec<u8> = []
+        put_number(mut d, if ahead { 0 } else { count }, 2)
+        put_number(mut d, (if ahead { IS_ELSEWHERE } else { 0 }) + (if mark.is_empty() { 0 } else { HAS_MARK }), 2)
+        put_number(mut d, if ahead { 0 } else { fields }, 4)
+        put_number(mut d, 0, 8)
+        put_leaf(mut d, if ahead { 0 } else { size })
+        put_name_z(mut d, name)
+        if !mark.is_empty() { put_name_z(mut d, mark) }
+        let at = l.put(LF_STRUCT, d)
+        if !ahead { return at }
+    }
+    0
+}
+
+fn Ledger.sum(mut l: Ledger, name: str, cases: Vec<str>) {
+    let d: Vec<u8> = []
+    for k in 0..cases.len() {
+        put_number(mut d, 0x1502, 2)
+        put_number(mut d, 3, 2)
+        put_leaf(mut d, k)
+        put_name_z(mut d, cases[k])
+        while d.len() % 4 != 0 { d.push((0xf0 + 4 - d.len() % 4).to_u8()) }
+    }
+    let list = l.put(LF_FIELDS, d)
+    let e: Vec<u8> = []
+    put_number(mut e, cases.len(), 2)
+    put_number(mut e, 0, 2)
+    put_number(mut e, 0x20, 4)
+    put_number(mut e, list, 4)
+    put_name_z(mut e, name)
+    let _ = l.put(LF_ENUM, e)
+}
+
+/// La corriente en la que van.
+fn Ledger.stream(l: Ledger) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for n in [RECORDS_SINCE, 56, FIRST_RECORD, FIRST_RECORD + l.count, l.body.len()] { put_number(mut out, n, 4) }
+    pad(mut out, 36)
+    out.append_move(l.body.clone())
+    out
+}
+
+/// Los tipos de un programa: una estructura, una tupla, uno del que solo se dice cuánto ocupa y un enum.
+fn sample_ledger() -> Ledger {
+    let l = Ledger {}
+    let bat = l.fields([("name", 0), ("age", 24)], 0)
+    let _ = l.record("Bat", 32, 2, bat, ".?AUBat@b01@@")
+    let pair = l.fields([("0", 0), ("1", 24)], 0)
+    let _ = l.record("tuple", 32, 2, pair, ".?AUtuple@b02@@")
+    let _ = l.record("Option_Bat", 40, 0, 0, ".?AUOption_Bat@b03@@")
+    l.sum("Mood", ["Calm", "Hungry"])
+    l
+}
+
+/// Lo que dice una corriente de ellas, si se puede seguir.
+fn types_of(l: Ledger) -> Types {
+    let t = Types {}
+    if t.take_records(l.stream()) is .None { return Types {} }
+    t
+}
+
+test "pdb: cada tipo se conoce por cuánto ocupa, sus campos y los nombres de sus casos" {
+    let t = types_of(sample_ledger())
+    assert t.ready
+    // Como es, se digan los campos en el orden que se digan.
+    assert !t.denies("Bat", 32, [("name", 0), ("age", 24)], []) && !t.denies("Bat", 32, [("age", 24), ("name", 0)], [])
+    // Otro tamaño, otro nombre, otro sitio, uno más, uno menos.
+    assert t.denies("Bat", 40, [("name", 0), ("age", 24)], []) && t.denies("Bat", 32, [("name", 0), ("ages", 24)], [])
+    assert t.denies("Bat", 32, [("name", 8), ("age", 0)], []) && t.denies("Bat", 32, [("name", 0), ("age", 24), ("x", 28)], []) && t.denies("Bat", 32, [("name", 0)], [])
+    assert !t.denies("Option_Bat", 40, [], []) && t.denies("Option_Bat", 32, [], [])
+    assert !t.denies("Mood", 1, [], ["Calm", "Hungry"]) && t.denies("Mood", 1, [], ["Hungry", "Calm"]) && t.denies("Mood", 1, [], ["Calm", "Hungry", "Angry"])
+    // De uno que no está no se niega nada, pero tampoco lo hay.
+    assert !t.denies("Wasp", 8, [], []) && !t.mentions("Wasp", 8, [])
+    assert t.mentions("Bat", 32, []) && t.mentions("Mood", 1, []) && t.mentions("Tup2_Str_u64", 32, [("0", 0), ("1", 24)])
+    assert !t.mentions("Tup2_u64_Str", 32, [("0", 0), ("1", 8)]) && !t.mentions("Tup2_Str_u64", 40, [("0", 0), ("1", 24)])
+}
+
+test "pdb: dos con el mismo nombre nunca se toman por uno" {
+    let fields: Vec<(str, u64)> = [("x", 0), ("y", 8)]
+    // Iguales en todo menos en la marca: pueden tener cosas distintas.
+    let l = Ledger {}
+    let a = l.fields(fields, 0)
+    let _ = l.record("Point", 16, 2, a, ".?AUPoint@b01@@")
+    assert !types_of(l).denies("Point", 16, fields, [])
+    let _ = l.record("Point", 16, 2, a, ".?AUPoint@b01@@")
+    assert !types_of(l).denies("Point", 16, fields, [])
+    let _ = l.record("Point", 16, 2, a, ".?AUPoint@b02@@")
+    assert types_of(l).ready && types_of(l).denies("Point", 16, fields, [])
+    // Dos enums, con otros casos.
+    let e = Ledger {}
+    e.sum("Lang", ["En", "Es"])
+    e.sum("Lang", ["En", "Es"])
+    assert !types_of(e).denies("Lang", 1, [], ["En", "Es"])
+    e.sum("Lang", ["Blood", "Rust"])
+    assert types_of(e).denies("Lang", 1, [], ["En", "Es"]) && types_of(e).denies("Lang", 1, [], ["Blood", "Rust"])
+}
+
+test "pdb: lo que viene en varios trozos se junta, y lo que no se conoce no dice nada" {
+    let l = Ledger {}
+    let last = l.fields([("c", 40000), ("d", 70000)], 0)
+    let both = l.fields([("a", 0), ("b", 8)], last)
+    let _ = l.record("Long", 70008, 4, both, "")
+    assert !types_of(l).denies("Long", 70008, [("a", 0), ("b", 8), ("c", 40000), ("d", 70000)], [])
+    // Una con algo de otro lenguaje: de ella, y solo de ella, no se puede decir nada.
+    let odd: Vec<u8> = []
+    put_number(mut odd, 0x1400, 2)
+    pad(mut odd, 8)
+    let base = l.put(LF_FIELDS, odd)
+    let _ = l.record("Alien", 8, 1, base, "")
+    assert types_of(l).ready && types_of(l).denies("Alien", 8, [], []) && !types_of(l).denies("Long", 70008, [("a", 0), ("b", 8), ("c", 40000), ("d", 70000)], [])
+    // Una que sigue en sí misma, o en una que no está, no sigue para siempre.
+    for next in [FIRST_RECORD + l.count, FIRST_RECORD + 5000, 7] {
+        let m = Ledger { body: l.body.clone(), count: l.count }
+        let round = m.fields([("a", 0)], next)
+        let _ = m.record("Round", 8, 1, round, "")
+        assert types_of(m).ready && types_of(m).denies("Round", 8, [("a", 0)], [])
+    }
+    // Si no son tantas como se dice, o no son de estas, no se sabe nada de ninguna.
+    let stream = sample_ledger().stream()
+    for (at, to) in [(0u64, 7u8), (8, 1), (12, 1), (16, 1), (57, 255)] {
+        let bad = stream.clone()
+        bad[at] = to
+        let t = Types {}
+        assert t.take_records(bad) is .None && !t.ready
+    }
+}
+
+/// El archivo en el que van: las páginas de la corriente, las últimas primero, con otras en medio.
+fn paged(stream: Vec<u8>, page: u64) -> Vec<u8> {
+    let n = pages_for(stream.len(), page)
+    // La lista de corrientes: tres, de las que la primera está vacía y la segunda se quitó.
+    let list: Vec<u8> = []
+    for k in [3u64, 0, 0xffff_ffff, stream.len()] { put_number(mut list, k, 4) }
+    let lists = pages_for(16 + n * 4, page)
+    let first = 4 + lists
+    for k in 0..n { put_number(mut list, first + (n - 1 - k) * 2, 4) }
+    let out: Vec<u8> = []
+    for i in 0..PDB_SAYS.len() { out.push(PDB_SAYS.byte(i)) }
+    for b in PDB_ENDS { out.push(b) }
+    for k in [page, 1, first + n * 2, list.len(), 0, 3] { put_number(mut out, k, 4) }
+    pad(mut out, page * 3 - out.len())
+    for k in 0..lists { put_number(mut out, 4 + k, 4) }
+    pad(mut out, page * 4 - out.len())
+    out.append_move(list)
+    pad(mut out, page * first - out.len())
+    for k in 0..n {
+        let from = (n - 1 - k) * page
+        for i in from..std.num.min<u64>(from + page, stream.len()) { out.push(stream[i]) }
+        pad(mut out, page * (first + k * 2 + 2) - out.len())
+    }
+    out
+}
+
+test "pdb: los tipos se leen del archivo de al lado del programa, estén donde estén sus páginas" {
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let many = sample_ledger()
+        // Bastantes para que sus páginas sean muchas.
+        for k in 0..400 {
+            let f = many.fields([("field${k}", k)], 0)
+            let _ = many.record("Type${k}", k + 8, 1, f, ".?AUType${k}@b0@@")
+        }
+        let beside = t.join("bat.v2.pdb")?
+        for page in [512u64, 4096] {
+            std.sys.Fs.write(beside, paged(many.stream(), page))?
+            for name in ["bat.v2.exe", "bat.v2.EXE", "bat.v2"] {
+                let types = types_beside(t.join(name)?)
+                assert types.ready && !types.denies("Type399", 407, [("field399", 399)], []) && types.denies("Type399", 407, [("field398", 399)], []) && !types.denies("Bat", 32, [("name", 0), ("age", 24)], [])
+            }
+        }
+        // Ninguno a su lado, o cortado, o que es otra cosa.
+        assert !types_beside(t.join("wasp.exe")?).ready && !types_beside("").ready && !types_beside("ñu").ready
+        let whole = paged(sample_ledger().stream(), 512)
+        for len in [0u64, 10, 55, 56, 600, 1540, 2060, whole.len() - 924] {
+            std.sys.Fs.write(beside, whole[0..len].to_vec())?
+            assert !types_beside(t.join("bat.v2.exe")?).ready
+        }
+        // Esté mal el número que esté, al principio o en sus listas, leerlo no hace daño.
+        for at in 0..2068u64 {
+            if (at >= 56 && at < 1536) || (at >= 1540 && at < 2048) { continue }
+            for to in [0u8, 1, 127, 255] {
+                let bad = whole.clone()
+                bad[at] = to
+                std.sys.Fs.write(beside, bad)?
+                let types = types_beside(t.join("bat.v2.exe")?)
+                assert !types.ready || !types.denies("Bat", 32, [("name", 0), ("age", 24)], [])
+            }
+        }
+    }
+}
+
+test "pdb: digan lo que digan las fichas, leerlas no hace daño" (seed: u64) {
+    verify.property(seed: seed, trials: 400) { mut tape =>
+        let stream = sample_ledger().stream()
+        for _ in 0..tape.pick(6) + 1 { stream[tape.pick(stream.len())] = tape.pick(256).to_u8() }
+        if tape.pick(4) == 0 { stream.truncate(tape.pick(stream.len() + 1)) }
+        let t = Types {}
+        let followed = t.take_records(stream) is .Some(_)
+        let _ = (t.denies("Bat", 32, [("name", 0), ("age", 24)], []), t.mentions("tuple", 1, []), t.items("Bat") is .Some(_))
+        followed == t.ready
+    }
+}
