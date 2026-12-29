@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// That the colours follow the ones of the system if that was chosen, and what is asked of the bus of Linux and made
+/// of what it answers.
+namespace ide
+
+/// What the bus sends: a message of `kind` with `member`, that answers the question `answers`, and `body` in it.
+fn from_bus(kind: u8, member: str, answers: u32, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    let fields = std.bytes.Bytes.new()
+    if !member.is_empty() {
+        for b in [3u8, 1u8, 0x73u8, 0u8] { fields.push_byte(b) }
+        bus_words(mut fields, member)
+        bus_pad(mut fields, 8)
+    }
+    for b in [5u8, 1u8, 0x75u8, 0u8] { fields.push_byte(b) }
+    bus_number(mut fields, answers)
+    let out = std.bytes.Bytes.new()
+    for b in [0x6cu8, kind, 1u8, 1u8] { out.push_byte(b) }
+    bus_number(mut out, body.len().to_u32())
+    bus_number(mut out, 77)
+    bus_number(mut out, fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    bus_pad(mut out, 8)
+    out.push_bytes(body.view_of())
+    out
+}
+
+/// A number, wrapped `times`.
+fn wrapped(mut out: std.bytes.Bytes, n: u32, times: u64) {
+    for i in 0..times { for b in [1u8, if i + 1 == times { 0x75u8 } else { 0x76u8 }, 0u8] { out.push_byte(b) } }
+    bus_number(mut out, n)
+}
+
+fn answer_of(n: u32, times: u64 = 2) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    wrapped(mut body, n, times)
+    from_bus(2, "", ASKED, body)
+}
+
+fn change_of(place: str, name: str, n: u32) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    bus_words(mut body, place)
+    bus_words(mut body, name)
+    wrapped(mut body, n, 1)
+    from_bus(4, "SettingChanged", 0, body)
+}
+
+test "daylight: a message to the bus is as the bus wants it" {
+    let m = bus_message(2, "a.b", "/p", "a.c", "Go", ["xyz"])
+    let hex = std.enc.hex_str(m.view_of())
+    // By hand: the head; the path; the interface; the member; who it is for; what it carries; and the text it carries.
+    let want: Vec<str> = ["6c010001080000000200000047000000", "01016f00020000002f70000000000000", "0201730003000000612e630000000000", "0301730002000000476f000000000000", "0601730003000000612e620000000000", "0801670001730000", "0300000078797a00"]
+    assert hex == std.text.join(want, "")
+    assert message_size(m.view_of()) == .Some(m.len())
+}
+
+test "daylight: what the bus answers is read, and what is not for it is let go" {
+    for n in 0..4u32 { for times in 1..4u64 { assert colours_in(answer_of(n, times).view_of()) == .Some(.Some(n == 1)) } }
+    assert colours_in(change_of(LOOKS, SCHEME, 1).view_of()) == .Some(.Some(true)) && colours_in(change_of(LOOKS, SCHEME, 2).view_of()) == .Some(.Some(false))
+    assert colours_in(change_of(LOOKS, "accent-color", 1).view_of()) is .None && colours_in(change_of("org.gnome", SCHEME, 1).view_of()) is .None
+    // That there is no portal, and the answer to another question.
+    assert colours_in(from_bus(3, "", ASKED, std.bytes.Bytes.new()).view_of()) == .Some(.None)
+    assert colours_in(from_bus(3, "", 2, std.bytes.Bytes.new()).view_of()) is .None && colours_in(from_bus(2, "", 1, std.bytes.Bytes.new()).view_of()) is .None
+    // In pieces, whatever they are, it is the same.
+    let all = std.bytes.Bytes.new()
+    all.push_str("DATA\r\nOK 1234deadbeef\r\n")
+    for m in [from_bus(2, "", 1, std.bytes.Bytes.new()), from_bus(2, "", 2, std.bytes.Bytes.new()), answer_of(2), change_of(LOOKS, SCHEME, 1)] { all.push_bytes(m.view_of()) }
+    for size in [1u64, 2, 7, 16, 61, 1000] {
+        let b = Bus {}
+        let at: u64 = 0
+        while at < all.len() {
+            let to = std.num.min<u64>(at + size, all.len())
+            b.back.push_bytes(all.view_range(at, to))
+            assert b.understand()
+            at = to
+        }
+        assert b.open && b.dark == .Some(true) && b.back.len() == 0
+    }
+}
+
+test "daylight: whatever comes from the bus, it does no harm" {
+    let rng = std.rand.seeded(5)
+    let good = std.bytes.Bytes.new()
+    good.push_str("OK 1\r\n")
+    good.push_bytes(answer_of(1).view_of())
+    good.push_bytes(change_of(LOOKS, SCHEME, 2).view_of())
+    for _ in 0..20000 {
+        let bytes: Vec<u8> = []
+        for i in 0..good.len() { bytes.push(good.view_of()[i]) }
+        for _ in 0..1 + rng.below(4) { let at = 6 + rng.below(bytes.len() - 6); bytes[at] = rng.below(256).to_u8() }
+        bytes.truncate(1 + rng.below(bytes.len()))
+        let b = Bus {}
+        b.back.push_bytes(bytes)
+        let _ = b.understand()
+    }
+    for line in ["REJECTED EXTERNAL\r\n", "HTTP/1.1 200\r\n\r\n", "OK 1\r\nBBBBBBBBBBBBBBBBBBBB"] {
+        let b = Bus {}
+        b.back.push_str(line)
+        assert !b.understand()
+    }
+}
+
+test "daylight: where the bus is" {
+    assert bus_path("unix:path=/run/user/1000/bus,guid=12", "") == .Some("/run/user/1000/bus")
+    assert bus_path("tcp:host=x;unix:abstract=/tmp/a,guid=1;unix:guid=2,path=/tmp/a%20b", "/run") == .Some("/tmp/a b")
+    assert bus_path("", "/run/user/7") == .Some("/run/user/7/bus") && bus_path("", "") is .None && bus_path("unix:path=bus", "/run") is .None && bus_path("unix:path=/a%zz", "") is .None
+}
+
+test "daylight: the window has the colours of the system only if that was chosen" {
+    let app = App { tree: Tree { root: "/none" } }
+    app.set_knob(.Shade, 2, AREA)
+    // Until it is known, it is as Fleam always was.
+    assert app.follows && app.shade is .Dark && !app.take_sky(.None) && app.shade is .Dark
+    assert app.take_sky(.Some(false)) && app.shade is .Light && !app.take_sky(.Some(false))
+    // That it does not say it for a while changes nothing.
+    assert !app.take_sky(.None) && app.shade is .Light
+    assert app.tastes() == Tastes { follows: true } && Memory { tastes: app.tastes() }.text().contains("\ncolours system\n")
+    assert Memory.read(Memory { tastes: app.tastes() }.text()).tastes == Tastes { follows: true }
+    assert Knob.Shade.now(app.tastes()) == .Some(2)
+    // Chosen again, it is as it was the last time it was known.
+    app.set_knob(.Shade, 0, AREA)
+    assert app.shade is .Dark && app.tastes() == Tastes {}
+    app.set_knob(.Shade, 2, AREA)
+    assert app.shade is .Light && app.take_sky(.Some(true)) && app.shade is .Dark
+    app.set_knob(.Shade, 1, AREA)
+    assert app.tastes() == Tastes { shade: .Light }
+}
+
+/// Looks at the bus until `done`, for at most five seconds.
+fn bus_says(mut b: Bus, done: Bus -> bool from { done }) -> bool needs { std.sys.Clock, std.sys.Env, std.os.Libc } {
+    for _ in 0..2500 {
+        if !b.hear() { return false }
+        if done(b) { return true }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "daylight: a real bus understands what it is told, and tells what changes" {
+    if !std.os.linux() { return }
+    provide { std.sys.Host, std.os.Libc } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("bus")?
+        let run = (try std.sys.spawn_io(std.sys.Command { program: "dbus-daemon", args: ["--session", "--nofork", "--nosyslog", "--address=unix:path=${path}"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 }, std.sys.SpawnOptions.piped())).ok()
+        // Not every Linux has one.
+        let .Some(daemon) = move run else { return }
+        let b = Bus {}
+        for _ in 0..500 {
+            b.call(path)
+            if b.line is .Some(_) { break }
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        assert b.line is .Some(_)
+        // There is no portal there: it says so, which is the answer, and goes on listening.
+        assert bus_says(mut b) { b => b.told }
+        assert b.dark is .None
+        for (number, dark) in [("1", true), ("2", false), ("1", true), ("0", false)] {
+            let sent = (try std.sys.Process.run_status(std.sys.Command { program: "dbus-send", args: ["--bus=unix:path=${path}", "--type=signal", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings.SettingChanged", "string:${LOOKS}", "string:${SCHEME}", "variant:uint32:${number}"], cwd: "", stdout: .Null, stderr: .Null, timeout_ns: 0 })).is_ok()
+            assert sent && bus_says(mut b) { b => b.dark == .Some(dark) }
+        }
+        // When the bus goes, it is not there any more.
+        std.sys.IoChild.abort(move daemon)
+        assert !bus_says(mut b) { _b => false } && b.line is .None && b.dark is .None
+    }
+}

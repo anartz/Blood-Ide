@@ -1,0 +1,276 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Whether the system is dark or light, for the colours of the window to follow it if that is what was chosen.
+///
+/// Windows and macOS say so when they are asked. On Linux each desktop has its own way, and all of them tell it to
+/// their portal, which is a program that is asked through the bus of the session, D-Bus: the little of it that is
+/// needed is here. The bus is never waited for, nor is what comes from it trusted to be well made.
+namespace ide
+
+/// How often the system is asked, and how long after the bus could not be had it is tried again.
+const DAY_NS: u64 = 1000000000
+const NO_BUS_NS: u64 = 30000000000
+/// While the answer to the first question is on its way: the portal may have to be started for it.
+const DAWN_NS: u64 = 100000000
+/// How long the window waits for it before it is drawn for the first time, so that it does not change at once.
+const DAWN_MS: u64 = 150
+/// A message of the bus over this size is not one of those that are waited for.
+const MOST_BUS: u64 = 1048576
+
+/// What is known of the colours of the system.
+pub struct Daylight {
+    dark: Option<bool> = .None
+    /// When it has to be looked at again.
+    wake: Option<u64> = .None
+    priv bus: Bus = Bus {}
+}
+
+/// The conversation with the bus. `line` is its descriptor, while there is one.
+/// `asked` is whether it has been spoken to ever, and `told` whether it has answered since the last time.
+pub struct Bus { line: Option<i32> = .None, open: bool = false, back: std.bytes.Bytes = std.bytes.Bytes.new(), dark: Option<bool> = .None, asked: bool = false, told: bool = false }
+
+/// The colours are the ones of the system from now on, or they are not. Returns whether they have changed.
+pub fn follow_system(mut app: App, now: u64) -> bool needs { Native, std.sys.Env, std.sys.Clock, std.os.Libc } {
+    if !app.follows { app.sky.wake = .None; return false }
+    if app.sky.wake is .Some(at) && at > now { return false }
+    let wait = DAY_NS
+    let dark = if std.os.linux() {
+        let first = app.sky.wake is .None && !app.sky.bus.asked
+        let alive = app.sky.bus.look()
+        for _ in 0..DAWN_MS {
+            if !first || !alive || app.sky.bus.told { break }
+            std.sys.Clock.sleep(std.time.millis(1))
+            alive = app.sky.bus.look()
+        }
+        if !alive { wait = NO_BUS_NS } else if !app.sky.bus.told { wait = DAWN_NS }
+        app.sky.bus.dark
+    } else { Native.dark() }
+    app.sky.wake = .Some(now + wait)
+    app.take_sky(dark)
+}
+
+/// The system says that it is dark, or that it is not. Returns whether the colours have changed.
+fn App.take_sky(mut app: App, dark: Option<bool>) -> bool {
+    if dark is .Some(_) { app.sky.dark = dark }
+    // One that does not say it has Fleam as it always was.
+    let shade: Shade = if app.sky.dark ?? true { .Dark } else { .Light }
+    if shade == app.shade { return false }
+    app.shade = shade
+    true
+}
+
+// ---- The bus ----
+
+/// Where the bus of the session is: its address lists places, `unix:path=/run/user/1000/bus,guid=…;…`.
+fn bus_path(address: str, runtime: str) -> Option<str> {
+    for place in address.split(";") {
+        if !place.starts_with("unix:") { continue }
+        for part in place[5..place.len()].clone().split(",") {
+            if !part.starts_with("path=") { continue }
+            let path = ""
+            std.url.decode_segment(part[5..part.len()], mut path) catch { std.Malformed { .. } => continue }
+            if path.starts_with("/") && !path.contains("\0") { return .Some(move path) }
+        }
+    }
+    if address.is_empty() && runtime.starts_with("/") { .Some("${runtime}/bus") } else { .None }
+}
+
+/// Reads what the bus has said, and speaks to it first if that has not been done. Returns whether it is there.
+pub fn Bus.look(mut b: Bus) -> bool needs { std.sys.Env, std.os.Libc } {
+    if std.os.target() is .Linux {
+        if b.line is .None {
+            let .Some(path) = bus_path(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "", std.sys.Env.var("XDG_RUNTIME_DIR") ?? "") else { return false }
+            b.call(path)
+        }
+        b.hear()
+    } else { false }
+}
+
+/// Speaks to the bus that is at `path`: who it is, and what it wants to know, now and whenever it changes.
+fn Bus.call(mut b: Bus, path: str) needs { std.os.Libc } {
+    b.back.clear()
+    b.open = false
+    b.asked = true
+    let raw = std.os.into_raw(std.os.unix_connect(path) catch { std.os.Errno { .. } => return })
+    b.line = .Some(raw)
+    // F_SETFL: what is not there yet is not waited for.
+    let _ = std.os.Libc.fcntl(raw, 4i32, std.os.O_NONBLOCK) ?? 0i32
+    let out = std.bytes.Bytes.new()
+    // The bus knows by itself who is at the other side.
+    out.push_str("\0AUTH EXTERNAL\r\nDATA\r\nBEGIN\r\n")
+    out.push_bytes(bus_message(1, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "Hello", []).view_of())
+    out.push_bytes(bus_message(2, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", ["type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged'"]).view_of())
+    out.push_bytes(bus_message(ASKED, "org.freedesktop.portal.Desktop", "/org/freedesktop/portal/desktop", "org.freedesktop.portal.Settings", "Read", [LOOKS, SCHEME]).view_of())
+    let n = try { std.os.Libc.write(raw, out.view_of())? } catch { std.os.Errno { .. } => 0i64 }
+    if n.to_u64() != out.len() { b.hang_up() }
+}
+
+/// The number of the question about the colours, and what they are called.
+const ASKED: u32 = 3
+const LOOKS: str = "org.freedesktop.appearance"
+const SCHEME: str = "color-scheme"
+
+fn Bus.hang_up(mut b: Bus) needs { std.os.Libc } {
+    if std.mem.take(mut b.line) is .Some(raw) { std.os.close_quiet(std.os.from_raw(raw)) }
+    b.back.clear()
+    b.dark = .None
+    b.told = false
+}
+
+/// Takes what has come. Returns whether the bus is still there.
+fn Bus.hear(mut b: Bus) -> bool needs { std.os.Libc } {
+    let .Some(raw) = b.line else { return false }
+    let piece = std.bytes.Bytes.zeroed(4096)
+    for _ in 0..64 {
+        let n = try { std.os.Libc.read(raw, mut piece.slice_mut(0, 4096))? } catch { e => { if e.code == std.os.EAGAIN || e.code == std.os.EINTR { break }; 0i64 } }
+        if n <= 0i64 { b.hang_up(); return false }
+        b.back.push_bytes(piece.view_range(0, n.to_u64()))
+    }
+    if !b.understand() { b.hang_up(); return false }
+    true
+}
+
+/// Reads the whole messages there are. Returns false if this is not a bus that can be spoken to.
+fn Bus.understand(mut b: Bus) -> bool {
+    while !b.open {
+        // Before the messages, it says in lines of text whether it lets it in.
+        let end = std.bytes.find(b.back.view_of(), 0, b.back.len(), "\r\n")
+        if end == b.back.len() { return end < 4096 }
+        let line = std.text.from_utf8_lossy(b.back.view_range(0, end))
+        b.back.consume(end + 2)
+        if line.starts_with("OK") { b.open = true } else if !line.starts_with("DATA") { return false }
+    }
+    loop {
+        let size = message_size(b.back.view_of()) ?? 0
+        if size == 0 { return b.back.len() < 16 }
+        if size > MOST_BUS { return false }
+        if size > b.back.len() { return true }
+        if colours_in(b.back.view_range(0, size)) is .Some(dark) { b.dark = dark; b.told = true }
+        b.back.consume(size)
+    }
+}
+
+// ---- Its messages ----
+
+fn bus_pad(mut out: std.bytes.Bytes, to: u64) { while out.len() % to != 0 { out.push_byte(0u8) } }
+
+fn bus_number(mut out: std.bytes.Bytes, n: u32) {
+    bus_pad(mut out, 4)
+    for i in 0..4u32 { out.push_byte(((n >> (i * 8)) & 0xff).to_u8()) }
+}
+
+fn bus_words(mut out: std.bytes.Bytes, text: str) {
+    bus_number(mut out, text.len().to_u32())
+    out.push_str(text)
+    out.push_byte(0u8)
+}
+
+/// A call to something in the bus, with texts for it.
+fn bus_message(serial: u32, to: str, path: str, face: str, member: str, given: Vec<str>) -> std.bytes.Bytes {
+    let body = std.bytes.Bytes.new()
+    for text in given { bus_words(mut body, text) }
+    let fields = std.bytes.Bytes.new()
+    let named: Vec<(u8, str, str)> = [(1u8, "o", path.clone()), (2u8, "s", face.clone()), (3u8, "s", member.clone()), (6u8, "s", to.clone())]
+    for (code, kind, text) in named {
+        bus_pad(mut fields, 8)
+        fields.push_byte(code)
+        fields.push_byte(1u8)
+        fields.push_str(kind)
+        fields.push_byte(0u8)
+        bus_words(mut fields, text)
+    }
+    if given.len() > 0 {
+        bus_pad(mut fields, 8)
+        for b in [8u8, 1u8, 0x67u8, 0u8, given.len().to_u8()] { fields.push_byte(b) }
+        for _ in given { fields.push_byte(0x73u8) }
+        fields.push_byte(0u8)
+    }
+    let out = std.bytes.Bytes.new()
+    // In which order its numbers are, that it is a call, and which version of the protocol.
+    for b in [0x6cu8, 1u8, 0u8, 1u8] { out.push_byte(b) }
+    bus_number(mut out, body.len().to_u32())
+    bus_number(mut out, serial)
+    bus_number(mut out, fields.len().to_u32())
+    out.push_bytes(fields.view_of())
+    bus_pad(mut out, 8)
+    out.push_bytes(body.view_of())
+    out
+}
+
+fn number_in(bytes: [u8], at: u64) -> Option<u32> {
+    if at + 4 > bytes.len() { return .None }
+    .Some(bytes[at].to_u32() | (bytes[at + 1].to_u32() << 8) | (bytes[at + 2].to_u32() << 16) | (bytes[at + 3].to_u32() << 24))
+}
+
+/// How long the message that begins there is, if enough of it has come to know, and it is one.
+fn message_size(bytes: [u8]) -> Option<u64> {
+    if bytes.len() < 16 || bytes[0] != 'l' || bytes[3] != 1u8 { return .None }
+    let (body, fields) = ((number_in(bytes, 4) ?? 0).to_u64(), (number_in(bytes, 12) ?? 0).to_u64())
+    .Some((16 + fields + 7) / 8 * 8 + body)
+}
+
+fn next_number(bytes: [u8], mut at: u64) -> Option<u32> {
+    let from = (at + 3) / 4 * 4
+    let n = number_in(bytes, from)?
+    at = from + 4
+    .Some(n)
+}
+
+fn next_words(bytes: [u8], mut at: u64) -> Option<str> {
+    let n = (next_number(bytes, mut at)?).to_u64()
+    if n > MOST_BUS || at + n + 1 > bytes.len() { return .None }
+    let text = std.text.from_utf8_lossy(bytes[at..at + n])
+    at += n + 1
+    .Some(move text)
+}
+
+/// The letters that say of which kind what comes next is.
+fn next_kind(bytes: [u8], mut at: u64) -> Option<str> {
+    if at >= bytes.len() { return .None }
+    let n = bytes[at].to_u64()
+    if at + n + 2 > bytes.len() { return .None }
+    let text = std.text.from_utf8_lossy(bytes[at + 1..at + 1 + n])
+    at += n + 2
+    .Some(move text)
+}
+
+/// If a whole message is the answer to the question about the colours, or says that they have changed: whether they are
+/// dark, or nothing if it does not know.
+fn colours_in(bytes: [u8]) -> Option<Option<bool>> {
+    let kind = bytes[1]
+    let end = 16 + (number_in(bytes, 12) ?? 0).to_u64()
+    let body = (end + 7) / 8 * 8
+    if end > bytes.len() || body > bytes.len() { return .None }
+    let (member, answers) = ("", 0u32)
+    let at: u64 = 16
+    while at < end {
+        at = (at + 7) / 8 * 8
+        if at >= end { break }
+        let code = bytes[at]
+        at += 1
+        let sort = next_kind(bytes, mut at)?
+        if sort == "s" || sort == "o" {
+            let text = next_words(bytes, mut at)?
+            if code == 3u8 { member = move text }
+        } else if sort == "g" { let _ = next_kind(bytes, mut at)? } else if sort == "u" {
+            let n = next_number(bytes, mut at)?
+            if code == 5u8 { answers = n }
+        } else { return .None }
+    }
+    let inside = bytes[body..bytes.len()]
+    let from: u64 = 0
+    // That there is no portal is an answer too.
+    if kind == 3u8 && answers == ASKED { return .Some(.None) }
+    if kind == 4u8 && member == "SettingChanged" {
+        if next_words(inside, mut from)? != LOOKS || next_words(inside, mut from)? != SCHEME { return .None }
+    } else if !(kind == 2u8 && answers == ASKED) { return .None }
+    // It comes wrapped, and by some twice.
+    for _ in 0..4 {
+        let sort = next_kind(inside, mut from)?
+        if sort == "v" { continue }
+        if sort != "u" { return .None }
+        // One means dark. Two means light, and none in particular too: it is what the light ones say.
+        return .Some(.Some(next_number(inside, mut from)? == 1u32))
+    }
+    .None
+}
