@@ -104,6 +104,11 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Shift+K | Delete the lines |
 | Ctrl+Enter, Ctrl+Shift+Enter | A new line under this one, or over it |
 | Ctrl+M | Go to the bracket that goes with the one at the cursor |
+| Ctrl+D | Select the name at the cursor; again, also the next one like it, with a cursor there too |
+| Ctrl+Shift+L | The same with all of them |
+| Ctrl+Shift+↑, Ctrl+Shift+↓, or Alt and a click | One more cursor (⌥⌘↑ and ⌥⌘↓ on a Mac). Esc leaves only one |
+| Ctrl+E, or a click on its arrow | Fold the block of code the cursor is in, or unfold it |
+| Ctrl+Shift+E | Fold everything, or unfold it |
 | Ctrl++, Ctrl+-, Ctrl+0 | A bigger letter for the code, a smaller one, and the usual one. Also Ctrl and the wheel |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
@@ -165,11 +170,16 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Brackets and quotes close by themselves as you open them, unless there is something right after. Writing
   the one that closes goes past it, erasing takes both if there is nothing inside, and with text selected
   they go around it.
+- With several cursors, what you write, erase, copy or do with whole lines is done at each of them, and
+  Ctrl+Z undoes it at once. What was copied at several is pasted one at each, if there are as many.
+- A block that is folded goes with its line when you move it, copy it or delete it, and opens by itself when
+  the cursor has to be inside. Its sign is red if there is an error in it. Fleam does not remember what was
+  folded once the file is closed.
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
-- The settings (Ctrl+,) have the light and dark colours, the size of the letter, the language, and whether
-  errors and suggestions show by themselves. Fleam remembers them.
+- The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of the letter, the
+  language, and whether errors and suggestions show by themselves. Fleam remembers them.
 - “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
@@ -193,6 +203,8 @@ Each one has its own account and its own terms, and that is between you and it.
   and passes you its questions with the command or the file whole.
 - Some do things without asking, unless they are told otherwise. If it says in which mode it works, Fleam shows it, and
   you can choose another one there: at the bottom right of the column.
+- When it starts, the conversations you had with it in that folder are listed, if it keeps them: click one to go
+  on with it. Claude Agent does.
 - What you write to it while it starts, or while it is at something, goes as soon as it can be told.
 - What it writes through Fleam stays inside the open folder, and Fleam asks you first for what could make
   something run by itself, like hidden files. “Changes” lists all of it, and puts back one file or
@@ -206,8 +218,9 @@ Each one has its own account and its own terms, and that is between you and it.
 - Go to definitions inside Blood's library: Blood's language server does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name.
 - Debug the tests, change a variable, or stop only when something is true.
-- Show in the debugger the variable of a `for` that goes through texts or structures, or what is inside an
-  `Option` or an `enum`: Blood does not describe them to debuggers yet.
+- Show in the debugger the variable of a `for` that goes through texts or structures: Blood does not describe
+  it to debuggers yet. Nor what is inside an `Option` or an enum that has itself inside, or a type of Blood's
+  library that Fleam does not know.
 - Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
   It says so.
 - Open a list of your own structures in the debugger of Windows: it says how many it has.
@@ -228,6 +241,8 @@ The IDE's code is in `ide/`:
 | `buffer.blood` | Text, cursor, selection, undo |
 | `edits.blood` | Whole lines, comments and pairs of brackets |
 | `pairs.blood` | Brackets and quotes that close by themselves |
+| `carets.blood` | Several cursors at once |
+| `folds.blood` | Blocks of code that are folded |
 | `jump.blood` | Going to a file, a line or a name by writing it |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |
@@ -257,9 +272,11 @@ The IDE's code is in `ide/`:
 | `given.blood` | The arguments of the program, and what is typed for it |
 | `terminal.blood` | The terminal of the program that is debugged |
 | `watching.blood` | The debugger in the window |
+| `insides.blood` | What is inside an `Option`, a `Result` or an enum, which Blood does not describe to debuggers |
 | `halves.blood` | The code in two halves |
 | `settings.blood` | The settings, and what each one changes |
 | `shades.blood` | The dark and the light colours |
+| `daylight.blood` | Whether the system is light or dark |
 | `trials.blood` | The mark of each test, and running one alone |
 | `commits.blood` | What a file was at the last commit, read from git's own files |
 | `compare.blood` | Which lines change from one text to another |
@@ -269,6 +286,7 @@ The IDE's code is in `ide/`:
 | `assistant.blood` | The program of an assistant: finding it, starting it, ending it |
 | `errands.blood` | What an assistant asks to be done with the files, and putting it back |
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
+| `grid.blood` | The tables that the assistant writes |
 | `app.blood` | Window state and appearance |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
