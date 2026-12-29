@@ -223,7 +223,7 @@ Each one has its own account and its own terms, and that is between you and it.
   library that Fleam does not know.
 - Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
   It says so.
-- Open a list of your own structures in the debugger of Windows: it says how many it has.
+- Open a list of your own structures, of enums or of `Option`s in the debugger of Windows: it says how many it has.
 
 ## Development
 
