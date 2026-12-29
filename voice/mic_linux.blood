@@ -12,39 +12,103 @@ pub struct PulseShape { format: i32, rate: u32, channels: u8 }
 @repr(C) @derive(Copy)
 pub struct PulseRoom { most: u32, target: u32, before: u32, least: u32, piece: u32 }
 
+/// What the library has, by the shape of what it takes and gives: `f` is each function.
 pub extern service Pulse {
     fn load(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
     fn find(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
-    @indirect fn connect(f: u64, server: u64, name: std.ffi.CStr, way: i32, device: u64, what: std.ffi.CStr, shape: PulseShape, map: u64, room: PulseRoom, mut error: i32) -> u64
-    @indirect fn read(f: u64, from: u64, @ptr mut to: [i16], bytes: u64, mut error: i32) -> i32
-    @indirect fn free(f: u64, from: u64)
+    @indirect fn make(f: u64) -> u64
+    @indirect fn part(f: u64, of: u64) -> u64
+    @indirect fn state(f: u64, of: u64) -> i32
+    @indirect fn end(f: u64, what: u64)
+    @indirect fn turn(f: u64, turns: u64, micros: i32) -> i32
+    @indirect fn call(f: u64, turns: u64, name: std.ffi.CStr) -> u64
+    @indirect fn connect(f: u64, server: u64, name: u64, flags: u32, spawn: u64) -> i32
+    @indirect fn line(f: u64, server: u64, name: std.ffi.CStr, shape: PulseShape, map: u64) -> u64
+    @indirect fn record(f: u64, line: u64, device: u64, room: PulseRoom, flags: u32) -> i32
+    @indirect fn peek(f: u64, line: u64, mut at: u64, mut bytes: u64) -> i32
 }
 
-fn pulse_open() -> Mic needs { Pulse } fails { Deaf } {
+fn pulse(name: std.ffi.CStr) -> u64 needs { Pulse } { Pulse.find(Pulse.load(c"libpulse.so.0", 2i32), name) }
+
+/// Lets the library do what it has to, for a twentieth of a second at most.
+fn pulse_turn(m: Mic) -> bool needs { Pulse } {
+    Pulse.turn(pulse(c"pa_mainloop_prepare"), m.room, 50000i32) >= 0i32 && Pulse.state(pulse(c"pa_mainloop_poll"), m.room) >= 0i32 && Pulse.state(pulse(c"pa_mainloop_dispatch"), m.room) >= 0i32
+}
+
+/// In a computer without a microphone, or left without it, the system gives what its loudspeakers play.
+fn is_echo(device: str) -> bool { device.is_empty() || device.ends_with(".monitor") }
+
+/// What it is hearing through.
+fn pulse_device(m: Mic) -> str needs { Pulse, std.Unsafe } {
+    let at = Pulse.part(pulse(c"pa_stream_get_device_name"), m.line)
+    if at == 0 { return "" }
+    let name: Vec<u8> = []
+    let from = std.ffi.Ptr.from_raw<u8>(at)
+    while name.len() < 512 && from.read_at(name.len()) != 0u8 { name.push(from.read_at(name.len())) }
+    std.text.from_utf8_lossy(name.view_of())
+}
+
+fn pulse_open() -> Mic needs { Pulse, std.Unsafe, std.sys.Clock } fails { Deaf } {
     if std.os.target() is .Linux {
-        let lib = Pulse.load(c"libpulse-simple.so.0", 2i32)
-        if lib == 0 { fail .NoLibrary }
-        let opener = Pulse.find(lib, c"pa_simple_new")
-        if opener == 0 || Pulse.find(lib, c"pa_simple_read") == 0 { fail .NoLibrary }
-        let error = 0i32
-        // Numbers of 16 bits, and to be recorded, in pieces as short as what is asked for.
-        let any = 0xffffffffu32
-        let line = Pulse.connect(opener, 0, c"Fleam", 2i32, 0, c"Voice", PulseShape { format: 3, rate: RATE.to_u32(), channels: 1 }, 0, PulseRoom { most: any, target: any, before: any, least: any, piece: (SIP * 2).to_u32() }, mut error)
-        if line == 0 { fail .NoMicrophone }
-        Mic { line, room: lib }
+        if pulse(c"pa_mainloop_new") == 0 { fail .NoLibrary }
+        let m = Mic { line: 0, room: Pulse.make(pulse(c"pa_mainloop_new")) }
+        m.next = Pulse.call(pulse(c"pa_context_new"), Pulse.part(pulse(c"pa_mainloop_get_api"), m.room), c"Fleam")
+        if !pulse_begin(mut m) { pulse_close(m); fail .NoMicrophone }
+        m
     } else { fail .NoLibrary }
 }
 
-fn pulse_hear(m: Mic, mut out: Vec<i16>) -> bool needs { Pulse } {
+fn pulse_begin(mut m: Mic) -> bool needs { Pulse, std.Unsafe, std.sys.Clock } {
+    if Pulse.connect(pulse(c"pa_context_connect"), m.next, 0, 0u32, 0) < 0i32 { return false }
+    let since = std.sys.Clock.now()
+    loop {
+        if std.sys.Clock.now() - since > OPENS_NS || !pulse_turn(m) { return false }
+        // 4 is that it is ready, and from there on, that it is not going to be. The same with 2, below.
+        let server = Pulse.state(pulse(c"pa_context_get_state"), m.next)
+        if server > 4i32 { return false }
+        if server < 4i32 { continue }
+        if m.line == 0 {
+            // Numbers of 16 bits, in pieces as short as what is asked for.
+            m.line = Pulse.line(pulse(c"pa_stream_new"), m.next, c"Voice", PulseShape { format: 3, rate: RATE.to_u32(), channels: 1 }, 0)
+            let any = 0xffffffffu32
+            // 0x2000: that the pieces be that short even if the system had others in mind.
+            if m.line == 0 || Pulse.record(pulse(c"pa_stream_connect_record"), m.line, 0, PulseRoom { most: any, target: any, before: any, least: any, piece: (SIP * 2).to_u32() }, 0x2000u32) < 0i32 { return false }
+        }
+        let line = Pulse.state(pulse(c"pa_stream_get_state"), m.line)
+        if line > 2i32 { return false }
+        if line == 2i32 { return !is_echo(pulse_device(m)) }
+    }
+}
+
+fn pulse_hear(m: Mic, mut out: Vec<i16>) -> bool needs { Pulse, std.Unsafe, std.sys.Clock } {
     if std.os.target() is .Linux {
-        let sip: [i16; 800] = [0i16; 800]
-        let error = 0i32
-        if Pulse.read(Pulse.find(m.room, c"pa_simple_read"), m.line, mut sip, SIP * 2, mut error) < 0i32 { return false }
-        for n in sip { out.push(n) }
+        let enough = out.len() + SIP
+        let since = std.sys.Clock.now()
+        while out.len() < enough {
+            let at = 0u64
+            let bytes = 0u64
+            // One that is unplugged may be changed by the system for another, which is fine, or for the loudspeakers.
+            if Pulse.state(pulse(c"pa_stream_get_state"), m.line) != 2i32 || is_echo(pulse_device(m)) { return false }
+            if Pulse.peek(pulse(c"pa_stream_peek"), m.line, mut at, mut bytes) < 0i32 { return false }
+            if bytes == 0 {
+                if std.sys.Clock.now() - since > GIVES_NS || !pulse_turn(m) { return false }
+                continue
+            }
+            // Without a place, it is a gap: something that did not arrive.
+            if at != 0 {
+                let from = std.ffi.Ptr.from_raw<i16>(at)
+                for i in 0..bytes / 2 { out.push(from.read_at(i)) }
+            }
+            let _ = Pulse.state(pulse(c"pa_stream_drop"), m.line)
+        }
         true
     } else { false }
 }
 
 fn pulse_close(m: Mic) needs { Pulse } {
-    if std.os.target() is .Linux { let f = Pulse.find(m.room, c"pa_simple_free"); if f != 0 { Pulse.free(f, m.line) } }
+    if std.os.target() is .Linux {
+        if m.line != 0 { let _ = Pulse.state(pulse(c"pa_stream_disconnect"), m.line); Pulse.end(pulse(c"pa_stream_unref"), m.line) }
+        if m.next != 0 { Pulse.end(pulse(c"pa_context_disconnect"), m.next); Pulse.end(pulse(c"pa_context_unref"), m.next) }
+        Pulse.end(pulse(c"pa_mainloop_free"), m.room)
+    }
 }
