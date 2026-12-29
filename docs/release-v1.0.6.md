@@ -1,7 +1,7 @@
 **Fleam Code Editor, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
 **New in 1.0.6: change your code without fear**
-- **Take code out to a function.** Select some lines, or a value in the middle of one, press Ctrl+Shift+R and give it a name. Fleam works out what the function has to be given and of what type, what it gives back, what it changes, what it `needs` and how it `fails`, and leaves the call in its place.
+- **Take code out to a function.** Select some lines, or a value in the middle of one, press Ctrl+Shift+R and give it a name. Fleam works out what the function has to be given and of what type, what it gives back, what it changes, what it `needs` and how it `fails`, and leaves the call in its place. Your breakpoints go with their line.
 - **Change the name of a field.** Shift+F2 now works with what a structure or a case of an enum has inside, in the whole project: in `p.size`, in `Dot { size: 1 }`, in patterns and in tests. And Shift+F12 finds where it is used.
 - **Blood has the last word.** Both write the result aside first and let Blood read it. If something would be wrong, or the code would not do the same, nothing changes and Fleam tells you why. Ctrl+Z undoes either at once.
 
@@ -52,7 +52,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 ## Español
 
 **Novedades de la 1.0.6: cambia tu código sin miedo**
-- **Saca código a una función.** Selecciona unas líneas, o un valor en mitad de una, pulsa Ctrl+Mayús+R y ponle nombre. Fleam averigua qué hay que darle a la función y de qué tipo, qué devuelve, qué cambia, qué necesita (`needs`) y cómo puede fallar (`fails`), y deja la llamada en su sitio.
+- **Saca código a una función.** Selecciona unas líneas, o un valor en mitad de una, pulsa Ctrl+Mayús+R y ponle nombre. Fleam averigua qué hay que darle a la función y de qué tipo, qué devuelve, qué cambia, qué necesita (`needs`) y cómo puede fallar (`fails`), y deja la llamada en su sitio. Tus puntos de parada van con su línea.
 - **Cambia el nombre de un campo.** Mayús+F2 sirve ahora para lo que una estructura o un caso de un enum lleva dentro, en todo el proyecto: en `p.size`, en `Dot { size: 1 }`, en los patrones y en los tests. Y Mayús+F12 encuentra dónde se usa.
 - **Blood tiene la última palabra.** Los dos escriben antes el resultado aparte y dejan que Blood lo lea. Si algo quedaría mal, o el código no haría lo mismo, no se cambia nada y Fleam te dice por qué. Ctrl+Z deshace cualquiera de los dos de una vez.
 
