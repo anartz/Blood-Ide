@@ -7,6 +7,8 @@
 
 **The microphone says what is wrong.** If there is none, if the system does not let Fleam use it, or if the sound of the system does not answer, it tells you which of them it is, and never waits forever. If you unplug it halfway, what you had said is written. It now uses [its own drivers](https://github.com/anartz/drivers-de-microfono-en-blood), written in Blood, that any other program in Blood can use too, under the MIT licence.
 
+**On a Mac, nothing of what a program writes is lost.** If Fleam was busy just when a program ended, the system could throw away the last thing it had written before Fleam read it. Now the program is not over until it has all been read.
+
 If you come from 1.0.4 or earlier, see [what 1.0.5 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.5.md): speaking to your assistant, with a voice that never leaves your computer. Before that, [1.0.4](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.4.md) had suggestions that know the type, and [1.0.3](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.3.md) the terminal and the commits. If it is your first Fleam, [what 1.0.0 did](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.0.md), like working with an AI assistant and the code in two halves.
 
 On a Mac it is ⌘ instead of Ctrl.
@@ -57,6 +59,8 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 - **Blood tiene la última palabra.** Los dos escriben antes el resultado aparte y dejan que Blood lo lea. Si algo quedaría mal, o el código no haría lo mismo, no se cambia nada y Fleam te dice por qué. Ctrl+Z deshace cualquiera de los dos de una vez.
 
 **El micrófono dice qué le pasa.** Si no hay ninguno, si el sistema no deja que Fleam lo use, o si el sonido del sistema no responde, te dice cuál de las tres cosas es, y nunca se queda esperando para siempre. Si lo desenchufas a medias, lo que habías dicho queda escrito. Ahora usa [sus propios drivers](https://github.com/anartz/drivers-de-microfono-en-blood), escritos en Blood, que también puede usar cualquier otro programa en Blood, con la licencia MIT.
+
+**En un Mac no se pierde nada de lo que escribe un programa.** Si Fleam estaba ocupado justo cuando un programa acababa, el sistema podía tirar lo último que había escrito antes de que Fleam lo leyera. Ahora el programa no acaba hasta que se ha leído todo.
 
 Si vienes de la 1.0.4 o una anterior, mira [lo que trajo la 1.0.5](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.5.md): hablarle a tu asistente, con una voz que no sale de tu equipo. Antes, la [1.0.4](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.4.md) trajo las sugerencias que conocen el tipo, y la [1.0.3](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.3.md) el terminal y los commits. Si es tu primer Fleam, [lo que hizo la 1.0.0](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.0.md), como trabajar con un asistente de IA y el código en dos mitades.
 

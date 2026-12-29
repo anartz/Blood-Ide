@@ -432,7 +432,7 @@ priv fn PtyGuard.close(move g: PtyGuard) { let PtyGuard {} = g }
 
 @derive(Copy)
 priv enum PtyBackend {
-    Posix { fd: i32, child_pid: i32 },
+    Posix { fd: i32, side: i32, child_pid: i32 },
     Windows { state: WinPty },
 }
 
@@ -488,8 +488,8 @@ priv fn validate_env_policy(env: EnvPolicy, program: str) fails { std.sys.IoErro
 
 priv fn posix_backend(program: str, args: [str], opts: SpawnOptions) -> PtyBackend needs { PtySys, std.sys.ProcSys } fails { std.sys.IoError } {
     if std.os.target_os() >= 2u8 { fail std.sys.io_of(std.os.ENOSYS, program) }
-    let (fd, child_pid) = posix_start(program, args, opts) catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
-    .Posix { fd, child_pid }
+    let (fd, side, child_pid) = posix_start(program, args, opts) catch { std.os.Errno { code } => fail std.sys.io_of(code, program) }
+    .Posix { fd, side, child_pid }
 }
 
 /// Spawns `program` attached to a fresh pseudo-terminal configured by `options`.
@@ -891,18 +891,23 @@ priv fn posix_reap(child_pid: i32, mode: CloseMode) -> ExitStatus needs { PtySys
     posix_end(child_pid, mode, grace) catch { std.os.Errno { .. } => .Unknown }
 }
 
+/// Closes this program's side of the terminal, and after it the other one if it has it: in that order,
+/// so that macOS does not wait for what nobody is going to read any more.
+priv fn posix_leave(fd: i32, side: i32) needs { PtySys, std.os.Libc } {
+    if fd >= 0i32 { std.os.close_quiet(move std.os.from_raw(fd)) }
+    if side >= 0i32 { posix_close(side) }
+}
+
 priv fn close_and_reap(move p: Pty, mode: CloseMode) -> ExitStatus needs { PtySys, std.os.Libc } {
     match p {
         Pty { guard, backend, reaped, .. } => {
             PtyGuard.close(move guard)
             match backend {
-                .Posix { fd, child_pid } => {
+                .Posix { fd, side, child_pid } => {
                     if std.os.target_os() >= 2u8 {
                         reaped ?? .Unknown
                     } else if reaped is .Some(status) {
-                        if fd >= 0i32 {
-                            std.os.close_quiet(move std.os.from_raw(fd))
-                        }
+                        posix_leave(fd, side)
                         status
                     } else {
                         match mode {
@@ -914,21 +919,15 @@ priv fn close_and_reap(move p: Pty, mode: CloseMode) -> ExitStatus needs { PtySy
                                 if child_pid > 1i32 {
                                     let (known, _) = posix_signal(child_pid, .Kill)
                                     let ended: Option<ExitStatus> = if known is .Some(_) { known } else { posix_struck(child_pid, FORCE_REAP_MS) }
-                                    if fd >= 0i32 {
-                                        std.os.close_quiet(move std.os.from_raw(fd))
-                                    }
+                                    posix_leave(fd, side)
                                     ended ?? posix_reap(child_pid, .Force)
                                 } else {
-                                    if fd >= 0i32 {
-                                        std.os.close_quiet(move std.os.from_raw(fd))
-                                    }
+                                    posix_leave(fd, side)
                                     .Unknown
                                 }
                             },
                             .Graceful => {
-                                if fd >= 0i32 {
-                                    std.os.close_quiet(move std.os.from_raw(fd))
-                                }
+                                posix_leave(fd, side)
                                 posix_reap(child_pid, .Graceful)
                             },
                         }

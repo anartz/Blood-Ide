@@ -806,6 +806,39 @@ test "signal after child exit (before try_wait) caches status and fails ESRCH; p
     }
 }
 
+test "what the child writes last is read, however late, and it is not over until then on macOS" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        let p: Pty = Pty.spawn("/bin/sh", ["-c", "echo the last; exit 3"], SpawnOptions {})?
+        errdefer abort_quiet(move p)
+        let fd: i32 = require_posix_fd(p)
+        let kept: i32 = match p.backend { .Posix { side, .. } => side, .Windows { .. } => -1i32 }
+        assert (kept >= 0i32) == !std.os.linux()
+        // macOS keeps it for 0.6 seconds when nobody has the other side any more.
+        for _ in 0u64..150u64 { nap_10ms() }
+        if !std.os.linux() { assert p.try_wait() is .None }
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        while p.read_within(mut buf, std.time.seconds(5i64))? > 0u64 { () }
+        assert std.text.from_utf8_lossy(buf.view_of()).contains("the last") && p.is_eof()
+        assert poll_try_wait(mut p, 300u64) == .Some(.Exited(3u32))
+        assert Pty.close(move p) == .Exited(3u32)
+        assert fd_is_closed(fd) && (kept < 0i32 || fd_is_closed(kept))
+    }
+}
+
+test "what nobody has read holds back neither close nor kill_and_close" {
+    if std.os.target_os() >= 2u8 { return () }
+    provide { PtySys, std.os.Libc, std.sys.ProcSys, std.sys.SleepSys } {
+        for kill in [true, false] {
+            let q: Pty = Pty.spawn("/bin/sh", ["-c", "echo unread; exit 0"], SpawnOptions {})?
+            for _ in 0u64..20u64 { nap_10ms() }
+            let start: u64 = std.perf.now_ns()
+            let _ = if kill { Pty.kill_and_close(move q) } else { Pty.close(move q) }
+            assert std.perf.now_ns() - start < 1_000_000_000u64
+        }
+    }
+}
+
 test "kill_and_close with unread child output returns Signaled(SIGKILL) promptly" {
     if std.os.target_os() >= 2u8 { return () }
     provide { PtySys, std.os.Libc, std.sys.ProcSys } {
