@@ -62,8 +62,8 @@ The window follows the system language: Spanish, also when it is in Catalan, Bas
 English otherwise. To choose it yourself, use the settings (Ctrl+,), or set the variable `FLEAM_LANG` to
 `en` or `es`, which goes before them.
 
-Fleam remembers your settings and, for each folder, the files that were open and where you
-were in them. Started on its own, from a menu or with a double click, it opens the last folder. All of
+Fleam remembers your settings and, for each folder, the files that were open, where you were in them and
+what you had folded. Started on its own, from a menu or with a double click, it opens the last folder. All of
 it is in one text file: `~/.local/state/fleam/memory.txt` on Linux,
 `~/Library/Application Support/Fleam/memory.txt` on a Mac and `%LOCALAPPDATA%\Fleam\memory.txt` on
 Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not to use it.
@@ -113,6 +113,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl++, Ctrl+-, Ctrl+0 | A bigger letter for the code, a smaller one, and the usual one. Also Ctrl and the wheel |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
+| A click on an address of the output, or Ctrl and a click on one of the terminal | Open it in the browser |
 | Shift+F12 | See where the name is used, in the whole project |
 | Shift+F2 | Change the name in the whole project. Ctrl+Z undoes it in every file |
 | Ctrl+Shift+R | Take what is selected out to a function of its own |
@@ -136,6 +137,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Errors are marked on the code while you write, about a second after you stop (three in a large
   project), with what is wrong next to them. You do not have to save. What F7, F8 and F5 find is
   marked too, and clicking an error in the output goes to its line.
+- An address that your program writes, like `http://localhost:8080`, opens in your browser with a click. It has
+  to start with `http://` or `https://`, or be this computer with its port, like `localhost:8080`.
 - Rest the mouse on a name to see what it is: how it is declared and what its documentation says. On
   an error, or at the end of its line, the whole text of the error shows.
 - For all this Fleam starts Blood's own language server, `blood lsp`, when the folder has a Blood
