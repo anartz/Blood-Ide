@@ -26,14 +26,14 @@ const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
 
 /// A question that waits for an answer and blocks everything else.
 @derive(Copy, Eq)
-pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep }
+pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep, Lack, Wide }
 
 @derive(Copy, Eq)
 pub enum Answer { Cancel, Save, Discard }
 
 /// What a name is being written for.
 @derive(Copy, Eq)
-pub enum Act { File, Folder, Rename, Word, Given, Extract }
+pub enum Act { File, Folder, Project, Rename, Word, Given, Extract }
 
 /// A name being written. `at` is the folder where something new goes, or what is to be renamed: of a word of the
 /// code, the word itself, which is at `spot`; and of the arguments of a program, where it is, and `name` is
@@ -168,6 +168,8 @@ pub struct App {
     out_top: u64 = 0
     out_follow: bool = true
     ask: Ask = .Nothing
+    /// Why something could not be started, while it is told.
+    lack: Lack = Lack {}
     /// A problem to report in the status bar.
     notice: str = ""
     /// A command waiting for the main loop to start it.
@@ -181,6 +183,8 @@ pub struct App {
     running: bool = false
     /// It reads what is typed for it, which waits here until it does.
     reads: bool = false
+    /// Nothing has been typed anywhere since it was started: once it asks something, the keyboard goes to it.
+    untouched: bool = false
     telling: std.bytes.Bytes = std.bytes.Bytes.new()
     /// What is typed for it is not to be seen: it is a password.
     hides: bool = false
@@ -197,6 +201,10 @@ pub struct App {
     settled: bool = false
     /// The folder picker has to be shown; the main loop does it.
     picking: bool = false
+    /// A folder that has to be opened, and the file of it to show; the main loop does it.
+    moving: Option<(str, str)> = .None
+    /// The folder of whoever uses the editor, if it is known.
+    house: str = ""
     typing: bool = false
     dragging: bool = false
     focused: bool = true
@@ -742,6 +750,11 @@ fn target(app: App) -> str {
 /// Asks for a name: for something new next to what is picked, or for what is picked itself.
 fn ask_name(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     let on = target(app)
+    if act is .Project {
+        app.naming = .Some(Naming { act, at: app.home_of_projects() })
+        cmds.focus(name_field())
+        return
+    }
     let n = Naming { act, at: on.clone() }
     if act is .Rename {
         // The open folder itself keeps its name.
@@ -762,6 +775,7 @@ fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     if n.act is .Word { finish_word(mut app, move n, mut cmds); return }
     if n.act is .Given { finish_given(mut app, move n, mut cmds); return }
     if n.act is .Extract { finish_extract(mut app, move n, mut cmds); return }
+    if n.act is .Project { finish_project(mut app, move n, mut cmds); return }
     if n.act is .Rename {
         // A tab that is still open for something that is gone would end up with the same path.
         let to = join(parent(n.at) ?? ".", n.field.value)
@@ -948,7 +962,7 @@ fn start(mut app: App, action: Action, only: Option<str> = .None) needs { std.sy
     for d in app.docs { if d.buf.dirty() { app.notice = app.lang.say("${d.name} is no longer on disk and has not been saved.", "${d.name} ya no está en el disco y no se ha guardado.") } }
     // What you see when starting the command is what gets compiled.
     resync(mut app)
-    let job = job_for(action, app.here()) catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return } }
+    let job = job_for(action, app.here()) catch { t => { app.lacking(.Some(action), t); return } }
     app.kept = .None
     if action is .Mend {
         app.kept = keep(if is_dir(job.at) { job.cwd } else { job.at })
@@ -982,6 +996,7 @@ fn start(mut app: App, action: Action, only: Option<str> = .None) needs { std.sy
     app.running = true
     app.stop = false
     app.reads = action is .Run
+    app.untouched = app.reads
 }
 
 /// Says so if something could not be copied: whoever pastes it later would get something else.
@@ -990,6 +1005,7 @@ fn App.copied(mut app: App, done: bool) {
 }
 
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    if msg is .Type { .. } | .Do { .. } | .Press { .. } | .FindWhat { .. } | .FindWith(_) | .Aid(.Typed(_)) | .Aid(.Grab { .. }) | .Git(.Write(_)) | .Shell(.Press { .. }) | .Shell(.Send(_)) | .Bug(.TypedEdit(_)) { app.untouched = false }
     // While a question is showing, the window's keyboard shortcuts do nothing.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
     // Nor does anything behind it change.
@@ -1380,6 +1396,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                     .Discard => reload(mut app, i)
                 }
                 .Sweep => { if answer is .Save { sweep_found(mut app) } }
+                .Lack => answer_lack(mut app, answer, mut cmds)
+                .Wide => answer_wide(mut app, answer, mut cmds)
             }
         }
     }
@@ -1419,7 +1437,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                     draw_tabs(app, mut v, main_w)
                     ui.kit.divider_h(mut v, "d3", app.shade.kit())
                     if finding { draw_find(app, mut v, area) }
-                    if !open { draw_empty(mut v, app.shade, edit_h, app.lang) } else if app.split is .None { draw_half(app, mut v, false, main_w, area, area.w) } else {
+                    if !open { draw_empty(app, mut v, edit_h) } else if app.split is .None { draw_half(app, mut v, false, main_w, area, area.w) } else {
                         v.row("halves", ui.Box { w: .Fill, h: .Fixed { pt: edit_h } }) { mut v =>
                             v.stack("left", ui.Box { w: .Fixed { pt: left }, h: .Fill }) { mut v => draw_half(app, mut v, false, left, app.area_of(false, left, edit_h, letter), area.w) }
                             draw_seam(mut v, app.shade, main_w)
@@ -1665,6 +1683,7 @@ fn draw_naming(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
     let title = match n.act {
         .File => l.say("New file", "Archivo nuevo")
         .Folder => l.say("New folder", "Carpeta nueva")
+        .Project => l.say("New project", "Proyecto nuevo")
         .Rename => l.say("Rename ${relative(root, n.at)}", "Renombrar ${relative(root, n.at)}")
         .Word => l.say("Change `${n.at}` in the whole project", "Cambiar `${n.at}` en todo el proyecto")
         .Given => l.say("Arguments of ${n.name}", "Argumentos de ${n.name}")
@@ -1678,6 +1697,10 @@ fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         let where = if n.at == root { short(root) } else { join(short(root), relative(root, n.at)) }
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("where", l.say("In ${where}", "En ${where}"), st)
+    }
+    if n.act is .Project {
+        let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
+        v.text("where", l.say("A folder with that name, with a small program that works, in ${n.at}", "Una carpeta con ese nombre, con un programa pequeño que ya funciona, en ${n.at}"), st)
     }
     if n.act is .Given {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
@@ -1845,12 +1868,21 @@ fn half_tabs(app: App, mut v: ui.View<Msg>, right: bool, room: f32) {
     }
 }
 
-fn draw_empty(mut v: ui.View<Msg>, hue: Shade, h: f32, l: Lang) {
+/// What there is in the middle with no file open: what can be done to begin.
+fn draw_empty(app: App, mut v: ui.View<Msg>, h: f32) {
+    let (hue, l) = (app.shade, app.lang)
     v.col("empty", ui.Box { w: .Fill, h: .Fixed { pt: h }, gap: 8.0, align: .Center, justify: .Center }) { mut v =>
         let title = label_style(mut v, hue, 0xd4d4d8u32, 15.0)
         let text = label_style(mut v, hue, 0x8b8b95u32, 13.0)
         v.text("a", l.say("No file is open", "No hay ningún archivo abierto"), title)
-        v.text("b", l.say("Pick one from the list on the left.", "Elige uno en la lista de la izquierda."), text)
+        v.text("b", if app.tree.rows.is_empty() { l.say("This folder is empty.", "Esta carpeta está vacía.") } else { l.say("Pick one from the list on the left.", "Elige uno en la lista de la izquierda.") }, text)
+        v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
+        v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.running }
+            ui.kit.button(mut v, "new", l.say("New project", "Proyecto nuevo"), kind, hue.kit(), .Name(.Project))
+            if PICKER { ui.kit.button(mut v, "folder", l.say("Open a folder", "Abrir una carpeta"), kind, hue.kit(), .PickFolder) }
+            if !app.parley.open { ui.kit.button(mut v, "assistant", l.say("Ask the assistant", "Pedírselo al asistente"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, hue.kit(), .Aid(.Toggle)) }
+        }
     }
 }
 
@@ -2022,7 +2054,7 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
         // The one that does not fit goes over this line: see `draw_notice`.
-        if !app.notice.is_empty() { if app.fits_below(mut v) { v.text("notice", app.notice, loud) } }
+        if !app.notice.is_empty() { if app.fits_below(mut v) { v.text("notice", app.notice, if app.notice == app.lang.copied() { quiet } else { loud }) } }
         else if app.uses is .Some(u) && u.extract is .Some(e) { v.text("notice", app.lang.say("Taking it out to `${e.name}`…", "Sacándolo a `${e.name}`…"), quiet) }
         else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, app.shade, 0xe6c66cu32, 11.5) }) }
         else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
@@ -2079,6 +2111,18 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             l.say("Another program has modified it since you opened it.", "Otro programa lo ha modificado desde que lo abriste."),
             l.say("Save my version", "Guardar mi versión"),
             l.say("Use the one on disk", "Usar la del disco"),
+        )
+        .Lack => (
+            app.lack.title.clone(),
+            app.lack.text.clone(),
+            if app.lack.make { l.say("Begin a program here", "Empezar un programa aquí") } else { l.say("New project", "Proyecto nuevo") },
+            if PICKER { l.say("Open another folder", "Abrir otra carpeta") } else { "" },
+        )
+        .Wide => (
+            l.say("The assistant would have all your files", "El asistente tendría todos tus archivos"),
+            l.say("The open folder is ${app.tree.root}, with everything of yours: it could read and change any of it. It is better to open only the folder of a project.", "La carpeta abierta es ${app.tree.root}, con todo lo tuyo: podría leer y cambiar cualquier cosa. Es mejor abrir solo la carpeta de un proyecto."),
+            if PICKER { l.say("Open a folder", "Abrir una carpeta") } else { l.say("New project", "Proyecto nuevo") },
+            l.say("Start it anyway", "Arrancarlo de todos modos"),
         )
         .Sweep => {
             let .Some(s) = app.search else { return }

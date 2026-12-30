@@ -5,7 +5,7 @@
 namespace ide
 
 /// The version that the assistant is told.
-pub const VERSION: str = "1.0.8"
+pub const VERSION: str = "1.0.9"
 /// Of a very long conversation, more or less this many lines are shown: the last ones.
 const MOST_TOLD_LINES: u64 = 6000
 /// Of what something it did says, at most this many lines.
@@ -72,6 +72,20 @@ pub enum Helper {
     /// Writes the name of something it can be told to do.
     Trick(str)
     Scroll { top: u64, follow: bool }
+    /// The mouse on the conversation: pressed, moved with the button down, and up again. `line` is the one it is on, for
+    /// a click that has selected nothing.
+    Grab { at: Perch, clicks: u32, extend: bool, cols: u64 }
+    Pull { to: Perch, top: u64 }
+    Release { line: Option<u64>, area: Area }
+    /// Selects all of it, copies what is selected and selects nothing.
+    Grasp(u64)
+    CopyClasp
+    Loosen
+    /// Writes in what is being written to it, from wherever the keyboard is in its column.
+    Paste
+    Typed(str)
+    /// Takes away one of the texts that were pasted.
+    Unpaste(u64)
     /// A click on a line of the conversation.
     Pick { line: u64, area: Area }
     /// Shows what it has changed, or the conversation.
@@ -95,11 +109,15 @@ pub struct Parley {
     look: bool = false
     /// The line to be started, as soon as the one there was has ended. And that one has to end.
     start: Option<str> = .None
+    /// One that has not been started because of the folder that is open, until that is answered.
+    wary: str = ""
     parting: bool = false
     /// Why the last one could not be started.
     trouble: str = ""
     other: ui.TextField = ui.TextField {}
     field: ui.TextField = ui.TextField {}
+    /// The texts with more than one line that were pasted, which go after what is written.
+    pasted: Vec<str> = []
     with: bool = true
     pleas: Vec<Plea> = []
     /// What it has asked for and has not been seen to yet.
@@ -114,6 +132,14 @@ pub struct Parley {
     drawn: Option<u64> = .None
     top: u64 = 0
     follow: bool = true
+    /// What is selected of it.
+    clasp: Option<Clasp> = .None
+    /// The files that it has just made or changed, with the line where, to be shown as soon as they can be. And those
+    /// that are open only for that.
+    fresh: Vec<(str, u64)> = []
+    /// What there was in the folder while it works, to know what it changes with commands.
+    sifted: Option<Sifted> = .None
+    guests: Vec<str> = []
     /// All the conversations of before are in view, and not only the last ones. And what day it is, to tell how old
     /// they are: nanoseconds from 1970.
     all_pasts: bool = false
@@ -137,7 +163,15 @@ fn Parley.reclaim(mut p: Parley) {
     let c = move chat
     let text = std.mem.take(mut c.unsaid)
     p.chat = .Some(move c)
-    if !text.is_empty() { p.field.set(if p.field.value.trim().is_empty() { move text } else { "${text} ${p.field.value}" }) }
+    if text.is_empty() { return }
+    // Only one line of it can go back there: the rest does as what is pasted.
+    let (line, rest) = if (try std.text.find(text, "\n")) is .Ok(end) { (text[0..end].trim().clone(), text[end..text.len()].trim().clone()) } else { (text.clone(), "") }
+    if !rest.is_empty() {
+        let all: Vec<str> = [rest.clone()]
+        all.append_move(std.mem.take(mut p.pasted))
+        p.pasted = move all
+    }
+    p.field.set(if p.field.value.trim().is_empty() { move line } else { "${line} ${p.field.value}" })
 }
 
 /// Ends the conversation. What it had asked for is of no use any more.
@@ -158,6 +192,9 @@ fn Parley.part(mut p: Parley) {
     p.drawn = .None
     p.lines.clear()
     p.leads.clear()
+    p.clasp = .None
+    p.fresh.clear()
+    p.sifted = .None
     p.look = true
 }
 
@@ -206,6 +243,8 @@ pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.
     if !aide.running && std.mem.take(mut app.parley.start) is .Some(line) {
         news = true
         let why = begin_with(mut aide, line, app.tree.root, now)
+        let brief = brief_of(aide.blood)
+        app.with_chat { mut c => c.brief = brief.clone() }
         if why is .Some(t) {
             app.parley.part()
             app.parley.trouble = app.lang.say(t.en, t.es)
@@ -215,6 +254,7 @@ pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.
     if app.parley.start is .None {
         if std.mem.take(mut app.parley.chat) is .Some(c) {
             let chat = move c
+            if chat.at_work() && app.parley.sifted is .None { app.parley.sifted = .Some(Sifted { since: app.parley.today, files: versions(app.tree.root) }) }
             let before = chat.rev
             let alive = chat.mood is .Over || aide.carry(mut chat, now)
             let wishes = chat.read()
@@ -228,10 +268,14 @@ pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.
             let changed = chat.rev != before
             app.parley.chat = .Some(move chat)
             for w in move wishes { app.parley.todo.push(move w) }
-            if stirred { resync(mut app) }
-            if see_to(mut app, now) || changed || stirred { news = true }
+            let resting = if app.parley.chat is .Some(k) { !k.at_work() } else { true }
+            let made = if stirred || resting { sift(mut app) } else { false }
+            if resting { app.parley.sifted = .None }
+            if stirred || made { resync(mut app) }
+            if see_to(mut app, now) || changed || stirred || made { news = true }
         }
     }
+    if show_fresh(mut app) { news = true }
     app.parley.wake = aide.wake()
     if news { app.parley.retell(app.tree.root) }
     news
@@ -239,7 +283,14 @@ pub fn converse(mut app: App, mut aide: Aide, now: u64) -> bool needs { std.sys.
 
 /// Starts the one of a line. Returns why it could not, if it could not.
 fn begin_with(mut aide: Aide, line: str, root: str, now: u64) -> Option<Trouble> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let s = start_for(line, helper_folders()) catch { t => return .Some(move t) }
+    let folders = helper_folders()
+    if blood_folder(aide.blood) is .Some(own) {
+        folders.retain { f => f != own }
+        let all: Vec<str> = [own]
+        all.append_move(move folders)
+        folders = move all
+    }
+    let s = start_for(line, folders) catch { t => return .Some(move t) }
     aide.start(s, root, now) catch { std.sys.IoError { kind, .. } => return .Some(Trouble { en: "Could not start ${s.program}: ${io_text(kind, .En)}.", es: "No se ha podido arrancar ${s.program}: ${io_text(kind, .Es)}." }) }
     .None
 }
@@ -281,7 +332,16 @@ fn see_to(mut app: App, now: u64) -> bool needs { std.sys.Fs } {
                 news = true
             }
             .Near { path } => e.near(root, path)
-            .Changed { feat, swaps } => { e.told(root, feat, swaps); news = true }
+            .Changed { feat, swaps } => {
+                e.told(root, feat, swaps)
+                for s in swaps {
+                    let p = place_for(s.path, root) catch { Refused { .. } => continue }
+                    let now_ = load(p.path) catch { Trouble { .. } => continue }
+                    let line = line_changed(now_, s.old, s.new)
+                    app.parley.present(p, line)
+                }
+                news = true
+            }
             .Read { id, path, from, lines } => {
                 if !c.waits_for(id) { continue }
                 let text = read_for(app, mut e, root, path, from, lines) catch { Refused { why, code } => { c.refuse(id, why.en, code); continue } }
@@ -312,6 +372,8 @@ fn see_to(mut app: App, now: u64) -> bool needs { std.sys.Fs } {
 
 fn write_and_tell(mut app: App, mut c: Chat, mut e: Errands, id: str, path: str, text: str) needs { std.sys.Fs } {
     let root = c.root.clone()
+    let place = try place_for(path, root)
+    let was: Option<str> = if place is .Ok(p) { now_says(app, p.path) catch { Refused { .. } => .None } } else { .None }
     write_for(mut app, mut e, root, path, text) catch {
         Refused { why, code } => {
             c.refuse(id, why.en, code)
@@ -319,6 +381,7 @@ fn write_and_tell(mut app: App, mut c: Chat, mut e: Errands, id: str, path: str,
             return
         }
     }
+    if place is .Ok(p) { app.parley.present(p, line_changed(text, was, text)) }
     c.written(id)
 }
 
@@ -345,7 +408,8 @@ pub fn on_helper(mut app: App, move what: Helper, mut cmds: ui.Cmds<Msg>) needs 
         .ChooseOther => { let line = app.parley.other.value.clone(); begin_talk(mut app, line, mut cmds) }
         .OtherEdit(change) => { let _ = app.parley.other.apply_change(change) }
         .Part => { app.parley.part(); app.parley.changes = false }
-        .Again => { let line = app.parley.command.clone(); begin_talk(mut app, line, mut cmds) }
+        // Whoever goes on with it in this folder has already said that it may.
+        .Again => { let line = app.parley.command.clone(); if !line.trim().is_empty() { start_talk(mut app, line, mut cmds) } }
         .Enter(door) => { app.with_chat { mut c => c.enter(door) }; write_to_it(mut app, mut cmds) }
         .Edit(change) => { let _ = app.parley.field.apply_change(change) }
         .Say => {
@@ -371,7 +435,30 @@ pub fn on_helper(mut app: App, move what: Helper, mut cmds: ui.Cmds<Msg>) needs 
         .Scroll { top, follow } => {
             app.parley.top = top
             app.parley.follow = follow
+            // Whoever moves it says where it stays.
+            if std.mem.take(mut app.parley.clasp) is .Some(held) { let c = move held; c.follow = false; app.parley.clasp = .Some(move c) }
         }
+        .Grab { at, clicks, extend, cols } => { app.notice = ""; app.typing = false; app.parley.grab(at, clicks, extend, cols) }
+        .Pull { to, top } => app.parley.pull(to, top)
+        .Release { line, area } => {
+            // The hand may move a little while it clicks on what does something.
+            let does_it = if line is .Some(i) { i < app.parley.lines.len() && app.parley.lines[i].tone is .Leads | .Copies } else { false }
+            let little = if app.parley.clasp is .Some(c) { visual(c.text, c.text.len()) <= 1 } else { true }
+            if app.parley.release() { if does_it && little { app.parley.loosen() } else { return } }
+            // It was only a click: it does what the line does, and the keyboard goes to where it is written to.
+            write_to_it(mut app, mut cmds)
+            if line is .Some(i) { pick_line(mut app, i, area, mut cmds) }
+        }
+        .Grasp(cols) => app.parley.grasp(cols)
+        .CopyClasp => copy_clasp(mut app)
+        .Loosen => { app.parley.loosen(); write_to_it(mut app, mut cmds) }
+        .Paste => { paste_to_it(mut app); write_to_it(mut app, mut cmds) }
+        .Typed(text) => {
+            if !app.parley.on() || !app.parley.pleas.is_empty() { return }
+            let _ = app.parley.field.paste(text)
+            write_to_it(mut app, mut cmds)
+        }
+        .Unpaste(i) => { if i < app.parley.pasted.len() { let _ = (try app.parley.pasted.remove(i)).ok() }; write_to_it(mut app, mut cmds) }
         .Pick { line, area } => pick_line(mut app, line, area, mut cmds)
         .Changes(shown) => {
             app.parley.changes = shown
@@ -410,6 +497,11 @@ fn begin_talk(mut app: App, line: str, mut cmds: ui.Cmds<Msg>) {
     if line.trim().is_empty() { return }
     // What it is not possible to read as a line is told here, with nothing ended for it.
     if arguments_in(line) is .None { app.parley.trouble = app.lang.say("There is a quote that is not closed.", "Hay unas comillas sin cerrar."); return }
+    if app.wide_open() { ask_wide(mut app, line); return }
+    start_talk(mut app, line, mut cmds)
+}
+
+fn start_talk(mut app: App, line: str, mut cmds: ui.Cmds<Msg>) {
     let root = app.tree.root.clone()
     app.parley.begin(line, root, app.lang)
     write_to_it(mut app, mut cmds)
@@ -429,12 +521,14 @@ pub fn App.going(app: App) -> Option<About> {
 }
 
 fn say_it(mut app: App) {
-    let text = app.parley.field.value.clone()
+    let text = app.parley.message()
     let with: Vec<About> = if app.going() is .Some(a) { [a] } else { [] }
     let said = false
     app.with_chat { mut c => said = c.say(text, move with) }
     if !said { return }
     app.parley.field = ui.TextField {}
+    app.parley.pasted.clear()
+    app.parley.clasp = .None
     app.parley.follow = true
     app.parley.changes = false
 }
@@ -478,10 +572,19 @@ const YES: str = "yes"
 /// Goes where a line of the conversation leads, or copies the code that is under it.
 fn pick_line(mut app: App, line: u64, area: Area, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     if line >= app.parley.lines.len() { return }
+    let copies = app.parley.lines[line].tone is .Copies
     if app.parley.lines[line].lead is .Some(i) {
         let (path, at) = (app.parley.leads[i].0.clone(), app.parley.leads[i].1)
         // It is the assistant who says what path it is.
         let p = place_for(path, app.tree.root) catch { Refused { why, .. } => { app.notice = app.lang.say(why.en, why.es); return } }
+        if copies {
+            // As it is now, whole, and not only what there is room to tell.
+            let text = now_says(app, p.path) catch { Refused { why, .. } => { app.notice = app.lang.say(why.en, why.es); return } }
+            let .Some(code) = text else { app.notice = app.lang.say("${p.name} is no longer there.", "${p.name} ya no está."); return }
+            app.copied(ui.engine.host_clipboard_write(app.host, code))
+            if app.notice.is_empty() { app.notice = app.lang.say("The code is copied.", "El código está copiado.") }
+            return
+        }
         if go_to(mut app, Bookmark { path: p.path.clone(), at: Pos { line: at, col: 0 } }, area, false) { focus_editor(mut app, mut cmds) }
         return
     }
@@ -538,7 +641,7 @@ fn same_words(a: str, b: str) -> bool {
 
 /// What there is to read before letting it do something: what it says that it is, the command and the files, whole.
 fn told_of_feat(d: Feat, choices: Vec<Choice>, root: str, l: Lang) -> Vec<Uttered> {
-    let t = Telling { root: root.clone(), l }
+    let t = Telling { root: root.clone(), l, asks: true }
     t.add(l.say("It asks whether it may:", "Pregunta si puede:"), .Head)
     // Many give the command itself as the name of what they do: once is enough.
     if !d.title.is_empty() && !same_words(d.title, d.command) { t.each(d.title, .Plain) }
@@ -559,7 +662,7 @@ fn told_of_feat(d: Feat, choices: Vec<Choice>, root: str, l: Lang) -> Vec<Uttere
 /// And before letting the editor write for it in a file that is not like the others.
 fn told_of_file(app: App, p: Located, text: str, root: str) -> Vec<Uttered> needs { std.sys.Fs } {
     let l = app.lang
-    let t = Telling { root: root.clone(), l }
+    let t = Telling { root: root.clone(), l, asks: true }
     t.add(l.say("It wants to write in a file that may change how other programs work:", "Quiere escribir en un archivo que puede cambiar cómo funcionan otros programas:"), .Head)
     let before = now_says(app, p.path) catch { Refused { .. } => { t.add(t.named(p.path), .Leads); return t.lines } }
     t.change(rewrite_of(p.path, before, text))
@@ -598,6 +701,7 @@ fn Parley.retell(mut p: Parley, root: str) {
         .Ready => {
             if c.parts.is_empty() {
                 t.quiet(c.lang.say("${name} is ready. Tell it what you need.", "${name} está listo. Dile lo que necesitas."))
+                if !c.brief.is_empty() { t.quiet(c.lang.say("It will be told that this is an editor for Blood, and where Blood is.", "Se le dirá que este es un editor de Blood, y dónde está Blood.")) }
                 // Whether it will ask or not depends on it, and it is good to know before telling it anything.
                 if c.works_in() is .Some((mode, about)) {
                     t.gap()
@@ -620,6 +724,7 @@ fn Parley.retell(mut p: Parley, root: str) {
     let Telling { lines, leads, .. } = move t
     p.lines = move lines
     p.leads = move leads
+    p.check_clasp()
 }
 
 /// How long ago something was, more or less. Both in nanoseconds from 1970.
@@ -652,7 +757,8 @@ fn Telling.bygones(mut t: Telling, all: Vec<Bygone>, whole: bool, now: i64) {
 }
 
 /// The lines, while they are put together.
-struct Telling { root: str, l: Lang, lines: Vec<Uttered> = [], leads: Vec<(str, u64)> = [] }
+/// `asks`, they are of a question, where a click does nothing.
+struct Telling { root: str, l: Lang, lines: Vec<Uttered> = [], leads: Vec<(str, u64)> = [], asks: bool = false }
 
 fn Telling.add(mut t: Telling, text: str, tone: Tone) { t.lines.push(Uttered { text: text.clone(), tone }) }
 
@@ -902,6 +1008,7 @@ fn Telling.feat(mut t: Telling, d: Feat) {
 
 fn Telling.change(mut t: Telling, r: Rewrite) {
     t.leading(r.path, .None, if r.fresh { if r.came == 1 { t.l.say("  new, 1 line", "  nuevo, 1 línea") } else { t.l.say("  new, ${r.came} lines", "  nuevo, ${r.came} líneas") } } else { "  +${r.came} −${r.gone}" })
+    if r.fresh && !t.asks { t.lines.push(Uttered { text: t.l.say("  Copy the code", "  Copiar el código"), tone: .Copies, lead: .Some(t.leads.len() - 1) }) }
     for (fate, text) in r.lines {
         match fate {
             .Stays => t.quiet("    ${text}")
