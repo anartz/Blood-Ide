@@ -10,6 +10,7 @@
 
 **Put right**
 - On Windows, `Prepare.cmd` no longer touches what you already have, adds the C++ part to the Visual Studio that you have, and says clearly at the end if something is missing and how to get it.
+- When a project cannot be read, Fleam always says so, also if the reason reaches it in two pieces. It was very rarely lost.
 
 If you come from 1.0.7 or earlier, see [what 1.0.8 brought](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.8.md): the addresses of your program open in your browser, and the voice knows the names of your code. Before that, [1.0.7](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.7.md) had Blood 0.0.28 and TLS 1.3 for your programs, [1.0.6](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.6.md) took code out to a function and changed the name of a field, with Blood having the last word, [1.0.5](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.5.md) let you speak to your assistant, with a voice that never leaves your computer, [1.0.4](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.4.md) had suggestions that know the type, and [1.0.3](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.3.md) the terminal and the commits. If it is your first Fleam, [what 1.0.0 did](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.0.md), like working with an AI assistant and the code in two halves.
 
@@ -65,6 +66,7 @@ Extract it and start with `README.txt`. The programs have no digital signature, 
 
 **Corregido**
 - En Windows, el archivo `.cmd` que prepara el equipo ya no toca lo que tienes, añade la parte de C++ al Visual Studio que tengas, y al final dice claramente si falta algo y cómo conseguirlo.
+- Cuando un proyecto no se puede leer, Fleam lo dice siempre, también si el motivo le llega en dos trozos. Muy rara vez se perdía.
 
 Si vienes de la 1.0.7 o una anterior, mira [lo que trajo la 1.0.8](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.8.md): las direcciones de tu programa se abren en tu navegador, y la voz conoce los nombres de tu código. Antes, la [1.0.7](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.7.md) trajo Blood 0.0.28 y TLS 1.3 para tus programas, la [1.0.6](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.6.md) sacaba código a una función y cambiaba el nombre de un campo, con Blood teniendo la última palabra, la [1.0.5](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.5.md) te dejó hablarle a tu asistente, con una voz que no sale de tu equipo, la [1.0.4](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.4.md) trajo las sugerencias que conocen el tipo, y la [1.0.3](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.3.md) el terminal y los commits. Si es tu primer Fleam, [lo que hizo la 1.0.0](https://github.com/anartz/Blood-Ide/blob/main/docs/release-v1.0.0.md), como trabajar con un asistente de IA y el código en dos mitades.
 
