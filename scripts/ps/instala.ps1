@@ -10,7 +10,7 @@
   if (-not (Test-Path "$dir\fleam.exe")) { throw 'Fleam could not be extracted.' }
   Remove-Item $zip
   $link = (New-Object -ComObject WScript.Shell).CreateShortcut([Environment]::GetFolderPath('Programs') + '\Fleam.lnk')
-  $link.TargetPath = "$dir\fleam.exe"; $link.WorkingDirectory = $env:USERPROFILE; $link.Save()
-  Start-Process "$dir\fleam.exe"
+  $link.TargetPath = "$dir\fleam.exe"; $link.WorkingDirectory = $dir; $link.Save()
+  Start-Process "$dir\fleam.exe" -WorkingDirectory $dir
   'Done: Fleam is in the Start menu.'
 }
