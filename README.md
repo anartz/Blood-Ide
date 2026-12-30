@@ -53,7 +53,7 @@ blood build ide.main -o fleam            # setup.sh prints the exact command at 
 ./fleam path/to/your/project
 ```
 
-`setup.sh` installs system packages with `apt`, and Blood 0.0.26 in `~/.blood`. That official compiler
+`setup.sh` installs system packages with `apt`, and Blood 0.0.28 in `~/.blood`. That official compiler
 needs a processor from 2013 or later; for an older one, use the ready-made package, which has its own.
 
 ## Using it
