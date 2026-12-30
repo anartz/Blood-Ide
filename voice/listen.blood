@@ -12,6 +12,8 @@ const SIP: u64 = 800
 const GIVES_MS: u64 = 100
 /// Esto es lo más que se oye de una vez: dos minutos.
 const MOST: u64 = 1920000
+/// El modelo toma de una vez esto: medio minuto.
+const PIECE: u64 = 480000
 /// Por debajo de esto no hablaba nadie: una centésima de lo más que puede dar un micrófono.
 const HUSH: f32 = 0.01
 
@@ -86,8 +88,25 @@ fn record(over: std.sync.Atomic<bool>) -> Vec<i16> needs { std.sys.Stdio, mic.Mi
     heard
 }
 
-/// Lo que se dijo en lo que se ha oído, con el modelo de una carpeta.
-fn words(heard: [i16], dir: str, lang: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
+/// Cómo tiene que escribir el modelo: en el idioma `lang`, después de `before`.
+fn how(lang: str, before: str) -> phonema.TranscribeOptions {
+    phonema.TranscribeOptions { lang: lang.clone(), translate_to_en: false, timestamps: false, max_tokens: 0, audio_ctx: 0, dynamic_audio_ctx: true, before: before.clone() }
+}
+
+/// Lo que se dijo en un trozo, y su idioma. Si tiene algo que suena como alguno de los nombres, lo vuelve a escribir
+/// quien los conoce.
+fn piece_words(model: phonema.WhisperModel, piece: [f32], lang: str, names: [Name]) -> (str, str) needs { std.tasks.Tasks } fails { phonema.Error } {
+    let sound = phonema.hear_par(model, piece, how(lang, ""))
+    let (first, tongue) = phonema.write_par(model, sound, how(lang, ""))?
+    let told = alike(names, first)
+    if told.is_empty() { return (first, tongue) }
+    // Escribe como lo que toma por dicho antes: con los nombres en la forma del código juntaría otras palabras.
+    let (again, _) = phonema.write_par(model, sound, how(tongue, " ${std.text.join(told, ", ")}."))?
+    (if is_better(spoken(again), spoken(first), told) { again } else { first }, tongue)
+}
+
+/// Lo que se dijo en lo que se ha oído, con el modelo de una carpeta y los nombres del código, uno por línea.
+fn words(heard: [i16], dir: str, lang: str, names: str) -> str needs { std.sys.Fs, std.tasks.Tasks } fails { Fault } {
     // Un sistema que no le deja oír le da silencio, y no dice nada.
     let still = for n in heard { if n != 0i16 { break false } } else { true }
     if still { fail .Mute }
@@ -97,37 +116,48 @@ fn words(heard: [i16], dir: str, lang: str) -> str needs { std.sys.Fs, std.tasks
     if top < HUSH { return "" }
     let bytes = std.sys.Fs.read(model_path(dir)) catch { _ => fail .NoModel }
     let model = phonema.load_model(move bytes) catch { _ => fail .NoModel }
-    let how = phonema.TranscribeOptions { lang: lang.clone(), translate_to_en: false, timestamps: false, max_tokens: 0, audio_ctx: 0, dynamic_audio_ctx: true }
-    let r = phonema.transcribe_par(model, waves(heard), how) catch { _ => fail .NoModel }
-    spoken(r.text)
+    let all = waves(heard)
+    let known = names_of(names)
+    let out: Vec<str> = []
+    // El idioma del primer trozo es el de los demás.
+    let tongue = lang.clone()
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.num.min<u64>(at + PIECE, all.len())
+        let (text, found) = piece_words(model, all[at..end], tongue, known) catch { _ => fail .NoModel }
+        tongue = found
+        let said = spoken(text)
+        if !said.is_empty() { out.push(move said) }
+        at = end
+    }
+    std.text.join(out, " ")
 }
 
-/// Espera a que se acabe la entrada.
-fn wait_end() needs { std.sys.Stdio } {
-    let scrap = std.bytes.Bytes.new()
+/// Espera a que se acabe la entrada, y devuelve lo que ha llegado: los nombres del código, uno por línea.
+fn wait_end() -> str needs { std.sys.Stdio } {
+    let all = std.bytes.Bytes.new()
     loop {
-        scrap.clear()
-        let n = std.sys.Stdio.read_in(mut scrap) catch { std.sys.IoError { .. } => return }
-        if n == 0 { return }
+        let n = std.sys.Stdio.read_in(mut all) catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return std.text.from_utf8_lossy(all.view_of()) }
     }
 }
 
-/// El programa que escucha: `dir` es donde está el modelo, y `lang` el idioma, o `auto`.
+/// El programa que escucha: `dir` es donde está el modelo, y `lang` el idioma, o `auto`. Los nombres del código llegan
+/// por su entrada, y que se acabe es la señal de terminar.
 pub fn listen(dir: str, lang: str) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mic.Mic } {
     let over = std.sync.Atomic.new(false)
-    let out: Said = .Nothing
     scope {
-        let end = fork { wait_end(); over.store(true, .Release) }
-        out = match try heard_words(over, dir, lang) { .Ok(t) => .Text(t), .Err(f) => .Failed(f) }
-        say(out)
-        let _ = end.join()
+        let end = fork { let names = wait_end(); over.store(true, .Release); names }
+        match try record(over) {
+            .Err(f) => { say(.Failed(f)); let _ = end.join() }
+            .Ok(heard) => {
+                // Si no se le dijo que terminara, quien lo arrancó cierra su entrada cuando se entera de esto.
+                say(.Busy)
+                let names = if end.join() is .Ok(n) { n } else { "" }
+                say(match try words(heard, dir, lang, names) { .Ok(t) => .Text(t), .Err(f) => .Failed(f) })
+            }
+        }
     }
-}
-
-fn heard_words(over: std.sync.Atomic<bool>, dir: str, lang: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, mic.Mic } fails { Fault } {
-    let heard = record(over)?
-    say(.Busy)
-    words(heard, dir, lang)?
 }
 
 /// El programa que trae el modelo a una carpeta.

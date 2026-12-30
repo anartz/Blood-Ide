@@ -63,8 +63,8 @@ La ventana sale en el idioma del sistema: español, también si está en catalá
 inglés en los demás casos. Para elegirlo tú, usa los ajustes (Ctrl+,), o da a la variable `FLEAM_LANG` el
 valor `es` o `en`, que va antes que ellos.
 
-Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos y por dónde
-ibas en ellos. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
+Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos, por dónde ibas en ellos y lo que
+tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
 Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
 `~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
 Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
@@ -114,6 +114,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
+| Un clic en una dirección de la salida, o Ctrl y un clic en una del terminal | Abrirla en el navegador |
 | Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
 | Mayús+F2 | Cambiar el nombre en todo el proyecto. Ctrl+Z lo deshace en todos los archivos |
 | Ctrl+Mayús+R | Sacar lo seleccionado a una función aparte |
@@ -137,6 +138,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Los errores se marcan sobre el código mientras escribes, más o menos un segundo después de parar (tres
   en un proyecto grande), con lo que falla al lado. No hace falta guardar. También se marca lo que
   encuentran F7, F8 y F5, y al hacer clic en un error de la salida se va a su línea.
+- Una dirección que escriba tu programa, como `http://localhost:8080`, se abre en tu navegador con un clic. Tiene que
+  empezar por `http://` o `https://`, o ser este equipo con su puerto, como `localhost:8080`.
 - Deja el ratón sobre un nombre para ver qué es: cómo se declara y qué dice su documentación. Sobre un
   error, o al final de su línea, sale el texto entero del error.
 - Para todo esto Fleam arranca el servidor de lenguaje del propio Blood, `blood lsp`, cuando en la
@@ -275,6 +278,8 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 - La primera vez pide descargar la voz, 87 MB. Si no la usas nunca, Fleam no trae nada.
 - Sabe solo en qué idioma hablas, de los 99 que conoce la voz. Se le dan mejor los más hablados.
 - Solo escucha mientras el micrófono está rojo, dos minutos seguidos como mucho. Al cerrar la columna termina.
+- Se le dicen los nombres de tu código, hasta 5.000 y primero los de la carpeta en la que estás: lo que suena como
+  `find_step` o `FindStep` se escribe «find step», como lo dices. Algunos todavía los escribe mal.
 - En Linux oye por PulseAudio o PipeWire. En un Mac, el sistema te pregunta una vez si Fleam puede.
 
 ## Lo que aún no hace

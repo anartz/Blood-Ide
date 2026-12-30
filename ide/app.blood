@@ -102,7 +102,8 @@ pub enum Msg {
     /// Mueve lo que hay entre las dos.
     Seam { share: f32 }
     OutScroll { top: u64, follow: bool }
-    OutPick(u64)
+    /// Una pulsación en una línea de la salida, a tantas celdas del byte en que empieza la fila.
+    OutPick { line: u64, from: u64 = 0, cell: u64 = 0 }
     OutCopy
     Window(bool)
     Quit
@@ -135,6 +136,8 @@ pub enum Msg {
     /// Busca en toda la carpeta, o de nuevo solo en el archivo abierto.
     FindIn { everywhere: bool, swap: bool }
     SearchTick
+    /// El aviso ya se ha leído.
+    Noted
     /// Deshace el último cambio en muchos archivos, o lo rehace.
     TurnSweep
     HitPick { i: u64, area: Area }
@@ -169,6 +172,9 @@ pub struct App {
     notice: str = ""
     /// Una orden pendiente de que el bucle principal la lance.
     job: Option<Job> = .None
+    /// Una dirección que se ha pulsado, para que la abra el bucle principal, y los navegadores que se han arrancado.
+    address: Option<str> = .None
+    visits: Vec<Visit> = []
     /// La carpeta de la última orden: las rutas de sus errores empiezan ahí. Y de qué paquete era, o archivo.
     cwd: str = ""
     ran: str = ""
@@ -233,6 +239,8 @@ pub struct App {
     jump: Option<Jump> = .None
     /// Los puntos de parada de los archivos que no tienen pestaña.
     stops: Vec<Stops> = []
+    /// Lo que había plegado en ellos.
+    folded: Vec<Folded> = []
     /// El servidor de lenguaje, hasta donde sabe la ventana.
     insight: Insight = Insight {}
     /// Lo último que se le preguntó y aún importa: qué es un nombre y dónde se define uno.
@@ -351,6 +359,7 @@ pub fn open_file(mut app: App, path: str, here: bool = false) -> bool needs { st
     app.active = app.docs.len() - 1
     flag_doc(mut app, app.active)
     take_stops(mut app, app.active)
+    take_folds(mut app, app.active)
     true
 }
 
@@ -360,6 +369,12 @@ fn take_stops(mut app: App, i: u64) {
     for s in move old {
         if s.path == app.docs[i].path { put_stops(mut app.docs[i].buf, s.lines) } else { app.stops.push(move s) }
     }
+}
+
+/// Pliega en un documento recién abierto lo que tenía plegado cuando se cerró.
+fn take_folds(mut app: App, i: u64) {
+    let old = std.mem.take(mut app.folded)
+    for f in move old { if f.path == app.docs[i].path { app.docs[i].buf.fold_again(f.folds) } else { app.folded.push(move f) } }
 }
 
 /// Los puntos de parada de un texto que puede tener menos líneas que cuando se pusieron.
@@ -626,6 +641,7 @@ fn drop_doc(mut app: App, i: u64) {
     app.insight.gone.push(gone.path.clone())
     app.new_history(gone.path)
     if !gone.buf.stops.is_empty() { app.stops.push(Stops { path: gone.path.clone(), lines: gone.buf.stops.clone() }) }
+    if !gone.buf.folds.is_empty() { app.folded.push(Folded { path: gone.path.clone(), folds: gone.buf.folds.clone() }) }
     settle_halves(mut app, i)
 }
 
@@ -664,7 +680,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     if app.docs[i].buf.rev == rev { return }
     app.docs[i].menu = .None
     app.docs[i].buf.flags.clear()
-    app.docs[i].top = std.f32.min(app.docs[i].top, (app.docs[i].buf.lines.len() - 1).to_f32())
+    app.docs[i].stay()
     app.docs[i].prime()
     app.find.stale = true
     drop_faults(mut app, path)
@@ -806,6 +822,7 @@ fn follow_rename(mut app: App, from: str, to: str) {
         app.sweep = .Some(move s)
     }
     for i in 0..app.stops.len() { if moved(app.stops[i].path, from, to) is .Some(next) { app.stops[i].path = move next } }
+    for i in 0..app.folded.len() { if moved(app.folded[i].path, from, to) is .Some(next) { app.folded[i].path = move next } }
     for i in 0..app.given.len() { if moved(app.given[i].at, from, to) is .Some(next) { app.given[i].at = move next } }
     app.tree.renamed(from, to)
     app.index.renamed(from, .Some(to.clone()))
@@ -833,6 +850,7 @@ fn finish_erase(mut app: App, path: str) needs { std.sys.Fs } {
         if (app.docs[i].path == path || within(app.docs[i].path, path)) && !app.docs[i].buf.dirty() { drop_doc(mut app, i) }
     }
     app.stops.retain { s => s.path != path && !within(s.path, path) }
+    app.folded.retain { f => f.path != path && !within(f.path, path) }
     app.index.renamed(path, .None)
     app.picked = ""
 }
@@ -869,6 +887,38 @@ fn search_folder(mut app: App, asked: bool) {
     }
     app.search = .Some(Search.new(app.tree.root, what, app.find.exact))
     app.show_below(true)
+}
+
+/// Pasa a la siguiente coincidencia en la carpeta, o vuelve a la anterior. Antes de que haya ninguna, se va a ella en
+/// cuanto se encuentra: mira `arrive`.
+fn App.step_found(mut app: App, down: bool, area: Area) needs { std.sys.Fs } {
+    // Lo que hay escrito aún no se ha buscado: una sola letra, por ejemplo.
+    if app.search is .None { search_folder(mut app, true) }
+    let n = if app.search is .Some(s) { s.hits.len() } else { return }
+    if n == 0 {
+        if app.still_looking() { app.find.eager = .Some((down, area)) }
+        return
+    }
+    let to = if app.hit is .Some(i) { if down { (i + 1) % n } else { (i + n - 1) % n } } else if down { 0 } else { n - 1 }
+    let _ = go_to_hit(mut app, to, area)
+    // La lista acompaña, con el resultado en el centro.
+    app.hits_top = to.saturating_sub(fit_rows(app.below) / 2)
+    app.show_below(true)
+}
+
+/// Puede haber más coincidencias de las que hay.
+fn App.still_looking(app: App) -> bool { if app.search is .Some(s) { !s.done() || s.pending } else { false } }
+
+/// Va a la primera coincidencia, o a la última, que se pidió antes de que hubiera ninguna. Devuelve si ha ido.
+pub fn arrive(mut app: App) -> bool needs { std.sys.Fs } {
+    let .Some((down, area)) = app.find.eager else { return false }
+    let looking = app.still_looking()
+    let found = if app.search is .Some(s) { !s.hits.is_empty() } else { false }
+    // Cuál es la última solo se sabe al final.
+    if looking && !(found && down) { return false }
+    app.find.eager = .None
+    if found { app.step_found(down, area) }
+    found
 }
 
 /// Abre el archivo de un resultado y lo elige allí, si sigue en su sitio.
@@ -943,7 +993,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
     // Tampoco cambia nada de lo que hay detrás.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick(_) | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick { .. } | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     // Lo que se hace en una mitad lleva la escritura a ella.
     if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
         turn_half(mut app)
@@ -964,7 +1014,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     let used = msg is .Press { x, y, area, .. } && click_card(mut app, x, y, area)
     if !looking && !used && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // La respuesta puede tardar: a nadie se le lleva a otro sitio si ya está con otra cosa.
-    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None }
+    if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None; app.find.eager = .None }
     match move msg {
         .Point { frame, x, y } => {
             app.over = .Some(Over { frame: .Some(frame) })
@@ -983,6 +1033,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             }
         }
         .Away => ()
+        .Noted => { app.notice = "" }
         .Live => {
             app.notice = ""
             // El que no pudo seguir se intenta otra vez; el que funciona se desactiva.
@@ -1154,8 +1205,13 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.out_top = top
             app.out_follow = follow
         }
-        .OutPick(line) => {
+        .OutPick { line, from, cell } => {
             if line >= app.console.lines.len() { return }
+            let text = app.console.lines[line]
+            // La línea puede ser ya otra, y más corta.
+            let start = text.floor_char_boundary(std.num.min<u64>(from, text.len()))
+            let under: Option<u64> = if start == from { byte_under(text[from..text.len()], cell) } else { .None }
+            if under is .Some(b) { if address_at(text, from + b) is .Some(url) { app.address = .Some(url); return } }
             let .Some(at) = spot(app.console.lines[line]) else { return }
             let path = if is_abs(at.path) { at.path.clone() } else { join(app.cwd, at.path) }
             if open_file(mut app, normalize(path)) {
@@ -1281,16 +1337,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .FindStep { down, area } => {
             app.find.swapped = .None
             if app.find.everywhere || app.of_name() {
-                let n = if app.search is .Some(s) { s.hits.len() } else { 0 }
-                // Lo que hay escrito aún no se ha buscado: una sola letra, por ejemplo.
-                if app.search is .None { search_folder(mut app, true) }
-                else if n > 0 {
-                    let to = if app.hit is .Some(i) { if down { (i + 1) % n } else { (i + n - 1) % n } } else if down { 0 } else { n - 1 }
-                    let _ = go_to_hit(mut app, to, area)
-                    // La lista acompaña, con el resultado en el centro.
-                    app.hits_top = to.saturating_sub(fit_rows(app.below) / 2)
-                    app.show_below(true)
-                }
+                app.step_found(down, area)
             } else if open && app.find.open { app.find.step(mut app.docs[now], down, area) }
         }
         .Swap { all, area } => {
@@ -1395,6 +1442,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         draw_jump(app, mut v, area)
         draw_tuning(app, mut v, area)
         if app.doomed is .Some(it) { draw_doomed(mut v, app.shade, it, app.tree.root, app.lang) }
+        draw_notice(app, mut v)
         draw_tip(app, mut v, cell)
     }
 }
@@ -1921,7 +1969,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: 
                 let p = rows[i]
                 let line = app.console.lines[p.line]
                 let s = Slot { y: 0.0, left: 0.0, first: 0, last: 100000, cell }
-                let _ = paint_row(mut v, line, p, (i - top).to_f32() * OUT_LINE + 4.0, s, app.shade.rgb(line_color(line)))
+                paint_told(mut v, app.shade, line, p, (i - top).to_f32() * OUT_LINE + 4.0, s)
             }
         }
     }
@@ -1935,12 +1983,31 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: 
             }
             .Down { button: .Left, .. } => {
                 let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
-                if i < count { .Send(.OutPick(rows[i].line)) } else { .Pass }
+                if i >= count { return .Pass }
+                .Send(.OutPick { line: rows[i].line, from: rows[i].from, cell: (std.f32.max(e.x - PAD, 0.0) / cell).to_u64() })
             }
             _ => .Pass
         }
     }
     if typing { draw_typed(app, mut v) }
+}
+
+/// Una fila de la salida, con las direcciones que se pueden abrir en ella distinguidas.
+fn paint_told(mut v: ui.View<Msg>, hue: Shade, line: str, p: Piece, y: f32, s: Slot) {
+    let row = Slot { y: y - (LINE - OUT_LINE) / 2.0, ..s }
+    let plain = hue.rgb(line_color(line))
+    let link = hue.rgb(0x6cb6ffu32)
+    let (at, cell) = (p.from, 0u64)
+    for a in addresses(line) {
+        let (from, to) = (std.num.max<u64>(a.from, p.from), std.num.min<u64>(a.to, p.to))
+        if from >= to { continue }
+        cell = paint_span(mut v, line, at, from, cell, row, plain)
+        let end = paint_span(mut v, line, from, to, cell, row, link)
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + cell.to_f32() * s.cell, y + OUT_LINE - 2.0, (end - cell).to_f32() * s.cell, 1.0), fill: link })
+        at = to
+        cell = end
+    }
+    let _ = paint_span(mut v, line, at, p.to, cell, row, plain)
 }
 
 fn paint_row(mut v: ui.View<Msg>, line: str, p: Piece, y: f32, s: Slot, color: ui.Color) -> u64 {
@@ -1951,19 +2018,11 @@ fn draw_status(app: App, mut v: ui.View<Msg>) {
     v.row("status", ui.Box { w: .Fill, h: .Fixed { pt: STATUS }, align: .Center, gap: 16.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
         let quiet = label_style(mut v, app.shade, 0x8b8b95u32, 11.5)
         let loud = label_style(mut v, app.shade, 0xf47067u32, 11.5)
-        if app.docs.len() > 0 {
-            let d = app.docs[app.active]
-            let col = std.text.char_count(d.buf.lines[d.buf.caret.line][0..d.buf.caret.col]) + 1
-            v.text("path", relative(app.tree.root, d.path), quiet)
-            v.text("pos", "${app.lang.say("Ln", "Lín.")} ${d.buf.caret.line + 1}, col. ${col}", quiet)
-            let carets = d.buf.caret_count()
-            if carets > 1 { v.text("carets", "${carets} ${app.lang.say("cursors", "cursores")}", quiet) }
-            if d.buf.dirty() { v.text("dirty", app.lang.say("Unsaved", "Sin guardar"), quiet) }
-            if app.letter != USUAL { v.text("letter", "${app.lang.say("Letter", "Letra")} ${app.letter.to_u64()}", quiet) }
-        }
+        for (key, text) in app.whereabouts() { v.text(key, text, quiet) }
         v.space()
         let flag: Option<u64> = if app.docs.len() > 0 { app.docs[app.active].buf.flag_at(app.docs[app.active].buf.caret.line) } else { .None }
-        if !app.notice.is_empty() { v.text("notice", app.notice, loud) }
+        // El que no cabe va por encima de esta línea: mira `draw_notice`.
+        if !app.notice.is_empty() { if app.fits_below(mut v) { v.text("notice", app.notice, loud) } }
         else if app.uses is .Some(u) && u.extract is .Some(e) { v.text("notice", app.lang.say("Taking it out to `${e.name}`…", "Sacándolo a `${e.name}`…"), quiet) }
         else if app.debugging() { v.text("standing", app.standing(), if app.watch.why is .Some(.Trap(_)) | .Some(.Signal(_)) { loud } else { label_style(mut v, app.shade, 0xe6c66cu32, 11.5) }) }
         else if app.seeking is .Some(_) && !(app.insight.state is .Ready) { v.text("notice", app.lang.say("Looking for the definition…", "Buscando la definición…"), quiet) }
@@ -1988,12 +2047,13 @@ fn live_state(l: Lang, n: Insight) -> str {
     }
 }
 
+fn live_text(l: Lang, n: Insight) -> str { "${l.say("Live errors:", "Errores al momento:")} ${live_state(l, n)}" }
+
 /// Si los errores salen al escribir. Al pulsarlo se activan o se desactivan.
 fn draw_live(mut v: ui.View<Msg>, hue: Shade, l: Lang, n: Insight, blocked: bool) {
-    let state = live_state(l, n)
     v.row("live", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
         let quiet = label_style(mut v, hue, 0x8b8b95u32, 11.5)
-        v.text("state", "${l.say("Live errors:", "Errores al momento:")} ${state}", quiet)
+        v.text("state", live_text(l, n), quiet)
         v.on_input { move e => if !blocked && e.kind is .Down { button: .Left, .. } { .Send(.Live) } else { .Pass } }
     }
 }

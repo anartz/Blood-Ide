@@ -91,6 +91,8 @@ pub struct TranscribeOptions {
     /// If true and audio_ctx == 0 (on 80-mel v1/v2 models), shrink encoder context for short audio clips.
     /// Automatically disabled on 128-mel v3 / large-v3-turbo models unless `audio_ctx` is explicitly set.
     pub dynamic_audio_ctx: bool
+    /// What is taken as said just before: the model writes as it is written there.
+    pub before: str = ""
 }
 
 pub fn TranscribeOptions.default() -> TranscribeOptions {
@@ -958,6 +960,12 @@ priv fn decode_chunk_seq(
 
     // Step 0: feed <|startoftranscript|>
     let pos: u64 = 0
+    let past = tokens_of(model, opts.before)
+    if !past.is_empty() {
+        decode_step_seq(model, cross, mut st, toks.prev, pos, false)
+        pos += 1
+        for t in past { decode_step_seq(model, cross, mut st, t, pos, false); pos += 1 }
+    }
     let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
     decode_step_seq(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
     pos += 1
@@ -1071,6 +1079,12 @@ priv fn decode_chunk_par(
     let st = init_decoder_state(model, cross.enc_ctx)
 
     let pos: u64 = 0
+    let past = tokens_of(model, opts.before)
+    if !past.is_empty() {
+        decode_step_par(model, cross, mut st, toks.prev, pos, false)
+        pos += 1
+        for t in past { decode_step_par(model, cross, mut st, t, pos, false); pos += 1 }
+    }
     let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
     decode_step_par(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
     pos += 1
@@ -1219,6 +1233,7 @@ pub fn transcribe(
             max_tokens: opts.max_tokens,
             audio_ctx: opts.audio_ctx,
             dynamic_audio_ctx: opts.dynamic_audio_ctx,
+            before: opts.before.clone(),
         }
         let decoded = decode_chunk_seq(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
         if !lang_locked {
@@ -1279,6 +1294,7 @@ pub fn transcribe_par(
             max_tokens: opts.max_tokens,
             audio_ctx: opts.audio_ctx,
             dynamic_audio_ctx: opts.dynamic_audio_ctx,
+            before: opts.before.clone(),
         }
         let decoded = decode_chunk_par(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
         if !lang_locked {
@@ -1303,6 +1319,49 @@ pub fn transcribe_par(
         detected_lang: move detected_lang,
         segments: move all_segments,
     }
+}
+
+/// A text as the model reads it: each time the longest piece it knows. At most half of what it can bear in mind.
+priv fn tokens_of(model: WhisperModel, text: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if text.is_empty() { return out }
+    let known: std.Map<str, u64> = std.Map.new()
+    let longest: u64 = 1
+    for t in 0..(if model.tokens.eot < model.file.n_vocab_tokens { model.tokens.eot } else { model.file.n_vocab_tokens }) {
+        let piece = std.text.from_utf8(model.file.vocab_bytes[model.file.vocab_offsets[t]..model.file.vocab_offsets[t + 1]].to_vec()) catch { std.Malformed { .. } => continue }
+        longest = std.num.max<u64>(longest, piece.len())
+        known.insert(piece, t)
+    }
+    let at: u64 = 0
+    while at < text.len() && out.len() < model.file.hparams.n_text_ctx / 2 - 1 {
+        let next = at + 1
+        while text.floor_char_boundary(next) != next { next += 1 }
+        let end = text.floor_char_boundary(std.num.min<u64>(at + longest, text.len()))
+        while end > at {
+            if known.contains_str(text[at..end]) { out.push(known.get_str(text[at..end]) ?? 0); next = end; break }
+            end = text.floor_char_boundary(end - 1)
+        }
+        // What it does not know is left out.
+        at = next
+    }
+    out
+}
+
+/// What was heard, before it is written: at most 30 seconds.
+pub struct Heard { priv cross: CrossKvCache, priv samples: u64 }
+
+/// Hears up to 30 seconds of 16 kHz mono f32 PCM audio, to write it once or more times.
+pub fn hear_par(model: WhisperModel, pcm16k: [f32], opts: TranscribeOptions) -> Heard needs { std.tasks.Tasks } {
+    let samples = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
+    let mel = log_mel_spectrogram(pcm16k[0..samples], model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+    let enc_ctx = compute_enc_ctx(model.file.hparams, samples, opts)
+    Heard { cross: precompute_cross_kv_par(model, encode_par(model, mel, enc_ctx), enc_ctx), samples }
+}
+
+/// Writes what was heard: the text and its language.
+pub fn write_par(model: WhisperModel, heard: Heard, opts: TranscribeOptions) -> (str, str) needs { std.tasks.Tasks } fails { Error } {
+    let done = decode_chunk_par(model, heard.cross, opts, 0, heard.samples)?
+    (join_segments_text(done.segments), done.detected_lang.clone())
 }
 
 /// Detects the spoken language of up to 30s of 16 kHz mono f32 PCM audio (sequential).
