@@ -272,6 +272,8 @@ come out where you write, to be read over and corrected, and Enter again sends t
 - The first time, it asks to download the voice, 87 MB. If you never use it, Fleam brings nothing.
 - It tells by itself which language you speak, out of the 99 that the voice knows. It is better at the most spoken ones.
 - It listens only while the microphone is red, for up to two minutes at a time. Closing the column ends it.
+- It is told the names of your code, up to 5,000 and first the ones of the folder you are in: what sounds like
+  `find_step` or `FindStep` is written “find step”, as you say it. It still gets some of them wrong.
 - On Linux it hears through PulseAudio or PipeWire. On a Mac, the system asks you once whether Fleam may.
 
 ## What it does not do yet
