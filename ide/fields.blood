@@ -84,6 +84,9 @@ struct Trail {
     looks: u64 = 0
     /// Why it cannot be another.
     fault: Option<Trouble> = .None
+    /// What Blood has said of what comes before the dot, wherever it is: that it has the field or that it does not, or
+    /// nothing if it has said both.
+    kinds: Vec<(str, Option<bool>)> = []
     /// What has it is written as JSON.
     json: bool = false
 }
@@ -195,6 +198,27 @@ fn type_before(page: Page, at: Pos) -> Option<str> {
         if best is .Some(_) { return best }
     }
     .None
+}
+
+/// What comes before a dot, without what is between brackets: the `app.docs[` of `app.docs[i].path`.
+fn chain_before(line: str, at: u64) -> str {
+    let i = at.saturating_sub(1)
+    let depth: u64 = 0
+    while i > 0 {
+        let c = line.byte(i - 1)
+        if c == ']' || c == ')' { depth += 1 } else if depth > 0 { if c == '[' || c == '(' { depth -= 1 } } else if !is_word(c) && c != '.' { break }
+        i -= 1
+    }
+    if depth > 0 || i >= line.len() || !is_word(line.byte(i)) { return "" }
+    let out = ""
+    for k in i..at - 1 {
+        let c = line.byte(k)
+        let opens = c == '[' || c == '('
+        if depth == 0 && (opens || is_word(c) || c == '.') { out.push(line[k..line.floor_char_boundary(k) + 1]) }
+        if opens { depth += 1 }
+        if c == ']' || c == ')' { depth -= 1 }
+    }
+    out
 }
 
 /// Whether what is wrong is that something has no field called so.
@@ -362,6 +386,7 @@ fn Trail.heed(mut q: Trail, i: u64, f: Flaw, what: str) -> bool {
     q.spots[k].yes = is_it
     q.spots[k].told = true
     if !(q.spots[k].way is .Dotted) { return true }
+    q.learn(k, is_it)
     // The same before the dot, in the same function, is most likely the same.
     let has = q.before_it(k)
     let home = around(q.pages[i].lines, q.spots[k].at.line).line
@@ -383,10 +408,47 @@ fn Trail.value_of(q: Trail, k: u64, long: u64) -> Pos {
     if value.line == s.at.line { Pos { line: value.line, col: s.now.col + long + value.col - label } } else { value }
 }
 
-/// What comes before the dot in one of the places, if it is a name.
+/// The last of what comes before the dot is most likely the same everywhere, but not a name on its own.
+fn Trail.learn(mut q: Trail, k: u64, has: bool) {
+    let its = last_link(q.before_it(k))
+    if its.is_empty() { return }
+    for n in 0..q.kinds.len() { if q.kinds[n].0 == its { if q.kinds[n].1 != .Some(has) { q.kinds[n].1 = .None }; return } }
+    q.kinds.push((move its, .Some(has)))
+}
+
+/// Takes for the same, in the functions where something was wrong, what Blood has said somewhere else. In the others
+/// there is nothing to change.
+fn Trail.follow(mut q: Trail, hurt: Vec<(u64, u64)>) {
+    for n in 0..q.spots.len() {
+        let s = q.spots[n]
+        if s.told || !(s.way is .Dotted) || !hurt.contains((s.page, around(q.pages[s.page].lines, s.at.line).line)) { continue }
+        let its = last_link(q.before_it(n))
+        for (what, has) in q.kinds { if what == its && has is .Some(yes) { q.spots[n].yes = yes } }
+    }
+}
+
+fn last_link(chain: str) -> str { let parts = chain.split("."); if parts.len() < 2 { "" } else { parts[parts.len() - 1].clone() } }
+
+/// Whether what has the field says the new name too, which is where it can clash with something.
+fn Trail.clashes(q: Trail, with: str) -> bool {
+    let .Some((path, at)) = q.home else { return true }
+    for p in q.pages {
+        if !same_path(p.path, path) { continue }
+        let first = around(p.lines, at.line).line
+        for i in first..p.lines.len() {
+            let l = p.lines[i]
+            if i > first && !l.is_empty() && std.text.is_ascii_alpha(l.byte(0)) { return false }
+            if spot_of(l, with) is .Some(_) { return true }
+        }
+        return false
+    }
+    true
+}
+
+/// What comes before the dot in one of the places, if it starts with a name.
 fn Trail.before_it(q: Trail, k: u64) -> str {
     let s = q.spots[k]
-    before_dot(q.pages[s.page].lines[s.at.line], s.at.col)
+    chain_before(q.pages[s.page].lines[s.at.line], s.at.col)
 }
 
 /// Something wrong that was already so.
@@ -587,11 +649,12 @@ fn Uses.look(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pac
     let more = false
     let odd: Option<(u64, Flaw)> = .None
     let hidden: Option<u64> = .None
+    let hurt: Vec<(u64, u64)> = []
     for (path, flaws) in u.flaws {
         for i in 0..q.pages.len() {
             if !same_path(q.pages[i].path, path) { continue }
             for f in flaws {
-                if q.was_so(path, f) { if q.hides(i, f) { hidden = .Some(i) } } else if q.lap is .Places && q.heed(i, f, u.what) { more = true } else if odd is .None { odd = .Some((i, f.clone())) }
+                if q.was_so(path, f) { if q.hides(i, f) { hidden = .Some(i) } } else if q.lap is .Places && q.heed(i, f, u.what) { more = true; hurt.push((i, q.home_of(i, f))) } else if odd is .None { odd = .Some((i, f.clone())) }
             }
         }
     }
@@ -605,7 +668,7 @@ fn Uses.look(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pac
             return u.not_a_field(mut q, .Alike, nothing_done("With `${name}` something would be wrong in ${where}, line ${f.line + 1}: ${why}.", "Con `${name}` habría algo mal en ${where}, línea ${f.line + 1}: ${why}."), mut s, mut scout)
         }
     }
-    if more { return .On(false) }
+    if more { q.follow(hurt); return .On(false) }
     // Something wrong anywhere may keep it from looking at the rest, and then it says nothing of it.
     for p in q.pages {
         if p.touch is .None || q.alive.any({ it => same_path(it, p.path) }) || u.flaws.any({ it => same_path(it.0, p.path) }) { continue }
@@ -619,7 +682,8 @@ fn Uses.look(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pac
     // The one that was asked has to be among them.
     let found = q.spots.any { it => it.yes && it.at == u.from && same_path(q.pages[it.page].path, u.first) }
     if !found { return u.not_a_field(mut q, .Alike, not_known(u.what), mut s, mut scout) }
-    if u.recast is .None { return u.done_places(mut q, mut s) }
+    // With the new name it is only looked at again if it may clash.
+    if !(u.recast is .Some(r) && q.clashes(r.with)) { return u.done_places(mut q, mut s) }
     q.lap = .Named
     .On(false)
 }
