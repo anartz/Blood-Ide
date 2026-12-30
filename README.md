@@ -35,12 +35,27 @@ Windows 7 and 8 do not work either.
 | Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
 
 Each package has the IDE, an example and the Blood compiler, except on Apple Silicon, where the
-official one is installed separately. Start with its `README.txt`. They have no digital signature, so
-Windows and macOS warn you the first time you open them.
+official one is installed separately. Start with its `README.txt`. They do not have the paid
+certificate that Windows and macOS look for, so both warn you the first time you open them. That they are
+the real ones [can be checked](#checking-that-it-is-the-real-one).
 
 Blood's compiler is also there on its own, for whoever writes in Blood on a computer that has no official
 download: Intel Macs, and PCs from before 2013 or so, whose processor has no AVX2. They are the files
 that start with `Blood-`. It is not an official build: its `README.txt` says what is different.
+
+### Checking that it is the real one
+
+Since version 1.0.9, everything in a release is signed: the packages, the code they are made from and
+`SHA256SUMS.txt`, which has the SHA-256 of each file. The signature is made by GitHub, and says that
+they come from this repository, which is anartz's. With [GitHub's program](https://cli.github.com):
+
+```sh
+gh attestation verify Fleam-linux.tar.gz --repo anartz/Blood-Ide
+```
+
+If a single byte has changed, or it was made somewhere else, it says so. Without that program,
+`sha256sum --ignore-missing -c SHA256SUMS.txt` only tells whether the file has arrived whole. Earlier versions with
+that file are signed too: add `--predicate-type https://github.com/anartz/Blood-Ide/release/v1`.
 
 ## Building it on Linux
 

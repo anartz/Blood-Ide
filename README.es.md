@@ -35,12 +35,27 @@ Windows 7 y 8 tampoco sirven.
 | Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
 
 Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple Silicon, donde se
-instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
-macOS avisan la primera vez que se abren.
+instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan el certificado de pago que buscan
+Windows y macOS, así que los dos avisan la primera vez que se abren. Que son los auténticos
+[se puede comprobar](#comprobar-que-es-el-auténtico).
 
 El compilador de Blood está además por separado, para quien escriba en Blood en un equipo sin descarga
 oficial: los Mac con Intel y los PC de antes de 2013 o así, cuyo procesador no tiene AVX2. Son los
 archivos que empiezan por `Blood-`. No es una versión oficial: su `LEEME.txt` dice en qué cambia.
+
+### Comprobar que es el auténtico
+
+Desde la versión 1.0.9 va firmado todo lo que se publica: los paquetes, el código del que salen y
+`SHA256SUMS.txt`, que lleva el SHA-256 de cada archivo. La firma la hace GitHub, y dice que salen de este
+repositorio, que es el de anartz. Con [el programa de GitHub](https://cli.github.com):
+
+```sh
+gh attestation verify Fleam-linux.tar.gz --repo anartz/Blood-Ide
+```
+
+Si ha cambiado un solo byte, o se hizo en otro sitio, lo dice. Sin ese programa,
+`sha256sum --ignore-missing -c SHA256SUMS.txt` solo dice si el archivo ha llegado entero. Las versiones anteriores que
+tengan ese archivo también van firmadas: añade `--predicate-type https://github.com/anartz/Blood-Ide/release/v1`.
 
 ## Compilarlo en Linux
 
