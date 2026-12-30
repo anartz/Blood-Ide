@@ -1,0 +1,185 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que hace el asistente se ve en el centro, y sabe dónde está.
+namespace ide
+
+test "a la vista: la línea de un cambio es donde los textos empiezan a ser distintos" {
+    let now = "one\ntwo\nTHREE\nfour\n"
+    for (old, new, line) in [
+        (Option.Some("one\ntwo\nthree\nfour\n"), now.clone(), 2u64), (Option.Some("three"), "THREE", 2), (Option.Some("two\nthree\nfour"), "two\nTHREE\nfour", 2)
+        (Option.None, now.clone(), 0), (Option.Some("x"), "not there", 0), (Option.Some(""), now.clone(), 0), (Option.Some("one\r\ntwo\r\nthree\r\nfour\r\n"), "one\r\ntwo\r\nTHREE\r\nfour\r\n", 2)
+    ] { assert line_changed(now, old, new) == line }
+}
+
+test "a la vista: lo que escribe se abre en el centro, donde ha cambiado, y el teclado se queda donde estaba" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let app = talking(root)
+        let (main, deep) = (join(root, "main.blood"), join(root, "src/deep/a.blood"))
+        answered(mut app, write_request(4, main, "namespace a\n\npub fn main() {}\n"))
+        assert app.docs.is_empty() && show_fresh(mut app)
+        assert app.docs.len() == 1 && app.docs[0].path == main && app.picked == main && !app.typing && app.docs[0].buf.caret.line == 0
+        // Con una vez basta.
+        assert !show_fresh(mut app)
+        // Uno de una carpeta que estaba cerrada se ve también en la lista.
+        answered(mut app, write_request(5, deep, "one\ntwo\nthree\n"))
+        assert show_fresh(mut app)
+        assert app.docs.len() == 2 && app.docs[app.active].path == deep && app.tree.listed().contains(deep)
+        // Al cambiarlo se va al cambio.
+        answered(mut app, write_request(6, deep, "one\ntwo\nTHREE\n"))
+        assert show_fresh(mut app)
+        assert app.docs.len() == 2 && app.docs[app.active].path == deep && app.docs[app.active].buf.caret.line == 2 && app.docs[app.active].buf.text() == "one\ntwo\nTHREE\n"
+        // Y uno que cambia por su cuenta, en el disco.
+        std.sys.write_text(main, "namespace a\n\npub fn main() { }\n")?
+        answered(mut app, does("e", "\"title\":\"Edit\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[${diff_of(main, "\"pub fn main() {}\"", "pub fn main() { }")}]"))
+        resync(mut app)
+        assert show_fresh(mut app)
+        assert app.docs[app.active].path == main && app.docs[app.active].buf.caret.line == 2 && app.docs[app.active].buf.text().contains("{ }")
+        // Mientras se enseña una pregunta no se mueve nada, y no se pierde.
+        answered(mut app, write_request(7, join(root, "b.txt"), "b"))
+        app.ask = .Quit
+        assert !show_fresh(mut app) && app.docs[app.active].path == main
+        app.ask = .Nothing
+        assert show_fresh(mut app) && app.docs[app.active].name == "b.txt"
+    }
+}
+
+test "a la vista: a quien está escribiendo no se le lleva a ningún sitio, y tiene lo nuevo en su pestaña" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for dirty in [false, true] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = normalize(t.path())
+            let mine = join(root, "mine.txt")
+            std.sys.write_text(mine, "one\ntwo\n")?
+            let app = talking(root)
+            let _ = send(mut app, .Open(mine.clone()))
+            app.docs[0].jump(1, 1)
+            if dirty {
+                let _ = send(mut app, .Type { text: "x", area: AREA })
+                app.typing = false
+            } else { app.typing = true }
+            let (caret, picked) = (app.docs[0].buf.caret, app.picked.clone())
+            answered(mut app, write_request(4, join(root, "new.txt"), "new\n"))
+            assert show_fresh(mut app)
+            assert app.active == 0 && app.docs.len() == 2 && app.docs[1].name == "new.txt" && app.docs[0].buf.caret == caret && app.picked == picked
+            // Lo que cambia en el que está abierto cambia ahí, sin perder el sitio.
+            answered(mut app, write_request(5, join(root, "new.txt"), "new\nagain\n"))
+            assert !show_fresh(mut app) && app.active == 0 && app.docs.len() == 2
+        }
+    }
+}
+
+test "a la vista: solo siguen abiertos los últimos, y aquellos a los que va alguien" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        std.sys.write_text(join(root, "mine.txt"), "mine\n")?
+        let app = talking(root)
+        let _ = send(mut app, .Open(join(root, "mine.txt")))
+        app.typing = false
+        for i in 0..12u64 {
+            answered(mut app, write_request(10 + i, join(root, "f${i}.txt"), "${i}\n"))
+            assert show_fresh(mut app)
+            if i == 2 {
+                // Alguien va a este, y vuelve a lo que estaba haciendo.
+                app.typing = true
+                let _ = show_fresh(mut app)
+                app.typing = false
+            }
+        }
+        let names: Vec<str> = []
+        for d in app.docs { names.push(d.name.clone()) }
+        assert names == ["mine.txt", "f2.txt", "f6.txt", "f7.txt", "f8.txt", "f9.txt", "f10.txt", "f11.txt"]
+        assert app.docs[app.active].name == "f11.txt"
+        // Lo que hace que no es para que lo vea nadie no se abre.
+        assert app.parley.fresh.is_empty()
+        app.parley.present(Located { path: join(root, ".env"), name: ".env" }, 0)
+        assert app.parley.fresh.is_empty()
+    }
+}
+
+test "a la vista: se le dice dónde está con lo primero que se le dice, y nunca más" {
+    let c = Chat.new("/p", .En, VERSION)
+    c.brief = "This is an editor."
+    hears(mut c, GREETED)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+    let _ = posted(mut c)
+    // Una orden suya va tal cual.
+    assert c.say("/compact")
+    assert !posted(mut c).contains("editor")
+    hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+    assert c.say("A calculator")
+    let first = posted(mut c)
+    assert first.contains(r#"[{"type":"text","text":"A calculator"},{"type":"text","text":"<context ref=\"fleam\">\nThis is an editor.\n</context>"}]"#)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":3,"result":{"stopReason":"end_turn"}}"#)
+    assert c.say("Thanks")
+    assert !posted(mut c).contains("editor")
+    // Eso no lo ha dicho nadie: no está entre lo que se dice, ni cuando se vuelve a decir.
+    for p in c.parts { if p is .Mine(text) { assert !text.contains("editor") } }
+    for text in ["A calculator<context ref=\"fleam\">\nThis is an editor.\n</context>", "A calculator\n<context ref=\"fleam\">\nThis is an editor.\n</context>"] { assert without_brief(text) == "A calculator" }
+    assert without_brief("<context ref=\"fleam\">\nThis is an editor.\n</context>") == "" && without_brief("as it is") == "as it is" && without_brief("<context ref=\"fleam\">\nnot closed") == "<context ref=\"fleam\">\nnot closed"
+}
+
+test "a la vista: lo que se le dice de Blood es verdad" {
+    provide { std.sys.Host } {
+        let at = in_path(std.sys.Env.var("PATH") ?? "", "blood")
+        at.retain { p => taken(p) }
+        assert !at.is_empty()
+        let brief = brief_of(at)
+        let said = std.sys.Process.run_status(std.sys.Command { program: at[0].clone(), args: ["--version"], cwd: "/", stdout: .Capture, stderr: .Capture, timeout_ns: 20000000000 })?
+        // `blood 0.0.28 (…)`
+        let version = said.stdout.split(" ")[1].clone()
+        assert brief.contains("Blood ${version} is already on this computer") && brief.contains("it is ${at[0]}.") && brief.contains("SKILL.md")
+        // Las guías a las que se le manda están ahí.
+        for line in ["guide", "guide language", "guide std", "guide list"] {
+            assert brief.contains("`blood ${line}`") && blood_does("/", line.split(" ")) == ""
+        }
+        assert brief_of([]) == ""
+    }
+}
+
+test "a la vista: lo que escribe con órdenes también se encuentra, y de todo ello se enseña el programa" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        std.sys.write_text(join(root, "old.blood"), "namespace a\n\nfn old() -> i64 { 1 }\n")?
+        std.sys.write_text(join(root, "mine.txt"), "mine\n")?
+        let app = talking(root)
+        let _ = send(mut app, .Open(join(root, "mine.txt")))
+        app.typing = false
+        app.parley.sifted = .Some(Sifted { since: std.sys.Clock.wall().ns, files: versions(root) })
+        assert !sift(mut app) && app.parley.fresh.is_empty()
+        // Como los dejan `blood new .` y un texto escrito desde un terminal.
+        let _ = begin_project(root)?
+        std.sys.write_text(join(root, "calc_tests.blood"), "namespace a\n")?
+        std.sys.write_text(join(root, "calc.blood"), "namespace a\n")?
+        std.sys.Fs.make_dir_all(join(root, "node_modules"))?
+        std.sys.write_text(join(root, "node_modules/x.blood"), "namespace x\n")?
+        assert sift(mut app)
+        let names: Vec<str> = []
+        for f in app.parley.fresh { names.push(short(f.0)) }
+        assert names.len() == 3 && names[0] == "calc_tests.blood" && names.contains("main.blood") && names.contains("calc.blood")
+        assert show_fresh(mut app) && app.docs[app.active].name != "calc_tests.blood" && app.docs.len() == 4
+        // Una vez dicho, no se vuelve a decir.
+        assert !sift(mut app)
+        // Uno que está abierto se enseña donde ha cambiado, y lo que se guarda desde la ventana no es suyo.
+        let _ = send(mut app, .Open(join(root, "old.blood")))
+        app.parley.guests.push(join(root, "old.blood"))
+        let _ = send(mut app, .Type { text: "// mine\n", area: AREA })
+        let _ = send(mut app, .Save)
+        app.typing = false
+        assert !sift(mut app)
+        std.sys.write_text(join(root, "old.blood"), "// mine\nnamespace a\n\nfn old() -> i64 { 2 }\n")?
+        assert sift(mut app) && app.parley.fresh.len() == 1 && app.parley.fresh[0].1 == 3
+        resync(mut app)
+        assert show_fresh(mut app) && app.docs[app.active].name == "old.blood" && app.docs[app.active].buf.caret.line == 3
+        // Sin ningún programa entre ellos, lo que haya.
+        std.sys.write_text(join(root, "notes.md"), "Notes\n")?
+        assert sift(mut app) && app.parley.fresh.len() == 1 && short(app.parley.fresh[0].0) == "notes.md"
+    }
+}

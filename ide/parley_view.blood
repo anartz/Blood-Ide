@@ -87,18 +87,25 @@ fn Tone.colors(t: Tone) -> (u32, Option<u32>) {
 }
 
 /// Dibuja las filas desde `top`, tantas como caben en `h`. Las que pasan de la última de `lines` son de `laid`.
-fn paint_lines(mut v: ui.View<Msg>, hue: Shade, lines: Vec<Uttered>, laid: Vec<Uttered>, rows: Vec<Piece>, top: u64, w: f32, h: f32, cell: f32) {
+fn paint_lines(mut v: ui.View<Msg>, hue: Shade, lines: Vec<Uttered>, laid: Vec<Uttered>, rows: Vec<Piece>, top: u64, w: f32, h: f32, cell: f32, clasp: Option<Clasp> = .None, cols: u64 = 0) {
     for i in top..std.num.min<u64>(top + (h / OUT_LINE).to_u64() + 1, rows.len()) {
         let p = rows[i]
         let y = (i - top).to_f32() * OUT_LINE + 4.0
-        if p.line < lines.len() { paint_line(mut v, hue, lines[p.line], p, w, y, cell) } else { paint_line(mut v, hue, laid[p.line - lines.len()], p, w, y, cell) }
+        let chosen: Option<(u64, u64, bool)> = if clasp is .Some(c) { if c.cols == cols { c.part(i, p) } else { .None } } else { .None }
+        if p.line < lines.len() { paint_line(mut v, hue, lines[p.line], p, w, y, cell, chosen) } else { paint_line(mut v, hue, laid[p.line - lines.len()], p, w, y, cell, chosen) }
     }
 }
 
 /// Dibuja un trozo de una línea a la altura `y`.
-fn paint_line(mut v: ui.View<Msg>, hue: Shade, l: Uttered, p: Piece, w: f32, y: f32, cell: f32) {
+fn paint_line(mut v: ui.View<Msg>, hue: Shade, l: Uttered, p: Piece, w: f32, y: f32, cell: f32, chosen: Option<(u64, u64, bool)>) {
     let (color, behind_) = l.tone.colors()
     if behind_ is .Some(b) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + 2.0, w, OUT_LINE), fill: hue.rgb(b) }) }
+    if chosen is .Some((a, z, on)) {
+        // El final de una línea que también está seleccionado se ve como una letra más.
+        let left = visual_from(l.text, p.from, a, 0)
+        let right = visual_from(l.text, a, z, left) + if on { 1 } else { 0 }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(PAD + left.to_f32() * cell, y + 2.0, (right - left).to_f32() * cell, OUT_LINE), fill: hue.rgb(0x2f4870u32) })
+    }
     let here = Slot { y: y - (LINE - OUT_LINE) / 2.0, left: 0.0, first: 0, last: 100000, cell }
     let (at, from) = (0u64, p.from)
     for d in l.dabs {
@@ -169,6 +176,8 @@ fn draw_talk_head(app: App, mut v: ui.View<Msg>) {
     v.row("head", ui.Box { w: .Fill, h: .Fixed { pt: TABS }, align: .Center, gap: 2.0, style: v.style(ui.Style { clip_children: true, pad: ui.Insets { left: 0.0, top: 0.0, right: 6.0, bottom: 0.0 } }) }) { mut v =>
         let head = v.style(ui.Style { color: .Some(app.shade.rgb(0xa1a1aau32)), font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD), pad: ui.Insets.xy(12.0, 9.0) })
         v.text_box("name", if p.chat is .Some(_) { helper_name(p.command) } else { l.say("Assistant", "Asistente") }, .Fill, .Fill, head)
+        // Solo está mientras hay algo que copiar, que es cuando se busca.
+        if p.clasp is .Some(c) { if !c.held && !c.empty() { tool(mut v, app.shade, "copy", l.say("Copy", "Copiar"), true, .Aid(.CopyClasp)) } }
         if p.chat is .Some(c) { if c.at_work() { tool(mut v, app.shade, "hush", l.say("Stop", "Parar"), false, .Aid(.Hush)) } }
         let n = p.errands.changes.len()
         if n > 0 { tool(mut v, app.shade, "changes", l.say("Changes ${n}", "Cambios ${n}"), p.changes, .Aid(.Changes(!p.changes))) }
@@ -177,34 +186,73 @@ fn draw_talk_head(app: App, mut v: ui.View<Msg>) {
     }
 }
 
-/// La conversación.
+/// La conversación. Se puede seleccionar con el ratón, y copiar. Un clic sin nada seleccionado hace lo de su línea.
 fn draw_words(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: Area) {
     let laid: Vec<Uttered> = []
-    let rows = fold_lines(app.parley.lines, talk_cols(w, cell), mut laid)
+    let cols = talk_cols(w, cell)
+    let rows = fold_lines(app.parley.lines, cols, mut laid)
     let fit = (std.f32.max(h - 6.0, 0.0) / OUT_LINE).to_u64()
     let max = rows.len().saturating_sub(fit)
     let top = if app.parley.follow { max } else { std.num.min<u64>(app.parley.top, max) }
+    let held = if app.parley.clasp is .Some(c) { c.held } else { false }
+    let some = if app.parley.clasp is .Some(c) { !c.empty() } else { false }
     v.row("words", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
         v.stack("text", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, bg: .Some(app.shade.rgb(0x111113u32)) }) }) { mut v =>
-            paint_lines(mut v, app.shade, app.parley.lines, laid, rows, top, w, h, cell)
+            paint_lines(mut v, app.shade, app.parley.lines, laid, rows, top, w, h, cell, app.parley.clasp, cols)
         }
     }
     // Las líneas de una tabla no llevan a ninguna parte.
     let (blocked, told) = (app.busy(), app.parley.lines.len())
     v.on_input { move e =>
         if blocked { return .Pass }
-        match e.kind {
+        let mods = e.mods
+        // Arrastrar más allá de un borde sigue con lo que hay detrás.
+        let first = if !held { top } else if e.y < 4.0 { top.saturating_sub(1 + ((4.0 - e.y) / OUT_LINE).to_u64()) } else if e.y > h { std.num.min<u64>(top + 1 + ((e.y - h) / OUT_LINE).to_u64(), max) } else { top }
+        let under = first + (std.f32.clamp(e.y - 4.0, 0.0, std.f32.max(h - 8.0, 0.0)) / OUT_LINE).to_u64()
+        match move e.kind {
             .Wheel { dy, .. } => {
                 let to = wheel_to(top, dy, max)
                 .Send(.Aid(.Scroll { top: to, follow: to == max }))
             }
-            .Down { button: .Left, .. } => {
-                let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
-                if i < rows.len() && rows[i].line < told { .Send(.Aid(.Pick { line: rows[i].line, area })) } else { .Pass }
+            .Down { button: .Left, clicks } => {
+                if rows.is_empty() { return .Pass }
+                .Send(.Aid(.Grab { at: perch_at(app.parley.lines, laid, rows, under, e.x, cell, clicks > 1u32), clicks, extend: mods.shift, cols }))
+            }
+            .Down { button: .Right, .. } => if some { .Send(.Aid(.CopyClasp)) } else { .Pass }
+            .Move => if held && !rows.is_empty() { .Send(.Aid(.Pull { to: perch_at(app.parley.lines, laid, rows, under, e.x, cell, false), top: first })) } else { .Pass }
+            .Up { button: .Left } => .Send(.Aid(.Release { line: if under < rows.len() { if rows[under].line < told { .Some(rows[under].line) } else { .None } } else { .None }, area }))
+            .Cancel => .Send(.Aid(.Release { line: .None, area }))
+            .Text { text } => if mods.cmd || mods.ctrl || text < " " { .Pass } else { .Send(.Aid(.Typed(text.clone()))) }
+            .Key { key, .. } => {
+                let page = std.num.max<u64>(fit, 2) - 1
+                let plain = !mods.cmd && !mods.shift && !mods.opt && !mods.ctrl
+                match key {
+                    .Char { ch } => {
+                        if !mods.cmd || mods.shift || mods.opt || mods.ctrl { return .Pass }
+                        if ch == 99u32 { return if some { .Send(.Aid(.CopyClasp)) } else { .Take } }
+                        if ch == 97u32 { return .Send(.Aid(.Grasp(cols))) }
+                        if ch == 118u32 { return .Send(.Aid(.Paste)) }
+                        .Pass
+                    }
+                    .Escape => if plain { .Send(.Aid(.Loosen)) } else { .Pass }
+                    .PageUp => if plain { .Send(.Aid(.Scroll { top: top.saturating_sub(page), follow: false })) } else { .Pass }
+                    .PageDown => if plain { let to = std.num.min<u64>(top + page, max); .Send(.Aid(.Scroll { top: to, follow: to == max })) } else { .Pass }
+                    _ => .Pass
+                }
             }
             _ => .Pass
         }
     }
+}
+
+/// El sitio de la conversación que hay bajo un punto: entre dos letras, la que esté más cerca o, `on` una, justo antes de ella.
+fn perch_at(lines: Vec<Uttered>, laid: Vec<Uttered>, rows: Vec<Piece>, row: u64, x: f32, cell: f32, on: bool) -> Perch {
+    // Debajo de la última, todo queda antes.
+    if row >= rows.len() { return Perch { row: rows.len() - 1, at: rows[rows.len() - 1].to } }
+    let p = rows[row]
+    let across = std.f32.max(x - PAD, 0.0) / std.f32.max(cell, 1.0) + if on { 0.0 } else { 0.5 }
+    let at = if p.line < lines.len() { col_from(lines[p.line].text, p.from, across.to_u64()) } else { col_from(laid[p.line - lines.len()].text, p.from, across.to_u64()) }
+    Perch { row, at: std.num.min<u64>(at, p.to) }
 }
 
 /// Lo que se le puede decir que haga por su nombre, de lo que empieza como lo que se está escribiendo.
@@ -236,7 +284,7 @@ fn App.dock_height(app: App, c: Chat, cols: u64) -> f32 {
     match c.mood {
         .Over => replies_height(if c.shut_out { 3 } else { 2 })
         .Locked => replies_height(std.num.max<u64>(c.doors.len(), 1))
-        _ => app.parley.voice.height(cols, app.lang) + WRITE + GOING + (app.fitting_tricks(c).len() + app.modes_shown(c)).to_f32() * TRICK
+        _ => app.parley.voice.height(cols, app.lang) + WRITE + GOING + (app.fitting_tricks(c).len() + app.modes_shown(c) + app.parley.pasted.len()).to_f32() * TRICK
     }
 }
 
@@ -287,14 +335,25 @@ fn draw_write(app: App, mut v: ui.View<Msg>, c: Chat, cols: u64) {
         }
         if c.works_in() is .Some((mode, _)) { tool(mut v, app.shade, "modes", l.say("Mode: ${brief_to(mode, 24)}", "Modo: ${brief_to(mode, 24)}"), app.parley.modes, .Aid(.Modes(!app.parley.modes))) }
     }
+    for i in 0..app.parley.pasted.len() {
+        let many = std.text.count(app.parley.pasted[i], "\n") + 1
+        v.row_ix(200 + i, ui.Box { w: .Fill, h: .Fixed { pt: TRICK }, align: .Center, pad: ui.Insets.xy(8.0, 0.0), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            tool(mut v, app.shade, "pasted", "${l.say("Pasted, ${many} lines", "Pegado, ${many} líneas")}: ${brief_to(app.parley.pasted[i].trim().split("\n")[0].trim(), 40)}  ×", true, .Aid(.Unpaste(i)))
+        }
+    }
     draw_voice(app, mut v, cols)
     v.row("write", ui.Box { w: .Fill, h: .Fixed { pt: WRITE }, align: .Center, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 6.0 } }) { mut v =>
         let st = input_style(mut v, app.shade, v.scope_id().child("line"), app.parley.field.value.is_empty())
         v.text_field("line", l.say("Tell the assistant…", "Dile al asistente…"), app.parley.field, ui.FieldSpec { h: .Fixed { pt: 30.0 }, style: st }) { move change => .Aid(.Edit(move change)) }
         v.on_key(.Enter, ui.Mods {}, .Aid(.Say))
+        v.on_key(typed('v'), ui.Mods { cmd: true }, .Aid(.Paste))
+        // Donde no hay nada escrito, todo lo que se puede coger es la conversación.
+        if app.parley.field.value.is_empty() { v.on_key(typed('a'), ui.Mods { cmd: true }, .Aid(.Grasp(cols))) }
+        // Sin nada seleccionado en el campo, lo que se copia es lo que está seleccionado en la conversación.
+        if app.parley.clasp is .Some(c) { if !c.empty() && app.parley.field.selection.empty() { v.on_key(typed('c'), ui.Mods { cmd: true }, .Aid(.CopyClasp)) } }
         v.on_key(.Escape, ui.Mods {}, .Aid(.Back))
         draw_mic(app, mut v)
-        ui.kit.button(mut v, "say", l.say("Send", "Enviar"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !c.hears_more() || app.parley.field.value.trim().is_empty() }, app.shade.kit(), .Aid(.Say))
+        ui.kit.button(mut v, "say", l.say("Send", "Enviar"), ui.kit.ButtonStyle { kind: .Primary, size: .Sm, disabled: !c.hears_more() || app.parley.message().is_empty() }, app.shade.kit(), .Aid(.Say))
     }
 }
 

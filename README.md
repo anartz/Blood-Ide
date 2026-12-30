@@ -64,7 +64,9 @@ inglés en los demás casos. Para elegirlo tú, usa los ajustes (Ctrl+,), o da a
 valor `es` o `en`, que va antes que ellos.
 
 Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos, por dónde ibas en ellos y lo que
-tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
+tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta; la primera vez,
+en Windows y Mac pregunta cuál, y si no eliges ninguna abre el ejemplo. En una carpeta vacía, o con F5 donde no hay nada
+que ejecutar, ofrece empezar un programa: un `package.blood` y un `main.blood`, como los de `blood new`.
 Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
 `~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
 Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
@@ -188,7 +190,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
   en esa carpeta una que se cortó se va al volver a abrir Fleam.
 - Mientras un programa está en marcha, con F5 o con F6, puedes escribirle debajo de la salida: Intro manda
-  la línea, y Ctrl+D dice que ya no hay nada más que leer.
+  la línea, y Ctrl+D dice que ya no hay nada más que leer. Si pregunta algo nada más arrancar, y no has escrito en
+  otro sitio, el teclado va ahí solo, y vuelve al código cuando termina.
 - Los argumentos del programa (Mayús+F6) se escriben como irían detrás de su nombre: separados por
   espacios, y entre comillas si llevan espacios dentro. Nada más significa nada, ni `$` ni `*` ni `\`.
   Cada programa tiene los suyos, y Fleam los recuerda con la carpeta.
@@ -256,11 +259,20 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - **Es un programa con tus permisos, como cualquier otro que ejecutes.** Puede leer tus archivos, ejecutar
   órdenes y enviar a su empresa lo que lee. Fleam no lo encierra: enseña lo que dice que hace, y te pasa sus
   preguntas con la orden o el archivo entero.
+  Con toda tu carpeta personal abierta, te pregunta antes de arrancar uno.
 - Algunos hacen cosas sin preguntar, si no se les dice otra cosa. Si él dice en qué modo trabaja, Fleam lo enseña, y
   puedes elegir otro ahí mismo: abajo a la derecha de la columna.
 - Al arrancar salen las conversaciones que tuviste con él en esa carpeta, si las guarda: haz clic en una para
   seguir con ella. Claude Agent las guarda.
 - Lo que le escribes mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir.
+- Se le dice, con lo primero que le dices, que esto es un editor de Blood, qué versión tienes y dónde está, así que no
+  hace falta que se lo digas tú: pídele «una calculadora», y la escribe en Blood. En una carpeta de otra cosa, sigue
+  con lo que hay.
+- Lo que escribe se abre solo en el centro, en la línea que ha cambiado, también lo que hace con órdenes. Si estás
+  escribiendo, o el archivo en el que estás no está guardado, solo se le pone su pestaña, y tú sigues donde estás.
+- Lo que os decís se puede seleccionar con el ratón y copiar, con Ctrl+C o con «Copiar»; Ctrl+A lo coge todo. Encima de
+  cada trozo de código está «Copiar el código». Lo que pegas con varias líneas va entero, y se ve encima de donde
+  escribes hasta que lo envías.
 - Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
   hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
   todos. En los archivos abiertos también vale Ctrl+Z.
@@ -361,9 +373,12 @@ El código del IDE está en `ide/`:
 | `assistant.blood` | El programa de un asistente: encontrarlo, arrancarlo, terminarlo |
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
+| `clasp.blood` | Seleccionar y copiar lo que se habla con el asistente, y lo que se le pega |
+| `fresh.blood` | Enseñar en el centro lo que escribe el asistente |
 | `grid.blood` | Las tablas que escribe el asistente |
 | `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
+| `begin.blood` | Empezar un programa, y lo que se pregunta cuando no hay nada que ejecutar o está abierta toda la carpeta personal |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
 | `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |
@@ -389,7 +404,7 @@ para terminarlo:
 | `forge package` | Junta el IDE y el compilador |
 | `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
 | `forge voice` | Trae la voz con el IDE, como quien lo usa, y prueba el micrófono |
-| `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia y pide permiso |
+| `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia, pide permiso y hace otro |
 | `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
 
 En el lenguaje de cada sistema queda solo lo que se ejecuta antes de que haya un Blood allí:

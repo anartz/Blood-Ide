@@ -1,0 +1,191 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Lo que está seleccionado de la conversación con el asistente, para copiarlo: con el ratón, o entera.
+///
+/// Va entre dos sitios de las filas en que se dobla la conversación. Las filas cambian con lo que se dice: una
+/// selección que ya no diría lo mismo se suelta.
+namespace ide
+
+/// El signo detrás del que va una línea que se ha añadido, que no es parte del código.
+const ADDED: str = "  + "
+
+/// Un sitio en las filas de la conversación: qué fila, y qué byte de su línea.
+@derive(Copy, Eq, Show)
+pub struct Perch { row: u64, at: u64 }
+
+/// Lo que está seleccionado: entre dos sitios, en el orden en que se eligieron, de las filas de `cols` celdas. `text` es
+/// lo que dice, `held` que el botón del ratón sigue pulsado, y `follow` que la conversación estaba en
+/// su final, adonde vuelve después.
+pub struct Clasp { from: Perch, to: Perch, cols: u64, text: str = "", held: bool = false, follow: bool = false }
+
+/// El primer sitio y el último.
+fn Clasp.ends(c: Clasp) -> (Perch, Perch) {
+    if c.from.row < c.to.row || (c.from.row == c.to.row && c.from.at <= c.to.at) { (c.from, c.to) } else { (c.to, c.from) }
+}
+
+/// No hay nada entre sus dos sitios.
+fn Clasp.empty(c: Clasp) -> bool { c.from == c.to }
+
+/// Los bytes de una fila que están seleccionados, y si la selección sigue en la siguiente.
+fn Clasp.part(c: Clasp, row: u64, p: Piece) -> Option<(u64, u64, bool)> {
+    let (a, z) = c.ends()
+    if c.empty() || row < a.row || row > z.row { return .None }
+    let from = if row == a.row { std.num.clamp<u64>(a.at, p.from, p.to) } else { p.from }
+    let to = if row == z.row { std.num.clamp<u64>(z.at, p.from, p.to) } else { p.to }
+    .Some((from, std.num.max<u64>(from, to), row < z.row))
+}
+
+/// Lo que dice, del primer sitio al último: líneas enteras, se doblen como se doblen. De las líneas que ha
+/// añadido a un archivo, si no hay nada más, solo el código.
+fn Clasp.says(c: Clasp, lines: Vec<Uttered>, laid: Vec<Uttered>, rows: Vec<Piece>) -> str {
+    let (a, z) = c.ends()
+    if c.empty() || a.row >= rows.len() { return "" }
+    // Qué línea, y desde dónde hasta dónde.
+    let taken_: Vec<(u64, u64, u64)> = []
+    for i in a.row..std.num.min<u64>(z.row + 1, rows.len()) {
+        let .Some((from, to, _)) = c.part(i, rows[i]) else { continue }
+        if (try taken_.pop()) is .Ok(last) {
+            if last.0 == rows[i].line { taken_.push((last.0, last.1, to)); continue }
+            taken_.push(last)
+        }
+        taken_.push((rows[i].line, from, to))
+    }
+    let only_added = !taken_.any({ t => !(line_of_row(lines, laid, t.0).tone is .Comes) })
+    let out: Vec<str> = []
+    for (i, from, to) in taken_ {
+        let l = line_of_row(lines, laid, i)
+        // Es un botón, y no algo que se haya dicho.
+        if l.tone is .Copies { continue }
+        // La línea puede ser otra desde que se seleccionó.
+        let (first, last) = (l.text.floor_char_boundary(std.num.min<u64>(from, l.text.len())), l.text.floor_char_boundary(std.num.min<u64>(to, l.text.len())))
+        let start = if only_added && l.text.starts_with(ADDED) { std.num.max<u64>(first, ADDED.len()) } else { first }
+        out.push(if start < last { l.text[start..last].clone() } else { "" })
+    }
+    std.text.join(out, "\n")
+}
+
+/// La línea de la que es una fila. Las de las tablas se numeran detrás de las demás.
+fn line_of_row(lines: Vec<Uttered>, laid: Vec<Uttered>, i: u64) -> Uttered { if i < lines.len() { lines[i].clone() } else { laid[i - lines.len()].clone() } }
+
+/// Empieza a seleccionar donde se pulsa el ratón: a partir de ahí, una palabra con dos clics, una línea con tres. `extend`,
+/// desde donde se empezó antes hasta ahí.
+fn Parley.grab(mut p: Parley, at: Perch, clicks: u32, extend: bool, cols: u64) {
+    let laid: Vec<Uttered> = []
+    let rows = fold_lines(p.lines, cols, mut laid)
+    if at.row >= rows.len() { p.loosen(); return }
+    let before = std.mem.take(mut p.clasp)
+    let c = Clasp { from: at, to: at, cols, held: true, follow: p.follow }
+    if before is .Some(b) {
+        c.follow = b.follow || p.follow
+        if extend && b.cols == cols { c.from = b.from }
+    }
+    if clicks > 1u32 {
+        let l = line_of_row(p.lines, laid, rows[at.row].line)
+        if clicks == 2u32 {
+            let (from, to) = word_at(l.text, at.at) ?? (at.at, at.at)
+            // Una que sigue en otra fila se coge hasta allí.
+            c.from = Perch { row: at.row, at: std.num.clamp<u64>(from, rows[at.row].from, rows[at.row].to) }
+            c.to = Perch { row: at.row, at: std.num.clamp<u64>(to, rows[at.row].from, rows[at.row].to) }
+        } else {
+            let (first, last) = (at.row, at.row)
+            while first > 0 && rows[first - 1].line == rows[at.row].line { first -= 1 }
+            while last + 1 < rows.len() && rows[last + 1].line == rows[at.row].line { last += 1 }
+            c.from = Perch { row: first, at: rows[first].from }
+            c.to = Perch { row: last, at: rows[last].to }
+        }
+    }
+    c.text = c.says(p.lines, laid, rows)
+    p.clasp = .Some(move c)
+}
+
+/// Sigue seleccionando hasta donde está ahora el ratón, con la fila `top` la primera a la vista.
+fn Parley.pull(mut p: Parley, to: Perch, top: u64) {
+    let .Some(held) = std.mem.take(mut p.clasp) else { return }
+    let c = move held
+    if c.held {
+        let laid: Vec<Uttered> = []
+        let rows = fold_lines(p.lines, c.cols, mut laid)
+        c.to = to
+        c.text = c.says(p.lines, laid, rows)
+        // Lo que se está seleccionando no se mueve mientras se dice más.
+        if !c.empty() { p.top = top; p.follow = false }
+    }
+    p.clasp = .Some(move c)
+}
+
+/// El botón del ratón se ha soltado. Devuelve si hay algo seleccionado.
+fn Parley.release(mut p: Parley) -> bool {
+    if p.clasp is .Some(c) { if c.empty() { p.loosen(); return false } }
+    let .Some(held) = std.mem.take(mut p.clasp) else { return false }
+    let c = move held
+    c.held = false
+    p.clasp = .Some(move c)
+    true
+}
+
+/// Selecciona toda la conversación.
+fn Parley.grasp(mut p: Parley, cols: u64) {
+    let laid: Vec<Uttered> = []
+    let rows = fold_lines(p.lines, cols, mut laid)
+    if rows.is_empty() { return }
+    let last = rows.len() - 1
+    let c = Clasp { from: Perch { row: 0, at: 0 }, to: Perch { row: last, at: rows[last].to }, cols, follow: p.follow }
+    c.text = c.says(p.lines, laid, rows)
+    p.clasp = .Some(move c)
+}
+
+/// Ya no hay nada seleccionado, y la conversación vuelve a su final si estaba en él.
+fn Parley.loosen(mut p: Parley) { if std.mem.take(mut p.clasp) is .Some(c) { if c.follow { p.follow = true } } }
+
+/// La conversación ha cambiado: lo seleccionado se queda si sigue diciendo lo mismo.
+fn Parley.check_clasp(mut p: Parley) {
+    let same = true
+    if p.clasp is .Some(c) {
+        let laid: Vec<Uttered> = []
+        let rows = fold_lines(p.lines, c.cols, mut laid)
+        same = c.says(p.lines, laid, rows) == c.text
+    }
+    if !same { p.loosen() }
+}
+
+/// Lo seleccionado va al portapapeles, y sigue seleccionado.
+fn copy_clasp(mut app: App) needs { ui.WindowHost } {
+    let .Some(c) = app.parley.clasp else { return }
+    if c.text.is_empty() { return }
+    let text = c.text.clone()
+    app.copied(ui.engine.host_clipboard_write(app.host, text))
+    if app.notice.is_empty() { app.notice = app.lang.copied() }
+}
+
+/// Lo que se dice cuando ha ido bien, que no se cuenta como lo que va mal.
+fn Lang.copied(l: Lang) -> str { l.say("Copied.", "Copiado.") }
+
+// ---- Lo que se pega ----
+
+/// Como mucho van tantos textos de más de una línea con un mensaje, y cada uno así de largo.
+const MOST_PASTED: u64 = 8
+
+/// Pega en lo que se le está escribiendo al asistente. Donde se escribe hay una línea: un texto con más va aparte, tal
+/// cual, con lo que se escribe.
+fn paste_to_it(mut app: App) needs { ui.WindowHost } {
+    let .Some(text) = ui.engine.host_clipboard_read(app.host) else { return }
+    take_in(mut app, text)
+}
+
+fn take_in(mut app: App, text: str) {
+    if !app.parley.on() || !app.parley.pleas.is_empty() { return }
+    app.notice = ""
+    let whole_ = text.replace("\r\n", "\n").replace("\r", "\n")
+    if !whole_.trim().contains("\n") { let _ = app.parley.field.paste(whole_.trim_end()); return }
+    if whole_.len() > MOST_GOING { app.notice = app.lang.say("What you paste is too long: put it in a file of the folder, and say its name.", "Lo que pegas es demasiado largo: ponlo en un archivo de la carpeta y di cómo se llama."); return }
+    if app.parley.pasted.len() >= MOST_PASTED { app.notice = app.lang.say("There is no room for more pasted texts in one message.", "No caben más textos pegados en un mensaje."); return }
+    app.parley.pasted.push(whole_.trim_end().clone())
+}
+
+/// Lo que se dice: lo que está escrito y, detrás, lo que se ha pegado.
+fn Parley.message(p: Parley) -> str {
+    let all: Vec<str> = []
+    if !p.field.value.trim().is_empty() { all.push(p.field.value.trim().clone()) }
+    for t in p.pasted { all.push(t.clone()) }
+    std.text.join(all, "\n\n")
+}
