@@ -63,7 +63,9 @@ English otherwise. To choose it yourself, use the settings (Ctrl+,), or set the 
 `en` or `es`, which goes before them.
 
 Fleam remembers your settings and, for each folder, the files that were open, where you were in them and
-what you had folded. Started on its own, from a menu or with a double click, it opens the last folder. All of
+what you had folded. Started on its own, from a menu or with a double click, it opens the last folder; the first time,
+Windows and Mac ask which one, and with none chosen it is the example. In an empty folder, or with F5 where there is nothing
+to run, it offers to begin a program: a `package.blood` and a `main.blood`, like those of `blood new`. All of
 it is in one text file: `~/.local/state/fleam/memory.txt` on Linux,
 `~/Library/Application Support/Fleam/memory.txt` on a Mac and `%LOCALAPPDATA%\Fleam\memory.txt` on
 Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not to use it.
@@ -186,7 +188,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   read all of it. Two windows can debug the same project at once, and what one that was cut off leaves in
   that folder goes when Fleam is opened again.
 - While a program runs, with F5 or with F6, you can type for it under the output: Enter sends the line,
-  and Ctrl+D says that there is nothing more to read.
+  and Ctrl+D says that there is nothing more to read. If it asks something as soon as it starts, and you have not typed
+  anything else, the keyboard goes there by itself, and comes back to the code when it ends.
 - The arguments of the program (Shift+F6) are written as they would be after its name: with spaces
   between them, and between quotes if they have spaces inside. Nothing else means anything, neither `$`
   nor `*` nor `\`. Each program has its own, and Fleam remembers them with the folder.
@@ -250,11 +253,20 @@ Each one has its own account and its own terms, and that is between you and it.
 - **It is a program with your permissions, like any other that you run.** It can read your files, run
   commands and send what it reads to its company. Fleam does not lock it in: it shows what it says it does,
   and passes you its questions with the command or the file whole.
+  With your whole home folder open, it asks you before starting one.
 - Some do things without asking, unless they are told otherwise. If it says in which mode it works, Fleam shows it, and
   you can choose another one there: at the bottom right of the column.
 - When it starts, the conversations you had with it in that folder are listed, if it keeps them: click one to go
   on with it. Claude Agent does.
 - What you write to it while it starts, or while it is at something, goes as soon as it can be told.
+- It is told, with the first thing you say, that this is an editor for Blood, which version of it you have and where it
+  is, so you need not say it: ask for “a calculator”, and it is written in Blood. In a folder of something else, it
+  goes on with what is there.
+- What it writes is opened in the middle by itself, on the line that has changed, also what it makes with commands. If you
+  are typing, or the file you are in is not saved, it only gets its tab, and you stay where you are.
+- What you say to each other can be selected with the mouse and copied, with Ctrl+C or with “Copy”; Ctrl+A takes all of it.
+  Over each piece of code there is “Copy the code”. What you paste with several lines goes whole, and is seen over
+  where you write until you send it.
 - What it writes through Fleam stays inside the open folder, and Fleam asks you first for what could make
   something run by itself, like hidden files. “Changes” lists all of it, and puts back one file or
   everything. In the files that are open, Ctrl+Z works too.
@@ -355,9 +367,12 @@ The IDE's code is in `ide/`:
 | `assistant.blood` | The program of an assistant: finding it, starting it, ending it |
 | `errands.blood` | What an assistant asks to be done with the files, and putting it back |
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
+| `clasp.blood` | Selecting and copying what is said with the assistant, and what is pasted for it |
+| `fresh.blood` | Showing in the middle what the assistant writes |
 | `grid.blood` | The tables that the assistant writes |
 | `dictation.blood` | Speaking to the assistant: the microphone in the window |
 | `app.blood` | Window state and appearance |
+| `begin.blood` | Beginning a program, and what is asked when there is nothing to run or the whole home folder is open |
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
 | `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
 | `changes.blood` | What has changed since the last commit, committing it and sending it |
@@ -383,7 +398,7 @@ finish it:
 | `forge package` | Puts the IDE and the compiler together |
 | `forge window` | Opens the IDE, types in it and checks the result |
 | `forge voice` | Brings the voice with the IDE, as whoever uses it does, and tries the microphone |
-| `forge aide` | A made-up assistant, for that check: it reads a file, changes it and asks leave |
+| `forge aide` | A made-up assistant, for that check: it reads a file, changes it, asks leave and makes another |
 | `forge sway` | Runs a command in a Wayland session with no screen |
 
 What is still in the language of each system is what runs before there is any Blood there:

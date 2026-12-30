@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the assistant makes is seen in the middle: which files it has written, however it wrote them, and how they are shown.
+namespace ide
+
+/// At most this many files are open only because it made or changed them: the one that has been for longest gives way.
+const MOST_GUESTS: u64 = 6
+
+/// The line where a change is, in a text that has it.
+fn line_changed(now: str, old: Option<str>, new: str) -> u64 {
+    let .Some(was) = old else { return 0 }
+    let (text, came, gone) = (now.replace("\r\n", "\n"), new.replace("\r\n", "\n"), was.replace("\r\n", "\n"))
+    let at = std.text.find(text, came) catch { NotFound {} => return 0 }
+    let line = std.text.count(text[0..at], "\n")
+    // The first ones may be there only to tell where it is.
+    for i in 0..std.num.min<u64>(came.len(), gone.len()) {
+        if came.byte(i) != gone.byte(i) { break }
+        if came.byte(i) == '\n' { line += 1 }
+    }
+    line
+}
+
+/// It has made or changed a file: it is to be shown. One that nobody sees is not.
+fn Parley.present(mut p: Parley, at: Located, line: u64) {
+    if delicate(at.name) { return }
+    for i in 0..p.fresh.len() {
+        // One that knows where the change is says more.
+        if p.fresh[i].0 == at.path { if p.fresh[i].1 == 0 { p.fresh[i].1 = line }; return }
+    }
+    p.fresh.push((at.path.clone(), line))
+}
+
+/// Shows in the middle what it has just made or changed, with the keyboard where it is. If somebody is writing there, what
+/// is new has its tab and no more; going through a program step by step, not even that. Returns whether there is
+/// something new to see.
+fn show_fresh(mut app: App) -> bool needs { std.sys.Fs } {
+    let open = app.docs.len() > 0
+    if open && app.typing && !app.parley.guests.is_empty() {
+        // Whoever goes to one of them keeps it.
+        let here = app.docs[app.active].path.clone()
+        app.parley.guests.retain { g => g != here }
+    }
+    if app.parley.fresh.is_empty() || app.busy() { return false }
+    let fresh = std.mem.take(mut app.parley.fresh)
+    if app.debugging() { return false }
+    let apart = open && (app.typing || app.docs[app.active].buf.dirty())
+    let shown = false
+    for (path, line) in fresh {
+        let (count, said, was) = (app.docs.len(), app.notice.clone(), app.active)
+        if apart && app.docs.any({ d => same_file(d.path, path) }) { continue }
+        // Nobody has asked for it: if it cannot be shown, there is nothing to say.
+        if !open_file(mut app, path) { app.notice = said; continue }
+        shown = true
+        let i = app.active
+        let here = app.docs[i].path.clone()
+        if app.docs.len() > count { app.parley.guests.push(here.clone()) }
+        // The place that somebody left in a file of theirs is not lost.
+        if app.parley.guests.contains(here) { app.docs[i].jump(line, 0) }
+        if apart { app.active = was; continue }
+        if parent(here) is .Some(dir) { app.tree.unfold(dir) }
+        app.picked = move here
+    }
+    // The ones that are no longer open, and those that there is no room for.
+    let guests = std.mem.take(mut app.parley.guests)
+    let extra = guests.len().saturating_sub(MOST_GUESTS)
+    for k in 0..guests.len() {
+        let .Some(i) = find_doc(app, guests[k]) else { continue }
+        if k >= extra { app.parley.guests.push(guests[k].clone()) } else if i != app.active && !app.docs[i].buf.dirty() { drop_doc(mut app, i) }
+    }
+    if shown { app.tree.refresh(); app.find.stale = true; look_again(mut app) }
+    shown
+}
+
+/// How many entries of the folder are looked at to see what it has changed: in a bigger one, what is deeper is left out.
+const MOST_SIFTED: u64 = 2000
+
+/// At most this many of the files that a command of its has made or changed are shown each time.
+const MOST_MADE: u64 = 4
+
+/// The files that there were when it began to work, `since` then, with what tells one version of each from another.
+pub struct Sifted { since: i64, files: std.Map<str, Stamp> }
+
+/// The files of a folder that anybody would look at, nearest first, with what tells one version from another.
+fn versions(root: str) -> std.Map<str, Stamp> needs { std.sys.Fs } {
+    let out: std.Map<str, Stamp> = std.Map.new()
+    let todo: Vec<str> = [root.clone()]
+    let (next, looked): (u64, u64) = (0, 0)
+    while next < todo.len() && looked < MOST_SIFTED {
+        let dir = todo[next].clone()
+        next += 1
+        for e in entries_of(dir) {
+            looked += 1
+            // What others make by themselves, by the thousand.
+            if e.dir { if !(short(e.path) is "node_modules" | "target" | "build" | "dist" | "__pycache__") { todo.push(e.path.clone()) }; continue }
+            if stamp(e.path) is .Some(s) { out.insert(e.path.clone(), s) }
+        }
+    }
+    out
+}
+
+/// How much a file is what somebody wants to see of all that has been made: a program more than its tests, and these more
+/// than what goes with them.
+fn worth(path: str) -> u64 {
+    let name = short(path)
+    if extension(path) != "blood" { return if name == "AGENTS.md" { 0 } else { 1 } }
+    if name == "package.blood" || name == "workspace.blood" { 0 } else if name.contains("test") { 2 } else { 3 }
+}
+
+/// It works with commands too, and what these write is told by nobody: it is found by looking at which files are not as
+/// they were. What was saved from the window is not of its. Returns whether there is any.
+fn sift(mut app: App) -> bool needs { std.sys.Fs } {
+    let .Some(before) = std.mem.take(mut app.parley.sifted) else { return false }
+    let root = app.tree.root.clone()
+    let now = versions(root)
+    let made: Vec<(u64, std.time.Timestamp, str)> = []
+    for path in now.keys_view() {
+        let .Some(s) = now.get_cloned(path) else { continue }
+        let was = before.files.get_cloned(path)
+        // In a big folder some are only out of sight before.
+        if was == .Some(s) || (was is .None && s.modified.ns + 2000000000 < before.since) { continue }
+        if find_doc(app, path) is .Some(i) { if app.docs[i].stamp == .Some(s) { continue } }
+        made.push((worth(path), s.modified, path.clone()))
+    }
+    app.parley.sifted = .Some(Sifted { since: before.since, files: move now })
+    // What goes with a program is only shown if there is nothing else.
+    let best: u64 = 0
+    for m in made { best = std.num.max<u64>(best, m.0) }
+    if best > 1 { made.retain { m => m.0 > 1 } }
+    made.sort()
+    let from = made.len().saturating_sub(MOST_MADE)
+    for m in made[from..made.len()] {
+        let p = place_for(m.2, root) catch { Refused { .. } => continue }
+        // In one that is open, what there was is there to compare.
+        let line: u64 = 0
+        if find_doc(app, m.2) is .Some(i) {
+            let text = load(m.2) catch { Trouble { .. } => continue }
+            line = line_changed(text, .Some(app.docs[i].buf.text()), text)
+        }
+        app.parley.present(p, line)
+    }
+    !made.is_empty()
+}

@@ -1,0 +1,246 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Selecting, copying and pasting in the conversation with the assistant.
+namespace ide
+
+/// A window with a conversation in it, where things are done as somebody does them.
+struct Desk { heard: Heard, scene: ui.Scene<Msg>, sh: ui.FakeShell, cell: f32 = 0.0 }
+
+const WIDE: f32 = 1180.0
+const TALL: f32 = 760.0
+
+fn Desk.new(move app: App) -> Desk needs { ui.WindowHost } {
+    let t = Desk { heard: Heard { app: move app }, scene: ui.Scene.open<Msg>(1024, WIDE, TALL), sh: ui.FakeShell {} }
+    t.draw()
+    // A click tells how wide a letter is.
+    for up in [false, true] { t.scene.input_with(mut t.heard, if up { .Up { x: WIDE - 40.0, y: row_y(0) } } else { .Down { x: WIDE - 40.0, y: row_y(0) } }, draw_heard, on_heard) }
+    for m in t.heard.told { if m is .Aid(.Release { area, .. }) { t.cell = area.cell } }
+    t.heard.told.clear()
+    assert t.cell > 4.0
+    t
+}
+
+fn Desk.draw(mut t: Desk) needs { ui.WindowHost } { let _ = t.scene.step_with(t.heard, mut t.sh, ui.OutlineText {}, draw_heard) }
+
+/// Something is done with the mouse or the keys, and what it asks for is done.
+fn Desk.does(mut t: Desk, what: ui.Input) needs { ui.WindowHost, std.sys.Fs } {
+    t.scene.input_with(mut t.heard, what, draw_heard, on_heard)
+    let told = std.mem.take(mut t.heard.told)
+    for m in move told { let _ = send(mut t.heard.app, move m) }
+    t.draw()
+}
+
+fn row_y(row: u64) -> f32 { TITLE + BAR + 1.0 + TABS + 1.0 + 4.0 + OUT_LINE * (row.to_f32() + 0.5) }
+
+fn Desk.x_of(t: Desk, col: f32) -> f32 { WIDE - t.heard.app.talk_width(WIDE) + PAD + t.cell * col }
+
+fn said_as(text: str) -> Uttered { Uttered { text: text.clone(), tone: .Plain } }
+
+fn held_text(app: App) -> str { if app.parley.clasp is .Some(c) { c.text.clone() } else { "(nothing)" } }
+
+test "clasp: what is selected is said by lines, however they are folded" {
+    let p = Parley {}
+    p.lines = [said_as("one two three four five six"), said_as(""), said_as("seven")]
+    let laid: Vec<Uttered> = []
+    let rows = fold_lines(p.lines, 10, mut laid)
+    assert rows.len() > 4
+    p.grasp(10)
+    assert p.clasp is .Some(_) && if p.clasp is .Some(c) { c.text == "one two three four five six\n\nseven" } else { false }
+    // Backwards says the same as forwards.
+    let last = Perch { row: rows.len() - 1, at: 5 }
+    p.grab(last, 1u32, false, 10)
+    p.pull(Perch { row: 0, at: 4 }, 0)
+    assert if p.clasp is .Some(c) { c.text == "two three four five six\n\nseven" } else { false }
+    assert p.release()
+    // With the shift key it goes on from where it began.
+    p.grab(Perch { row: 0, at: 0 }, 1u32, true, 10)
+    assert if p.clasp is .Some(c) { c.text == "one two three four five six\n\nseven" } else { false }
+}
+
+test "clasp: of what has been added to a file, only the code is copied" {
+    let p = Parley {}
+    p.lines = [
+        Uttered { text: "It makes a.blood", tone: .Leads }
+        Uttered { text: "  + namespace a", tone: .Comes }, Uttered { text: "  + ", tone: .Comes }, Uttered { text: "  +     let x = 1", tone: .Comes }
+        said_as("Done.")
+    ]
+    let end = p.lines[3].text.len()
+    p.grab(Perch { row: 1, at: 0 }, 1u32, false, 80)
+    p.pull(Perch { row: 3, at: end }, 0)
+    assert if p.clasp is .Some(c) { c.text == "namespace a\n\n    let x = 1" } else { false }
+    // With anything else, it is as it is read.
+    p.pull(Perch { row: 4, at: 5 }, 0)
+    assert if p.clasp is .Some(c) { c.text == "  + namespace a\n  + \n  +     let x = 1\nDone." } else { false }
+}
+
+test "clasp: between any two places it is what there is between them" (seed: u64) {
+    let r = Rng { s: seed * 7349 + 11 }
+    let gone: u64 = 0
+    for _ in 0..40u64 {
+        let p = Parley {}
+        let whole_ = ""
+        for i in 0..1 + r.below(6) {
+            let text = ""
+            for _ in 0..r.below(12) { text.push(["a ", "blood ", "ñandú ", "日本 ", "x", "  ", "supercalifragilistico"][r.below(7)]) }
+            if i > 0 { whole_.push("\n") }
+            whole_.push(text)
+            p.lines.push(said_as(text))
+        }
+        let cols = 8 + r.below(30)
+        let laid: Vec<Uttered> = []
+        let rows = fold_lines(p.lines, cols, mut laid)
+        let (a, z) = (any_perch(mut r, rows), any_perch(mut r, rows))
+        p.grab(a, 1u32, false, cols)
+        p.pull(z, 0)
+        let got = if p.clasp is .Some(c) { c.text.clone() } else { "" }
+        // Where a place is in the whole text.
+        let (x, y) = (how_far(p.lines, rows, a), how_far(p.lines, rows, z))
+        let between = if x < y { whole_[x..y].clone() } else { whole_[y..x].clone() }
+        // The spaces at the end of a line are of no use to anybody.
+        assert unspaced(got) == unspaced(between)
+        // What more is told after it leaves it as it is, and what changes in it does not.
+        let was = p.release()
+        assert was == (a != z)
+        p.lines.push(said_as("more"))
+        p.check_clasp()
+        assert p.clasp is .Some(_) == was
+        if was && !got.is_empty() {
+            for i in 0..p.lines.len() { p.lines[i].text = "¿${p.lines[i].text}" }
+            p.check_clasp()
+            // Only what still says the same stays.
+            if p.clasp is .Some(c) {
+                let again: Vec<Uttered> = []
+                let now_ = fold_lines(p.lines, cols, mut again)
+                assert c.says(p.lines, again, now_) == got
+            } else { gone += 1 }
+        }
+    }
+    assert gone > 5
+}
+
+fn any_perch(mut r: Rng, rows: Vec<Piece>) -> Perch {
+    let row = r.below(rows.len())
+    Perch { row, at: if r.coin() { rows[row].from } else { rows[row].to } }
+}
+
+/// Where a place is in the whole text.
+fn how_far(lines: Vec<Uttered>, rows: Vec<Piece>, at: Perch) -> u64 {
+    let n = at.at
+    for i in 0..rows[at.row].line { n += lines[i].text.len() + 1 }
+    n
+}
+
+test "clasp: with the mouse, dragging selects, a click does what the line does, and the keys copy" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(normalize(t.path()))
+        // What it has already told is not told again.
+        app.parley.retell(app.tree.root)
+        app.parley.lines = [said_as("Hello there, friend"), said_as("second line"), said_as("third")]
+        let w = Desk.new(move app)
+        let (y0, y1) = (row_y(0), row_y(1))
+        // From the seventh letter of the first line to the sixth of the second.
+        w.does(.Down { x: w.x_of(6.0), y: y0 })
+        assert if w.heard.app.parley.clasp is .Some(c) { c.held } else { false }
+        w.does(.Move { x: w.x_of(9.0), y: y0 })
+        w.does(.Move { x: w.x_of(6.0), y: y1 })
+        w.does(.Up { x: w.x_of(6.0), y: y1 })
+        assert held_text(w.heard.app) == "there, friend\nsecond" && if w.heard.app.parley.clasp is .Some(c) { !c.held } else { false }
+        // The mouse going by afterwards does not change it.
+        w.does(.Move { x: w.x_of(2.0), y: row_y(2) })
+        assert held_text(w.heard.app) == "there, friend\nsecond"
+        assert read_there(w.heard.app, WIDE, TALL).contains("Copy")
+        // The keys are its own: copying, all of it, and letting go.
+        w.scene.input_with(mut w.heard, .Key { key: typed('c'), mods: ui.Mods { cmd: true } }, draw_heard, on_heard)
+        assert w.heard.told.len() == 1 && w.heard.told[0] is .Aid(.CopyClasp)
+        w.heard.told.clear()
+        w.does(.Key { key: typed('a'), mods: ui.Mods { cmd: true } })
+        assert held_text(w.heard.app) == "Hello there, friend\nsecond line\nthird"
+        w.does(.Key { key: .Escape })
+        assert w.heard.app.parley.clasp is .None
+        // With two clicks, a word; with three, a line.
+        w.does(.Down { x: w.x_of(8.4), y: y0 })
+        w.does(.Up { x: w.x_of(8.4), y: y0 })
+        assert w.heard.app.parley.clasp is .None
+        w.does(.Down { x: w.x_of(8.4), y: y0 })
+        assert held_text(w.heard.app) == "there"
+        w.does(.Up { x: w.x_of(8.4), y: y0 })
+        w.does(.Down { x: w.x_of(8.4), y: y0 })
+        w.does(.Up { x: w.x_of(8.4), y: y0 })
+        assert held_text(w.heard.app) == "Hello there, friend"
+    }
+}
+
+test "clasp: a click on a line that leads to a file opens it, even if the hand moves a little" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        for by in [0.0f32, 0.7] {
+            let app = talking(root)
+            answered(mut app, write_request(4, join(root, "a.txt"), "one\ntwo\n"))
+            answered(mut app, does("w", "\"title\":\"Write a.txt\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[${diff_of(join(root, "a.txt"), "null", "one\ntwo\n")}]"))
+            app.docs.clear()
+            app.parley.follow = false
+            app.parley.top = 0
+            let (leads, copies) = (0u64, 0u64)
+            for i in 0..app.parley.lines.len() {
+                if app.parley.lines[i].tone is .Leads { leads = i }
+                if app.parley.lines[i].tone is .Copies { copies = i }
+            }
+            assert leads > 0 && copies == leads + 1 && app.parley.lines[copies].text == "  Copy the code"
+            let laid: Vec<Uttered> = []
+            let rows = fold_lines(app.parley.lines, 60, mut laid)
+            assert rows.len() == app.parley.lines.len()
+            let w = Desk.new(move app)
+            w.does(.Down { x: w.x_of(3.2), y: row_y(leads) })
+            w.does(.Move { x: w.x_of(3.2 + by), y: row_y(leads) })
+            w.does(.Up { x: w.x_of(3.2 + by), y: row_y(leads) })
+            assert w.heard.app.docs.len() == 1 && w.heard.app.docs[0].name == "a.txt" && w.heard.app.parley.clasp is .None
+        }
+    }
+}
+
+test "clasp: what is typed in the conversation goes to what is being written, and what is pasted goes whole" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(normalize(t.path()))
+        // What it has already told is not told again.
+        app.parley.retell(app.tree.root)
+        app.parley.lines = [said_as("Hello")]
+        let w = Desk.new(move app)
+        w.does(.Down { x: w.x_of(1.0), y: row_y(0) })
+        w.does(.Move { x: w.x_of(3.0), y: row_y(0) })
+        w.does(.Up { x: w.x_of(3.0), y: row_y(0) })
+        w.does(.Commit { text: "why" })
+        assert w.heard.app.parley.field.value == "why"
+        take_in(mut w.heard.app, " not?\r\n")
+        assert w.heard.app.parley.field.value == "why not?" && w.heard.app.parley.pasted.is_empty()
+        // With more than one line it goes apart, with its lines.
+        take_in(mut w.heard.app, "fn a() {\r\n    1\r\n}\r\n")
+        take_in(mut w.heard.app, "x\ny")
+        assert w.heard.app.parley.pasted == ["fn a() {\n    1\n}", "x\ny"] && w.heard.app.parley.field.value == "why not?"
+        w.draw()
+        assert read_there(w.heard.app, WIDE, TALL).contains("Pasted, 3 lines: fn a() {")
+        tell(mut w.heard.app, .Unpaste(1))
+        tell(mut w.heard.app, .Unpaste(7))
+        assert w.heard.app.parley.pasted.len() == 1
+        // The turn that there was ends, and it is told.
+        answered(mut w.heard.app, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+        w.heard.app.parley.with = false
+        tell(mut w.heard.app, .Say)
+        assert out_of(mut w.heard.app).contains(r#""text":"why not?\n\nfn a() {\n    1\n}""#)
+        assert w.heard.app.parley.pasted.is_empty() && w.heard.app.parley.field.value.is_empty()
+        // More than there is room for is not taken.
+        for i in 0..MOST_PASTED + 3 { take_in(mut w.heard.app, "a\nb${i}") }
+        assert w.heard.app.parley.pasted.len() == MOST_PASTED && w.heard.app.notice.contains("no room")
+    }
+}
+
+fn unspaced(text: str) -> str {
+    let out: Vec<str> = []
+    for l in text.split("\n") { out.push(l.trim_end().clone()) }
+    std.text.join(out, "\n")
+}
