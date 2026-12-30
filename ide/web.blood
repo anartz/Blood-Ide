@@ -1,0 +1,170 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The addresses of the web that a program writes, and the browser they are opened with.
+namespace ide
+
+/// An address in a line: the bytes it takes.
+@derive(Copy, Eq)
+pub struct Address { from: u64, to: u64 }
+
+/// This very machine, as a program that waits for a browser says where it is. It may leave out the `http://`.
+const HERE: [str; 5] = ["localhost:", "127.0.0.1:", "0.0.0.0:", "[::1]:", "[::]:"]
+
+/// How long after starting the browser it is still its start that fails.
+const VISIT_NS: u64 = 10000000000
+
+/// A browser that has been started: its process and what it was asked for.
+pub struct Visit { pid: i32, url: str, until: u64 }
+
+/// The addresses in a line, in order.
+pub fn addresses(line: str) -> Vec<Address> {
+    let out: Vec<Address> = []
+    let i: u64 = 0
+    while i < line.len() {
+        if address_from(line, i) is .Some(to) {
+            out.push(Address { from: i, to })
+            i = to
+        } else { i += 1 }
+    }
+    out
+}
+
+/// What the browser is asked for when the byte `at` of a line is pressed, if there is an address there.
+pub fn address_at(line: str, at: u64) -> Option<str> {
+    for a in addresses(line) { if at >= a.from && at < a.to { return .Some(asked_as(line[a.from..a.to])) } }
+    .None
+}
+
+/// Where the address that begins at `from` ends.
+fn address_from(line: str, from: u64) -> Option<u64> {
+    let c = line.byte(from)
+    if !(c == 'h' || c == 'l' || c == '1' || c == '0' || c == '[') { return .None }
+    // Not in the middle of a word, of another address nor of a path.
+    if from > 0 {
+        let b = line.byte(from - 1)
+        if std.text.is_ascii_digit(b) || is_ascii_letter(b) { return .None }
+        if b >= 128u8 && std.text.is_alphabetic(std.text.decode_char(line, line.floor_char_boundary(from - 1)).c) { return .None }
+        if c != 'h' && (b == '.' || b == '-' || b == '_' || b == '/' || b == ':' || b == '@') { return .None }
+    }
+    let rest = line[from..line.len()]
+    let start: u64 = 0
+    for scheme in ["http://", "https://"] {
+        if !rest.starts_with(scheme) || rest.len() == scheme.len() { continue }
+        let first = rest.byte(scheme.len())
+        if first == '[' || first >= 128u8 || std.text.is_ascii_digit(first) || is_ascii_letter(first) { start = scheme.len() + 1 }
+    }
+    for host in HERE {
+        if rest.starts_with(host) && rest.len() > host.len() && std.text.is_ascii_digit(rest.byte(host.len())) { start = host.len() + 1 }
+    }
+    if start == 0 { return .None }
+    let to = from + start - 1
+    while to < line.len() {
+        let d = std.text.decode_char(line, to)
+        if !of_address(d.c) { break }
+        to += d.len
+    }
+    // What ends the sentence, or shuts what was open before the address, is not part of it.
+    while to > from + start {
+        let last = line.byte(to - 1)
+        let shut = (last == ')' && uneven(line[from..to], '(', ')')) || (last == ']' && uneven(line[from..to], '[', ']'))
+        if !shut && !(last == '.' || last == ',' || last == ';' || last == ':' || last == '!' || last == '?' || last == '*') { break }
+        to -= 1
+    }
+    if to < from + start { return .None }
+    .Some(to)
+}
+
+fn is_ascii_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+/// Whether a letter can be in an address. The ones of other languages are told to the browser by their bytes.
+fn of_address(c: std.text.Char) -> bool {
+    let n: u32 = c
+    if n >= 128u32 { return std.text.is_alphabetic(c) }
+    if n <= 32u32 || n == 127u32 { return false }
+    let never = "\"'`<>{}|\\^"
+    for i in 0..never.len() { if never.byte(i).to_u32() == n { return false } }
+    true
+}
+
+/// More are shut than were open.
+fn uneven(text: str, open: u8, shut: u8) -> bool {
+    let (a, z): (u64, u64) = (0, 0)
+    for i in 0..text.len() { if text.byte(i) == open { a += 1 } else if text.byte(i) == shut { z += 1 } }
+    z > a
+}
+
+/// An address as it is given to the browser. One that listens everywhere is found on this machine, and that is
+/// not a place some systems can go to.
+fn asked_as(address: str) -> str {
+    let cut: u64 = if address.starts_with("https://") { 8 } else if address.starts_with("http://") { 7 } else { 0 }
+    let rest = address[cut..address.len()]
+    let out = if cut == 0 { "http://" } else { address[0..cut].clone() }
+    for (everywhere, here) in [("0.0.0.0", "127.0.0.1"), ("[::]", "[::1]")] {
+        if !rest.starts_with(everywhere) { continue }
+        let after = if rest.len() > everywhere.len() { rest.byte(everywhere.len()) } else { '/' }
+        if after != ':' && after != '/' && after != '?' && after != '#' { continue }
+        out.push(here)
+        rest = rest[everywhere.len()..rest.len()]
+        break
+    }
+    let hex = "0123456789ABCDEF"
+    for i in 0..rest.len() {
+        let b = rest.byte(i)
+        if b < 128u8 { out.push_byte(b); continue }
+        out.push("%")
+        let (high, low) = ((b / 16u8).to_u64(), (b % 16u8).to_u64())
+        out.push(hex[high..high + 1])
+        out.push(hex[low..low + 1])
+    }
+    out
+}
+
+/// Opens in the browser the address that has been pressed, and tells if it could not be. Returns whether there is
+/// something new to see.
+pub fn visit(mut app: App, now: u64) -> bool needs { Native, UnixSys, ui.WindowHost } {
+    let news = settle_visits(mut app, now)
+    let .Some(url) = std.mem.take(mut app.address) else { return news }
+    if Native.browse(url) is .Some(pid) {
+        app.notice = app.lang.say("Opening ${url} in the browser.", "Abriendo ${url} en el navegador.")
+        if pid != 0i32 { app.visits.push(Visit { pid, url, until: now + VISIT_NS }) }
+    } else { no_browser(mut app, url) }
+    true
+}
+
+/// Says of the ones that ended at once that they went wrong. Returns whether there is something new to see.
+fn settle_visits(mut app: App, now: u64) -> bool needs { UnixSys, ui.WindowHost } {
+    let news = false
+    let kept: Vec<Visit> = []
+    // Only on Linux is there a program to ask how it went.
+    if std.os.linux() { for v in std.mem.take(mut app.visits) {
+        let status = 0i32
+        // The system keeps what it ended with until it is asked for.
+        if UnixSys.reap(v.pid, mut status, 1i32) == 0i32 { kept.push(v.clone()); continue }
+        if status != 0i32 && now < v.until { no_browser(mut app, v.url); news = true }
+    } }
+    app.visits = move kept
+    news
+}
+
+fn no_browser(mut app: App, url: str) needs { ui.WindowHost } {
+    app.notice = if ui.engine.host_clipboard_write(app.host, url) { app.lang.say("The browser could not be opened: the address is copied.", "No se ha podido abrir el navegador: la dirección está copiada.") } else { app.lang.say("The browser could not be opened.", "No se ha podido abrir el navegador.") }
+}
+
+/// Opens an address with the program that Linux has for it, in one of the folders of `path`. It stays when the editor
+/// goes. Returns its process.
+fn linux_browse(url: str, path: str) -> Option<i32> needs { std.sys.Process } {
+    for program in in_path(path, "xdg-open") {
+        let cmd = std.sys.command(program)
+        std.sys.arg(mut cmd, url)
+        let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+        let child = std.sys.spawn_io(cmd, how) catch { std.sys.IoError { .. } => continue }
+        match move std.sys.IoChild.detach(move child) {
+            .Ok(pid) => return .Some(pid.to_i32())
+            .Err(e) => {
+                let std.sys.IoDetachError { child: back, .. } = move e
+                std.sys.IoChild.abort(move back)
+            }
+        }
+    }
+    .None
+}
