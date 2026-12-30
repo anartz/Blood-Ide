@@ -1001,8 +1001,9 @@ fn check_real(mut s: Server, root: str) needs { std.sys.Clock, std.sys.Fs, std.s
     s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 6, col: 6 }, rev: 5 })
     let _ = drive(mut s, 120000, 0, mut events) { s => s.state() == .Ready }
     let got = heard(events)
-    assert got.starts_with("marks ${path}@5:|hover ${path}@5 6:6 [") && got.replace("p.twice", "twice").contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
-    assert got.ends_with("|place ${path}@5 6:6 -> ${path} 3:7|")
+    // Que está bien se sabe cuando lo ha hecho todo: las respuestas pueden llegar antes.
+    assert events.len() == 3 && got.contains("marks ${path}@5:|") && got.contains("hover ${path}@5 6:6 [") && got.contains("place ${path}@5 6:6 -> ${path} 3:7|")
+    assert got.replace("p.twice", "twice").contains("pub fn twice(n: u64) -> u64") && got.contains("Two times `n`.")
     // Una pregunta sola se contesta en el acto.
     events.clear()
     s.ask(Query { hover: false, path: path.clone(), at: Pos { line: 3, col: 30 }, rev: 5 })
@@ -1519,8 +1520,101 @@ test "servidor: que no puede leer el proyecto cuenta lo diga rápido o despacio"
     }
 }
 
+/// No conoce el ping de este número, que es como dice que ha terminado.
+fn done(ping: u64) -> str { "{\"jsonrpc\":\"2.0\",\"id\":${ping},\"error\":{\"code\":-32601,\"message\":\"method not found\"}}" }
+
+/// Desde Blood 0.0.27, cuando no lee el proyecto lo dice donde está su manifiesto, y que no hay nada mal
+/// en cada uno de los demás que tenían algo. Una vez que lo lee, no vuelve a decir que están bien.
+test "servidor: lo que encuentra bien sin haber leído el proyecto espera a que lo haya hecho" {
+    provide { std.sys.Host } {
+        let s = Server.new(["no-such-blood"])
+        s.aim(.Some("/p"))
+        s.link.minded = true
+        s.running = true
+        s.client = greeted("/p")
+        let refusal = item(0, 0, 7, "no").replace("type_mismatch", "manifest_refused")
+        let (a, b, own) = ("/p/a.blood", "/p/b.blood", "/p/package.blood")
+        s.tell(a, "one", 1)
+        assert s.poll(0).len() == 0
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 3, "bad")), "")
+        leave(mut s, done(s.client.ping), "")
+        assert heard(s.poll(1)) == "marks /p/a.blood@1: 0:0-0:3 type_mismatch bad;|" && !s.blind
+        // El manifiesto no está bien. Lo del otro llega antes, y el porqué, en otro turno y en ningún otro sitio.
+        s.tell(own, "Package {", 1)
+        assert s.poll(2).len() == 0
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", ""), "")
+        assert s.poll(3).len() == 0 && s.state() == .Busy
+        leave(mut s, published("file:///p/package.blood", ",\"version\":2", refusal), "")
+        leave(mut s, done(s.client.ping), "")
+        assert heard(s.poll(4)) == "marks /p/package.blood@1: 0:0-0:7 manifest_refused no;|" && s.blind && s.state() == .Ready
+        // Lo que no puede decir del manifiesto lo dice del primer texto que hay, que no tiene nada que ver.
+        s.tell(b, "two", 1)
+        assert s.poll(5).len() == 0
+        leave(mut s, published("file:///p/b.blood", ",\"version\":3", refusal), "")
+        leave(mut s, done(s.client.ping), "")
+        assert s.poll(6).len() == 0 && s.blind
+        // Una pregunta no dice nada del proyecto.
+        s.ask(Query { hover: true, path: b.clone(), at: Pos {}, rev: 1 })
+        assert s.poll(7).len() == 0
+        leave(mut s, done(s.client.ping), "")
+        assert s.poll(8).len() == 0 && s.blind
+        // Se arregla, y solo lo dice del manifiesto: ahora se sabe de los otros dos.
+        s.tell(own, "Package {}", 2)
+        assert s.poll(9).len() == 0
+        leave(mut s, published("file:///p/package.blood", ",\"version\":4", ""), "")
+        leave(mut s, done(s.client.ping), "")
+        assert heard(s.poll(10)) == "marks /p/a.blood@1:|marks /p/package.blood@2:|" && !s.blind
+        // No queda nada de ello para la próxima vez, y lo que tiene algo mal se cuenta enseguida.
+        s.tell(b, "two ", 2)
+        assert s.poll(11).len() == 0
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", ""), "")
+        leave(mut s, published("file:///p/a.blood", ",\"version\":1", item(0, 0, 3, "bad")), "")
+        assert heard(s.poll(12)) == "marks /p/a.blood@1: 0:0-0:3 type_mismatch bad;|" && s.state() == .Busy
+        leave(mut s, done(s.client.ping), "")
+        assert heard(s.poll(13)) == "marks /p/b.blood@2:|" && !s.blind
+        Server.stop(move s)
+    }
+}
+
+/// Mientras se le impide leer el proyecto, a propósito, nada de lo que dice es de los textos.
+test "servidor: no se sabe nada de los textos que se le dan mientras se le impide leer el proyecto" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let s = Server.new(["no-such-blood"])
+        s.aim(.Some(root.clone()))
+        s.link.minded = true
+        s.running = true
+        s.client = greeted(root)
+        let a = join(root, "a.blood")
+        let shut = join(root, GATE)
+        let refusal = item(0, 0, 0, "no").replace("type_mismatch", "manifest_refused")
+        assert s.close_off(a) && s.poll(0).len() == 0
+        // Lo dice ahí y no en su salida de errores.
+        leave(mut s, published(uri_of(shut), ",\"version\":1", refusal), "")
+        leave(mut s, done(s.client.ping), "")
+        assert s.poll(1).len() == 0 && s.is_shut() && !s.blind
+        s.tell(a, "one", 1)
+        assert s.poll(2).len() == 0
+        leave(mut s, published(uri_of(a), ",\"version\":2", ""), "")
+        leave(mut s, published(uri_of(shut), ",\"version\":1", refusal), "")
+        leave(mut s, done(s.client.ping), "")
+        assert s.poll(3).len() == 0 && s.is_shut() && !s.blind
+        // Ahora lo lee.
+        assert s.open_up() && !s.is_shut() && s.poll(4).len() == 0
+        leave(mut s, published(uri_of(a), ",\"version\":2", item(0, 0, 3, "bad")), "")
+        leave(mut s, done(s.client.ping), "")
+        assert heard(s.poll(5)) == "marks ${a}@1: 0:0-0:3 type_mismatch bad;|" && !s.blind
+        // Se dejó impedirlo: se puede volver a hacer.
+        assert s.close_off(a)
+        Server.stop(move s)
+    }
+}
+
 /// Con el servidor de verdad, si lo hay. Cuando no puede leer el proyecto lo dice en su salida de
-/// errores y no encuentra nada mal, que no es lo mismo que estar bien el código.
+/// errores, y desde Blood 0.0.27 también en el manifiesto, y no encuentra nada mal en lo demás, que no es lo mismo que
+/// tener el código bien.
 test "servidor: un proyecto que no se puede leer no pasa por uno sin fallos" {
     provide { std.sys.Host, ui.WindowHost } {
         let t = std.r#test.TempDir.new()?
@@ -1577,5 +1671,44 @@ test "servidor: un proyecto que no se puede leer no pasa por uno sin fallos" {
         let _ = send(mut app, .Window(true))
         assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
         assert live_state(.En, app.insight) == "on" && app.docs[0].buf.flags.len() == 1 && app.notice.is_empty()
+    }
+}
+
+/// Lo que se arregla en el código mientras no se puede leer el proyecto se sabe en cuanto se puede leer otra vez, sin
+/// tocar el código de nuevo.
+test "servidor: lo que se arregla mientras no se puede leer el proyecto se sabe cuando se puede" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = t.path().clone()
+        let manifest = join(root, "package.blood")
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let (a, b) = (join(root, "a.blood"), join(root, "b.blood"))
+        std.sys.write_text(a, "namespace p\n\npub fn four() -> u64 { x }\n")?
+        std.sys.write_text(b, "namespace p\n\npub fn five() -> u64 { y }\n")?
+        let app = App { tree: Tree { root: root.clone() } }
+        app.tree.refresh()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Open(b.clone()))
+        let server = Server.new(["blood"])
+        defer Server.stop(move server)
+        assert get_on(mut app, mut server, PAUSE_NS) { app => (app.docs[0].judged is .Some(_) && app.docs[1].judged is .Some(_) && app.insight.state == .Ready) || app.insight.state is .Off(_) }
+        if app.insight.state is .Off(_) { return }
+        assert app.docs[0].buf.flags.len() == 1 && app.docs[1].buf.flags.len() == 1
+        std.sys.write_text(manifest, "Package { name: \"p\", deps: [Dep { name: \"nothere\" }] }\n")?
+        // En uno de ellos se escribe dos veces, y el otro no se toca.
+        app.active = 0
+        app.docs[0].buf.place(Pos { line: 2, col: 23 }, false)
+        let _ = send(mut app, .Type { text: "4 // ", area: AREA })
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind && app.insight.state == .Ready }
+        let _ = send(mut app, .Type { text: "\n}\n// ", area: AREA })
+        assert get_on(mut app, mut server, PAUSE_NS) { app => app.insight.blind && app.insight.state == .Ready }
+        // Del primero no se sabe nada, y el fallo del otro sigue marcado.
+        assert app.docs[0].judged != .Some(app.docs[0].buf.rev) && app.docs[1].buf.flags.len() == 1
+        std.sys.write_text(manifest, "Package { name: \"p\" }\n")?
+        let _ = send(mut app, .Window(false))
+        let _ = send(mut app, .Window(true))
+        assert get_on(mut app, mut server, PAUSE_NS) { app => !app.insight.blind && app.insight.state == .Ready }
+        assert app.docs[0].buf.flags.is_empty() && app.docs[0].judged == .Some(app.docs[0].buf.rev) && app.docs[1].buf.flags.len() == 1
     }
 }

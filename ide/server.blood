@@ -20,6 +20,8 @@ const MAX_BODY: u64 = 8 * 1024 * 1024
 const MAX_HEAD: u64 = 512
 /// Cómo se llamaba antes un manifiesto. Blood no lee un proyecto que tenga uno así.
 const GATE: str = "package.\u{1FA78}"
+/// El código de lo que está mal cuando no lee el proyecto. Desde Blood 0.0.27 lo dice también de un texto.
+const REFUSED: str = "manifest_refused"
 /// Cuánto se le da de una vez mientras no lee el proyecto, en bytes.
 const MAX_AHEAD: u64 = 262144
 /// Se guardan como mucho estas marcas de un documento.
@@ -532,6 +534,8 @@ pub struct Server {
     priv gated: bool = false
     /// Ha dicho eso desde la última vez que se le dio algo que hacer.
     priv complained: bool = false
+    /// Los textos que ha encontrado bien, hasta que se sabe que ha leído el proyecto.
+    priv right: Vec<Check> = []
     priv link: Link
     /// Hay un proceso.
     priv running: bool = false
@@ -651,6 +655,7 @@ fn Server.halt(mut s: Server) needs { std.sys.Process, std.sys.Fs } {
     s.running = false
     s.blind = false
     s.complained = false
+    s.right = []
     s.gate = ""
     s.gated = false
     s.shut = false
@@ -690,6 +695,28 @@ fn Server.carry(mut s: Server) -> bool needs { std.sys.Process, std.sys.Fs } {
     left.alive
 }
 
+/// Ordena lo que ha encontrado. Que un texto no tiene nada mal lo dice también de los que no ha mirado, cuando
+/// rechaza el proyecto, y no lo repite una vez que lo lee: se guarda hasta entonces. Lo que está mal del
+/// proyecto es de su manifiesto, y de ningún otro texto.
+fn Server.sift(mut s: Server, move events: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for e in move events {
+        let c = match move e { .Marks(c) => move c, other => { out.push(move other); continue } }
+        s.right.retain { it => it.path != c.path }
+        let refused = c.marks.any({ m => m.code == REFUSED })
+        if !s.gate.is_empty() && c.path == s.gate {
+            if refused { s.shut = true }
+            continue
+        }
+        if refused {
+            s.complained = true
+            if !(named(c.path, "package.blood") || named(c.path, "workspace.blood")) { continue }
+        }
+        if c.marks.is_empty() { s.right.push(move c) } else { out.push(.Marks(move c)) }
+    }
+    out
+}
+
 /// Arranca el servidor si tiene que estar en marcha, le da lo que hay listo para él y devuelve lo que ha dicho.
 pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Process, std.sys.Fs } {
     s.next = .None
@@ -718,7 +745,7 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
     let busy = !s.client.free()
     let asked = s.client.ping != 0
     let alive = s.carry()
-    let events = s.client.read()
+    let events = s.sift(s.client.read())
     if asked && s.client.ping == 0 {
         // Ha hecho lo que se le pidió: lo que fuera mal antes ya pasó.
         s.fails = 0
@@ -726,7 +753,12 @@ pub fn Server.poll(mut s: Server, now: u64) -> Vec<Event> needs { std.sys.Proces
         // nada mal no significa nada. Con una pregunta o una pestaña cerrada no lee el proyecto.
         if std.mem.replace(mut s.client.judging, false) {
             s.blind = s.complained
-            if s.blind { events.retain { e => !(e is .Marks(c) && c.marks.is_empty()) } } else { s.note = "" }
+            if !s.blind { s.note = "" }
+        }
+    }
+    if s.client.ping == 0 && !(s.blind || s.complained || s.shut) {
+        for c in std.mem.take(mut s.right) {
+            if s.client.find(c.path) is .Some(i) && s.client.told[i].rev == c.rev { events.push(.Marks(c.clone())) }
         }
     }
     // Lo que esperaba a que estuviera libre, y cualquier respuesta que se le deba, sale en el acto.
