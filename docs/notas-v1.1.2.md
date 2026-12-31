@@ -3,6 +3,7 @@
 **New in 1.1.2: one line to install it on Linux, and the first change that somebody sends to Fleam**
 - **On Linux, one line installs Fleam, and the same line brings it up to date:** `curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/main/scripts/linux/install.sh | sh`. It writes only in `~/.local`, keeps what you had written inside, and installs what is missing from your system, which asks for your password. [blahetal](https://github.com/blahetal) asked for it.
 - **All that is published is now signed.** GitHub certifies that each file comes from this repository, and `SHA256SUMS.txt` has the SHA-256 of all of them. [How to check it](https://github.com/anartz/Blood-Ide#checking-that-it-is-the-real-one).
+- **It hears you with the new version, 0.3.4, of its [microphone driver](https://github.com/anartz/drivers-de-microfono-en-blood),** which does the same with less: Fleam takes up a little less room.
 
 **Put right**
 - A file that you had taken out of git, but was still on the disk, could go back in with a commit made in Fleam if not everything that was ready was ticked. Now Fleam says so before doing it. A file that you had moved without telling git is now also moved there, instead of being left with both names.
@@ -55,6 +56,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 **Novedades de la 1.1.2: una línea para instalarlo en Linux, y el primer cambio que alguien le manda a Fleam**
 - **En Linux, una línea instala Fleam, y la misma lo pone al día:** `curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/main/scripts/linux/install.sh | sh`. Solo escribe en `~/.local`, guarda lo que hubieras escrito dentro e instala lo que falte de tu sistema, que te pide la contraseña. Lo pidió [blahetal](https://github.com/blahetal).
 - **Todo lo que se publica va firmado.** GitHub certifica que cada archivo sale de este repositorio, y `SHA256SUMS.txt` lleva el SHA-256 de todos. [Cómo comprobarlo](https://github.com/anartz/Blood-Ide/blob/main/README.es.md#comprobar-que-es-el-auténtico).
+- **Te oye con la versión nueva, la 0.3.4, de su [driver de micrófono](https://github.com/anartz/drivers-de-microfono-en-blood),** que hace lo mismo con menos: Fleam ocupa un poco menos.
 
 **Corregido**
 - Un archivo que habías sacado de git, pero que seguía en el disco, podía volver a entrar con un commit hecho en Fleam si no estaba marcado todo lo que había preparado. Ahora Fleam lo dice antes de hacerlo. Y un archivo que habías movido sin decírselo a git se mueve ahora también ahí, en vez de quedarse con los dos nombres.
