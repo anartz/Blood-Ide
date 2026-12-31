@@ -81,17 +81,48 @@ fn is_python(name: str) -> bool {
     name.len() > 7
 }
 
-/// El PATH para el `lldb` de Windows, que no arranca sin la biblioteca del Python con el que se compiló
-/// y no la trae. El instalador de Python la deja en una carpeta que solo está en el PATH si uno lo
-/// pide, así que las que haya van detrás de lo que tiene el PATH.
-fn with_pythons(path: str, homes: Vec<str>) -> str needs { std.sys.Fs } {
-    let out: Vec<str> = []
-    if !path.is_empty() { out.push(path.clone()) }
+/// Un Python que `lldb` puede usar: qué 3.x es, y su carpeta.
+@derive(Eq)
+struct Python { minor: u64, dir: str }
+
+/// El Python que hay en una carpeta, si está entero y es el 3.8 o uno posterior. Otros programas, como el de la nube
+/// de Amazon, traen sus bibliotecas para ellos sin lo que está escrito en Python, y con esas `lldb` no arranca.
+fn python_in(dir: str) -> Option<Python> needs { std.sys.Fs } {
+    if !is_dir(join(join(dir, "Lib"), "encodings")) { return .None }
+    let entries = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return .None }
+    for e in entries {
+        let name = e.name.lower()
+        if !name.starts_with("python3") || !name.ends_with(".dll") { continue }
+        let minor = std.num.parse_u64(name[7..name.len() - 4]) catch { std.Malformed { .. } => continue, std.Overflow { .. } => continue }
+        if minor >= 8 { return .Some(Python { minor, dir: dir.clone() }) }
+    }
+    .None
+}
+
+/// Los Python que hay, el más nuevo primero: donde los deja su instalador, que solo está en el PATH si uno lo pide, y
+/// en las carpetas del PATH.
+fn pythons(path: str, homes: Vec<str>) -> Vec<Python> needs { std.sys.Fs } {
+    let dirs: Vec<str> = []
     for home in homes {
         let entries = std.sys.Fs.list(home) catch { std.sys.IoError { .. } => continue }
-        for e in entries { if e.kind is .Dir && is_python(e.name) { out.push(join(home, e.name)) } }
+        for e in entries { if e.kind is .Dir && is_python(e.name) { dirs.push(join(home, e.name)) } }
     }
-    std.text.join(out, ";")
+    for dir in path.split(";") { if !dir.is_empty() && !dirs.contains(dir) { dirs.push(dir.clone()) } }
+    let out: Vec<Python> = []
+    for dir in dirs { if python_in(dir) is .Some(p) { out.push(move p) } }
+    out.sort_by { a, b => b.minor.cmp(a.minor) }
+    out
+}
+
+/// Con qué se arranca el `lldb` de Windows para que encuentre un Python: no arranca sin uno, y no lo trae. El de
+/// algunas versiones quiere aquel con el que se hizo y lo busca en el PATH, y al de otras le sirve cualquiera y se le
+/// puede decir cuál.
+fn python_env(path: str, all: Vec<Python>) -> Vec<str> {
+    let dirs = all.map { p => p.dir.clone() }
+    if !path.is_empty() { dirs.push(path.clone()) }
+    let out: Vec<str> = ["PATH=${std.text.join(dirs, ";")}"]
+    if !all.is_empty() { out.push("LLDB_PYTHON_LIBRARY=${join(all[0].dir, "python3${all[0].minor}.dll")}") }
+    out
 }
 
 /// Los depuradores que hay, en el orden en que se prueban. En Linux `gdb`, que enseña lo que escribe
@@ -114,8 +145,9 @@ pub fn adapters() -> Vec<Adapter> needs { std.sys.Fs, std.sys.Env } {
                 if !homes.contains(dir) { homes.push(dir.clone()) }
             }
         }
-        let full = with_pythons(whole(path), homes)
-        for a in mut out { a.env.push("PATH=${full}") }
+        let clean = whole(path)
+        let env = python_env(clean, pythons(clean, homes))
+        for a in mut out { a.env.append_move(env.clone()) }
         return out
     }
     if std.os.macos() {
