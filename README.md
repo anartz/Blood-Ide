@@ -7,6 +7,9 @@ Blood. Open a folder, edit its files, and check, test, run and debug the project
 window.
 For Linux, Windows and Mac, in English and Spanish.
 
+The AI assistant that you connect writes the code in front of you, in the editor and not hidden in a chat: you see your program
+take shape, read it, and change what you want.
+
 Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used for bloodletting.
 
 ![Fleam with the code in two halves, what has changed since the last commit marked in the margin, the tests in green, and a made-up assistant that asks whether it may run something](docs/screenshot.png)
@@ -464,6 +467,8 @@ program is the same in both.
   it bigger, arrows that are easier to click, and the line that installs it on Linux.
 - [sephirothteo](https://github.com/sephirothteo), who put right the step after a pause with GDB 18: the first change that
   somebody sent to Fleam.
+- [adirbenyossef](https://github.com/adirbenyossef), who makes [Lovablood](https://github.com/adirbenyossef/lovablood): the first that we know
+  of to speak to Fleam with a real microphone. It closed by itself on a Mac with a Touch Bar, and what they told us was all it took to find why.
 - [tedin7](https://github.com/tedin7), for [Phonema](https://github.com/tedin7/phonema) and
   [Chiaro](https://github.com/tedin7/chiaro), which let Fleam understand your voice.
 

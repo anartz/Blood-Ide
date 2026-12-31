@@ -6,6 +6,9 @@ Un entorno de desarrollo para el lenguaje [Blood](https://github.com/anomalyco/b
 Blood. Abre una carpeta, edita sus archivos y comprueba, prueba, ejecuta y depura el proyecto sin salir
 de la ventana. Para Linux, Windows y Mac, en español y en inglés.
 
+El asistente de IA que conectes escribe el código delante de ti, en el editor y no escondido en un chat: ves cómo toma forma
+tu programa, lo lees y cambias lo que quieras.
+
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
 
@@ -439,6 +442,9 @@ programa es el mismo en las dos.
   todo, unas flechas más fáciles de pulsar y la línea que lo instala en Linux.
 - A [sephirothteo](https://github.com/sephirothteo), que corrigió el paso después de pausar con GDB 18: el primer cambio que
   alguien le mandó a Fleam.
+- A [adirbenyossef](https://github.com/adirbenyossef), que hace [Lovablood](https://github.com/adirbenyossef/lovablood): que
+  sepamos, nadie le había hablado antes a Fleam con un micrófono de verdad. Se le cerraba solo en un Mac con Touch Bar, y con lo
+  que nos contó bastó para encontrar por qué.
 - A [tedin7](https://github.com/tedin7), por [Phonema](https://github.com/tedin7/phonema) y
   [Chiaro](https://github.com/tedin7/chiaro), con los que Fleam entiende tu voz.
 
