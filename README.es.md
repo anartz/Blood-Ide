@@ -90,11 +90,23 @@ La ventana sale en el idioma del sistema: español, también si está en catalá
 inglés en los demás casos. Para elegirlo tú, usa los ajustes (Ctrl+,), o da a la variable `FLEAM_LANG` el
 valor `es` o `en`, que va antes que ellos.
 
-Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos y por dónde
-ibas en ellos. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta.
+Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos, por dónde ibas en ellos y lo que
+tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta; la primera vez,
+en Windows y Mac pregunta cuál, y si no eliges ninguna abre el ejemplo. En una carpeta vacía, o con F5 donde no hay nada
+que ejecutar, ofrece empezar un programa: un `package.blood` y un `main.blood`, como los de `blood new`.
 Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
 `~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
 Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
+
+Para ejecutar un programa, Blood necesita clang, y en Windows también las herramientas de C++ de Microsoft. Si al
+ordenador le faltan, Fleam lo dice al pulsar F5 y ofrece instalarlas: abajo se ve lo que hace, ahí se te pide la
+contraseña si hace falta, y al terminar tu programa se ejecuta solo. Lo mismo con el depurador y F6. Lo hace con el
+archivo que está al lado del programa, `Prepare.cmd` o `prepare.sh`, y en un Mac pidiéndole a macOS las de Apple. Sin ese
+archivo, o con un clang demasiado antiguo, solo te lo dice.
+
+Un proyecto puede decir para qué Blood es, y Blood no admite los de versiones demasiado antiguas para él. Cuando pasa,
+Fleam lo dice y ofrece poner el proyecto al día: cambia la versión en su `workspace.blood` o su `package.blood`, y hace que
+Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se queda como estaba.
 
 | Tecla | Qué hace |
 |---|---|
@@ -138,9 +150,10 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Mayús+↑, Ctrl+Mayús+↓, o Alt y clic | Un cursor más (⌥⌘↑ y ⌥⌘↓ en un Mac). Esc deja solo uno |
 | Ctrl+E, o un clic en su flecha | Plegar el bloque de código en el que está el cursor, o desplegarlo |
 | Ctrl+Mayús+E | Plegarlo todo, o desplegarlo |
-| Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
+| Ctrl++, Ctrl+-, Ctrl+0 | Todo lo de la ventana más grande, más pequeño, y como siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
+| Un clic en una dirección de la salida, o Ctrl y un clic en una del terminal | Abrirla en el navegador |
 | Mayús+F12 | Ver dónde se usa el nombre, en todo el proyecto |
 | Mayús+F2 | Cambiar el nombre en todo el proyecto. Ctrl+Z lo deshace en todos los archivos |
 | Ctrl+Mayús+R | Sacar lo seleccionado a una función aparte |
@@ -164,6 +177,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Los errores se marcan sobre el código mientras escribes, más o menos un segundo después de parar (tres
   en un proyecto grande), con lo que falla al lado. No hace falta guardar. También se marca lo que
   encuentran F7, F8 y F5, y al hacer clic en un error de la salida se va a su línea.
+- Una dirección que escriba tu programa, como `http://localhost:8080`, se abre en tu navegador con un clic. Tiene que
+  empezar por `http://` o `https://`, o ser este equipo con su puerto, como `localhost:8080`.
 - Deja el ratón sobre un nombre para ver qué es: cómo se declara y qué dice su documentación. Sobre un
   error, o al final de su línea, sale el texto entero del error.
 - Para todo esto Fleam arranca el servidor de lenguaje del propio Blood, `blood lsp`, cuando en la
@@ -212,7 +227,8 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
   en esa carpeta una que se cortó se va al volver a abrir Fleam.
 - Mientras un programa está en marcha, con F5 o con F6, puedes escribirle debajo de la salida: Intro manda
-  la línea, y Ctrl+D dice que ya no hay nada más que leer.
+  la línea, y Ctrl+D dice que ya no hay nada más que leer. Si pregunta algo nada más arrancar, y no has escrito en
+  otro sitio, el teclado va ahí solo, y vuelve al código cuando termina.
 - Los argumentos del programa (Mayús+F6) se escriben como irían detrás de su nombre: separados por
   espacios, y entre comillas si llevan espacios dentro. Nada más significa nada, ni `$` ni `*` ni `\`.
   Cada programa tiene los suyos, y Fleam los recuerda con la carpeta.
@@ -230,8 +246,12 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
-- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de la letra, el
-  idioma, si los errores y las sugerencias salen solos, y qué se ordena al guardar. Fleam los recuerda.
+- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de todo lo de la
+  ventana, la letra del código, el idioma, si los errores y las sugerencias salen solos, y qué se ordena al
+  guardar. Fleam los recuerda.
+- Todo lo de la ventana puede ser del 80 al 300 % de su tamaño de siempre: los menús, los archivos, los paneles
+  y el código. Si lo que pides no cabe, llega hasta donde puede, lo dice abajo, y crece cuando agrandas la
+  ventana.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -280,11 +300,20 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - **Es un programa con tus permisos, como cualquier otro que ejecutes.** Puede leer tus archivos, ejecutar
   órdenes y enviar a su empresa lo que lee. Fleam no lo encierra: enseña lo que dice que hace, y te pasa sus
   preguntas con la orden o el archivo entero.
+  Con toda tu carpeta personal abierta, te pregunta antes de arrancar uno.
 - Algunos hacen cosas sin preguntar, si no se les dice otra cosa. Si él dice en qué modo trabaja, Fleam lo enseña, y
   puedes elegir otro ahí mismo: abajo a la derecha de la columna.
 - Al arrancar salen las conversaciones que tuviste con él en esa carpeta, si las guarda: haz clic en una para
   seguir con ella. Claude Agent las guarda.
 - Lo que le escribes mientras arranca, o mientras está con algo, le llega en cuanto se le puede decir.
+- Se le dice, con lo primero que le dices, que esto es un editor de Blood, qué versión tienes y dónde está, así que no
+  hace falta que se lo digas tú: pídele «una calculadora», y la escribe en Blood. En una carpeta de otra cosa, sigue
+  con lo que hay.
+- Lo que escribe se abre solo en el centro, en la línea que ha cambiado, también lo que hace con órdenes. Si estás
+  escribiendo, o el archivo en el que estás no está guardado, solo se le pone su pestaña, y tú sigues donde estás.
+- Lo que os decís se puede seleccionar con el ratón y copiar, con Ctrl+C o con «Copiar»; Ctrl+A lo coge todo. Encima de
+  cada trozo de código está «Copiar el código». Lo que pegas con varias líneas va entero, y se ve encima de donde
+  escribes hasta que lo envías.
 - Lo que escribe a través de Fleam no sale de la carpeta abierta, y Fleam te pregunta antes por lo que podría
   hacer que algo se ejecute solo, como los archivos ocultos. «Cambios» lo lista todo, y devuelve un archivo o
   todos. En los archivos abiertos también vale Ctrl+Z.
@@ -302,6 +331,8 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 - La primera vez pide descargar la voz, 87 MB. Si no la usas nunca, Fleam no trae nada.
 - Sabe solo en qué idioma hablas, de los 99 que conoce la voz. Se le dan mejor los más hablados.
 - Solo escucha mientras el micrófono está rojo, dos minutos seguidos como mucho. Al cerrar la columna termina.
+- Se le dicen los nombres de tu código, hasta 5.000 y primero los de la carpeta en la que estás: lo que suena como
+  `find_step` o `FindStep` se escribe «find step», como lo dices. Algunos todavía los escribe mal.
 - En Linux oye por PulseAudio o PipeWire. En un Mac, el sistema te pregunta una vez si Fleam puede.
 
 ## Lo que aún no hace
@@ -311,7 +342,8 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 - Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
   describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
-  de un tipo de la biblioteca de Blood que Fleam no conoce.
+  de un tipo de la biblioteca de Blood que Fleam no conoce. Ni, a veces, un texto que recibe una función pequeña, si es de
+  los que están escritos en el programa.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
   igual. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras si dos de tus tipos se llaman igual: dice cuántos tiene.
@@ -372,6 +404,7 @@ El código del IDE está en `ide/`:
 | `insides.blood` | Lo que hay dentro de un `Option`, un `Result` o un enum, que Blood no describe a los depuradores |
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
+| `size.blood` | Cómo de grande es todo lo de la ventana |
 | `shades.blood` | Los colores oscuros y los claros |
 | `daylight.blood` | Si el sistema está en claro o en oscuro |
 | `trials.blood` | La marca de cada prueba, y ejecutar una sola |
@@ -383,9 +416,14 @@ El código del IDE está en `ide/`:
 | `assistant.blood` | El programa de un asistente: encontrarlo, arrancarlo, terminarlo |
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
+| `clasp.blood` | Seleccionar y copiar lo que se habla con el asistente, y lo que se le pega |
+| `fresh.blood` | Enseñar en el centro lo que escribe el asistente |
 | `grid.blood` | Las tablas que escribe el asistente |
 | `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
+| `begin.blood` | Empezar un programa, y lo que se pregunta cuando no hay nada que ejecutar o está abierta toda la carpeta personal |
+| `fitting.blood` | Saber que al ordenador le falta lo que compila programas, y hacer que se instale |
+| `ageing.blood` | Saber que un proyecto es de un Blood anterior, y ponerlo al día |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
 | `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |
@@ -411,7 +449,7 @@ para terminarlo:
 | `forge package` | Junta el IDE y el compilador |
 | `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
 | `forge voice` | Trae la voz con el IDE, como quien lo usa, y prueba el micrófono |
-| `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia y pide permiso |
+| `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia, pide permiso y hace otro |
 | `forge sway` | Ejecuta una orden en una sesión de Wayland sin pantalla |
 
 En el lenguaje de cada sistema queda solo lo que se ejecuta antes de que haya un Blood allí:

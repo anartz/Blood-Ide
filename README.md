@@ -103,6 +103,10 @@ needed, and once it is done your program runs by itself. The same with the debug
 that is next to the program, `Prepare.cmd` or `prepare.sh`, and on a Mac by asking macOS for Apple's. Without that file, or
 with a clang that is too old, it only tells you.
 
+A project may say which Blood it is for, and Blood does not take those of versions that are too old for it. When that
+happens, Fleam says so and offers to bring the project up to date: it changes the version in its `workspace.blood` or
+`package.blood`, and has Blood bring the packages of that version. If they cannot be brought, the project stays as it was.
+
 | Key | What it does |
 |---|---|
 | Ctrl+S | Save |
@@ -331,7 +335,8 @@ come out where you write, to be read over and corrected, and Enter again sends t
 - Debug the tests, change a variable, or stop only when something is true.
 - Show in the debugger the variable of a `for` that goes through texts or structures: Blood does not describe
   it to debuggers yet. Nor what is inside an `Option` or an enum that has itself inside, or a type of Blood's
-  library that Fleam does not know.
+  library that Fleam does not know. Nor, sometimes, a text that a small function is given, if it is one of those written
+  in the program.
 - Tell apart, in the debugger of Mac, two types with the same name, and to it all tuples have the same one.
   It says so.
 - Open, in the debugger of Windows, a list of structures if two of your types share that name: it says how many it has.
@@ -411,6 +416,7 @@ The IDE's code is in `ide/`:
 | `app.blood` | Window state and appearance |
 | `begin.blood` | Beginning a program, and what is asked when there is nothing to run or the whole home folder is open |
 | `fitting.blood` | Knowing that the computer lacks what builds programs, and having it installed |
+| `ageing.blood` | Knowing that a project is for an earlier Blood, and bringing it up to date |
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
 | `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
 | `changes.blood` | What has changed since the last commit, committing it and sending it |
