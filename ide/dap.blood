@@ -427,6 +427,8 @@ pub struct Talk {
     priv taken: bool = false
     priv outward: bool = false
     priv spent: u64 = 0
+    /// The thread, depth and instruction to return to when gdb is asked to step out.
+    priv return_to: Option<(u64, u64, u64)> = .None
     /// The threads still to look at for one that is in the program's own code, the stack to show
     /// if none is, with its thread, and whether the stop is the pause that was asked for.
     priv kin: Vec<u64> = []
@@ -717,12 +719,16 @@ pub fn Talk.step(mut t: Talk, how: Step) {
     // Outside its code and with some of it below: out to it. Anywhere else, the step itself.
     t.taken = t.inner || t.footing is .None
     t.outward = !t.taken
-    t.send_on(if t.taken { step_word(how) } else { "stepOut" })
+    t.send_on(if t.taken { step_word(how) } else { "stepOut" }, t.seen)
     t.resumed()
 }
 
 /// Sends the program on, and remembers that the debugger has yet to answer.
-fn Talk.send_on(mut t: Talk, command: str) {
+fn Talk.send_on(mut t: Talk, command: str, at: Option<Halted> = .None) {
+    t.return_to = .None
+    if t.speaks is .Gdb && command == "stepOut" && at is .Some(h) && h.depth > 1 && h.caller != 0 {
+        t.return_to = .Some((t.thread, h.depth - 1, h.caller))
+    }
     t.going = t.seq
     t.body.push_str("{\"threadId\":${t.thread}}")
     t.ask(command, .Go)
@@ -1568,7 +1574,7 @@ const MOST_STRIDES: u64 = 400
 /// step into began on, it goes on into the next call of that line; and a step that began in
 /// the library is the step asked for only once the program is back in its own code, on the
 /// line it was on, since on another line the step is over.
-fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
+fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>, here: Option<Halted>) -> bool {
     let .Some(how) = t.stride else { return false }
     if t.reason.reason != "step" || t.pausing || calls.is_empty() || t.spent >= MOST_STRIDES { return false }
     let now = t.footing_of(calls)
@@ -1605,7 +1611,7 @@ fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
     }
     t.spent += 1
     t.held = false
-    t.send_on(next)
+    t.send_on(next, here)
     true
 }
 
@@ -1660,7 +1666,14 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
         t.ask("threads", .Kin { stop: t.stop })
         return
     }
-    if t.strides(calls) { return }
+    // GDB 18 can report just "stopped" on returning from a call without debug information.
+    // Count it as the step only when it landed exactly where the caller was waiting.
+    if t.reason.reason == "stopped" && t.reason.description.is_empty() && t.reason.text.is_empty() &&
+        !t.pausing && t.stride.is_some() && here is .Some(h) && t.return_to == .Some((t.reason.thread, h.depth, h.pc)) {
+        t.reason.reason = "step"
+    }
+    t.return_to = .None
+    if t.strides(calls, here) { return }
     t.seen = move here
     t.tell(calls)
 }
