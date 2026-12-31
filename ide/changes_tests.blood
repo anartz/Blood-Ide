@@ -35,6 +35,9 @@ test "cambios: se entiende lo que dice git" {
     let t = Slate {}
     t.read(std.bytes.of_str("1 .M N... ${line} a\0u UU N... 100644 ${line} ${id} both\0? b\0"))
     assert ticked(t) == "+changed a|-conflict both|+new b"
+    // Donde git busca copias, el primero sigue donde estaba.
+    t.read(std.bytes.of_str("2 C. N... ${line} C75 copy\0first\x001 M. N... ${line} first\0"))
+    assert ticked(t) == "+new copy|+changed first"
 }
 
 test "cambios: lo que está roto no hace daño" (seed: u64) {
@@ -70,6 +73,9 @@ test "cambios: qué se le dice a git" {
     s.all = [a_file("x", true, false, true)]
     s.all[0].was = "w"
     assert told_git(s, false) == "commit -m \"a b\""
+    // Uno que se movió sin git: tiene que enterarse de los dos nombres.
+    s.all = [Touched { path: "x", was: "w", became: .Moved, loose: true, on: true }]
+    assert told_git(s, false) == "add -A -- x w|commit -m \"a b\""
     // Son más de los que caben de una vez.
     s.all = []
     for i in 0..3000u64 { s.all.push(a_file("a/long/name/for/a/file/${i}.blood", false, true, true)) }
@@ -199,6 +205,102 @@ test "cambios: un commit lleva lo marcado y nada más, y se envía" {
         assert app.slate.sends() && app.slate.apart == .Some((1u64, 0u64))
         let _ = send(mut app, .Git(.Push))
         assert carry_out(mut app)? && git(far, ["log", "-1", "--format=%s", "--all"]) == .Some("Third\n")
+    }
+}
+
+/// Un repositorio con esos archivos en su primer commit, cada uno con muchas líneas, para que git los reconozca en otro sitio.
+fn first_kept(dir: str, names: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    if git(dir, ["init", "-q"]) is .None { return false }
+    for (key, value) in [("user.name", "somebody"), ("user.email", "somebody@example.org"), ("commit.gpgsign", "false"), ("core.autocrlf", "false")] { if git(dir, ["config", key.clone(), value.clone()]) is .None { return false } }
+    for name in names {
+        let text = ""
+        for i in 0..30u64 { text.push("${name} ${i}\n") }
+        std.sys.write_text(join(dir, name), text)?
+    }
+    git(dir, ["add", "-A"]) is .Some(_) && git(dir, ["commit", "-q", "-m", "First"]) is .Some(_)
+}
+
+/// Lo que el último commit le hizo a cada archivo.
+fn last_commit(dir: str) -> str needs { std.sys.Process, std.sys.Stdio } { (git(dir, ["show", "--no-renames", "--name-status", "--format="]) ?? "").replace("\t", " ").replace("\n", "|") }
+
+test "cambios: lo que salió de git y sigue en el disco no vuelve con un commit" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        for moved in [false, true] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = t.path().clone()
+            assert first_kept(dir, ["keys.txt", "other.txt"])?
+            // Git lo suelta, y lo que hay ahora ahí no le importa a nadie.
+            assert git(dir, if moved { ["mv", "keys.txt", "example.txt"] } else { ["rm", "-q", "--cached", "keys.txt"] }) is .Some(_)
+            std.sys.write_text(join(dir, "keys.txt"), "secret\n")?
+            std.sys.write_text(join(dir, ".gitignore"), "keys.txt\n")?
+            std.sys.write_text(join(dir, "other.txt"), "more\n")?
+            assert git(dir, ["add", ".gitignore", "other.txt"]) is .Some(_)
+            let app = App { tree: Tree { root: dir.clone() } }
+            look_at_changes(mut app)
+            assert ticked(app.slate) == if moved { "+new .gitignore|+moved keys.txt>example.txt|+changed other.txt" } else { "+new .gitignore|+deleted keys.txt|+changed other.txt" }
+            // Algo que está preparado se queda fuera: git miraría entonces el disco para lo demás.
+            let _ = send(mut app, .Git(.Tick(2)))
+            app.slate.told.set("Without the keys")
+            let _ = send(mut app, .Git(.Commit { push: false }))
+            assert app.job is .None && !app.running && app.notice.contains("keys.txt") && app.slate.told.value == "Without the keys"
+            // Con todo lo que está preparado sí puede ir.
+            let _ = send(mut app, .Git(.Tick(2)))
+            let _ = send(mut app, .Git(.Commit { push: false }))
+            assert carry_out(mut app)?
+            assert last_commit(dir) == if moved { "A .gitignore|A example.txt|D keys.txt|M other.txt|" } else { "A .gitignore|D keys.txt|M other.txt|" }
+            assert std.sys.Fs.read_text(join(dir, "keys.txt"))? == "secret\n"
+        }
+    }
+}
+
+test "cambios: un archivo con nombre nuevo no se lleva a otro que tiene su nombre viejo" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = t.path().clone()
+        assert first_kept(dir, ["a.txt", "c.txt"])?
+        assert git(dir, ["mv", "a.txt", "b.txt"]) is .Some(_)
+        std.sys.write_text(join(dir, "a.txt"), "another\n")?
+        std.sys.write_text(join(dir, "c.txt"), "more\n")?
+        assert git(dir, ["add", "c.txt"]) is .Some(_)
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        assert ticked(app.slate) == "+moved a.txt>b.txt|+changed c.txt|-new a.txt"
+        let _ = send(mut app, .Git(.Tick(1)))
+        app.slate.told.set("Moved")
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert app.job is .None && app.notice.contains("a.txt")
+        // Cuando también está marcado, es lo que se quiere.
+        let _ = send(mut app, .Git(.Tick(2)))
+        let _ = send(mut app, .Git(.Commit { push: false }))
+        assert carry_out(mut app)?
+        assert last_commit(dir) == "M a.txt|A b.txt|" && git(dir, ["show", "HEAD:a.txt"]) == .Some("another\n") && git(dir, ["diff", "--cached", "--name-only"]) == .Some("c.txt\n")
+    }
+}
+
+test "cambios: un archivo que se movió sin git no deja nada atrás" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        for alone in [true, false] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = t.path().clone()
+            assert first_kept(dir, ["a.txt", "c.txt"])?
+            std.sys.Fs.rename(join(dir, "a.txt"), join(dir, "b.txt"))?
+            assert git(dir, ["add", "-N", "b.txt"]) is .Some(_)
+            if !alone {
+                std.sys.write_text(join(dir, "c.txt"), "more\n")?
+                assert git(dir, ["add", "c.txt"]) is .Some(_)
+            }
+            let app = App { tree: Tree { root: dir.clone() } }
+            look_at_changes(mut app)
+            assert ticked(app.slate) == if alone { "+moved a.txt>b.txt" } else { "-moved a.txt>b.txt|+changed c.txt" }
+            if !alone { for i in 0..2u64 { let _ = send(mut app, .Git(.Tick(i))) } }
+            app.slate.told.set("Moved")
+            let _ = send(mut app, .Git(.Commit { push: false }))
+            assert carry_out(mut app)?
+            assert last_commit(dir) == "D a.txt|A b.txt|"
+        }
     }
 }
 
