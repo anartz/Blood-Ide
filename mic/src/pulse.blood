@@ -26,14 +26,20 @@ priv const ERR_NO_ENTITY: u32 = 5
 /// How long the server has to answer: opening a microphone that slept takes a while.
 priv const PATIENCE_NS: u64 = 10000000000
 
+/// How much is taken of what comes, at most, at a time. An order of the server's has to fit whole; sound does not.
+priv const INBOX: u64 = 8192
+
 /// A recording of the server's.
 priv struct Pulse {
     fd: i32
-    /// What has come and has not been looked at.
-    inbox: std.bytes.Bytes
-    /// Sound that has not been read, from `at` on.
-    sound: std.bytes.Bytes
-    at: u64
+    /// What has come, and between which bytes is what has not been looked at.
+    inbox: Vec<u8>
+    from: u64
+    end: u64
+    /// The packet that is being looked at: what channel it is of, and how many of its bytes are left.
+    whose: u32
+    left: u64
+    /// The channel of the sound.
     channel: u32
     lost: bool
     /// Since when nothing comes, if it does not.
@@ -41,189 +47,211 @@ priv struct Pulse {
 }
 
 /// A command as it is written: first its packet's head, whose length is known at the end.
-priv fn command(what: u32, tag: u32) -> std.bytes.Bytes {
-    let b = std.bytes.Bytes.with_capacity(512)
-    b.push_u32_be(0)
-    b.push_u32_be(CONTROL)
-    for _ in 0..3 { b.push_u32_be(0) }
-    put_u32(mut b, what)
-    put_u32(mut b, tag)
+priv fn command(what: u32, tag: u32) -> Vec<u8> {
+    let b = Vec.filled<u8>(HEAD, 0)
+    b.put_u32_be(4, CONTROL)
+    put(mut b, 'L', what)
+    put(mut b, 'L', tag)
     b
 }
-priv fn put_u32(mut b: std.bytes.Bytes, n: u32) { b.push_byte('L'); b.push_u32_be(n) }
-priv fn put_yes(mut b: std.bytes.Bytes, yes: bool) { b.push_byte(if yes { '1' } else { '0' }) }
-priv fn put_text(mut b: std.bytes.Bytes, s: str) { b.push_byte('t'); b.push_str(s); b.push_byte(0) }
-/// Properties: each with its name, its length and its value, which ends in zero, and nothing after the last.
-priv fn put_props(mut b: std.bytes.Bytes, props: [(str, str)]) {
-    b.push_byte('P')
-    for p in props {
-        let n = (p.1.len() + 1).to_u32()
-        put_text(mut b, p.0)
-        put_u32(mut b, n)
-        b.push_byte('x')
-        b.push_u32_be(n)
-        b.push_str(p.1)
-        b.push_byte(0)
-    }
-    b.push_byte('N')
+/// A number, behind the letter that says what it is.
+@inline(never) priv fn put(mut b: Vec<u8>, letter: u8, n: u32) { b.push(letter); b.push_u32_be(n) }
+@inline(never) priv fn put_text(mut b: Vec<u8>, s: str) { b.push_str(s) }
+/// Properties, of which there is only one: its name, its length and its value, which ends in zero, and nothing after it.
+@inline(never) priv fn put_property(mut b: Vec<u8>, name: str, value: str) {
+    let n = (value.len() + 1).to_u32()
+    put_text(mut b, "Pt")
+    put_text(mut b, name)
+    put_text(mut b, "\0")
+    put(mut b, 'L', n)
+    put(mut b, 'x', n)
+    put_text(mut b, value)
+    put_text(mut b, "\0N")
 }
-priv fn finished(mut b: std.bytes.Bytes) { b.put_u32_be(0, (b.len() - HEAD).to_u32()) }
 
-priv fn auth_command(tag: u32, cookie: [u8]) -> std.bytes.Bytes {
+priv fn auth_command(tag: u32, cookie: [u8]) -> Vec<u8> {
     let b = command(CMD_AUTH, tag)
-    put_u32(mut b, VERSION)
-    b.push_byte('x')
-    b.push_u32_be(COOKIE.to_u32())
+    put(mut b, 'L', VERSION)
+    put(mut b, 'x', COOKIE.to_u32())
     b.push_bytes(cookie)
-    finished(mut b)
     b
 }
 
-priv fn name_command(tag: u32, app: str) -> std.bytes.Bytes {
+priv fn name_command(tag: u32, app: str) -> Vec<u8> {
     let b = command(CMD_NAME, tag)
-    put_props(mut b, [("application.name", app.clone())])
-    finished(mut b)
+    put_property(mut b, "application.name", app)
     b
 }
 
-priv fn record_command(tag: u32, rate: u32, app: str) -> std.bytes.Bytes {
+priv fn record_command(tag: u32, rate: u32, app: str) -> Vec<u8> {
     let b = command(CMD_RECORD, tag)
-    // 16 bits, the low byte first; one channel, and which one: the only one.
-    b.push_byte('a'); b.push_byte(3); b.push_byte(1); b.push_u32_be(rate)
-    b.push_byte('m'); b.push_byte(1); b.push_byte(0)
+    // 16 bits, the low byte first, and one channel; which one: the only one.
+    put_text(mut b, "a\u{3}")
+    put(mut b, 1, rate)
+    put_text(mut b, "m\u{1}\0")
     // Of the source that the person has chosen.
-    put_u32(mut b, NONE)
-    b.push_byte('N')
+    put(mut b, 'L', NONE)
+    put_text(mut b, "N")
     // What is kept for whoever does not read, five seconds, and what is sent at a time, 20 ms.
-    put_u32(mut b, rate * 2 * 5)
-    put_yes(mut b, false)
-    put_u32(mut b, rate / 50 * 2)
-    // Neither the channels nor the format nor the rate of the source: they are converted.
-    for _ in 0..5 { put_yes(mut b, false) }
-    // If the microphone goes, the recording ends. Otherwise it could go on with what the computer plays.
-    put_yes(mut b, true)
-    put_yes(mut b, false)
-    // Not only the peaks; and that the source hurries as much as those 20 ms ask.
-    put_yes(mut b, false)
-    put_yes(mut b, true)
-    put_props(mut b, [("media.name", app.clone())])
-    put_u32(mut b, NONE)
-    finished(mut b)
+    put(mut b, 'L', rate * 2 * 5)
+    put_text(mut b, "0")
+    put(mut b, 'L', rate / 50 * 2)
+    // Yes or no, nine times. Neither the channels nor the format nor the rate of the source: they are converted (five). If
+    // the microphone goes, the recording ends: otherwise it could go on with what the computer plays (yes). The rate does
+    // not change, and not only the peaks (two). That the source hurries as much as those 20 ms ask (yes).
+    put_text(mut b, "000001001")
+    put_property(mut b, "media.name", app)
+    put(mut b, 'L', NONE)
     b
 }
 
 /// The number that comes next in a command, if it is one.
-priv fn number(mut r: std.bytes.Reader) -> Option<u32> { if r.u8() == .Some('L') { r.u32_be() } else { .None } }
-
-/// The text that comes next in a command. Empty if it says that there is none.
-priv fn text(mut r: std.bytes.Reader) -> Option<str> {
-    let kind = r.u8()?
-    if kind == 'N' { return .Some("") }
-    if kind != 't' { return .None }
-    let from = r.pos()
-    while r.u8()? != 0 {}
-    .Some(std.text.from_utf8_lossy(r.view_of()[from..r.pos() - 1]))
+@inline(never) priv fn number(b: [u8], mut at: u64) -> Option<u32> {
+    if at + 5 > b.len() || b[at] != 'L' { return .None }
+    at += 5
+    .Some(std.bytes.load_u32_be(b, at - 4))
 }
 
-/// Of the answer to a recording, the channel its sound comes by and the name of the source.
-priv fn recording(mut r: std.bytes.Reader) -> Option<(u32, str)> {
-    let channel = number(mut r)?
+/// Of the answer to a recording, the channel its sound comes by, and whether it is of what the computer plays.
+priv fn recording(b: [u8]) -> Option<(u32, bool)> {
+    let at = 0u64
+    let channel = number(b, mut at)?
     // Its number, how much is kept and how much is sent.
-    for _ in 0..3 { let _ = number(mut r)? }
-    if r.u8()? != 'a' { return .None }
-    r.skip(6)?
-    if r.u8()? != 'm' { return .None }
-    let channels = r.u8()?
-    r.skip(channels.to_u64())?
-    let _ = number(mut r)?
-    .Some((channel, text(mut r)?))
+    for _ in 0..3 { let _ = number(b, mut at)? }
+    // The format, in six bytes; and the channels: how many, and each.
+    if at + 9 > b.len() || b[at] != 'a' || b[at + 7] != 'm' { return .None }
+    at += 9 + b[at + 8].to_u64()
+    let _ = number(b, mut at)?
+    // The name of the source, which ends in zero; or that it has none.
+    if at >= b.len() || b[at] != 't' && b[at] != 'N' { return .None }
+    let end = at + 1
+    if b[at] == 't' { loop {
+        if end >= b.len() { return .None }
+        if b[end] == 0 { break }
+        end += 1
+    } }
+    // What the computer plays ends in `.monitor`.
+    let plays = end - at > 8
+    if plays { for i in 0..8 { if b[end - 8 + i] != std.text.byte(".monitor", i) { plays = false } } }
+    .Some((channel, plays))
 }
 
-/// Where the server listens: what the variables say or, if they say nothing, where it always is.
-priv fn sockets() -> Vec<str> needs { std.sys.Env } {
-    let said = std.sys.Env.var("PULSE_SERVER") ?? ""
-    let out: Vec<str> = []
-    for one in said.split(" ") {
-        // It may say before, between braces, of which computer it is.
-        let at = one.find("}") catch { NotFound => 0 }
-        let bare: str = if one.starts_with("{") && at > 0 { one[at + 1..] } else { one }
-        if bare.starts_with("unix:") { out.push(bare[5..].clone()) } else if bare.starts_with("/") { out.push(bare.clone()) }
+/// The path that begins with what a variable says and goes on with `rest`, with a zero at the end. None if it says nothing.
+@inline(never) priv fn path_of(variable: str, rest: str) -> Option<Vec<u8>> needs { std.sys.Env } {
+    let said = std.sys.Env.var_bytes(variable)?
+    let path: Vec<u8> = []
+    path.push_bytes(said.view_of())
+    put_text(mut path, rest)
+    put_text(mut path, "\0")
+    .Some(path)
+}
+
+/// Where the server listens: what the variables say or, if they say nothing, where it always is. It goes on until
+/// `found` says that this is the one.
+priv fn sockets(found: [u8] -> bool) needs { std.sys.Env } {
+    if path_of("PULSE_SERVER", " ") is .Some(said) {
+        if said.len() > 2 {
+            let from: u64 = 0
+            for to in 0..said.len() {
+                if said[to] != ' ' { continue }
+                // Each one ends as a path does.
+                said[to] = 0
+                let path = path_in(said, from, to)
+                if path < to && found(said[path..to + 1].to_vec()) { return }
+                from = to + 1
+            }
+            return
+        }
     }
-    if !said.is_empty() { return out }
-    if std.sys.Env.var("PULSE_RUNTIME_PATH") is .Some(dir) { out.push("${dir}/native") }
-    if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) { out.push("${dir}/pulse/native") }
-    out.push("/var/run/pulse/native")
-    out
+    for (variable, rest) in [("PULSE_RUNTIME_PATH", "/native"), ("XDG_RUNTIME_DIR", "/pulse/native")] {
+        if path_of(variable, rest) is .Some(path) { if found(path) { return } }
+    }
+    let usual: Vec<u8> = []
+    put_text(mut usual, "/var/run/pulse/native\0")
+    let _ = found(usual)
+}
+
+/// Where the path begins in what is said from `from` to `to`, which may say before, between braces, of which computer it
+/// is, and then `unix:`. If it is not of a socket of this computer, `to`.
+priv fn path_in(said: [u8], from: u64, to: u64) -> u64 {
+    let at = from
+    if said[at] == '{' {
+        while at < to && said[at] != '}' { at += 1 }
+        if at < to { at += 1 }
+    }
+    if at + 5 < to && std.bytes.load_u32_be(said, at) == 0x756e6978 && said[at + 4] == ':' { at += 5 }
+    if said[at] == '/' { at } else { to }
 }
 
 /// The password that programs of the same person share. It is only asked for when the server cannot tell who it is, as
 /// from inside a container: without it, zeros.
-priv fn cookie() -> Vec<u8> needs { Socket, std.sys.Env } {
-    let files: Vec<str> = []
-    if std.sys.Env.var("PULSE_COOKIE") is .Some(file) { files.push(file.clone()) }
-    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) { files.push("${dir}/pulse/cookie") }
-    if std.sys.Env.var("HOME") is .Some(dir) { files.push("${dir}/.config/pulse/cookie"); files.push("${dir}/.pulse-cookie") }
-    let b = Vec.filled<u8>(COOKIE, 0)
-    for file in files { if start_of(file, mut b) { return b } }
-    Vec.filled<u8>(COOKIE, 0)
+priv fn cookie(mut b: [u8]) needs { Socket, std.sys.Env } {
+    for (variable, rest) in [("PULSE_COOKIE", ""), ("XDG_CONFIG_HOME", "/pulse/cookie"), ("HOME", "/.config/pulse/cookie"), ("HOME", "/.pulse-cookie")] {
+        if path_of(variable, rest) is .Some(path) { if start_of(path, mut b) { return } }
+    }
+    for i in 0..b.len() { b[i] = 0 }
 }
 
 priv fn pulse_open(options: Options) -> Pulse needs { Memory, Socket, std.sys.Clock, std.sys.Env } fails { Error } {
     let p = watched(connect()?)
-    pulse_start(mut p, options, cookie()) catch { e => { pulse_close(p); fail e } }
+    let password: [u8; 256] = [0; 256]
+    cookie(mut password)
+    pulse_start(mut p, options, password) catch { e => { pulse_close(p); fail e } }
     p
 }
 
 /// Says who it is, and asks for the recording.
-priv fn pulse_start(mut p: Pulse, options: Options, cookie: Vec<u8>) needs { Memory, Socket, std.sys.Clock } fails { Error } {
+priv fn pulse_start(mut p: Pulse, options: Options, cookie: [u8]) needs { Memory, Socket, std.sys.Clock } fails { Error } {
     let until = std.sys.Clock.now() + PATIENCE_NS
-    p.send(auth_command(1, cookie))?
-    let _ = p.answer(1, until)?
-    p.send(name_command(2, options.app))?
-    let _ = p.answer(2, until)?
-    p.send(record_command(3, options.rate, options.app))?
-    let body = p.answer(3, until)?
-    let r = std.bytes.Reader.new(body)
-    let .Some((channel, source)) = recording(mut r) else { fail .Lost }
+    let _ = p.ask(auth_command(1, cookie), 1, until)?
+    let _ = p.ask(name_command(2, options.app), 2, until)?
+    let at = p.ask(record_command(3, options.rate, options.app), 3, until)?
+    let .Some((channel, plays)) = recording(p.inbox[at..p.from]) else { fail .Lost }
     // With no microphone, PulseAudio listens to what the computer plays.
-    if source.ends_with(".monitor") { fail .NoMicrophone }
+    if plays { fail .NoMicrophone }
     p.channel = channel
 }
 
 /// The first server that answers.
 priv fn connect() -> i32 needs { Memory, Socket, std.sys.Env } fails { Error } {
     let why = Error.NoServer
-    for path in sockets() {
+    let fd: i32 = -1
+    sockets { path =>
         match plugged_into(path) {
-            .Ok(fd) => return fd
+            .Ok(n) => fd = n
             .Err(EACCES | EPERM) => why = .NotAllowed
             .Err(_) => ()
         }
+        fd >= 0
     }
-    fail why
+    if fd < 0 { fail why }
+    fd
 }
 
-priv fn watched(fd: i32) -> Pulse { Pulse { fd, inbox: std.bytes.Bytes.new(), sound: std.bytes.Bytes.new(), at: 0, channel: NONE, lost: false, quiet: .None } }
+priv fn watched(fd: i32) -> Pulse {
+    Pulse { fd, inbox: Vec.filled<u8>(INBOX, 0), from: 0, end: 0, whose: NONE, left: 0, channel: NONE, lost: false, quiet: .None }
+}
 
 // The server ends the recording when nobody is left at the other side.
 priv fn pulse_close(p: Pulse) needs { Socket } { let _ = Socket.leave(p.fd) }
 
-/// Says it all. The orders are short and there are three: if they do not fit, nobody is taking them.
-priv fn Pulse.send(p: Pulse, b: std.bytes.Bytes) needs { Socket } fails { Error } {
-    if Socket.give(p.fd, b.view_of(), b.len(), MSG_NOSIGNAL) != b.len().to_i64() { fail .Lost }
-}
-
-/// What the server answers to the command `tag`, without its first two numbers.
-priv fn Pulse.answer(mut p: Pulse, tag: u32, until: u64) -> Vec<u8> needs { Memory, Socket, std.sys.Clock } fails { Error } {
+/// Gives the command `tag` to the server and waits for its answer: where it begins in the inbox, without its first two
+/// numbers. It ends in `from`, and it is there until something else is waited for.
+@inline(never) priv fn Pulse.ask(mut p: Pulse, move b: Vec<u8>, tag: u32, until: u64) -> u64 needs { Memory, Socket, std.sys.Clock } fails { Error } {
+    b.put_u32_be(0, (b.len() - HEAD).to_u32())
+    // The orders are short and there are three: if they do not fit, nobody is taking them.
+    if Socket.give(p.fd, b, b.len(), MSG_NOSIGNAL) != b.len().to_i64() { fail .Lost }
     loop {
-        while p.packet()? is .Some((channel, body)) {
-            if channel != CONTROL { continue }
-            let r = std.bytes.Reader.new(body)
-            let (.Some(what), .Some(whose)) = (number(mut r), number(mut r)) else { fail .Lost }
+        while p.packet()? {
+            let (at, order) = (p.from, p.whose == CONTROL)
+            p.pass(std.num.min<u64>(p.left, p.end - p.from))
+            if !order { continue }
+            let said = p.inbox[..p.from]
+            let (.Some(what), .Some(whose)) = (number(said, mut at), number(said, mut at)) else { fail .Lost }
             if whose != tag { continue }
-            if what == CMD_REPLY { return r.view_of()[r.pos()..].to_vec() }
+            if what == CMD_REPLY { return at }
             if what != CMD_ERROR { continue }
-            match number(mut r) ?? 0 {
+            match number(said, mut at) ?? 0 {
                 ERR_ACCESS => fail .NotAllowed
                 ERR_NO_ENTITY => fail .NoMicrophone
                 other => fail code(other)
@@ -235,64 +263,85 @@ priv fn Pulse.answer(mut p: Pulse, tag: u32, until: u64) -> Vec<u8> needs { Memo
     }
 }
 
-/// The first packet of those that have come, if it is whole: its channel and what it holds.
-priv fn Pulse.packet(mut p: Pulse) -> Option<(u32, Vec<u8>)> fails { Error } {
-    if p.inbox.len() < HEAD { return .None }
-    let size = std.bytes.load_u32_be(p.inbox.view_of(), 0)
-    if size > LONGEST { fail .Lost }
-    let end = HEAD + size.to_u64()
-    if p.inbox.len() < end { return .None }
-    let channel = std.bytes.load_u32_be(p.inbox.view_of(), 4)
-    let body = p.inbox.view_range(HEAD, end).to_vec()
-    p.inbox.consume(end)
-    .Some((channel, body))
+/// Whether there is something to take of a packet: of an order, all of it; of sound, what has come.
+priv fn Pulse.packet(mut p: Pulse) -> bool fails { Error } {
+    if p.left == 0 {
+        if p.end - p.from < HEAD { return false }
+        let size = std.bytes.load_u32_be(p.inbox, p.from)
+        if size > LONGEST { fail .Lost }
+        p.whose = std.bytes.load_u32_be(p.inbox, p.from + 4)
+        p.left = size.to_u64()
+        p.from += HEAD
+    }
+    if p.whose != CONTROL { return p.end > p.from }
+    if p.left > INBOX { fail .Lost }
+    p.end - p.from >= p.left
 }
 
-/// Waits for something to come, and takes it.
-priv fn Pulse.wait(mut p: Pulse, ns: u64) needs { Memory, Socket } fails { Error } {
-    if !comes(p.fd, ns) { return }
-    let some: [u8; 16384] = [0; 16384]
-    let n = Socket.take(p.fd, mut some, 16384, 0)
-    if n > 0 { p.inbox.push_bytes(some[..n.to_u64()]); return }
+/// Leaves behind so many bytes of the packet.
+priv fn Pulse.pass(mut p: Pulse, n: u64) { p.from += n; p.left -= n }
+
+/// Waits for something to come, and takes it. Only when what there is does not make a whole order, or a sample.
+@inline(never) priv fn Pulse.wait(mut p: Pulse, ns: u64) needs { Memory, Socket } fails { Error } {
+    // What is left, to the beginning.
+    for i in p.from..p.end { p.inbox[i - p.from] = p.inbox[i] }
+    p.end -= p.from
+    p.from = 0
+    // Taking never waits, so whoever does not want to wait either asks at once.
+    if ns > 0 && !comes(p.fd, ns) { return }
+    let n = Socket.take(p.fd, mut p.inbox[p.end..], INBOX - p.end, MSG_DONTWAIT)
+    if n > 0 { p.end += n.to_u64(); return }
     // 0 is that there is nobody at the other side any more.
     if n == 0 || !(errno() is EINTR | EAGAIN) { fail .Lost }
 }
 
-/// Takes the sound out of the packets that have come.
-priv fn Pulse.sort(mut p: Pulse) fails { Error } {
-    while p.packet()? is .Some((channel, body)) {
-        if channel == p.channel { p.sound.push_bytes(body); continue }
-        if channel != CONTROL { continue }
-        let r = std.bytes.Reader.new(body)
-        // PulseAudio says that the recording has ended. PipeWire may say that it has failed: nothing else was asked for.
-        if number(mut r) is .Some(CMD_KILLED | CMD_ERROR) { p.lost = true }
+/// Puts in `to` the sound that has come, and says how many samples.
+priv fn Pulse.sound(mut p: Pulse, mut to: [i16]) -> u64 needs { Socket } fails { Error } {
+    let n: u64 = 0
+    while n < to.len() && p.packet()? {
+        let some = std.num.min<u64>(p.left, p.end - p.from)
+        if p.whose == CONTROL {
+            // PulseAudio says that the recording has ended. PipeWire may say that it has failed: nothing else was asked for.
+            let at = p.from
+            if number(p.inbox[..p.end], mut at) is .Some(CMD_KILLED | CMD_ERROR) { p.lost = true }
+        } else if p.whose == p.channel {
+            // Of the last sample, half may have come.
+            if some == 1 && p.left > 1 { break }
+            let whole = std.num.min<u64>(some / 2, to.len() - n)
+            if whole > 0 {
+                some = whole * 2
+                Socket.copy(mut to[n..n + whole], p.inbox[p.from..p.from + some], some)
+                n += whole
+            }
+        }
+        p.pass(some)
     }
+    n
 }
 
 priv fn pulse_read(mut p: Pulse, mut to: [i16], ms: u64) -> u64 needs { Memory, Socket, std.sys.Clock } fails { Error } {
     if to.len() == 0 { return 0 }
-    let until = end_of(ms)
-    p.sort()?
     // What has already come is taken without waiting. If there is nothing, it is looked at least once.
-    loop (now: u64 = std.sys.Clock.now(), looked: bool = false) {
-        if p.sound.len() - p.at >= 2 || p.lost || looked && now >= until { break }
-        p.wait(if now < until { until - now } else { 0 })?
-        p.sort()?
-        continue(std.sys.Clock.now(), true)
-    }
-    let n = std.num.min<u64>(to.len(), (p.sound.len() - p.at) / 2)
+    let n = p.sound(mut to)?
     if n == 0 {
-        if p.lost { fail .Lost }
-        // A server that has got stuck does not say so either.
+        let until = end_of(ms)
         let now = std.sys.Clock.now()
-        let since = p.quiet ?? now
-        if now - since > GONE_NS { fail .Lost }
-        p.quiet = .Some(since)
-        return 0
+        loop {
+            if p.lost { fail .Lost }
+            p.wait(if now < until { until - now } else { 0 })?
+            n = p.sound(mut to)?
+            now = std.sys.Clock.now()
+            if n > 0 || now >= until { break }
+        }
+        if n == 0 {
+            if p.lost { fail .Lost }
+            // A server that has got stuck does not say so either.
+            let since = p.quiet ?? now
+            if now - since > GONE_NS { fail .Lost }
+            p.quiet = .Some(since)
+            return 0
+        }
     }
     p.quiet = .None
-    for i in 0..n { to[i] = std.bytes.load_i16_le(p.sound.view_of(), p.at + i * 2) }
-    p.at += n * 2
-    if p.at == p.sound.len() { p.sound.clear(); p.at = 0 }
     n
 }

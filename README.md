@@ -113,7 +113,7 @@ Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para 
 | Ctrl+Mayús+↑, Ctrl+Mayús+↓, o Alt y clic | Un cursor más (⌥⌘↑ y ⌥⌘↓ en un Mac). Esc deja solo uno |
 | Ctrl+E, o un clic en su flecha | Plegar el bloque de código en el que está el cursor, o desplegarlo |
 | Ctrl+Mayús+E | Plegarlo todo, o desplegarlo |
-| Ctrl++, Ctrl+-, Ctrl+0 | La letra del código más grande, más pequeña y la de siempre. También Ctrl y la rueda |
+| Ctrl++, Ctrl+-, Ctrl+0 | Todo lo de la ventana más grande, más pequeño, y como siempre. También Ctrl y la rueda |
 | F1 | Explicar el nombre que hay en el cursor, y el texto entero de su error |
 | F12, o Ctrl y clic | Ir a donde se define el nombre |
 | Un clic en una dirección de la salida, o Ctrl y un clic en una del terminal | Abrirla en el navegador |
@@ -209,8 +209,12 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
-- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de la letra, el
-  idioma, si los errores y las sugerencias salen solos, y qué se ordena al guardar. Fleam los recuerda.
+- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de todo lo de la
+  ventana, la letra del código, el idioma, si los errores y las sugerencias salen solos, y qué se ordena al
+  guardar. Fleam los recuerda.
+- Todo lo de la ventana puede ser del 80 al 300 % de su tamaño de siempre: los menús, los archivos, los paneles
+  y el código. Si lo que pides no cabe, llega hasta donde puede, lo dice abajo, y crece cuando agrandas la
+  ventana.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -362,6 +366,7 @@ El código del IDE está en `ide/`:
 | `insides.blood` | Lo que hay dentro de un `Option`, un `Result` o un enum, que Blood no describe a los depuradores |
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
+| `size.blood` | Cómo de grande es todo lo de la ventana |
 | `shades.blood` | Los colores oscuros y los claros |
 | `daylight.blood` | Si el sistema está en claro o en oscuro |
 | `trials.blood` | La marca de cada prueba, y ejecutar una sola |

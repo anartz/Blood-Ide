@@ -13,6 +13,9 @@ pub struct Facts {
     w_pt: u32
     h_pt: u32
     scale: f32
+    /// Cómo de grande se dibuja todo lo que hay en ella, y cómo de grande se quiere, en centésimas: puede que no quepa.
+    zoom: f32
+    wanted: u32
     min_w: f32
     min_h: f32
     cursor: u64
@@ -25,6 +28,12 @@ pub struct Facts {
     /// Si `ui` está dibujando, ahora, un tamaño que llegó en medio de uno de los bucles propios de Windows.
     in_live: bool
 }
+
+/// El tamaño al que se dibuja ahora todo lo de la ventana: el que se quiere, o el mayor que quepa en ella.
+fn Facts.zoom_now(f: Facts) -> f32 { host.zoom_for(f.wanted, f.w_pt.to_f32(), f.h_pt.to_f32(), f.min_w, f.min_h) }
+
+/// Los píxeles de la pantalla en cada punto de los de `ui`. Las letras también se miden a él, aun antes de dibujar nada a uno nuevo.
+fn Facts.drawn_at(f: Facts) -> f32 { f.scale * f.zoom }
 
 /// El sitio y la forma de la ventana de antes de que llenara la pantalla.
 @derive(Copy)
@@ -62,7 +71,7 @@ const NO_PLACEMENT: Placement = Placement { size: 44u32, flags: 0u32, how: 0u32,
 fn new_mail(w_pt: u32, h_pt: u32, light: bool, cursor: u64) -> u64 needs { C, std.Unsafe } {
     let cell = C.calloc(3, 8)
     if cell == 0 { return 0 }
-    let facts = Facts { win: 0, w_pt, h_pt, scale: 1.0, min_w: 0.0, min_h: 0.0, cursor, moving: 0u32, visible: false, focused: false, light, closing: false, in_live: false }
+    let facts = Facts { win: 0, w_pt, h_pt, scale: 1.0, zoom: 1.0, wanted: host.USUAL_ZOOM, min_w: 0.0, min_h: 0.0, cursor, moving: 0u32, visible: false, focused: false, light, closing: false, in_live: false }
     let one: Vec<Mail> = Vec.with_capacity(1)
     one.push(Mail {
         window: 0, inbox: host.Queue.new(), facts, live: 0, live_ctx: 0, owed: host.NO_DAMAGE, half: 0u16, mods: 0u32, compose: host.Compose.new(), tracked: false, animating: false, next_tick: 0
@@ -124,6 +133,7 @@ enum Change {
     Win { win: u64 }
     Window { handle: u64 }
     Scale { scale: f32 }
+    Wanted { zoom: u32 }
     Least { w: f32, h: f32 }
     Cursor { cursor: u64 }
     Visible { on: bool }
@@ -147,7 +157,8 @@ fn change(cell: u64, what: Change) needs { std.Unsafe } {
         .Win { win } => { post.mail[0].facts.win = win }
         .Window { handle } => { post.mail[0].window = handle }
         .Scale { scale } => { post.mail[0].facts.scale = scale }
-        .Least { w, h } => { post.mail[0].facts.min_w = w; post.mail[0].facts.min_h = h }
+        .Wanted { zoom } => { post.mail[0].facts.wanted = zoom; post.mail[0].facts.zoom = post.mail[0].facts.zoom_now() }
+        .Least { w, h } => { post.mail[0].facts.min_w = w; post.mail[0].facts.min_h = h; post.mail[0].facts.zoom = post.mail[0].facts.zoom_now() }
         .Cursor { cursor } => { post.mail[0].facts.cursor = cursor }
         .Visible { on } => { post.mail[0].facts.visible = on }
         .Light { on } => { post.mail[0].facts.light = on }
@@ -167,6 +178,21 @@ fn px_to_pt(px: i32, scale: f32) -> u32 { std.f32.clamp(std.f32.round(px.to_f32(
 
 fn size_event(w_pt: u32, h_pt: u32, ts: u64) -> ui.engine.HostEvent { host.event(host.EV_RESIZE, 0u32, (w_pt * 16u32).to_i32(), (h_pt * 16u32).to_i32(), ts) }
 
+/// Un cambio que puede hacer de otro tamaño lo que hay en la ventana: para `ui`, eso es otro tamaño de la ventana.
+fn change_zoom(cell: u64, what: Change) needs { Win, std.Unsafe } {
+    let .Some(was) = facts(cell) else { return }
+    change(cell, what)
+    let .Some(now) = facts(cell) else { return }
+    if now.zoom != was.zoom { let _ = note(cell, size_event(now.w_pt, now.h_pt, now_ns())) }
+}
+
+/// Todo lo de la ventana dibujado a tantas centésimas de su tamaño de siempre, o a cuantas quepan. Dice cuántas son, y 0
+/// solo lo dice.
+pub fn set_zoom(cell: u64, wanted: u64) -> u64 needs { Win, std.Unsafe } {
+    if wanted != 0 { change_zoom(cell, .Wanted { zoom: std.num.min<u64>(wanted, 1000).to_u32() }) }
+    match facts(cell) { .Some(f) => host.hundredths(f.zoom), .None => 0 }
+}
+
 /// El tamaño que tiene ahora la ventana, en puntos, a partir de lo que mide su interior.
 fn measure(cell: u64) needs { Win, std.Unsafe } {
     let .Some(f) = facts(cell) else { return }
@@ -176,6 +202,7 @@ fn measure(cell: u64) needs { Win, std.Unsafe } {
     let (lease, post) = std.hot.box_open<Post>(move t)
     post.mail[0].facts.w_pt = px_to_pt(r.width(), f.scale)
     post.mail[0].facts.h_pt = px_to_pt(r.height(), f.scale)
+    post.mail[0].facts.zoom = post.mail[0].facts.zoom_now()
     std.hot.box_restore<Post>(move lease, move post)
 }
 
@@ -189,6 +216,8 @@ fn sized(cell: u64, w: i32, h: i32) needs { Win, Calls, std.Unsafe } {
     let nh = px_to_pt(h, post.mail[0].facts.scale)
     post.mail[0].facts.w_pt = nw
     post.mail[0].facts.h_pt = nh
+    let zoom = post.mail[0].facts.zoom_now()
+    post.mail[0].facts.zoom = zoom
     let ev = size_event(nw, nh, ts)
     let live = 0u64
     let ctx = post.mail[0].live_ctx
@@ -202,7 +231,7 @@ fn sized(cell: u64, w: i32, h: i32) needs { Win, Calls, std.Unsafe } {
     }
     std.hot.box_restore<Post>(move lease, move post)
     if live == 0 { return }
-    let handled = Calls.live(live, window, ev, ctx)
+    let handled = Calls.live(live, window, host.zoomed(ev, zoom), ctx)
     change(cell, .InLive { on: false })
     if handled == 0 { let _ = note(cell, ev) }
 }
