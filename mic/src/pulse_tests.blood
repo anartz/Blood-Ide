@@ -4,30 +4,28 @@ namespace mic
 
 /// A packet as the server sends it.
 priv fn packet(channel: u32, body: [u8]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    b.push_u32_be(body.len().to_u32())
-    b.push_u32_be(channel)
-    for _ in 0..3 { b.push_u32_be(0) }
+    let b = Vec.filled<u8>(HEAD, 0)
+    b.put_u32_be(0, body.len().to_u32())
+    b.put_u32_be(4, channel)
     b.push_bytes(body)
-    b.view_of().to_vec()
+    b
 }
 
 priv fn numbers(all: [u32]) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    for n in all { put_u32(mut b, n) }
-    b.view_of().to_vec()
+    let b: Vec<u8> = []
+    for n in all { put(mut b, 'L', n) }
+    b
 }
 
 /// The answer to a recording: by which channel it goes, and of what source.
 priv fn recorded(channel: u32, source: str) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    for n in [CMD_REPLY, 3, channel, 44, 160000, 640] { put_u32(mut b, n) }
-    b.push_byte('a'); b.push_byte(3); b.push_byte(1); b.push_u32_be(16000)
-    b.push_byte('m'); b.push_byte(1); b.push_byte(0)
-    put_u32(mut b, 1)
-    put_text(mut b, source)
-    put_yes(mut b, false)
-    b.view_of().to_vec()
+    let b = numbers([CMD_REPLY, 3, channel, 44, 160000, 640])
+    put_text(mut b, "a\u{3}")
+    put(mut b, 1, 16000)
+    put_text(mut b, "m\u{1}\0")
+    put(mut b, 'L', 1)
+    put_text(mut b, "t$source\u{0}0")
+    b
 }
 
 /// What is heard of a server that has already said all this, until it says no more.
@@ -140,9 +138,10 @@ test "with no server, or one that does not answer, it says so" {
         // Longer than what the system takes.
         std.sys.Env.Test.set("PULSE_SERVER", "unix:/${"a".repeat(200)}")
         assert (try connect()) == .Err(.NoServer)
-        let zeros = Vec.filled<u8>(COOKIE, 0)
         std.sys.Env.Test.set("PULSE_COOKIE", "/nowhere/at/all")
-        assert cookie() == zeros
+        let password = Vec.filled<u8>(COOKIE, 7)
+        cookie(mut password)
+        assert password == Vec.filled<u8>(COOKIE, 0)
     }
 }
 
@@ -150,8 +149,100 @@ test "with no server, or one that does not answer, it says so" {
 test "it is looked for where the variables say" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1")
-        assert sockets() == ["/run/user/1/pulse/native", "/var/run/pulse/native"]
+        assert places() == ["/run/user/1/pulse/native", "/var/run/pulse/native"]
+        std.sys.Env.Test.set("PULSE_RUNTIME_PATH", "/run/other")
+        assert places() == ["/run/other/native", "/run/user/1/pulse/native", "/var/run/pulse/native"]
         std.sys.Env.Test.set("PULSE_SERVER", "{abc}unix:/mnt/wslg/PulseServer tcp:far /other")
-        assert sockets() == ["/mnt/wslg/PulseServer", "/other"]
+        assert places() == ["/mnt/wslg/PulseServer", "/other"]
+        for nowhere in ["tcp:far", "unix:", "{abc", "{abc}", "{}", " ", "unix", "u", "{abc}tcp:/a"] {
+            std.sys.Env.Test.set("PULSE_SERVER", nowhere)
+            assert places() == []
+        }
     }
+}
+
+priv fn places() -> Vec<str> needs { std.sys.Env } {
+    let all: Vec<str> = []
+    // Each ends in the zero that the system wants.
+    sockets { path => all.push(std.text.from_utf8_lossy(path[..path.len() - 1])); path[path.len() - 1] != 0 }
+    all
+}
+
+@target(os: "linux")
+test "sound that comes cut anywhere is the same sound" {
+    provide { std.sys.Host, Memory, Socket } {
+        let all: Vec<u8> = []
+        for one in [packet(4, [1, 0, 2, 0, 3, 0]), packet(CONTROL, numbers([66, NONE, 1])), packet(9, [9]), packet(4, []), packet(4, [4, 0, 0xfb, 0xff])] { all.push_bytes(one) }
+        for cut in 1..all.len() {
+            let (ours, theirs) = std.sys.Unix.pair()?
+            defer std.sys.Net.close_quiet(move theirs)
+            let p = watched(std.os.into_raw(move ours))
+            defer pulse_close(p)
+            p.channel = 4
+            let out: Vec<i16> = []
+            for some in [all[..cut], all[cut..]] {
+                std.sys.Net.send(theirs, some)?
+                // By twos, so that what is left waits inside.
+                let to: [i16; 2] = [0; 2]
+                loop {
+                    let n = pulse_read(mut p, mut to, 0)?
+                    if n == 0 { break }
+                    for x in to[..n] { out.push(x) }
+                }
+            }
+            assert out == [1, 2, 3, 4, -5]
+        }
+    }
+}
+
+@target(os: "linux")
+test "what was waiting comes whole and in order, however much it is" {
+    provide { std.sys.Host, Memory, Socket } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.Net.close_quiet(move theirs)
+        let p = watched(std.os.into_raw(move ours))
+        defer pulse_close(p)
+        p.channel = 4
+        let next: i16 = 0
+        for size in [3000u64, 9001, 20000] {
+            let body: Vec<u8> = []
+            for i in 0..size { let x = (next.to_u64() + i).to_u16(); body.push_u16_le(x) }
+            std.sys.Net.send(theirs, packet(4, body))?
+            let to = Vec.filled<i16>(700, 0)
+            let got: u64 = 0
+            while got < size {
+                let n = pulse_read(mut p, mut to, 1000)?
+                assert n > 0
+                for x in to[..n] { assert x == next; next = (next.to_i32() + 1).to_i16() }
+                got += n
+            }
+            next = 0
+        }
+        let more: [i16; 4] = [0; 4]
+        assert pulse_read(mut p, mut more, 0)? == 0
+    }
+}
+
+@target(os: "linux")
+test "an order that is longer than any is not waited for" {
+    provide { std.sys.Host, Memory, Socket } {
+        assert (try hear([packet(CONTROL, Vec.filled<u8>(INBOX + 1, 0))])) == .Err(.Lost)
+    }
+}
+
+test "what is said to the server is what it expects" {
+    let b = record_command(3, 16000, "Ñu")
+    b.put_u32_be(0, 0)
+    let same: Vec<u8> = []
+    put(mut same, 0, 0)
+    assert same == [0, 0, 0, 0, 0]
+    assert b[HEAD..HEAD + 10] == ['L', 0, 0, 0, 5, 'L', 0, 0, 0, 3]
+    let rest = b[HEAD + 10..]
+    assert rest[..18] == ['a', 3, 1, 0, 0, 0x3e, 0x80, 'm', 1, 0, 'L', 255, 255, 255, 255, 'N', 'L', 0]
+    assert rest[18..36] == [2, 0x71, 0, '0', 'L', 0, 0, 2, 0x80, '0', '0', '0', '0', '0', '1', '0', '0', '1']
+    // The name, with how long it is counting its zero.
+    assert rest[36..49] == ['P', 't', 'm', 'e', 'd', 'i', 'a', '.', 'n', 'a', 'm', 'e', 0]
+    assert rest[49..] == ['L', 0, 0, 0, 4, 'x', 0, 0, 0, 4, 0xc3, 0x91, 'u', 0, 'N', 'L', 255, 255, 255, 255]
+    // As long as anybody wants.
+    assert name_command(2, "a".repeat(9000)).len() == HEAD + 10 + 2 + 17 + 10 + 9001 + 1
 }
