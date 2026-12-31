@@ -9,4 +9,4 @@ Fleam Code Editor for 64-bit Linux (Ubuntu 24.04, Linux Mint 22, Debian 13 or la
 It works on processors from 2011 onwards, and with any graphics card or none. Also on a 2011 Mac with
 Linux installed.
 
-Created by anartz. Source code and licence: https://github.com/anartz/Blood-Ide
+Created by anartz. Source code and licence: https://github.com/anartz/Fleam-Code-Editor

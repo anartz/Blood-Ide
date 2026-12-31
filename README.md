@@ -1,6 +1,6 @@
 # Fleam Code Editor
 
-[English](https://github.com/anartz/Blood-Ide/blob/main/README.md) · **Castellano**
+[English](https://github.com/anartz/Fleam-Code-Editor/blob/main/README.md) · **Castellano**
 
 Un entorno de desarrollo para el lenguaje [Blood](https://github.com/anomalyco/blood), escrito en
 Blood. Abre una carpeta, edita sus archivos y comprueba, prueba, ejecuta y depura el proyecto sin salir
@@ -29,15 +29,15 @@ Windows 7 y 8 tampoco sirven.
 
 | Sistema | Archivo |
 |---|---|
-| Windows 10 y 11 | [Fleam-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-windows.zip) |
-| Mac con Apple Silicon (M1 o posterior) | [Fleam-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-arm64.zip) |
-| Mac con Intel | [Fleam-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-intel.zip) |
-| Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
+| Windows 10 y 11 | [Fleam-windows.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-windows.zip) |
+| Mac con Apple Silicon (M1 o posterior) | [Fleam-mac-arm64.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-mac-arm64.zip) |
+| Mac con Intel | [Fleam-mac-intel.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-mac-intel.zip) |
+| Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-linux.tar.gz) |
 
 En Linux, una línea lo instala para tu usuario, y la misma lo actualiza:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/castellano/scripts/linux/instalar.sh | sh
+curl -fsSL https://raw.githubusercontent.com/anartz/Fleam-Code-Editor/castellano/scripts/linux/instalar.sh | sh
 ```
 
 Solo escribe en `~/.local`: Fleam en `lib/fleam`, la orden `fleam` en `bin` y su sitio en el menú. Si falta clang o alguna
@@ -59,18 +59,18 @@ Desde la versión 1.1.2 va firmado todo lo que se publica: los paquetes, el cód
 repositorio, que es el de anartz. Con [el programa de GitHub](https://cli.github.com):
 
 ```sh
-gh attestation verify Fleam-linux.tar.gz --repo anartz/Blood-Ide
+gh attestation verify Fleam-linux.tar.gz --repo anartz/Fleam-Code-Editor
 ```
 
 Si ha cambiado un solo byte, o se hizo en otro sitio, lo dice. Sin ese programa,
 `sha256sum --ignore-missing -c SHA256SUMS.txt` solo dice si el archivo ha llegado entero. Las versiones anteriores que
-tengan ese archivo también van firmadas: añade `--predicate-type https://github.com/anartz/Blood-Ide/release/v1`.
+tengan ese archivo también van firmadas: añade `--predicate-type https://github.com/anartz/Fleam-Code-Editor/release/v1`.
 
 ## Compilarlo en Linux
 
 ```sh
-git clone -b castellano https://github.com/anartz/Blood-Ide.git
-cd Blood-Ide
+git clone -b castellano https://github.com/anartz/Fleam-Code-Editor.git
+cd Fleam-Code-Editor
 ./scripts/setup.sh                       # instala lo que falte; pide sudo
 export PATH="$HOME/.blood/bin:$PATH"
 blood build ide.main -o fleam            # la orden exacta la dice setup.sh al terminar
@@ -461,8 +461,8 @@ al de Windows, para que sus programas se puedan depurar.
 
 ## Las dos versiones del código
 
-La rama [`main`](https://github.com/anartz/Blood-Ide/tree/main) tiene el código explicado en inglés y
-la rama [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano), en castellano. El
+La rama [`main`](https://github.com/anartz/Fleam-Code-Editor/tree/main) tiene el código explicado en inglés y
+la rama [`castellano`](https://github.com/anartz/Fleam-Code-Editor/tree/castellano), en castellano. El
 programa es el mismo en las dos.
 
 ## Gracias

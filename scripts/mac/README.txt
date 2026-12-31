@@ -11,4 +11,4 @@ Fleam Code Editor for Mac
 
 There is a project to try in "ejemplo".
 
-Created by anartz. Source code and licence: https://github.com/anartz/Blood-Ide
+Created by anartz. Source code and licence: https://github.com/anartz/Fleam-Code-Editor

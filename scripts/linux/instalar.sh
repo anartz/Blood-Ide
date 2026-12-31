@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 anartz
 # Instala Fleam en Linux para quien lo ejecuta, o pone al día el que instaló:
-#   curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/castellano/scripts/linux/instalar.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/anartz/Fleam-Code-Editor/castellano/scripts/linux/instalar.sh | sh
 # Solo escribe en ~/.local. Si al sistema le falta algo que Fleam necesita, lo instala prepare.sh, que pide sudo.
 set -eu
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in es* | ca* | eu* | gl*) spanish=1 ;; *) spanish= ;; esac
@@ -11,7 +11,7 @@ stop() { say "$1" "$2" >&2; exit 1; }
 
 # Se lee entero antes de hacer nada, por si la descarga de este archivo se corta.
 main() {
-  site=https://github.com/anartz/Blood-Ide/releases/latest
+  site=https://github.com/anartz/Fleam-Code-Editor/releases/latest
   place=$HOME/.local/lib/fleam
   link=$HOME/.local/bin/fleam
   menu=${XDG_DATA_HOME:-$HOME/.local/share}/applications/fleam.desktop

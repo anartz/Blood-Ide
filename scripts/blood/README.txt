@@ -10,7 +10,7 @@ anartz has built it for computers that have no official download:
 
 It is not an official product: Blood's authors neither make it nor answer for it. If your computer can
 use theirs, use theirs. If something fails with this one, tell anartz:
-https://github.com/anartz/Blood-Ide/issues
+https://github.com/anartz/Fleam-Code-Editor/issues
 
 How to use it
 
@@ -30,6 +30,6 @@ What is different from the official one
   10.15 if MACOSX_DEPLOYMENT_TARGET says so. The official one goes no further back than 14.4.
 - Windows: `--symbols` leaves the tables that a debugger needs.
 - All: they are built without instructions from processors later than 2011.
-The changes and how it is built are in https://github.com/anartz/Blood-Ide, in patches/ and forge/.
+The changes and how it is built are in https://github.com/anartz/Fleam-Code-Editor, in patches/ and forge/.
 
 Blood has the MIT licence, in LICENSE. This build keeps it.
