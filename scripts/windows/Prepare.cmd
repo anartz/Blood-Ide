@@ -114,18 +114,19 @@ if exist "%ProgramFiles%\LLVM\bin\clang.exe" if exist "%ProgramFiles%\LLVM\bin\l
 where clang >nul 2>nul && where lld-link >nul 2>nul && exit /b 0
 exit /b 1
 
+rem Other programs, as that of Amazon's cloud, bring its library without the rest: that one does not serve.
 :python_lib
 if defined ANY goto python_any
 if exist "%LOCALAPPDATA%\Programs\Python\Python3%PY%\python3%PY%.dll" exit /b 0
 if exist "%ProgramFiles%\Python3%PY%\python3%PY%.dll" exit /b 0
-where python3%PY%.dll >nul 2>nul && exit /b 0
+for /f "delims=" %%p in ('where python3%PY%.dll 2^>nul') do if exist "%%~dppLib\encodings\*" exit /b 0
 exit /b 1
 
 rem Those of before 3.8 are of no use, nor those of 32 bits, which say so in the name of their folder.
 :python_any
 for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%LOCALAPPDATA%\Programs\Python\Python3%%n\python3.dll" exit /b 0
 for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%ProgramFiles%\Python3%%n\python3.dll" exit /b 0
-where python3.dll >nul 2>nul && exit /b 0
+for /f "delims=" %%p in ('where python3.dll 2^>nul') do if exist "%%~dppLib\encodings\*" exit /b 0
 exit /b 1
 
 rem The compiler's libraries, and those of Windows, which come in another part.
