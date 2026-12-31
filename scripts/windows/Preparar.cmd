@@ -32,10 +32,16 @@ echo   It is there. / Ya está.
 :python
 echo.
 echo [2/3] Python, for the debugger / para el depurador
-rem El depurador de LLVM no arranca sin el Python con el que se hizo, y no lo trae.
+rem El depurador de LLVM no arranca sin un Python, y no lo trae. El de algunas versiones solo acepta aquel con el que se
+rem hizo, python3NN.dll; el de otras, como LLVM 23, cualquiera desde el 3.8, python3.dll, y entonces se instala el 3.13.
 set "PY="
-for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { $Matches[1] } }"') do set "PY=%%v"
+set "ANY="
+for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { $Matches[1] } elseif ($t -match 'python3\.dll') { 'any' } }"') do set "PY=%%v"
 if not defined PY goto python_no_need
+if not "%PY%"=="any" goto python_look
+set "ANY=yes"
+set "PY=13"
+:python_look
 call :python_lib
 if not errorlevel 1 goto python_there
 call :winget Python.Python.3.%PY% --scope user
@@ -109,9 +115,17 @@ where clang >nul 2>nul && where lld-link >nul 2>nul && exit /b 0
 exit /b 1
 
 :python_lib
+if defined ANY goto python_any
 if exist "%LOCALAPPDATA%\Programs\Python\Python3%PY%\python3%PY%.dll" exit /b 0
 if exist "%ProgramFiles%\Python3%PY%\python3%PY%.dll" exit /b 0
 where python3%PY%.dll >nul 2>nul && exit /b 0
+exit /b 1
+
+rem Los anteriores al 3.8 no sirven, ni los de 32 bits, que lo dicen en el nombre de su carpeta.
+:python_any
+for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%LOCALAPPDATA%\Programs\Python\Python3%%n\python3.dll" exit /b 0
+for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%ProgramFiles%\Python3%%n\python3.dll" exit /b 0
+where python3.dll >nul 2>nul && exit /b 0
 exit /b 1
 
 rem Las bibliotecas del compilador, y las de Windows, que vienen en otra parte.
