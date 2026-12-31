@@ -397,6 +397,15 @@ pub fn log_mel_spectrogram(
     n_mels: u64,
     n_fft_bins: u64,
 ) -> Vec<f32> {
+    if n_mels == 0 {
+        return Vec.new<f32>()
+    }
+    let mel_len = n_mels * N_FRAMES
+    let max_bins = N_FFT / 2 + 1
+    if n_fft_bins == 0 || n_fft_bins > max_bins || n_fft_bins > filters.len() / n_mels {
+        return Vec.filled<f32>(mel_len, 0.0)
+    }
+
     let tables = init_fft400_tables()
     let stage2_pad: u64 = N_FFT / 2
     let n_samples = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
@@ -409,9 +418,10 @@ pub fn log_mel_spectrogram(
         padded.push(0.0)
     }
 
-    // Copy input samples after left reflect pad
+    // Copy input samples after left reflect pad (sanitizing non-finite / extreme values)
     for i in 0..n_samples {
-        padded[stage2_pad + i] = pcm16k[i]
+        let v = pcm16k[i]
+        padded[stage2_pad + i] = if std.f32.is_finite(v) && v >= -1.0e15 && v <= 1.0e15 { v } else { 0.0 }
     }
     // Reflect-pad up to 200 samples on the left (matching whisper.cpp log_mel_spectrogram)
     let n_reflect = if n_samples > 1 {
@@ -421,10 +431,16 @@ pub fn log_mel_spectrogram(
         0
     }
     for r in 0..n_reflect {
-        padded[stage2_pad - 1 - r] = pcm16k[1 + r]
+        padded[stage2_pad - 1 - r] = padded[stage2_pad + 1 + r]
+    }
+    // Right-side reflect pad matching torch.stft(..., n_fft=400, center=True, pad_mode="reflect")
+    // on the 30s zero-padded CHUNK_SAMPLES buffer.
+    if n_samples > CHUNK_SAMPLES - stage2_pad {
+        for r in 0..stage2_pad {
+            padded[stage2_pad + CHUNK_SAMPLES + r] = padded[stage2_pad + CHUNK_SAMPLES - 2 - r]
+        }
     }
 
-    let mel_len = n_mels * N_FRAMES
     let mel = Vec.with_capacity<f32>(mel_len)
     for _ in 0..mel_len {
         mel.push(0.0)
@@ -507,7 +523,7 @@ pub fn log_mel_spectrogram(
                 sum += (power[k] * filters[f_off + k]).to_f64()
                 k += 1
             }
-            let clamped = if sum < 1e-10 { 1e-10 } else { sum }
+            let clamped = if !(sum >= 1.0e-10) || !std.f64.is_finite(sum) { 1.0e-10 } else { sum }
             mel[m * N_FRAMES + frame] = std.f64.log10(clamped).to_f32()
         }
     }
@@ -527,10 +543,13 @@ pub fn log_mel_spectrogram(
             mmax = v
         }
     }
+    if !std.f32.is_finite(mmax) {
+        mmax = -10.0
+    }
     let floor_val = mmax - 8.0
     for i in 0..mel_len {
         let v = mel[i]
-        let c = if v < floor_val { floor_val } else { v }
+        let c = if !std.f32.is_finite(v) || v < floor_val { floor_val } else { v }
         mel[i] = (c + 4.0) * 0.25
     }
 

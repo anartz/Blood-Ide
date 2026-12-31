@@ -75,6 +75,8 @@ pub struct WhisperModel {
     pub d_layers: Vec<DecoderLayer>
     pub d_ln_w: Vec<f32>
     pub d_ln_b: Vec<f32>
+    pub utf8_tok_class: Vec<u8> = []
+    pub utf8_tok_first_byte: Vec<u8> = []
 }
 
 pub struct TranscribeOptions {
@@ -91,8 +93,28 @@ pub struct TranscribeOptions {
     /// If true and audio_ctx == 0 (on 80-mel v1/v2 models), shrink encoder context for short audio clips.
     /// Automatically disabled on 128-mel v3 / large-v3-turbo models unless `audio_ctx` is explicitly set.
     pub dynamic_audio_ctx: bool
-    /// What is taken as said just before: the model writes as it is written there.
-    pub before: str = ""
+    /// If true, suppress <|endoftext|> and leading blank token 220 (" ") at the start of a segment
+    /// (phase == 1) or at the first token in no-timestamp mode (phase == 3).
+    pub suppress_blank: bool = true
+    /// If true on multilingual models (n_vocab >= 51865), suppress OpenAI Whisper's 82 standard
+    /// non-speech / music / bracket / symbol hallucination tokens.
+    pub suppress_non_speech: bool = true
+    /// Maximum initial start timestamp in milliseconds (0 = disabled; default 1000 ms = 50 tokens).
+    pub max_initial_timestamp_ms: u64 = 1000
+    /// If true, enforce RFC 3629 UTF-8 continuation validity across byte-level BPE tokens:
+    /// while mid multi-byte character, forbid `<|endoftext|>`, all timestamp tokens, and invalid
+    /// continuation tokens; at clean character boundaries, mask orphan continuation and invalid
+    /// UTF-8 lead bytes.
+    pub utf8_guard: bool = true
+    /// OpenAI Whisper silence rejection threshold on `<|nospeech|>` probability after `<|sot|>`
+    /// (default 0.6; set <= 0.0 or >= 1.0 to disable). A chunk is skipped when
+    /// `no_speech_prob > no_speech_threshold` and `avg_logprob < logprob_threshold`.
+    pub no_speech_threshold: f32 = 0.6
+    /// Companion average token log-probability threshold for silence rejection (default -1.0).
+    pub logprob_threshold: f32 = -1.0
+    /// Text taken as said just before the audio: spelling of names, style, vocabulary ("" = none). It goes with every
+    /// 30-second chunk. Only its last n_text_ctx / 2 - 1 tokens are used, and they leave less room for max_tokens.
+    pub initial_prompt: str = ""
 }
 
 pub fn TranscribeOptions.default() -> TranscribeOptions {
@@ -103,8 +125,31 @@ pub fn TranscribeOptions.default() -> TranscribeOptions {
         max_tokens: 0,
         audio_ctx: 0,
         dynamic_audio_ctx: false,
+        suppress_blank: true,
+        suppress_non_speech: true,
+        max_initial_timestamp_ms: 1000,
+        utf8_guard: true,
+        no_speech_threshold: 0.6,
+        logprob_threshold: -1.0,
+        initial_prompt: "",
     }
 }
+
+/// Whisper leading blank space token ID (`b" "`).
+pub const WHISPER_BLANK_TOKEN_ID: u64 = 220
+
+/// Standard OpenAI Whisper multilingual (`n_vocab >= 51865`) non-speech token IDs
+/// (brackets, musical symbols and their UTF-8 prefixes, quotes, symbols, speaker dashes;
+/// intentionally excludes mid-word `-` (12) and `'` (6)).
+pub const WHISPER_NON_SPEECH_TOKENS: [u64; 82] = [
+    1, 2, 7, 8, 9, 10, 14, 25, 26, 27, 28, 29, 31, 58, 59, 60, 61, 62, 63,
+    90, 91, 92, 93, 359, 503, 522, 542, 873, 893, 902, 918, 922, 931, 1350,
+    1853, 1982, 2460, 2627, 3246, 3253, 3268, 3536, 3846, 3961, 4183, 4667,
+    6585, 6647, 7273, 9061, 9383, 10428, 10929, 11938, 12033, 12331, 12562,
+    13793, 14157, 14635, 15265, 15618, 16553, 16604, 18362, 18956, 20075,
+    21675, 22520, 26130, 26161, 26435, 28279, 29464, 31650, 32302, 32470,
+    36865, 42863, 47425, 49870, 50254,
+]
 
 pub struct Segment {
     pub start_ms: u64
@@ -188,6 +233,45 @@ priv fn reshape_conv_weight(info: TensorInfo, name: str) -> TensorInfo fails { E
     }
 }
 
+priv fn require_len(name: str, got: u64, expect: u64, expected_desc: str) fails { Error } {
+    if got != expect {
+        fail .InvalidShape { name: name.clone(), expected: expected_desc.clone() }
+    }
+}
+
+priv fn require_2d(info: TensorInfo, name: str, ne0: u64, ne1: u64, expected_desc: str) fails { Error } {
+    if info.n_dims != 2 || info.ne0 != ne0 || info.ne1 != ne1 {
+        fail .InvalidShape { name: name.clone(), expected: expected_desc.clone() }
+    }
+}
+
+priv fn build_utf8_tok_tables(file: GgmlFile) -> (Vec<u8>, Vec<u8>) {
+    let n = file.n_vocab_tokens
+    let cls = Vec.with_capacity<u8>(n)
+    let fb = Vec.with_capacity<u8>(n)
+    let clean = utf8_state_init()
+    let has_offsets = file.vocab_offsets.len() > n
+    for v in 0..n {
+        if !has_offsets {
+            cls.push(0)
+            fb.push(0)
+            continue
+        }
+        let start = file.vocab_offsets[v]
+        let end = file.vocab_offsets[v + 1]
+        if start >= end {
+            // Reject empty vocab tokens (e.g. token 50256 in multilingual Whisper)
+            cls.push(0)
+            fb.push(0)
+            continue
+        }
+        fb.push(file.vocab_bytes[start])
+        let ok = utf8_token_allowed_from(clean, file.vocab_bytes, file.vocab_offsets, v)
+        cls.push(if ok { 1 } else { 0 })
+    }
+    (move cls, move fb)
+}
+
 pub fn load_model(move data: Vec<u8>) -> WhisperModel fails { Error } {
     let raw = if is_compressed_model(data) {
         decompress_model(data)?
@@ -199,79 +283,223 @@ pub fn load_model(move data: Vec<u8>) -> WhisperModel fails { Error } {
     if hp.n_audio_head == 0 || hp.n_text_head == 0 {
         fail .InvalidModel { reason: "zero attention heads" }
     }
+    if hp.n_audio_state == 0 || hp.n_text_state == 0 {
+        fail .InvalidModel { reason: "zero hidden state dimension" }
+    }
     if hp.n_audio_state % hp.n_audio_head != 0 || hp.n_text_state % hp.n_text_head != 0 {
         fail .InvalidModel { reason: "hidden state not divisible by head count" }
     }
+    if hp.n_audio_layer == 0 || hp.n_text_layer == 0 {
+        fail .InvalidModel { reason: "zero encoder or decoder layers" }
+    }
+    if hp.n_audio_ctx < 1 || hp.n_audio_ctx > 1500 {
+        fail .InvalidModel { reason: "n_audio_ctx must be in 1..=1500" }
+    }
+    if hp.n_text_ctx < 4 {
+        fail .InvalidModel { reason: "n_text_ctx must be >= 4" }
+    }
+    if hp.n_mels == 0 || hp.n_mels != file.n_mel_filters {
+        fail .InvalidModel { reason: "n_mels must be > 0 and match mel filterbank count" }
+    }
+    if file.n_fft_bins == 0 || file.n_fft_bins > 201 {
+        fail .InvalidModel { reason: "n_fft_bins must be in 1..=201" }
+    }
+    if file.filters.len() != file.n_mel_filters * file.n_fft_bins {
+        fail .InvalidModel { reason: "mel filterbank length mismatch" }
+    }
+    if file.vocab_offsets.len() != file.n_vocab_tokens + 1 {
+        fail .InvalidModel { reason: "vocab_offsets length mismatch" }
+    }
 
     let tokens = resolve_special_tokens(hp.n_vocab)
+    if hp.n_vocab <= tokens.beg {
+        fail .InvalidModel { reason: "n_vocab must exceed first timestamp token" }
+    }
+    if file.n_vocab_tokens > hp.n_vocab {
+        fail .InvalidModel { reason: "n_vocab_tokens exceeds n_vocab" }
+    }
+
+    let a_state = hp.n_audio_state
+    let t_state = hp.n_text_state
 
     let e_conv1_w = reshape_conv_weight(get_tensor(file, "encoder.conv1.weight")?, "encoder.conv1.weight")?
+    require_2d(e_conv1_w, "encoder.conv1.weight", hp.n_mels * 3, a_state, "[3 * n_mels, n_audio_state]")?
     let e_conv1_b = get_f32_vec(file, "encoder.conv1.bias")?
+    require_len("encoder.conv1.bias", e_conv1_b.len(), a_state, "[n_audio_state]")?
     let e_conv2_w = reshape_conv_weight(get_tensor(file, "encoder.conv2.weight")?, "encoder.conv2.weight")?
+    require_2d(e_conv2_w, "encoder.conv2.weight", a_state * 3, a_state, "[3 * n_audio_state, n_audio_state]")?
     let e_conv2_b = get_f32_vec(file, "encoder.conv2.bias")?
+    require_len("encoder.conv2.bias", e_conv2_b.len(), a_state, "[n_audio_state]")?
     let e_pos_emb = get_f32_vec(file, "encoder.positional_embedding")?
+    if e_pos_emb.len() < hp.n_audio_ctx * a_state {
+        fail .InvalidShape { name: "encoder.positional_embedding", expected: ">= n_audio_ctx * n_audio_state" }
+    }
     let e_ln_post_w = get_f32_vec(file, "encoder.ln_post.weight")?
+    require_len("encoder.ln_post.weight", e_ln_post_w.len(), a_state, "[n_audio_state]")?
     let e_ln_post_b = get_f32_vec(file, "encoder.ln_post.bias")?
+    require_len("encoder.ln_post.bias", e_ln_post_b.len(), a_state, "[n_audio_state]")?
 
     let e_layers = Vec.with_capacity<EncoderLayer>(hp.n_audio_layer)
+    let e_mlp_dim: u64 = 0
     for i in 0..hp.n_audio_layer {
         let p = "encoder.blocks.$i"
+        let attn_ln_w = get_f32_vec(file, "$p.attn_ln.weight")?
+        require_len("$p.attn_ln.weight", attn_ln_w.len(), a_state, "[n_audio_state]")?
+        let attn_ln_b = get_f32_vec(file, "$p.attn_ln.bias")?
+        require_len("$p.attn_ln.bias", attn_ln_b.len(), a_state, "[n_audio_state]")?
+        let attn_q_w = get_tensor(file, "$p.attn.query.weight")?
+        require_2d(attn_q_w, "$p.attn.query.weight", a_state, a_state, "[n_audio_state, n_audio_state]")?
+        let attn_q_b = get_f32_vec(file, "$p.attn.query.bias")?
+        require_len("$p.attn.query.bias", attn_q_b.len(), a_state, "[n_audio_state]")?
+        let attn_k_w = get_tensor(file, "$p.attn.key.weight")?
+        require_2d(attn_k_w, "$p.attn.key.weight", a_state, a_state, "[n_audio_state, n_audio_state]")?
+        let attn_v_w = get_tensor(file, "$p.attn.value.weight")?
+        require_2d(attn_v_w, "$p.attn.value.weight", a_state, a_state, "[n_audio_state, n_audio_state]")?
+        let attn_v_b = get_f32_vec(file, "$p.attn.value.bias")?
+        require_len("$p.attn.value.bias", attn_v_b.len(), a_state, "[n_audio_state]")?
+        let attn_out_w = get_tensor(file, "$p.attn.out.weight")?
+        require_2d(attn_out_w, "$p.attn.out.weight", a_state, a_state, "[n_audio_state, n_audio_state]")?
+        let attn_out_b = get_f32_vec(file, "$p.attn.out.bias")?
+        require_len("$p.attn.out.bias", attn_out_b.len(), a_state, "[n_audio_state]")?
+        let mlp_ln_w = get_f32_vec(file, "$p.mlp_ln.weight")?
+        require_len("$p.mlp_ln.weight", mlp_ln_w.len(), a_state, "[n_audio_state]")?
+        let mlp_ln_b = get_f32_vec(file, "$p.mlp_ln.bias")?
+        require_len("$p.mlp_ln.bias", mlp_ln_b.len(), a_state, "[n_audio_state]")?
+        let mlp_0_w = get_tensor(file, "$p.mlp.0.weight")?
+        if mlp_0_w.n_dims != 2 || mlp_0_w.ne0 != a_state || mlp_0_w.ne1 == 0 {
+            fail .InvalidShape { name: "$p.mlp.0.weight", expected: "[n_audio_state, n_audio_mlp]" }
+        }
+        if i == 0 {
+            e_mlp_dim = mlp_0_w.ne1
+        } else if mlp_0_w.ne1 != e_mlp_dim {
+            fail .InvalidShape { name: "$p.mlp.0.weight", expected: "consistent encoder mlp dim" }
+        }
+        let mlp_0_b = get_f32_vec(file, "$p.mlp.0.bias")?
+        require_len("$p.mlp.0.bias", mlp_0_b.len(), mlp_0_w.ne1, "[n_audio_mlp]")?
+        let mlp_2_w = get_tensor(file, "$p.mlp.2.weight")?
+        require_2d(mlp_2_w, "$p.mlp.2.weight", mlp_0_w.ne1, a_state, "[n_audio_mlp, n_audio_state]")?
+        let mlp_2_b = get_f32_vec(file, "$p.mlp.2.bias")?
+        require_len("$p.mlp.2.bias", mlp_2_b.len(), a_state, "[n_audio_state]")?
         let layer = EncoderLayer {
-            attn_ln_w: get_f32_vec(file, "$p.attn_ln.weight")?,
-            attn_ln_b: get_f32_vec(file, "$p.attn_ln.bias")?,
-            attn_q_w: get_tensor(file, "$p.attn.query.weight")?,
-            attn_q_b: get_f32_vec(file, "$p.attn.query.bias")?,
-            attn_k_w: get_tensor(file, "$p.attn.key.weight")?,
-            attn_v_w: get_tensor(file, "$p.attn.value.weight")?,
-            attn_v_b: get_f32_vec(file, "$p.attn.value.bias")?,
-            attn_out_w: get_tensor(file, "$p.attn.out.weight")?,
-            attn_out_b: get_f32_vec(file, "$p.attn.out.bias")?,
-            mlp_ln_w: get_f32_vec(file, "$p.mlp_ln.weight")?,
-            mlp_ln_b: get_f32_vec(file, "$p.mlp_ln.bias")?,
-            mlp_0_w: get_tensor(file, "$p.mlp.0.weight")?,
-            mlp_0_b: get_f32_vec(file, "$p.mlp.0.bias")?,
-            mlp_2_w: get_tensor(file, "$p.mlp.2.weight")?,
-            mlp_2_b: get_f32_vec(file, "$p.mlp.2.bias")?,
+            attn_ln_w: move attn_ln_w,
+            attn_ln_b: move attn_ln_b,
+            attn_q_w: attn_q_w,
+            attn_q_b: move attn_q_b,
+            attn_k_w: attn_k_w,
+            attn_v_w: attn_v_w,
+            attn_v_b: move attn_v_b,
+            attn_out_w: attn_out_w,
+            attn_out_b: move attn_out_b,
+            mlp_ln_w: move mlp_ln_w,
+            mlp_ln_b: move mlp_ln_b,
+            mlp_0_w: mlp_0_w,
+            mlp_0_b: move mlp_0_b,
+            mlp_2_w: mlp_2_w,
+            mlp_2_b: move mlp_2_b,
         }
         e_layers.push(move layer)
     }
 
     let d_tok_emb_w = get_tensor(file, "decoder.token_embedding.weight")?
+    require_2d(d_tok_emb_w, "decoder.token_embedding.weight", t_state, hp.n_vocab, "[n_text_state, n_vocab]")?
     let d_pos_emb = get_f32_vec(file, "decoder.positional_embedding")?
+    if d_pos_emb.len() < hp.n_text_ctx * t_state {
+        fail .InvalidShape { name: "decoder.positional_embedding", expected: ">= n_text_ctx * n_text_state" }
+    }
     let d_ln_w = get_f32_vec(file, "decoder.ln.weight")?
+    require_len("decoder.ln.weight", d_ln_w.len(), t_state, "[n_text_state]")?
     let d_ln_b = get_f32_vec(file, "decoder.ln.bias")?
+    require_len("decoder.ln.bias", d_ln_b.len(), t_state, "[n_text_state]")?
 
     let d_layers = Vec.with_capacity<DecoderLayer>(hp.n_text_layer)
+    let d_mlp_dim: u64 = 0
     for i in 0..hp.n_text_layer {
         let p = "decoder.blocks.$i"
+        let attn_ln_w = get_f32_vec(file, "$p.attn_ln.weight")?
+        require_len("$p.attn_ln.weight", attn_ln_w.len(), t_state, "[n_text_state]")?
+        let attn_ln_b = get_f32_vec(file, "$p.attn_ln.bias")?
+        require_len("$p.attn_ln.bias", attn_ln_b.len(), t_state, "[n_text_state]")?
+        let attn_q_w = get_tensor(file, "$p.attn.query.weight")?
+        require_2d(attn_q_w, "$p.attn.query.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let attn_q_b = get_f32_vec(file, "$p.attn.query.bias")?
+        require_len("$p.attn.query.bias", attn_q_b.len(), t_state, "[n_text_state]")?
+        let attn_k_w = get_tensor(file, "$p.attn.key.weight")?
+        require_2d(attn_k_w, "$p.attn.key.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let attn_v_w = get_tensor(file, "$p.attn.value.weight")?
+        require_2d(attn_v_w, "$p.attn.value.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let attn_v_b = get_f32_vec(file, "$p.attn.value.bias")?
+        require_len("$p.attn.value.bias", attn_v_b.len(), t_state, "[n_text_state]")?
+        let attn_out_w = get_tensor(file, "$p.attn.out.weight")?
+        require_2d(attn_out_w, "$p.attn.out.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let attn_out_b = get_f32_vec(file, "$p.attn.out.bias")?
+        require_len("$p.attn.out.bias", attn_out_b.len(), t_state, "[n_text_state]")?
+        let cross_attn_ln_w = get_f32_vec(file, "$p.cross_attn_ln.weight")?
+        require_len("$p.cross_attn_ln.weight", cross_attn_ln_w.len(), t_state, "[n_text_state]")?
+        let cross_attn_ln_b = get_f32_vec(file, "$p.cross_attn_ln.bias")?
+        require_len("$p.cross_attn_ln.bias", cross_attn_ln_b.len(), t_state, "[n_text_state]")?
+        let cross_attn_q_w = get_tensor(file, "$p.cross_attn.query.weight")?
+        require_2d(cross_attn_q_w, "$p.cross_attn.query.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let cross_attn_q_b = get_f32_vec(file, "$p.cross_attn.query.bias")?
+        require_len("$p.cross_attn.query.bias", cross_attn_q_b.len(), t_state, "[n_text_state]")?
+        let cross_attn_k_w = get_tensor(file, "$p.cross_attn.key.weight")?
+        require_2d(cross_attn_k_w, "$p.cross_attn.key.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let cross_attn_v_w = get_tensor(file, "$p.cross_attn.value.weight")?
+        require_2d(cross_attn_v_w, "$p.cross_attn.value.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let cross_attn_v_b = get_f32_vec(file, "$p.cross_attn.value.bias")?
+        require_len("$p.cross_attn.value.bias", cross_attn_v_b.len(), t_state, "[n_text_state]")?
+        let cross_attn_out_w = get_tensor(file, "$p.cross_attn.out.weight")?
+        require_2d(cross_attn_out_w, "$p.cross_attn.out.weight", t_state, t_state, "[n_text_state, n_text_state]")?
+        let cross_attn_out_b = get_f32_vec(file, "$p.cross_attn.out.bias")?
+        require_len("$p.cross_attn.out.bias", cross_attn_out_b.len(), t_state, "[n_text_state]")?
+        let mlp_ln_w = get_f32_vec(file, "$p.mlp_ln.weight")?
+        require_len("$p.mlp_ln.weight", mlp_ln_w.len(), t_state, "[n_text_state]")?
+        let mlp_ln_b = get_f32_vec(file, "$p.mlp_ln.bias")?
+        require_len("$p.mlp_ln.bias", mlp_ln_b.len(), t_state, "[n_text_state]")?
+        let mlp_0_w = get_tensor(file, "$p.mlp.0.weight")?
+        if mlp_0_w.n_dims != 2 || mlp_0_w.ne0 != t_state || mlp_0_w.ne1 == 0 {
+            fail .InvalidShape { name: "$p.mlp.0.weight", expected: "[n_text_state, n_text_mlp]" }
+        }
+        if i == 0 {
+            d_mlp_dim = mlp_0_w.ne1
+        } else if mlp_0_w.ne1 != d_mlp_dim {
+            fail .InvalidShape { name: "$p.mlp.0.weight", expected: "consistent decoder mlp dim" }
+        }
+        let mlp_0_b = get_f32_vec(file, "$p.mlp.0.bias")?
+        require_len("$p.mlp.0.bias", mlp_0_b.len(), mlp_0_w.ne1, "[n_text_mlp]")?
+        let mlp_2_w = get_tensor(file, "$p.mlp.2.weight")?
+        require_2d(mlp_2_w, "$p.mlp.2.weight", mlp_0_w.ne1, t_state, "[n_text_mlp, n_text_state]")?
+        let mlp_2_b = get_f32_vec(file, "$p.mlp.2.bias")?
+        require_len("$p.mlp.2.bias", mlp_2_b.len(), t_state, "[n_text_state]")?
         let layer = DecoderLayer {
-            attn_ln_w: get_f32_vec(file, "$p.attn_ln.weight")?,
-            attn_ln_b: get_f32_vec(file, "$p.attn_ln.bias")?,
-            attn_q_w: get_tensor(file, "$p.attn.query.weight")?,
-            attn_q_b: get_f32_vec(file, "$p.attn.query.bias")?,
-            attn_k_w: get_tensor(file, "$p.attn.key.weight")?,
-            attn_v_w: get_tensor(file, "$p.attn.value.weight")?,
-            attn_v_b: get_f32_vec(file, "$p.attn.value.bias")?,
-            attn_out_w: get_tensor(file, "$p.attn.out.weight")?,
-            attn_out_b: get_f32_vec(file, "$p.attn.out.bias")?,
-            cross_attn_ln_w: get_f32_vec(file, "$p.cross_attn_ln.weight")?,
-            cross_attn_ln_b: get_f32_vec(file, "$p.cross_attn_ln.bias")?,
-            cross_attn_q_w: get_tensor(file, "$p.cross_attn.query.weight")?,
-            cross_attn_q_b: get_f32_vec(file, "$p.cross_attn.query.bias")?,
-            cross_attn_k_w: get_tensor(file, "$p.cross_attn.key.weight")?,
-            cross_attn_v_w: get_tensor(file, "$p.cross_attn.value.weight")?,
-            cross_attn_v_b: get_f32_vec(file, "$p.cross_attn.value.bias")?,
-            cross_attn_out_w: get_tensor(file, "$p.cross_attn.out.weight")?,
-            cross_attn_out_b: get_f32_vec(file, "$p.cross_attn.out.bias")?,
-            mlp_ln_w: get_f32_vec(file, "$p.mlp_ln.weight")?,
-            mlp_ln_b: get_f32_vec(file, "$p.mlp_ln.bias")?,
-            mlp_0_w: get_tensor(file, "$p.mlp.0.weight")?,
-            mlp_0_b: get_f32_vec(file, "$p.mlp.0.bias")?,
-            mlp_2_w: get_tensor(file, "$p.mlp.2.weight")?,
-            mlp_2_b: get_f32_vec(file, "$p.mlp.2.bias")?,
+            attn_ln_w: move attn_ln_w,
+            attn_ln_b: move attn_ln_b,
+            attn_q_w: attn_q_w,
+            attn_q_b: move attn_q_b,
+            attn_k_w: attn_k_w,
+            attn_v_w: attn_v_w,
+            attn_v_b: move attn_v_b,
+            attn_out_w: attn_out_w,
+            attn_out_b: move attn_out_b,
+            cross_attn_ln_w: move cross_attn_ln_w,
+            cross_attn_ln_b: move cross_attn_ln_b,
+            cross_attn_q_w: cross_attn_q_w,
+            cross_attn_q_b: move cross_attn_q_b,
+            cross_attn_k_w: cross_attn_k_w,
+            cross_attn_v_w: cross_attn_v_w,
+            cross_attn_v_b: move cross_attn_v_b,
+            cross_attn_out_w: cross_attn_out_w,
+            cross_attn_out_b: move cross_attn_out_b,
+            mlp_ln_w: move mlp_ln_w,
+            mlp_ln_b: move mlp_ln_b,
+            mlp_0_w: mlp_0_w,
+            mlp_0_b: move mlp_0_b,
+            mlp_2_w: mlp_2_w,
+            mlp_2_b: move mlp_2_b,
         }
         d_layers.push(move layer)
     }
+
+    let (utf8_tok_class, utf8_tok_first_byte) = build_utf8_tok_tables(file)
 
     WhisperModel {
         file: move file,
@@ -289,6 +517,8 @@ pub fn load_model(move data: Vec<u8>) -> WhisperModel fails { Error } {
         d_layers: move d_layers,
         d_ln_w: move d_ln_w,
         d_ln_b: move d_ln_b,
+        utf8_tok_class: move utf8_tok_class,
+        utf8_tok_first_byte: move utf8_tok_first_byte,
     }
 }
 
@@ -554,6 +784,8 @@ struct DecoderState {
     mlp_buf: Vec<f32>
     scores: Vec<f32>
     logits: Vec<f32>
+    x_rot: Vec<f32>
+    x_sums: Vec<f32>
 }
 
 priv fn init_decoder_state(model: WhisperModel, enc_ctx: u64) -> DecoderState {
@@ -562,6 +794,8 @@ priv fn init_decoder_state(model: WhisperModel, enc_ctx: u64) -> DecoderState {
     let n_mlp = model.d_layers[0].mlp_0_w.ne1
     let kv_elems = hp.n_text_layer * hp.n_text_ctx * n_state
     let max_scores = if enc_ctx > hp.n_text_ctx { enc_ctx } else { hp.n_text_ctx }
+    let scratch_dim = if n_mlp > n_state { n_mlp } else { n_state }
+    let scratch_blocks = (scratch_dim + 31) / 32
     DecoderState {
         self_k: zeros_f32(kv_elems),
         self_v: zeros_f32(kv_elems),
@@ -573,6 +807,8 @@ priv fn init_decoder_state(model: WhisperModel, enc_ctx: u64) -> DecoderState {
         mlp_buf: zeros_f32(n_mlp),
         scores: zeros_f32(max_scores),
         logits: zeros_f32(hp.n_vocab),
+        x_rot: zeros_f32(scratch_dim),
+        x_sums: zeros_f32(scratch_blocks),
     }
 }
 
@@ -588,6 +824,9 @@ priv fn decode_step_seq(
 ) {
     let hp = model.file.hparams
     let n_state = hp.n_text_state
+    let n_mlp = model.d_layers[0].mlp_0_w.ne1
+    let state_blocks = (n_state + 31) / 32
+    let mlp_blocks = (n_mlp + 31) / 32
     let n_head = hp.n_text_head
     let d_head = n_state / n_head
     let data: [u8] = model.file.data
@@ -611,33 +850,33 @@ priv fn decode_step_seq(
 
         // Self-attention
         layer_norm(st.x, layer.attn_ln_w, layer.attn_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q)
-        matvec_proj(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state])
-        matvec_proj(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state])
+        matvec_proj_scratch(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
+        matvec_proj_scratch(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state], mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
+        matvec_proj_scratch(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state], mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
 
         single_query_mha(st.q, st.self_k, st.self_v, self_base, kv_len, n_head, d_head, mut st.scores, mut st.attn_out)
-        matvec_proj(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj)
+        matvec_proj_scratch(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         add_inplace(mut st.x, st.proj)
 
         // Cross-attention
         layer_norm(st.x, layer.cross_attn_ln_w, layer.cross_attn_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q)
+        matvec_proj_scratch(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         let cross_base = il * cross_layer_elems
         single_query_mha(st.q, cross.k, cross.v, cross_base, cross.enc_ctx, n_head, d_head, mut st.scores, mut st.attn_out)
-        matvec_proj(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj)
+        matvec_proj_scratch(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         add_inplace(mut st.x, st.proj)
 
         // MLP
         layer_norm(st.x, layer.mlp_ln_w, layer.mlp_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf)
+        matvec_proj_scratch(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         gelu_inplace(mut st.mlp_buf)
-        matvec_proj(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj)
+        matvec_proj_scratch(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj, mut st.x_rot[0..n_mlp], mut st.x_sums[0..mlp_blocks])
         add_inplace(mut st.x, st.proj)
     }
 
     if compute_logits {
         layer_norm(st.x, model.d_ln_w, model.d_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits)
+        matvec_proj_scratch(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
     }
 }
 
@@ -651,6 +890,9 @@ priv fn decode_step_par(
 ) needs { std.tasks.Tasks } {
     let hp = model.file.hparams
     let n_state = hp.n_text_state
+    let n_mlp = model.d_layers[0].mlp_0_w.ne1
+    let state_blocks = (n_state + 31) / 32
+    let mlp_blocks = (n_mlp + 31) / 32
     let n_head = hp.n_text_head
     let d_head = n_state / n_head
     let data: [u8] = model.file.data
@@ -672,35 +914,96 @@ priv fn decode_step_par(
         let self_pos_off = self_base + pos * n_state
 
         layer_norm(st.x, layer.attn_ln_w, layer.attn_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj_par(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q)
-        matvec_proj_par(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state])
-        matvec_proj_par(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state])
+        matvec_proj_par_scratch(st.norm_buf, data, layer.attn_q_w, layer.attn_q_b, true, mut st.q, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
+        matvec_proj_par_scratch(st.norm_buf, data, layer.attn_k_w, empty_bias, false, mut st.self_k[self_pos_off..self_pos_off + n_state], mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
+        matvec_proj_par_scratch(st.norm_buf, data, layer.attn_v_w, layer.attn_v_b, true, mut st.self_v[self_pos_off..self_pos_off + n_state], mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
 
         single_query_mha(st.q, st.self_k, st.self_v, self_base, kv_len, n_head, d_head, mut st.scores, mut st.attn_out)
-        matvec_proj_par(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj)
+        matvec_proj_par_scratch(st.attn_out, data, layer.attn_out_w, layer.attn_out_b, true, mut st.proj, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         add_inplace(mut st.x, st.proj)
 
         layer_norm(st.x, layer.cross_attn_ln_w, layer.cross_attn_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj_par(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q)
+        matvec_proj_par_scratch(st.norm_buf, data, layer.cross_attn_q_w, layer.cross_attn_q_b, true, mut st.q, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         let cross_base = il * cross_layer_elems
         single_query_mha(st.q, cross.k, cross.v, cross_base, cross.enc_ctx, n_head, d_head, mut st.scores, mut st.attn_out)
-        matvec_proj_par(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj)
+        matvec_proj_par_scratch(st.attn_out, data, layer.cross_attn_out_w, layer.cross_attn_out_b, true, mut st.proj, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         add_inplace(mut st.x, st.proj)
 
         layer_norm(st.x, layer.mlp_ln_w, layer.mlp_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj_par(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf)
+        matvec_proj_par_scratch(st.norm_buf, data, layer.mlp_0_w, layer.mlp_0_b, true, mut st.mlp_buf, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
         gelu_inplace(mut st.mlp_buf)
-        matvec_proj_par(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj)
+        matvec_proj_par_scratch(st.mlp_buf, data, layer.mlp_2_w, layer.mlp_2_b, true, mut st.proj, mut st.x_rot[0..n_mlp], mut st.x_sums[0..mlp_blocks])
         add_inplace(mut st.x, st.proj)
     }
 
     if compute_logits {
         layer_norm(st.x, model.d_ln_w, model.d_ln_b, mut st.norm_buf, 1, n_state)
-        matvec_proj_par(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits)
+        matvec_proj_par_scratch(st.norm_buf, data, model.d_tok_emb_w, empty_bias, false, mut st.logits, mut st.x_rot[0..n_state], mut st.x_sums[0..state_blocks])
     }
 }
 
-/// Detokenizes a sequence of non-special Whisper BPE token IDs into a UTF-8 string.
+/// Returns the largest byte prefix length ending on a complete RFC 3629 UTF-8 codepoint boundary,
+/// stripping any dangling incomplete multi-byte UTF-8 sequence, overlong/surrogate/>U+10FFFF
+/// sequence, or stray trailing continuation bytes.
+priv fn utf8_valid_prefix_len(bytes: [u8]) -> u64 {
+    let end = bytes.len()
+    while end > 0 {
+        let last = bytes[end - 1]
+        // Fast path: trailing ASCII byte is always a complete codepoint boundary
+        if (last & 0x80) == 0 {
+            return end
+        }
+        // Walk back over trailing continuation bytes (0x80..=0xBF)
+        let cont: u64 = 0
+        let i = end
+        while i > 0 && (bytes[i - 1] & 0xC0) == 0x80 {
+            cont += 1
+            i -= 1
+        }
+        if i == 0 {
+            // Entire suffix consists of orphan continuation bytes
+            return 0
+        }
+        let lead = bytes[i - 1]
+        let lead_st = utf8_lead_state(lead)
+        if lead_st.need_cont == 0 {
+            if (lead & 0x80) == 0 {
+                // Valid ASCII byte followed by stray continuation byte(s)
+                return i
+            }
+            // Invalid UTF-8 lead byte (0xC0, 0xC1, 0xF5..=0xFF)
+            end = i - 1
+            continue
+        }
+        if cont == 0 {
+            // Dangling multi-byte lead byte with zero continuation bytes
+            end = i - 1
+            continue
+        }
+        // Strict RFC 3629 check on 2nd byte: rejects E0 80..9F, ED A0..BF, F0 80..8F, F4 90..BF
+        let b1 = bytes[i]
+        if b1 < lead_st.lo || b1 > lead_st.hi {
+            end = i - 1
+            continue
+        }
+        let expected: u64 = 1 + lead_st.need_cont.to_u64()
+        let seq_len = 1 + cont
+        if seq_len == expected {
+            return end
+        } else if seq_len < expected {
+            // Truncated multi-byte sequence at tail: strip lead + its continuation bytes
+            end = i - 1
+        } else {
+            // Stray continuation byte(s) after a complete character: strip only the excess
+            return (i - 1) + expected
+        }
+    }
+    0
+}
+
+/// Detokenizes a sequence of non-special Whisper BPE token IDs into a UTF-8 string,
+/// trimming any incomplete trailing multi-byte UTF-8 sequence so segment boundaries
+/// and loop truncations never emit dangling `U+FFFD` replacement characters.
 pub fn detokenize(model: WhisperModel, token_ids: [u64]) -> str {
     let raw = Vec.with_capacity<u8>(token_ids.len() * 4)
     let n_toks = model.file.n_vocab_tokens
@@ -714,17 +1017,97 @@ pub fn detokenize(model: WhisperModel, token_ids: [u64]) -> str {
             }
         }
     }
-    std.text.from_utf8_lossy(raw)
+    let valid_len = utf8_valid_prefix_len(raw)
+    if valid_len == raw.len() {
+        std.text.from_utf8_lossy(raw)
+    } else {
+        std.text.from_utf8_lossy(raw[0..valid_len])
+    }
+}
+
+/// Tokens of an initial prompt, with the leading space Whisper expects: at each position, the longest vocabulary entry
+/// that fits. It compares bytes, so any text can be written with it. Only the last n_text_ctx / 2 - 1 tokens are kept.
+priv fn prompt_tokens(model: WhisperModel, prompt: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if prompt.trim().is_empty() {
+        return out
+    }
+    let file = model.file
+    if file.vocab_offsets.len() <= 1 {
+        return out
+    }
+    let spaced = " ${prompt.trim()}"
+    let text = std.bytes.of_str(spaced)
+    let max_off = file.vocab_offsets.len() - 1
+    let n_toks0 = if model.tokens.eot < file.n_vocab_tokens { model.tokens.eot } else { file.n_vocab_tokens }
+    let n_toks = if n_toks0 < max_off { n_toks0 } else { max_off }
+    let at: u64 = 0
+    while at < text.len() {
+        let best_len: u64 = 0
+        let best_tok: u64 = 0
+        for tok in 0..n_toks {
+            let start = file.vocab_offsets[tok]
+            let end = file.vocab_offsets[tok + 1]
+            if end <= start || end > file.vocab_bytes.len() {
+                continue
+            }
+            let len = end - start
+            if len > best_len && at + len <= text.len() && file.vocab_bytes[start] == text[at] && file.vocab_bytes[start..end] == text[at..at + len] {
+                best_len = len
+                best_tok = tok
+            }
+        }
+        if best_len > 0 {
+            out.push(best_tok)
+            at += best_len
+        } else {
+            at += 1
+        }
+    }
+    let max = if model.file.hparams.n_text_ctx > 2 { model.file.hparams.n_text_ctx / 2 - 1 } else { 0 }
+    if out.len() > max { out[out.len() - max..].to_vec() } else { out }
 }
 
 /// Detects trailing repetition loops in recently generated non-timestamp tokens.
-/// Returns the number of trailing duplicate tokens to truncate, or `0` if no loop is detected:
-/// - Period `1..=4` repeated 3x consecutively (`3 * p` tokens) -> truncates `2 * p` duplicate tokens.
-/// - Period `5..=48` repeated 2x consecutively (`2 * p` tokens) -> truncates `p` duplicate tokens.
+/// Calibrated for 2-3 tok/char byte-split scripts (gu, lo, my, bo, am, ka, bn, ml, km, te, si, kn):
+/// - Period `1..=2` repeated 5x consecutively -> truncates `4 * p` duplicate tokens.
+/// - Period `3..=6` repeated 4x consecutively -> truncates `3 * p` duplicate tokens.
+/// - Period `7..=16` repeated 3x consecutively -> truncates `2 * p` duplicate tokens.
+/// - Period `17..=64` repeated 2x consecutively -> truncates `p` duplicate tokens.
 priv fn detect_loop(tokens: [u64]) -> u64 {
     let n = tokens.len()
-    // 1. Short period (p = 1..=4) repeated 3x consecutively
-    for p in 1..=4 {
+    // 1. Period 1..=2 repeated 5x consecutively
+    for p in 1..=2 {
+        if n >= p * 5 {
+            let matches = for k in 0..(p * 4) {
+                if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matches {
+                return p * 4
+            }
+        }
+    }
+    // 2. Period 3..=6 repeated 4x consecutively (handles 1-2 char byte-split scripts)
+    for p in 3..=6 {
+        if n >= p * 4 {
+            let matches = for k in 0..(p * 3) {
+                if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
+                    break false
+                }
+            } else {
+                true
+            }
+            if matches {
+                return p * 3
+            }
+        }
+    }
+    // 3. Period 7..=11 repeated 3x consecutively
+    for p in 7..=11 {
         if n >= p * 3 {
             let matches = for k in 0..(p * 2) {
                 if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
@@ -738,8 +1121,8 @@ priv fn detect_loop(tokens: [u64]) -> u64 {
             }
         }
     }
-    // 2. Phrase/sentence period (p = 5..=48) repeated 2x consecutively
-    for p in 5..=48 {
+    // 4. Phrase/sentence period 12..=128 repeated 2x consecutively (covers multi-byte Indic/CJK sentences)
+    for p in 12..=128 {
         if n >= p * 2 {
             let matches = for k in 0..p {
                 if tokens[n - 1 - k] != tokens[n - 1 - k - p] {
@@ -763,21 +1146,108 @@ priv fn truncate_loop_tail(mut pending: Vec<u64>, dup_len: u64) {
     }
 }
 
-/// Picks the next token using Whisper's timestamp grammar rules.
+/// Suppresses multilingual non-speech tokens and the empty token 50256 slot.
+priv fn suppress_non_speech_tokens(
+    mut logits: [f32],
+    toks: SpecialTokens,
+    suppress_non_speech: bool,
+) {
+    let neg_inf: f32 = -1.0e30
+    if toks.is_multilingual {
+        // Unconditionally suppress empty padding slot 50256 on multilingual models
+        if 50256 < toks.eot && 50256 < logits.len() {
+            logits[50256] = neg_inf
+        }
+        if suppress_non_speech {
+            for i in 0..82 {
+                let tid = WHISPER_NON_SPEECH_TOKENS[i]
+                if tid < toks.eot && tid < logits.len() {
+                    logits[tid] = neg_inf
+                }
+            }
+        }
+    }
+}
+
+/// Applies Whisper token suppression rules in place (`O(|WHISPER_NON_SPEECH_TOKENS|)`).
+priv fn apply_token_suppression(
+    mut logits: [f32],
+    toks: SpecialTokens,
+    suppress_blank: bool,
+    suppress_non_speech: bool,
+    is_first_text: bool,
+) {
+    let neg_inf: f32 = -1.0e30
+    suppress_non_speech_tokens(mut logits, toks, suppress_non_speech)
+    if suppress_blank && is_first_text {
+        if toks.eot < logits.len() {
+            logits[toks.eot] = neg_inf
+        }
+        if WHISPER_BLANK_TOKEN_ID < toks.eot && WHISPER_BLANK_TOKEN_ID < logits.len() {
+            logits[WHISPER_BLANK_TOKEN_ID] = neg_inf
+        }
+    }
+}
+
+/// Returns true if decoding a `< 30s` chunk should stop upon emitting a timestamp token.
+/// Stops only when the timestamp reaches or passes the actual clip duration (`rel_ms >= chunk_dur_ms`),
+/// avoiding premature cutoff of trailing words.
+priv fn should_break_on_timestamp(
+    chunk_samples: u64,
+    rel_ms: u64,
+    chunk_dur_ms: u64,
+    is_start_ts: bool,
+    has_segments: bool,
+) -> bool {
+    if chunk_samples >= CHUNK_SAMPLES {
+        return false
+    }
+    if is_start_ts {
+        has_segments && rel_ms >= chunk_dur_ms
+    } else {
+        rel_ms >= chunk_dur_ms
+    }
+}
+
+/// Clears both pending segment tokens and the rolling loop-detection buffer at a segment boundary
+/// so legitimate repeated phrases across two segments never false-abort.
+priv fn reset_segment_buffers(mut pending_tokens: Vec<u64>, mut recent_text_tokens: Vec<u64>) {
+    pending_tokens.clear()
+    recent_text_tokens.clear()
+}
+
+/// Picks the next token using Whisper's timestamp grammar and suppression rules.
 /// `phase`: 0 = ExpectStartTs, 1 = ExpectTextAfterStartTs, 2 = InSegment, 3 = NoTimestamps.
 priv fn select_next_token(
-    logits: [f32],
+    mut logits: [f32],
     toks: SpecialTokens,
     phase: u64,
     last_ts_tok: u64,
     max_ts_tok: u64,
     has_segment: bool,
+    is_first_text: bool,
+    suppress_blank: bool,
+    suppress_non_speech: bool,
+    max_initial_timestamp_ms: u64,
 ) -> u64 {
+    if toks.eot >= logits.len() {
+        return toks.eot
+    }
     let ts_end = if max_ts_tok < logits.len() { max_ts_tok } else { logits.len() }
     let neg_inf: f32 = -1.0e30
 
+    if phase != 0 {
+        apply_token_suppression(
+            mut logits,
+            toks,
+            suppress_blank,
+            suppress_non_speech,
+            is_first_text && (phase == 1 || phase == 3),
+        )
+    }
+
     if phase == 3 {
-        // NoTimestamps mode: allow 0..eot and eot
+        // NoTimestamps mode: allow 0..eot and eot (unless suppressed by suppress_blank on first token)
         let best_id: u64 = toks.eot
         let best_val: f32 = logits[toks.eot]
         for v in 0..toks.eot {
@@ -791,25 +1261,51 @@ priv fn select_next_token(
     }
 
     if phase == 0 {
-        // ExpectStartTs: allow timestamps in [last_ts_tok..ts_end), plus eot if we already emitted a segment
-        let best_id: u64 = if last_ts_tok < ts_end { last_ts_tok } else { toks.eot }
-        let best_val: f32 = neg_inf
-        if has_segment {
-            best_id = toks.eot
-            best_val = logits[toks.eot]
+        // ExpectStartTs: allow timestamps in [last_ts_tok..eff_ts_end), plus eot if we already emitted a segment.
+        // For the initial start timestamp (!has_segment), enforce max_initial_timestamp_ms (default 1000 ms = 50 tokens).
+        let eff_ts_end = if !has_segment && max_initial_timestamp_ms > 0 && ts_end > toks.beg {
+            let delta = max_initial_timestamp_ms / 20
+            let span = ts_end - toks.beg
+            let capped = if delta >= span - 1 { ts_end } else { toks.beg + delta + 1 }
+            if capped > last_ts_tok { capped } else { ts_end }
+        } else {
+            ts_end
         }
-        for v in last_ts_tok..ts_end {
+        let best_ts_id: u64 = if last_ts_tok < eff_ts_end { last_ts_tok } else { toks.eot }
+        let best_ts_val: f32 = neg_inf
+        for v in last_ts_tok..eff_ts_end {
             let lv = logits[v]
-            if lv > best_val {
-                best_val = lv
-                best_id = v
+            if lv > best_ts_val {
+                best_ts_val = lv
+                best_ts_id = v
             }
         }
-        return best_id
+        if !has_segment {
+            return best_ts_id
+        }
+        // OpenAI Whisper ApplyTimestampRules: compare summed probability of valid continuation
+        // timestamps against eot so distributed timestamp probability does not cause premature EOT.
+        if best_ts_val > neg_inf * 0.5 {
+            let sum_exp_ts: f64 = 0.0
+            for v in last_ts_tok..eff_ts_end {
+                let diff = (logits[v] - best_ts_val).to_f64()
+                if diff > -40.0 {
+                    sum_exp_ts += std.f64.exp(diff)
+                }
+            }
+            let logsumexp_ts = best_ts_val.to_f64() + std.f64.ln(sum_exp_ts)
+            if logsumexp_ts > logits[toks.eot].to_f64() {
+                return best_ts_id
+            }
+        }
+        if best_ts_val > logits[toks.eot] {
+            return best_ts_id
+        }
+        return toks.eot
     }
 
     if phase == 1 {
-        // ExpectTextAfterStartTs: allow text (0..eot) or eot; suppress all timestamps
+        // ExpectTextAfterStartTs: allow text (0..eot) or eot (suppressed if suppress_blank); suppress all timestamps
         let best_id: u64 = toks.eot
         let best_val: f32 = logits[toks.eot]
         for v in 0..toks.eot {
@@ -866,6 +1362,273 @@ priv fn select_next_token(
     }
 }
 
+/// Exact RFC 3629 incremental UTF-8 decoder state across Whisper byte-level BPE tokens.
+/// When `need_cont == 0`, the stream is at a clean character boundary (`lo == 0`, `hi == 0`).
+/// When `need_cont > 0`, the next `need_cont` bytes must complete the current multi-byte
+/// codepoint, and the very next byte must fall in `[lo, hi]`.
+@derive(Copy)
+struct Utf8State {
+    need_cont: u8
+    lo: u8
+    hi: u8
+}
+
+priv fn utf8_state_init() -> Utf8State {
+    Utf8State { need_cont: 0, lo: 0, hi: 0 }
+}
+
+priv fn utf8_lead_state(b: u8) -> Utf8State {
+    if b >= 0xC2 && b <= 0xDF {
+        Utf8State { need_cont: 1, lo: 0x80, hi: 0xBF }
+    } else if b == 0xE0 {
+        Utf8State { need_cont: 2, lo: 0xA0, hi: 0xBF }
+    } else if (b >= 0xE1 && b <= 0xEC) || b == 0xEE || b == 0xEF {
+        Utf8State { need_cont: 2, lo: 0x80, hi: 0xBF }
+    } else if b == 0xED {
+        Utf8State { need_cont: 2, lo: 0x80, hi: 0x9F }
+    } else if b == 0xF0 {
+        Utf8State { need_cont: 3, lo: 0x90, hi: 0xBF }
+    } else if b >= 0xF1 && b <= 0xF3 {
+        Utf8State { need_cont: 3, lo: 0x80, hi: 0xBF }
+    } else if b == 0xF4 {
+        Utf8State { need_cont: 3, lo: 0x80, hi: 0x8F }
+    } else {
+        Utf8State { need_cont: 0, lo: 0, hi: 0 }
+    }
+}
+
+priv fn utf8_step_byte(st: Utf8State, b: u8) -> Utf8State {
+    if st.need_cont > 0 {
+        if b >= st.lo && b <= st.hi {
+            let rem = st.need_cont - 1
+            if rem > 0 {
+                Utf8State { need_cont: rem, lo: 0x80, hi: 0xBF }
+            } else {
+                Utf8State { need_cont: 0, lo: 0, hi: 0 }
+            }
+        } else {
+            // Resync if a fallback token breaks the continuation sequence
+            utf8_lead_state(b)
+        }
+    } else {
+        utf8_lead_state(b)
+    }
+}
+
+priv fn utf8_advance_token(
+    st: Utf8State,
+    vocab_bytes: [u8],
+    vocab_offsets: [u64],
+    n_vocab_tokens: u64,
+    tok_id: u64,
+) -> Utf8State {
+    if tok_id >= n_vocab_tokens || vocab_offsets.len() <= tok_id + 1 {
+        return st
+    }
+    let start = vocab_offsets[tok_id]
+    let end = vocab_offsets[tok_id + 1]
+    let cur = st
+    for i in start..end {
+        cur = utf8_step_byte(cur, vocab_bytes[i])
+    }
+    cur
+}
+
+/// Returns true if emitting `tok_id` from UTF-8 state `st` keeps the byte stream valid per RFC 3629
+/// (no out-of-range continuations, no orphan continuation bytes, no illegal lead bytes, and
+/// non-empty when `st.need_cont > 0`).
+priv fn utf8_token_allowed_from(
+    st: Utf8State,
+    vocab_bytes: [u8],
+    vocab_offsets: [u64],
+    tok_id: u64,
+) -> bool {
+    if vocab_offsets.len() <= tok_id + 1 {
+        return st.need_cont == 0
+    }
+    let start = vocab_offsets[tok_id]
+    let end = vocab_offsets[tok_id + 1]
+    if start >= end {
+        return false
+    }
+    let cur = st
+    for i in start..end {
+        let b = vocab_bytes[i]
+        if cur.need_cont > 0 {
+            if b < cur.lo || b > cur.hi {
+                return false
+            }
+            let rem = cur.need_cont - 1
+            if rem > 0 {
+                cur = Utf8State { need_cont: rem, lo: 0x80, hi: 0xBF }
+            } else {
+                cur = Utf8State { need_cont: 0, lo: 0, hi: 0 }
+            }
+        } else if b <= 0x7F {
+            // Valid ASCII byte at clean boundary
+        } else if (b >= 0x80 && b <= 0xC1) || b >= 0xF5 {
+            // Orphan continuation byte or illegal RFC 3629 lead byte
+            return false
+        } else {
+            cur = utf8_lead_state(b)
+        }
+    }
+    true
+}
+
+/// Wraps `select_next_token` with an RFC 3629 UTF-8 multi-byte continuation guard:
+/// - When `utf8_st.need_cont > 0`: forbids `<|endoftext|>` and ALL timestamp tokens (`>= toks.beg`),
+///   and picks the highest-logit text token that validly continues `utf8_st` (falling back cleanly
+///   to unrestricted `select_next_token` only if no vocab token satisfies the mask).
+/// - When `utf8_st.need_cont == 0`: masks orphan continuation / illegal lead bytes at clean
+///   boundaries, then delegates to `select_next_token`.
+priv fn select_next_token_guarded_fast(
+    mut logits: [f32],
+    toks: SpecialTokens,
+    phase: u64,
+    last_ts_tok: u64,
+    max_ts_tok: u64,
+    has_segment: bool,
+    is_first_text: bool,
+    suppress_blank: bool,
+    suppress_non_speech: bool,
+    max_initial_timestamp_ms: u64,
+    utf8_guard: bool,
+    utf8_st: Utf8State,
+    vocab_bytes: [u8],
+    vocab_offsets: [u64],
+    n_vocab_tokens: u64,
+    utf8_tok_class: [u8],
+    utf8_tok_first_byte: [u8],
+) -> u64 {
+    if !utf8_guard || n_vocab_tokens == 0 || vocab_offsets.len() <= 1 || phase == 0 {
+        return select_next_token(
+            mut logits,
+            toks,
+            phase,
+            last_ts_tok,
+            max_ts_tok,
+            has_segment,
+            is_first_text,
+            suppress_blank,
+            suppress_non_speech,
+            max_initial_timestamp_ms,
+        )
+    }
+
+    let neg_inf: f32 = -1.0e30
+    let text_end = if toks.eot < logits.len() { toks.eot } else { logits.len() }
+    let off_toks = vocab_offsets.len() - 1
+    let avail_toks = if n_vocab_tokens < off_toks { n_vocab_tokens } else { off_toks }
+    let scan_end = if avail_toks < text_end { avail_toks } else { text_end }
+    let has_class = utf8_tok_class.len() == n_vocab_tokens
+    let has_first_byte = utf8_tok_first_byte.len() == n_vocab_tokens
+
+    if utf8_st.need_cont > 0 {
+        suppress_non_speech_tokens(mut logits, toks, suppress_non_speech)
+        let found = false
+        let best_id: u64 = 0
+        let best_val: f32 = neg_inf
+        for v in 0..scan_end {
+            let lv = logits[v]
+            if lv > neg_inf * 0.5 && (!found || lv > best_val) {
+                if has_first_byte {
+                    let b0 = utf8_tok_first_byte[v]
+                    if b0 < utf8_st.lo || b0 > utf8_st.hi {
+                        continue
+                    }
+                }
+                if utf8_token_allowed_from(utf8_st, vocab_bytes, vocab_offsets, v) {
+                    best_val = lv
+                    best_id = v
+                    found = true
+                }
+            }
+        }
+        if found {
+            return best_id
+        }
+        // Clean fallback when no vocab token satisfies the continuation mask (never traps/loops)
+        return select_next_token(
+            mut logits,
+            toks,
+            phase,
+            last_ts_tok,
+            max_ts_tok,
+            has_segment,
+            is_first_text,
+            suppress_blank,
+            suppress_non_speech,
+            max_initial_timestamp_ms,
+        )
+    }
+
+    if has_class {
+        for v in 0..scan_end {
+            if utf8_tok_class[v] == 0 {
+                logits[v] = neg_inf
+            }
+        }
+    } else {
+        for v in 0..scan_end {
+            if logits[v] > neg_inf * 0.5 && !utf8_token_allowed_from(utf8_st, vocab_bytes, vocab_offsets, v) {
+                logits[v] = neg_inf
+            }
+        }
+    }
+    select_next_token(
+        mut logits,
+        toks,
+        phase,
+        last_ts_tok,
+        max_ts_tok,
+        has_segment,
+        is_first_text,
+        suppress_blank,
+        suppress_non_speech,
+        max_initial_timestamp_ms,
+    )
+}
+
+priv fn select_next_token_guarded(
+    mut logits: [f32],
+    toks: SpecialTokens,
+    phase: u64,
+    last_ts_tok: u64,
+    max_ts_tok: u64,
+    has_segment: bool,
+    is_first_text: bool,
+    suppress_blank: bool,
+    suppress_non_speech: bool,
+    max_initial_timestamp_ms: u64,
+    utf8_guard: bool,
+    utf8_st: Utf8State,
+    vocab_bytes: [u8],
+    vocab_offsets: [u64],
+    n_vocab_tokens: u64,
+) -> u64 {
+    let empty_u8: [u8] = []
+    select_next_token_guarded_fast(
+        mut logits,
+        toks,
+        phase,
+        last_ts_tok,
+        max_ts_tok,
+        has_segment,
+        is_first_text,
+        suppress_blank,
+        suppress_non_speech,
+        max_initial_timestamp_ms,
+        utf8_guard,
+        utf8_st,
+        vocab_bytes,
+        vocab_offsets,
+        n_vocab_tokens,
+        empty_u8,
+        empty_u8,
+    )
+}
+
 priv fn pick_lang_token(
     model: WhisperModel,
     logits: [f32],
@@ -894,7 +1657,8 @@ priv fn pick_lang_token(
     if lid >= toks.num_languages {
         fail .UnknownLanguage { code: requested_lang.clone() }
     }
-    (toks.sot + 1 + lid, requested_lang.clone())
+    let canon = lang_code(lid) ?? requested_lang.clone()
+    (toks.sot + 1 + lid, move canon)
 }
 
 struct ChunkDecoded {
@@ -917,7 +1681,29 @@ priv fn finalize_chunk_decode(
     let toks = model.tokens
     let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
 
-    if pending_tokens.len() > 0 {
+    // Only seek back to the last closing timestamp when sliding across > 30s audio.
+    // For chunks shorter than 30s, the entire remaining audio was already decoded in this chunk.
+    // Guard against tiny seekback stalls (<= 1000 ms, whether 0 or 1+ short segments) to prevent re-encode loops.
+    let advance_samples = if chunk_samples >= CHUNK_SAMPLES && opts.timestamps && last_ts_tok > toks.beg {
+        let last_ts_ms = (last_ts_tok - toks.beg) * 20
+        if last_ts_ms > 0 && last_ts_ms < 29000 {
+            if last_ts_ms <= 1000 {
+                chunk_samples
+            } else {
+                let s = (last_ts_ms * SAMPLE_RATE) / 1000
+                if s > 0 && s < chunk_samples { s } else { chunk_samples }
+            }
+        } else {
+            chunk_samples
+        }
+    } else {
+        chunk_samples
+    }
+
+    // Only flush unclosed pending_tokens when advancing the full chunk (final chunk,
+    // no_timestamps, last_ts_ms >= 29000, or stall guard). On seekback, drop them so the
+    // next chunk decodes cleanly from last_ts_ms without overlapping duplicate segments.
+    if advance_samples == chunk_samples && pending_tokens.len() > 0 {
         let txt = detokenize(model, pending_tokens).trim()
         if !txt.is_empty() {
             let end_ms = chunk_start_ms + chunk_dur_ms
@@ -926,24 +1712,140 @@ priv fn finalize_chunk_decode(
         }
     }
 
-    // Only seek back to the last closing timestamp when sliding across > 30s audio.
-    // For chunks shorter than 30s, the entire remaining audio was already decoded in this chunk.
-    let advance_samples = if chunk_samples >= CHUNK_SAMPLES && opts.timestamps && last_ts_tok > toks.beg {
-        let last_ts_ms = (last_ts_tok - toks.beg) * 20
-        if last_ts_ms > 0 && last_ts_ms < 29000 {
-            let s = (last_ts_ms * SAMPLE_RATE) / 1000
-            if s > 0 && s < chunk_samples { s } else { chunk_samples }
-        } else {
-            chunk_samples
-        }
-    } else {
-        chunk_samples
-    }
-
     ChunkDecoded {
         detected_lang: move detected_lang,
         segments: move segments,
         advance_samples: advance_samples,
+    }
+}
+
+/// Computes softmax probability `P(idx)` from `logits` in `f64` (returns 0.0 on OOB/non-finite).
+pub fn softmax_prob_at(logits: [f32], idx: u64) -> f32 {
+    if idx >= logits.len() {
+        return 0.0
+    }
+    let target = logits[idx]
+    if !std.f32.is_finite(target) {
+        return 0.0
+    }
+    let max_v: f64 = -1.0e300
+    let has_any = false
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if std.f32.is_finite(v) {
+            let vd = v.to_f64()
+            if !has_any || vd > max_v {
+                max_v = vd
+                has_any = true
+            }
+        }
+    }
+    if !has_any {
+        return 0.0
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if std.f32.is_finite(v) {
+            let d = v.to_f64() - max_v
+            if d > -80.0 {
+                sum_exp += std.f64.exp(d)
+            }
+        }
+    }
+    if !(sum_exp > 0.0) {
+        return 0.0
+    }
+    let td = target.to_f64() - max_v
+    if td <= -80.0 {
+        return 0.0
+    }
+    (std.f64.exp(td) / sum_exp).to_f32()
+}
+
+/// Computes log-softmax probability `log P(idx)` from `logits` in `f64` (returns -100.0 on OOB/non-finite).
+pub fn token_logprob(logits: [f32], idx: u64) -> f64 {
+    if idx >= logits.len() {
+        return -100.0
+    }
+    let target = logits[idx]
+    if !std.f32.is_finite(target) {
+        return -100.0
+    }
+    let max_v: f64 = -1.0e300
+    let has_any = false
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if std.f32.is_finite(v) && v > -0.5e30 {
+            let vd = v.to_f64()
+            if !has_any || vd > max_v {
+                max_v = vd
+                has_any = true
+            }
+        }
+    }
+    if !has_any {
+        return -100.0
+    }
+    let sum_exp: f64 = 0.0
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if std.f32.is_finite(v) && v > -0.5e30 {
+            let d = v.to_f64() - max_v
+            if d > -80.0 {
+                sum_exp += std.f64.exp(d)
+            }
+        }
+    }
+    if !(sum_exp > 0.0) {
+        return -100.0
+    }
+    target.to_f64() - (max_v + std.f64.ln(sum_exp))
+}
+
+priv fn should_skip_no_speech(opts: TranscribeOptions, no_speech_prob: f32, sum_logprob: f64, n_scored: u64) -> bool {
+    if !(opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0) {
+        return false
+    }
+    if no_speech_prob <= opts.no_speech_threshold {
+        return false
+    }
+    let avg_lp = if n_scored > 0 { sum_logprob / n_scored.to_f64() } else { -100.0 }
+    avg_lp < opts.logprob_threshold.to_f64()
+}
+
+/// Detects cross-segment repetition loops (repeated clause/sentence segments or 2-segment A-B-A-B cycles).
+priv fn segment_is_loop(segments: [Segment], new_txt: str) -> bool {
+    let n = segments.len()
+    if n == 0 || new_txt.is_empty() {
+        return false
+    }
+    if segments[n - 1].text == new_txt {
+        if new_txt.len() >= 18 || (n >= 2 && segments[n - 2].text == new_txt) {
+            return true
+        }
+    }
+    if n >= 3 && segments[n - 2].text == new_txt && segments[n - 3].text == segments[n - 1].text {
+        return true
+    }
+    false
+}
+
+/// Appends chunk segments while deduplicating an exact repeated >=18-byte sentence across a >30s seek seam.
+priv fn append_chunk_segments(mut all_segments: Vec<Segment>, new_segments: [Segment]) {
+    for i in 0..new_segments.len() {
+        let seg = new_segments[i]
+        if i == 0 && all_segments.len() > 0 && seg.text.len() >= 18 {
+            let prev = all_segments[all_segments.len() - 1]
+            if prev.text == seg.text {
+                continue
+            }
+        }
+        all_segments.push(Segment {
+            start_ms: seg.start_ms,
+            end_ms: seg.end_ms,
+            text: seg.text.clone(),
+        })
     }
 }
 
@@ -960,16 +1862,21 @@ priv fn decode_chunk_seq(
 
     // Step 0: feed <|startoftranscript|>
     let pos: u64 = 0
-    let past = tokens_of(model, opts.before)
-    if !past.is_empty() {
+    let prompt = prompt_tokens(model, opts.initial_prompt)
+    if !prompt.is_empty() && toks.prev < hp.n_vocab && prompt.len() + 5 < hp.n_text_ctx {
         decode_step_seq(model, cross, mut st, toks.prev, pos, false)
         pos += 1
-        for t in past { decode_step_seq(model, cross, mut st, t, pos, false); pos += 1 }
+        for tok in prompt {
+            decode_step_seq(model, cross, mut st, tok, pos, false)
+            pos += 1
+        }
     }
     let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
-    decode_step_seq(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
+    let want_nosp = opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0
+    decode_step_seq(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual || want_nosp)
     pos += 1
 
+    let no_speech_prob: f32 = if want_nosp { softmax_prob_at(st.logits, toks.nosp) } else { 0.0 }
     let (lang_tok, detected_lang) = pick_lang_token(model, st.logits, opts.lang)?
 
     if toks.is_multilingual {
@@ -994,6 +1901,7 @@ priv fn decode_chunk_seq(
 
     let phase: u64 = if opts.timestamps { 0 } else { 3 }
     let last_ts_tok: u64 = toks.beg
+    let last_closed_ts_tok: u64 = toks.beg
     let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
     let max_ts_tok = if chunk_samples < CHUNK_SAMPLES {
         let cap = toks.beg + (chunk_dur_ms + 300) / 20 + 1
@@ -1002,12 +1910,38 @@ priv fn decode_chunk_seq(
         hp.n_vocab
     }
     let seg_start_ms: u64 = chunk_start_ms
+    let saw_any_segment = false
     let segments = Vec.new<Segment>()
     let pending_tokens = Vec.new<u64>()
     let recent_text_tokens = Vec.new<u64>()
+    let utf8_st = utf8_state_init()
+    let sum_logprob: f64 = 0.0
+    let n_scored: u64 = 0
 
     for _ in 0..max_gen {
-        let next_tok = select_next_token(st.logits, toks, phase, last_ts_tok, max_ts_tok, segments.len() > 0)
+        let next_tok = select_next_token_guarded_fast(
+            mut st.logits,
+            toks,
+            phase,
+            last_ts_tok,
+            max_ts_tok,
+            saw_any_segment,
+            !saw_any_segment && pending_tokens.len() == 0,
+            opts.suppress_blank,
+            opts.suppress_non_speech,
+            opts.max_initial_timestamp_ms,
+            opts.utf8_guard,
+            utf8_st,
+            model.file.vocab_bytes,
+            model.file.vocab_offsets,
+            model.file.n_vocab_tokens,
+            model.utf8_tok_class,
+            model.utf8_tok_first_byte,
+        )
+        if want_nosp && no_speech_prob > opts.no_speech_threshold {
+            sum_logprob += token_logprob(st.logits, next_tok)
+            n_scored += 1
+        }
         if next_tok == toks.eot {
             break
         }
@@ -1015,22 +1949,28 @@ priv fn decode_chunk_seq(
             let rel_ms = (next_tok - toks.beg) * 20
             let ts_ms = chunk_start_ms + rel_ms
             last_ts_tok = next_tok
+            utf8_st = utf8_state_init()
             if phase == 0 {
-                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms && segments.len() > 0 {
+                if should_break_on_timestamp(chunk_samples, rel_ms, chunk_dur_ms, true, saw_any_segment) {
                     break
                 }
                 seg_start_ms = ts_ms
                 phase = 1
             } else {
                 // Closing timestamp for current segment
+                saw_any_segment = true
                 let txt = detokenize(model, pending_tokens).trim()
-                pending_tokens.clear()
+                reset_segment_buffers(mut pending_tokens, mut recent_text_tokens)
                 if !txt.is_empty() {
+                    if segment_is_loop(segments, txt) {
+                        break
+                    }
                     let clamped_end = if rel_ms > chunk_dur_ms { chunk_start_ms + chunk_dur_ms } else { ts_ms }
                     let end_ms = if clamped_end >= seg_start_ms { clamped_end } else { seg_start_ms }
                     segments.push(Segment { start_ms: seg_start_ms, end_ms: end_ms, text: move txt })
+                    last_closed_ts_tok = next_tok
                 }
-                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms {
+                if should_break_on_timestamp(chunk_samples, rel_ms, chunk_dur_ms, false, saw_any_segment) {
                     break
                 }
                 phase = 0
@@ -1038,6 +1978,13 @@ priv fn decode_chunk_seq(
         } else {
             pending_tokens.push(next_tok)
             recent_text_tokens.push(next_tok)
+            utf8_st = utf8_advance_token(
+                utf8_st,
+                model.file.vocab_bytes,
+                model.file.vocab_offsets,
+                model.file.n_vocab_tokens,
+                next_tok,
+            )
             if phase == 1 {
                 phase = 2
             }
@@ -1054,6 +2001,14 @@ priv fn decode_chunk_seq(
         pos += 1
     }
 
+    if should_skip_no_speech(opts, no_speech_prob, sum_logprob, n_scored) {
+        return ChunkDecoded {
+            detected_lang: move detected_lang,
+            segments: Vec.new<Segment>(),
+            advance_samples: chunk_samples,
+        }
+    }
+
     finalize_chunk_decode(
         model,
         opts,
@@ -1063,7 +2018,7 @@ priv fn decode_chunk_seq(
         move segments,
         pending_tokens,
         seg_start_ms,
-        last_ts_tok,
+        last_closed_ts_tok,
     )
 }
 
@@ -1079,16 +2034,21 @@ priv fn decode_chunk_par(
     let st = init_decoder_state(model, cross.enc_ctx)
 
     let pos: u64 = 0
-    let past = tokens_of(model, opts.before)
-    if !past.is_empty() {
+    let prompt = prompt_tokens(model, opts.initial_prompt)
+    if !prompt.is_empty() && toks.prev < hp.n_vocab && prompt.len() + 5 < hp.n_text_ctx {
         decode_step_par(model, cross, mut st, toks.prev, pos, false)
         pos += 1
-        for t in past { decode_step_par(model, cross, mut st, t, pos, false); pos += 1 }
+        for tok in prompt {
+            decode_step_par(model, cross, mut st, tok, pos, false)
+            pos += 1
+        }
     }
     let need_lang_logits = toks.is_multilingual && (opts.lang == "auto" || opts.lang == "")
-    decode_step_par(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual)
+    let want_nosp = opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0
+    decode_step_par(model, cross, mut st, toks.sot, pos, need_lang_logits || !toks.is_multilingual || want_nosp)
     pos += 1
 
+    let no_speech_prob: f32 = if want_nosp { softmax_prob_at(st.logits, toks.nosp) } else { 0.0 }
     let (lang_tok, detected_lang) = pick_lang_token(model, st.logits, opts.lang)?
 
     if toks.is_multilingual {
@@ -1113,6 +2073,7 @@ priv fn decode_chunk_par(
 
     let phase: u64 = if opts.timestamps { 0 } else { 3 }
     let last_ts_tok: u64 = toks.beg
+    let last_closed_ts_tok: u64 = toks.beg
     let chunk_dur_ms = (chunk_samples * 1000) / SAMPLE_RATE
     let max_ts_tok = if chunk_samples < CHUNK_SAMPLES {
         let cap = toks.beg + (chunk_dur_ms + 300) / 20 + 1
@@ -1121,12 +2082,38 @@ priv fn decode_chunk_par(
         hp.n_vocab
     }
     let seg_start_ms: u64 = chunk_start_ms
+    let saw_any_segment = false
     let segments = Vec.new<Segment>()
     let pending_tokens = Vec.new<u64>()
     let recent_text_tokens = Vec.new<u64>()
+    let utf8_st = utf8_state_init()
+    let sum_logprob: f64 = 0.0
+    let n_scored: u64 = 0
 
     for _ in 0..max_gen {
-        let next_tok = select_next_token(st.logits, toks, phase, last_ts_tok, max_ts_tok, segments.len() > 0)
+        let next_tok = select_next_token_guarded_fast(
+            mut st.logits,
+            toks,
+            phase,
+            last_ts_tok,
+            max_ts_tok,
+            saw_any_segment,
+            !saw_any_segment && pending_tokens.len() == 0,
+            opts.suppress_blank,
+            opts.suppress_non_speech,
+            opts.max_initial_timestamp_ms,
+            opts.utf8_guard,
+            utf8_st,
+            model.file.vocab_bytes,
+            model.file.vocab_offsets,
+            model.file.n_vocab_tokens,
+            model.utf8_tok_class,
+            model.utf8_tok_first_byte,
+        )
+        if want_nosp && no_speech_prob > opts.no_speech_threshold {
+            sum_logprob += token_logprob(st.logits, next_tok)
+            n_scored += 1
+        }
         if next_tok == toks.eot {
             break
         }
@@ -1134,21 +2121,27 @@ priv fn decode_chunk_par(
             let rel_ms = (next_tok - toks.beg) * 20
             let ts_ms = chunk_start_ms + rel_ms
             last_ts_tok = next_tok
+            utf8_st = utf8_state_init()
             if phase == 0 {
-                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms && segments.len() > 0 {
+                if should_break_on_timestamp(chunk_samples, rel_ms, chunk_dur_ms, true, saw_any_segment) {
                     break
                 }
                 seg_start_ms = ts_ms
                 phase = 1
             } else {
+                saw_any_segment = true
                 let txt = detokenize(model, pending_tokens).trim()
-                pending_tokens.clear()
+                reset_segment_buffers(mut pending_tokens, mut recent_text_tokens)
                 if !txt.is_empty() {
+                    if segment_is_loop(segments, txt) {
+                        break
+                    }
                     let clamped_end = if rel_ms > chunk_dur_ms { chunk_start_ms + chunk_dur_ms } else { ts_ms }
                     let end_ms = if clamped_end >= seg_start_ms { clamped_end } else { seg_start_ms }
                     segments.push(Segment { start_ms: seg_start_ms, end_ms: end_ms, text: move txt })
+                    last_closed_ts_tok = next_tok
                 }
-                if chunk_samples < CHUNK_SAMPLES && rel_ms + 500 >= chunk_dur_ms {
+                if should_break_on_timestamp(chunk_samples, rel_ms, chunk_dur_ms, false, saw_any_segment) {
                     break
                 }
                 phase = 0
@@ -1156,6 +2149,13 @@ priv fn decode_chunk_par(
         } else {
             pending_tokens.push(next_tok)
             recent_text_tokens.push(next_tok)
+            utf8_st = utf8_advance_token(
+                utf8_st,
+                model.file.vocab_bytes,
+                model.file.vocab_offsets,
+                model.file.n_vocab_tokens,
+                next_tok,
+            )
             if phase == 1 {
                 phase = 2
             }
@@ -1172,6 +2172,14 @@ priv fn decode_chunk_par(
         pos += 1
     }
 
+    if should_skip_no_speech(opts, no_speech_prob, sum_logprob, n_scored) {
+        return ChunkDecoded {
+            detected_lang: move detected_lang,
+            segments: Vec.new<Segment>(),
+            advance_samples: chunk_samples,
+        }
+    }
+
     finalize_chunk_decode(
         model,
         opts,
@@ -1181,16 +2189,24 @@ priv fn decode_chunk_par(
         move segments,
         pending_tokens,
         seg_start_ms,
-        last_ts_tok,
+        last_closed_ts_tok,
     )
 }
 
-priv fn join_segments_text(segments: [Segment]) -> str {
+priv fn is_spaceless_lang(lang: str) -> bool {
+    match lang {
+        "zh" | "cmn" | "yue" | "ja" | "th" | "lo" | "km" | "my" | "bo" => true,
+        _ => false,
+    }
+}
+
+priv fn join_segments_text(segments: [Segment], lang: str) -> str {
+    let spaceless = is_spaceless_lang(lang)
     let out = ""
     for i in 0..segments.len() {
         let t = segments[i].text.trim()
         if !t.is_empty() {
-            if !out.is_empty() {
+            if !out.is_empty() && !spaceless {
                 out.push(" ")
             }
             out.push(t)
@@ -1199,13 +2215,25 @@ priv fn join_segments_text(segments: [Segment]) -> str {
     out
 }
 
+priv fn chunk_is_digital_silence(chunk: [f32]) -> bool {
+    for i in 0..chunk.len() {
+        let v = chunk[i]
+        if std.f32.is_finite(v) {
+            let av = if v < 0.0 { -v } else { v }
+            if av >= 1.0e-6 {
+                return false
+            }
+        }
+    }
+    true
+}
+
 /// Transcribes 16 kHz mono f32 PCM audio (sequential, zero capabilities/services required).
 pub fn transcribe(
     model: WhisperModel,
     pcm16k: [f32],
     opts: TranscribeOptions,
 ) -> TranscribeResult fails { Error } {
-    let hp = model.file.hparams
     let all_segments = Vec.new<Segment>()
     let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
     let lang_locked = opts.lang != "auto" && opts.lang != ""
@@ -1221,10 +2249,12 @@ pub fn transcribe(
         let chunk = pcm16k[sample_off..sample_off + chunk_len]
         let chunk_start_ms = (sample_off * 1000) / SAMPLE_RATE
 
-        let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
-        let enc_ctx = compute_enc_ctx(hp, chunk_len, opts)
-        let enc_out = encode_seq(model, mel, enc_ctx)
-        let cross = precompute_cross_kv_seq(model, enc_out, enc_ctx)
+        if opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0 && chunk_is_digital_silence(chunk) {
+            sample_off += chunk_len
+            continue
+        }
+
+        let audio = encode_audio(model, chunk, opts)
 
         let chunk_opts = TranscribeOptions {
             lang: if lang_locked { detected_lang.clone() } else { opts.lang.clone() },
@@ -1233,26 +2263,27 @@ pub fn transcribe(
             max_tokens: opts.max_tokens,
             audio_ctx: opts.audio_ctx,
             dynamic_audio_ctx: opts.dynamic_audio_ctx,
-            before: opts.before.clone(),
+            suppress_blank: opts.suppress_blank,
+            suppress_non_speech: opts.suppress_non_speech,
+            max_initial_timestamp_ms: opts.max_initial_timestamp_ms,
+            utf8_guard: opts.utf8_guard,
+            no_speech_threshold: opts.no_speech_threshold,
+            logprob_threshold: opts.logprob_threshold,
+            initial_prompt: opts.initial_prompt.clone(),
         }
-        let decoded = decode_chunk_seq(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
+        let decoded = decode_chunk_seq(model, audio.cross, chunk_opts, chunk_start_ms, chunk_len)?
         if !lang_locked {
             detected_lang = decoded.detected_lang.clone()
-            lang_locked = true
+            if decoded.segments.len() > 0 {
+                lang_locked = true
+            }
         }
-        for i in 0..decoded.segments.len() {
-            let seg = decoded.segments[i]
-            all_segments.push(Segment {
-                start_ms: seg.start_ms,
-                end_ms: seg.end_ms,
-                text: seg.text.clone(),
-            })
-        }
+        append_chunk_segments(mut all_segments, decoded.segments)
         let adv = if decoded.advance_samples > 0 { decoded.advance_samples } else { chunk_len }
         sample_off += adv
     }
 
-    let full_text = join_segments_text(all_segments)
+    let full_text = join_segments_text(all_segments, detected_lang)
     TranscribeResult {
         text: move full_text,
         detected_lang: move detected_lang,
@@ -1266,7 +2297,6 @@ pub fn transcribe_par(
     pcm16k: [f32],
     opts: TranscribeOptions,
 ) -> TranscribeResult needs { std.tasks.Tasks } fails { Error } {
-    let hp = model.file.hparams
     let all_segments = Vec.new<Segment>()
     let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
     let lang_locked = opts.lang != "auto" && opts.lang != ""
@@ -1282,10 +2312,12 @@ pub fn transcribe_par(
         let chunk = pcm16k[sample_off..sample_off + chunk_len]
         let chunk_start_ms = (sample_off * 1000) / SAMPLE_RATE
 
-        let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
-        let enc_ctx = compute_enc_ctx(hp, chunk_len, opts)
-        let enc_out = encode_par(model, mel, enc_ctx)
-        let cross = precompute_cross_kv_par(model, enc_out, enc_ctx)
+        if opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0 && chunk_is_digital_silence(chunk) {
+            sample_off += chunk_len
+            continue
+        }
+
+        let audio = encode_audio_par(model, chunk, opts)
 
         let chunk_opts = TranscribeOptions {
             lang: if lang_locked { detected_lang.clone() } else { opts.lang.clone() },
@@ -1294,26 +2326,27 @@ pub fn transcribe_par(
             max_tokens: opts.max_tokens,
             audio_ctx: opts.audio_ctx,
             dynamic_audio_ctx: opts.dynamic_audio_ctx,
-            before: opts.before.clone(),
+            suppress_blank: opts.suppress_blank,
+            suppress_non_speech: opts.suppress_non_speech,
+            max_initial_timestamp_ms: opts.max_initial_timestamp_ms,
+            utf8_guard: opts.utf8_guard,
+            no_speech_threshold: opts.no_speech_threshold,
+            logprob_threshold: opts.logprob_threshold,
+            initial_prompt: opts.initial_prompt.clone(),
         }
-        let decoded = decode_chunk_par(model, cross, chunk_opts, chunk_start_ms, chunk_len)?
+        let decoded = decode_chunk_par(model, audio.cross, chunk_opts, chunk_start_ms, chunk_len)?
         if !lang_locked {
             detected_lang = decoded.detected_lang.clone()
-            lang_locked = true
+            if decoded.segments.len() > 0 {
+                lang_locked = true
+            }
         }
-        for i in 0..decoded.segments.len() {
-            let seg = decoded.segments[i]
-            all_segments.push(Segment {
-                start_ms: seg.start_ms,
-                end_ms: seg.end_ms,
-                text: seg.text.clone(),
-            })
-        }
+        append_chunk_segments(mut all_segments, decoded.segments)
         let adv = if decoded.advance_samples > 0 { decoded.advance_samples } else { chunk_len }
         sample_off += adv
     }
 
-    let full_text = join_segments_text(all_segments)
+    let full_text = join_segments_text(all_segments, detected_lang)
     TranscribeResult {
         text: move full_text,
         detected_lang: move detected_lang,
@@ -1321,47 +2354,111 @@ pub fn transcribe_par(
     }
 }
 
-/// A text as the model reads it: each time the longest piece it knows. At most half of what it can bear in mind.
-priv fn tokens_of(model: WhisperModel, text: str) -> Vec<u64> {
-    let out: Vec<u64> = []
-    if text.is_empty() { return out }
-    let known: std.Map<str, u64> = std.Map.new()
-    let longest: u64 = 1
-    for t in 0..(if model.tokens.eot < model.file.n_vocab_tokens { model.tokens.eot } else { model.file.n_vocab_tokens }) {
-        let piece = std.text.from_utf8(model.file.vocab_bytes[model.file.vocab_offsets[t]..model.file.vocab_offsets[t + 1]].to_vec()) catch { std.Malformed { .. } => continue }
-        longest = std.num.max<u64>(longest, piece.len())
-        known.insert(piece, t)
-    }
-    let at: u64 = 0
-    while at < text.len() && out.len() < model.file.hparams.n_text_ctx / 2 - 1 {
-        let next = at + 1
-        while text.floor_char_boundary(next) != next { next += 1 }
-        let end = text.floor_char_boundary(std.num.min<u64>(at + longest, text.len()))
-        while end > at {
-            if known.contains_str(text[at..end]) { out.push(known.get_str(text[at..end]) ?? 0); next = end; break }
-            end = text.floor_char_boundary(end - 1)
-        }
-        // What it does not know is left out.
-        at = next
-    }
-    out
+/// Up to 30s of audio already run through the encoder, ready to be decoded any number of times.
+pub struct EncodedAudio {
+    priv cross: CrossKvCache
+    priv samples: u64
+    priv n_text_layer: u64
+    priv n_text_state: u64
+    priv is_digital_silence: bool
 }
 
-/// What was heard, before it is written: at most 30 seconds.
-pub struct Heard { priv cross: CrossKvCache, priv samples: u64 }
-
-/// Hears up to 30 seconds of 16 kHz mono f32 PCM audio, to write it once or more times.
-pub fn hear_par(model: WhisperModel, pcm16k: [f32], opts: TranscribeOptions) -> Heard needs { std.tasks.Tasks } {
+/// Runs the encoder over up to 30s of 16 kHz mono f32 PCM audio (sequential). Of `opts`, only `audio_ctx` and
+/// `dynamic_audio_ctx` matter here; the rest is read by `decode_audio`.
+pub fn encode_audio(model: WhisperModel, pcm16k: [f32], opts: TranscribeOptions) -> EncodedAudio {
+    let hp = model.file.hparams
     let samples = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
-    let mel = log_mel_spectrogram(pcm16k[0..samples], model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
-    let enc_ctx = compute_enc_ctx(model.file.hparams, samples, opts)
-    Heard { cross: precompute_cross_kv_par(model, encode_par(model, mel, enc_ctx), enc_ctx), samples }
+    if samples == 0 {
+        return EncodedAudio {
+            cross: CrossKvCache { k: Vec.new<f32>(), v: Vec.new<f32>(), enc_ctx: 0 },
+            samples: 0,
+            n_text_layer: hp.n_text_layer,
+            n_text_state: hp.n_text_state,
+            is_digital_silence: true,
+        }
+    }
+    let chunk = pcm16k[0..samples]
+    let is_sil = chunk_is_digital_silence(chunk)
+    let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+    let enc_ctx = compute_enc_ctx(hp, samples, opts)
+    let enc_out = encode_seq(model, mel, enc_ctx)
+    EncodedAudio {
+        cross: precompute_cross_kv_seq(model, enc_out, enc_ctx),
+        samples: samples,
+        n_text_layer: hp.n_text_layer,
+        n_text_state: hp.n_text_state,
+        is_digital_silence: is_sil,
+    }
 }
 
-/// Writes what was heard: the text and its language.
-pub fn write_par(model: WhisperModel, heard: Heard, opts: TranscribeOptions) -> (str, str) needs { std.tasks.Tasks } fails { Error } {
-    let done = decode_chunk_par(model, heard.cross, opts, 0, heard.samples)?
-    (join_segments_text(done.segments), done.detected_lang.clone())
+/// Runs the encoder over up to 30s of 16 kHz mono f32 PCM audio (parallel). See `encode_audio`.
+pub fn encode_audio_par(model: WhisperModel, pcm16k: [f32], opts: TranscribeOptions) -> EncodedAudio needs { std.tasks.Tasks } {
+    let hp = model.file.hparams
+    let samples = if pcm16k.len() > CHUNK_SAMPLES { CHUNK_SAMPLES } else { pcm16k.len() }
+    if samples == 0 {
+        return EncodedAudio {
+            cross: CrossKvCache { k: Vec.new<f32>(), v: Vec.new<f32>(), enc_ctx: 0 },
+            samples: 0,
+            n_text_layer: hp.n_text_layer,
+            n_text_state: hp.n_text_state,
+            is_digital_silence: true,
+        }
+    }
+    let chunk = pcm16k[0..samples]
+    let is_sil = chunk_is_digital_silence(chunk)
+    let mel = log_mel_spectrogram(chunk, model.file.filters, model.file.n_mel_filters, model.file.n_fft_bins)
+    let enc_ctx = compute_enc_ctx(hp, samples, opts)
+    let enc_out = encode_par(model, mel, enc_ctx)
+    EncodedAudio {
+        cross: precompute_cross_kv_par(model, enc_out, enc_ctx),
+        samples: samples,
+        n_text_layer: hp.n_text_layer,
+        n_text_state: hp.n_text_state,
+        is_digital_silence: is_sil,
+    }
+}
+
+/// Decodes audio encoded with the same `model` (sequential). It can be called again with other options, such as
+/// another `lang`, `translate_to_en` or `timestamps`, without running the encoder again.
+pub fn decode_audio(model: WhisperModel, audio: EncodedAudio, opts: TranscribeOptions) -> TranscribeResult fails { Error } {
+    let hp = model.file.hparams
+    if audio.n_text_layer != hp.n_text_layer || audio.n_text_state != hp.n_text_state {
+        fail .InvalidShape {
+            name: "EncodedAudio",
+            expected: "audio encoded with matching n_text_layer and n_text_state",
+        }
+    }
+    if audio.samples == 0 || (audio.is_digital_silence && opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0) {
+        let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
+        return TranscribeResult { text: "", detected_lang: move detected_lang, segments: Vec.new<Segment>() }
+    }
+    let decoded = decode_chunk_seq(model, audio.cross, opts, 0, audio.samples)?
+    TranscribeResult {
+        text: join_segments_text(decoded.segments, decoded.detected_lang),
+        detected_lang: decoded.detected_lang.clone(),
+        segments: decoded.segments.clone(),
+    }
+}
+
+/// Decodes audio encoded with the same `model` (parallel). See `decode_audio`.
+pub fn decode_audio_par(model: WhisperModel, audio: EncodedAudio, opts: TranscribeOptions) -> TranscribeResult needs { std.tasks.Tasks } fails { Error } {
+    let hp = model.file.hparams
+    if audio.n_text_layer != hp.n_text_layer || audio.n_text_state != hp.n_text_state {
+        fail .InvalidShape {
+            name: "EncodedAudio",
+            expected: "audio encoded with matching n_text_layer and n_text_state",
+        }
+    }
+    if audio.samples == 0 || (audio.is_digital_silence && opts.no_speech_threshold > 0.0 && opts.no_speech_threshold < 1.0) {
+        let detected_lang = if opts.lang == "auto" || opts.lang == "" { "en" } else { opts.lang.clone() }
+        return TranscribeResult { text: "", detected_lang: move detected_lang, segments: Vec.new<Segment>() }
+    }
+    let decoded = decode_chunk_par(model, audio.cross, opts, 0, audio.samples)?
+    TranscribeResult {
+        text: join_segments_text(decoded.segments, decoded.detected_lang),
+        detected_lang: decoded.detected_lang.clone(),
+        segments: decoded.segments.clone(),
+    }
 }
 
 /// Detects the spoken language of up to 30s of 16 kHz mono f32 PCM audio (sequential).

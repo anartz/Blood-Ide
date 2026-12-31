@@ -80,7 +80,7 @@ blood build ide.main -o fleam            # la orden exacta la dice setup.sh al t
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.28 en `~/.blood`. Ese compilador oficial
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.29 en `~/.blood`. Ese compilador oficial
 necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
 lleva el suyo.
 
@@ -103,6 +103,10 @@ ordenador le faltan, Fleam lo dice al pulsar F5 y ofrece instalarlas: abajo se v
 contraseña si hace falta, y al terminar tu programa se ejecuta solo. Lo mismo con el depurador y F6. Lo hace con el
 archivo que está al lado del programa, `Preparar.cmd` o `preparar.sh`, y en un Mac pidiéndole a macOS las de Apple. Sin ese
 archivo, o con un clang demasiado antiguo, solo te lo dice.
+
+Un proyecto puede decir para qué Blood es, y Blood no admite los de versiones demasiado antiguas para él. Cuando pasa,
+Fleam lo dice y ofrece poner el proyecto al día: cambia la versión en su `workspace.blood` o su `package.blood`, y hace que
+Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se queda como estaba.
 
 | Tecla | Qué hace |
 |---|---|
@@ -338,7 +342,8 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 - Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
   describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
-  de un tipo de la biblioteca de Blood que Fleam no conoce.
+  de un tipo de la biblioteca de Blood que Fleam no conoce. Ni, a veces, un texto que recibe una función pequeña, si es de
+  los que están escritos en el programa.
 - Distinguir, en el depurador del Mac, dos tipos con el mismo nombre, y para él todas las tuplas se llaman
   igual. Lo dice.
 - Abrir en el depurador de Windows una lista de estructuras si dos de tus tipos se llaman igual: dice cuántos tiene.
@@ -418,6 +423,7 @@ El código del IDE está en `ide/`:
 | `app.blood` | Estado de la ventana y su aspecto |
 | `begin.blood` | Empezar un programa, y lo que se pregunta cuando no hay nada que ejecutar o está abierta toda la carpeta personal |
 | `fitting.blood` | Saber que al ordenador le falta lo que compila programas, y hacer que se instale |
+| `ageing.blood` | Saber que un proyecto es de un Blood anterior, y ponerlo al día |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
 | `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |

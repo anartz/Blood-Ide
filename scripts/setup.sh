@@ -6,7 +6,7 @@
 # paquetes del sistema.
 set -eu
 
-BLOOD_VERSION=0.0.28
+BLOOD_VERSION=0.0.29
 
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'setup: %s\n' "$*" >&2; exit 1; }
