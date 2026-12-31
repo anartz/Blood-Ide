@@ -13,18 +13,18 @@ priv fn packet(channel: u32, body: [u8]) -> Vec<u8> {
 
 priv fn numbers(all: [u32]) -> Vec<u8> {
     let b: Vec<u8> = []
-    for n in all { put(mut b, 'L', n) }
+    for n in all { b.push('L'); b.push_u32_be(n) }
     b
 }
 
 /// The answer to a recording: by which channel it goes, and of what source.
 priv fn recorded(channel: u32, source: str) -> Vec<u8> {
     let b = numbers([CMD_REPLY, 3, channel, 44, 160000, 640])
-    put_text(mut b, "a\u{3}")
-    put(mut b, 1, 16000)
-    put_text(mut b, "m\u{1}\0")
-    put(mut b, 'L', 1)
-    put_text(mut b, "t$source\u{0}0")
+    b.push_str("a\u{3}\u{1}")
+    b.push_u32_be(16000)
+    b.push_str("m\u{1}\0")
+    b.push_bytes(numbers([1]))
+    b.push_str("t$source\u{0}0")
     b
 }
 
@@ -35,7 +35,8 @@ priv fn hear(said: [Vec<u8>]) -> Vec<i16> needs { Memory, Socket, std.sys.Unix, 
     let p = watched(std.os.into_raw(move ours))
     defer pulse_close(p)
     for one in said { std.sys.Net.send(theirs, one) catch { std.sys.IoError { .. } => fail .System(-2) } }
-    pulse_start(mut p, Options {}, Vec.filled<u8>(COOKIE, 0))?
+    let b: [u8; 1024] = [0; 1024]
+    pulse_start(mut p, Options {}, mut b)?
     let out: Vec<i16> = []
     let to: [i16; 3] = [0; 3]
     // The first time it waits for as long as it takes.
@@ -131,40 +132,49 @@ test "a server that gets stuck without saying so is lost, and one that only take
 }
 
 @target(os: "linux")
-test "with no server, or one that does not answer, it says so" {
-    provide { Memory, Socket, std.sys.Env.Test } {
-        std.sys.Env.Test.set("PULSE_SERVER", "unix:/nowhere/at/all")
-        assert (try connect()) == .Err(.NoServer)
-        // Longer than what the system takes.
-        std.sys.Env.Test.set("PULSE_SERVER", "unix:/${"a".repeat(200)}")
-        assert (try connect()) == .Err(.NoServer)
-        std.sys.Env.Test.set("PULSE_COOKIE", "/nowhere/at/all")
-        let password = Vec.filled<u8>(COOKIE, 7)
-        cookie(mut password)
-        assert password == Vec.filled<u8>(COOKIE, 0)
+test "with no server, or one that is not let, it says so" {
+    provide { Memory, Socket } {
+        let why = Error.NoServer
+        let long = "/${"a".repeat(200)}\0"
+        for path in ["/nowhere/at/all\0", long] { assert plugged_into(std.bytes.of_str(path), mut why).is_none() }
+        assert why == .NoServer
     }
 }
 
 @target(os: "linux")
-test "it is looked for where the variables say" {
-    provide { std.sys.Env.Test } {
-        std.sys.Env.Test.set("XDG_RUNTIME_DIR", "/run/user/1")
-        assert places() == ["/run/user/1/pulse/native", "/var/run/pulse/native"]
-        std.sys.Env.Test.set("PULSE_RUNTIME_PATH", "/run/other")
-        assert places() == ["/run/other/native", "/run/user/1/pulse/native", "/var/run/pulse/native"]
-        std.sys.Env.Test.set("PULSE_SERVER", "{abc}unix:/mnt/wslg/PulseServer tcp:far /other")
-        assert places() == ["/mnt/wslg/PulseServer", "/other"]
-        for nowhere in ["tcp:far", "unix:", "{abc", "{abc}", "{}", " ", "unix", "u", "{abc}tcp:/a"] {
-            std.sys.Env.Test.set("PULSE_SERVER", nowhere)
-            assert places() == []
+test "a path is what a variable says and what goes behind" {
+    provide { std.sys.Host, Memory, Socket } {
+        let to: [u8; 4096] = [7; 4096]
+        let all = "PATH\0/more\0MIC_NOBODY_SAYS_THIS\0/x\0\0/alone\0PATH\0\0"
+        let said = std.sys.Env.var("PATH") ?? ""
+        let at: u64 = 0
+        let read = Vec.new<str>()
+        while at < all.len() {
+            let n = path_of(all, mut at, mut to)
+            read.push(std.text.from_utf8_lossy(to[..n]))
         }
+        assert read == ["$said/more\0", "", "/alone\0", "$said\0"]
+        // What does not fit in a path is none.
+        let much = "\0${"a".repeat(4095)}\0\0${"a".repeat(4096)}\0"
+        at = 0
+        assert path_of(much, mut at, mut to) == 4096
+        assert path_of(much, mut at, mut to) == 0
+        assert at == much.len()
     }
 }
 
-priv fn places() -> Vec<str> needs { std.sys.Env } {
+test "of several servers, those of this computer are looked for in order" {
+    assert paths("{abc}unix:/mnt/wslg/PulseServer tcp:far /other") == ["/mnt/wslg/PulseServer\0", "/other\0"]
+    assert paths("/one  {b}/two three unix:/four") == ["/one\0", "/two\0", "/four\0"]
+    for nowhere in ["tcp:far", "unix:", "{abc", "{abc}", "{}", " ", "unix", "u", "{abc}tcp:/a", ""] { assert paths(nowhere) == [] }
+}
+
+priv fn paths(said: str) -> Vec<str> {
+    let b = std.bytes.of_str("$said \0")
     let all: Vec<str> = []
-    // Each ends in the zero that the system wants.
-    sockets { path => all.push(std.text.from_utf8_lossy(path[..path.len() - 1])); path[path.len() - 1] != 0 }
+    let from: u64 = 0
+    let end = b.len()
+    while next_path(mut b, mut from, end) is .Some((at, to)) { all.push(std.text.from_utf8_lossy(b[at..to])) }
     all
 }
 
@@ -224,25 +234,90 @@ test "what was waiting comes whole and in order, however much it is" {
 }
 
 @target(os: "linux")
+test "an answer much longer than those of now is understood" {
+    provide { std.sys.Host, Memory, Socket } {
+        let long = recorded(4, "mic")
+        long.push_bytes(Vec.filled<u8>(8000, 0))
+        assert hear(after_hello([packet(CONTROL, long), packet(4, [1, 0, 2, 0])]))? == [1, 2]
+    }
+}
+
+@target(os: "linux")
 test "an order that is longer than any is not waited for" {
     provide { std.sys.Host, Memory, Socket } {
         assert (try hear([packet(CONTROL, Vec.filled<u8>(INBOX + 1, 0))])) == .Err(.Lost)
     }
 }
 
+/// What a program of this name says when it opens a recording: each packet, without its head.
+priv fn told(app: str) -> Vec<Vec<u8>> needs { Memory, Socket, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { Error, std.sys.IoError } {
+    let (ours, theirs) = std.sys.Unix.pair()?
+    defer std.sys.Net.close_quiet(move theirs)
+    let p = watched(std.os.into_raw(move ours))
+    defer pulse_close(p)
+    for one in after_hello([packet(CONTROL, recorded(4, "mic"))]) { std.sys.Net.send(theirs, one)? }
+    let b: [u8; 1024] = [0; 1024]
+    for i in 0..COOKIE { b[PASSWORD + i] = 9 }
+    pulse_start(mut p, Options { app: app.clone() }, mut b)?
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv(theirs, mut got)?
+    let all = std.bytes.Bytes.into_vec(move got)
+    let out: Vec<Vec<u8>> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let size = std.bytes.load_u32_be(all, at).to_u64()
+        assert all[at + 4..at + HEAD] == [255, 255, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        out.push(all[at + HEAD..at + HEAD + size].to_vec())
+        at += HEAD + size
+    }
+    out
+}
+
+/// A name as it is said: twice how long it is, counting its zero.
+priv fn named(app: str) -> Vec<u8> {
+    let b = numbers([app.len().to_u32() + 1])
+    b.push('x')
+    b.push_u32_be(app.len().to_u32() + 1)
+    b.push_str("$app\0N")
+    b
+}
+
+@target(os: "linux")
 test "what is said to the server is what it expects" {
-    let b = record_command(3, 16000, "Ñu")
-    b.put_u32_be(0, 0)
-    let same: Vec<u8> = []
-    put(mut same, 0, 0)
-    assert same == [0, 0, 0, 0, 0]
-    assert b[HEAD..HEAD + 10] == ['L', 0, 0, 0, 5, 'L', 0, 0, 0, 3]
-    let rest = b[HEAD + 10..]
-    assert rest[..18] == ['a', 3, 1, 0, 0, 0x3e, 0x80, 'm', 1, 0, 'L', 255, 255, 255, 255, 'N', 'L', 0]
-    assert rest[18..36] == [2, 0x71, 0, '0', 'L', 0, 0, 2, 0x80, '0', '0', '0', '0', '0', '1', '0', '0', '1']
-    // The name, with how long it is counting its zero.
-    assert rest[36..49] == ['P', 't', 'm', 'e', 'd', 'i', 'a', '.', 'n', 'a', 'm', 'e', 0]
-    assert rest[49..] == ['L', 0, 0, 0, 4, 'x', 0, 0, 0, 4, 0xc3, 0x91, 'u', 0, 'N', 'L', 255, 255, 255, 255]
-    // As long as anybody wants.
-    assert name_command(2, "a".repeat(9000)).len() == HEAD + 10 + 2 + 17 + 10 + 9001 + 1
+    provide { std.sys.Host, Memory, Socket } {
+        let who = numbers([CMD_AUTH, 1, 13])
+        who.push('x')
+        who.push_u32_be(256)
+        who.push_bytes(Vec.filled<u8>(COOKIE, 9))
+        let name = numbers([CMD_NAME, 2])
+        name.push_str("Ptapplication.name\0")
+        name.push_bytes(named("Ñu"))
+        let record = numbers([CMD_RECORD, 3])
+        record.push_str("a\u{3}\u{1}")
+        record.push_u32_be(16000)
+        record.push_str("m\u{1}\0")
+        record.push_bytes(numbers([NONE]))
+        record.push_str("N")
+        record.push_bytes(numbers([160000]))
+        record.push_str("0")
+        record.push_bytes(numbers([640]))
+        record.push_str("000001001Ptmedia.name\0")
+        record.push_bytes(named("Ñu"))
+        record.push_bytes(numbers([NONE]))
+        assert told("Ñu")? == [who, name, record]
+    }
+}
+
+@target(os: "linux")
+test "a very long name is said as far as it fits, without leaving a letter in half" {
+    provide { std.sys.Host, Memory, Socket } {
+        for (app, fits) in [("a".repeat(900), 900u64), ("a".repeat(901), 900), ("a${"ñ".repeat(9000)}", 899), ("€".repeat(301), 900), ("a${"€".repeat(300)}", 898), ("", 0)] {
+            let said = told(app)?
+            let name = numbers([CMD_NAME, 2])
+            name.push_str("Ptapplication.name\0")
+            name.push_bytes(named(app[..fits]))
+            assert said[1] == name
+            assert said[2].len() == name.len() + 35
+        }
+    }
 }
