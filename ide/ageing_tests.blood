@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Knowing that a project is for an earlier Blood, and bringing it up to date from the window.
+namespace ide
+
+/// The words are Blood's own.
+test "ageing: what Blood says of a project for an earlier one is understood" {
+    for (line, from) in [
+        ("blood: ./workspace.blood pins Blood 0.0.28, which is older than the minimum allowed checkout pin 0.0.29; raise the pin, or set BLOOD_TOOLCHAIN=0.0.28", Option<str>.Some("0.0.28"))
+        ("blood: /a b/package.blood pins Blood 0.0.9, which is older than the minimum allowed checkout pin 0.0.29; raise", .Some("0.0.9"))
+        ("error: package.lock: `html` exceeds its package.blood edge: the ref pin (expected refs/tags/v0.0.29 for toolchain 0.0.29; run blood pkg update)", .Some(""))
+        ("error: package.lock: transitive dep 'tls' via 'http' is locked at refs/tags/v0.0.28 (expected refs/tags/v0.0.29) for official source .Blood (blake3:1); run blood pkg update", .Some(""))
+        ("error: package.lock: `html` exceeds its package.blood edge: the path", .None)
+        ("blood: ./package.blood pins Blood \"; rm, which is older than the minimum allowed checkout pin 0.0.29; raise", .None)
+        ("my program: ./package.blood pins Blood 0.0.28, which is older than the minimum allowed checkout pin 0.0.29;", .None)
+        ("blood: toolchain 0.0.30 is not installed; run `blood toolchain install 0.0.30`", .None)
+        ("", .None)
+    ] { assert outdated(["$$ blood run", line.clone()]) == from }
+    assert outdated([]) is .None
+    assert own_version(["$$ blood --version", "blood 0.0.29 (#60aab0c7, store vintage #0a10e4f8)"]) == .Some("0.0.29")
+    assert own_version(["blood 0.1.2"]) == .Some("0.1.2") && own_version(["blood guide 1", "no blood 0.0.1"]) is .None
+}
+
+test "ageing: only the version changes in a manifest" {
+    let long = "// toolchain: \"0.0.28\"\r\nWorkspace {\r\n    members: [\"a\"]\r\n    toolchain :  \"0.0.28\" // of \"0.0.28\"\r\n}\r\n"
+    assert raised(long, "0.0.28", "0.0.29") == .Some("// toolchain: \"0.0.28\"\r\nWorkspace {\r\n    members: [\"a\"]\r\n    toolchain :  \"0.0.29\" // of \"0.0.28\"\r\n}\r\n")
+    assert raised("Package { name: \"0.0.28\", toolchain: \"0.0.28\", entry: \"añil.main\" }", "0.0.28", "0.0.29") == .Some("Package { name: \"0.0.28\", toolchain: \"0.0.29\", entry: \"añil.main\" }")
+    for other in ["Package { name: \"a\" }", "Package { toolchain: \"0.0.27\" }", "Package { name: \"toolchain: 1\", v: \"0.0.28\" }", "// toolchain: \"0.0.28\"", ""] { assert raised(other, "0.0.28", "0.0.29") is .None }
+}
+
+const REFUSED_28: str = "blood: ./package.blood pins Blood 0.0.28, which is older than the minimum allowed checkout pin 0.0.29; raise the pin\r\n"
+
+/// A project for that version, with what it has to have, that has just been run.
+fn aged_one(root: str, lock: bool, said: str) -> App needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError } {
+    std.sys.write_text(join(root, "package.blood"), "Package {\n    name: \"app\"\n    entry: \"app.main\"\n    toolchain: \"0.0.28\"\n}\n")?
+    if lock { std.sys.write_text(join(root, "package.lock"), "Lock {}\n")? }
+    after_running(root, said)?
+}
+
+test "ageing: it is offered, and the project is left as it was until all has gone well" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for (said, lock, kept) in [(REFUSED_28, false, false), (REFUSED_28, true, false), ("error: package.lock: `html` exceeds its package.blood edge: the ref pin (expected refs/tags/v0.0.29 for toolchain 0.0.29; run blood pkg update)\r\n", true, true)] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let root = normalize(t.path())
+            let app = aged_one(root, lock, said)?
+            let before = std.sys.Fs.read_text(join(root, "package.blood"))?
+            command_over(mut app)
+            assert app.ask is .Lack && app.lack.title == "This project is for an earlier Blood"
+            let shown = read_there(app, 1180.0, 760.0)
+            assert shown.contains("Bring it up to date") && shown.contains("Cancel") && !shown.contains("Open another folder")
+            let _ = send(mut app, .Reply(.Save))
+            assert app.ask is .Nothing && app.running && app.cwd == root
+            let after: Vec<Vec<str>> = if lock { [["pkg", "update"]] } else { [] }
+            assert if app.job is .Some(j) { j.anew && !j.git && j.args == ["--version"] && j.after == after && j.cwd == root } else { false }
+            assert std.sys.Fs.read_text(join(root, "package.blood"))? == before
+            app.job = .None
+            app.console.feed(std.bytes.of_str("blood 0.0.29 (#60aab0c7)\r\n"))
+            command_over(mut app)
+            assert app.ask is .Nothing
+            app.renewed(true)
+            assert (std.sys.Fs.read_text(join(root, "package.blood"))? == before) == kept
+            // What had been asked for goes on by itself.
+            assert if app.job is .Some(j) { !j.anew && j.args.contains("run") } else { false }
+            assert app.notice.contains("0.0.29") != kept
+        }
+    }
+}
+
+test "ageing: if its packages cannot be brought, or it is not wanted, nothing of the project changes" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let app = aged_one(root, true, REFUSED_28)?
+        let before = std.sys.Fs.read_text(join(root, "package.blood"))?
+        command_over(mut app)
+        let _ = send(mut app, .Reply(.Cancel))
+        assert app.ask is .Nothing && app.job is .None && !app.running
+        app.aged(.Some("0.0.28"))
+        let _ = send(mut app, .Reply(.Save))
+        app.job = .None
+        app.console.feed(std.bytes.of_str("blood 0.0.29 (#60aab0c7)\r\npkg: failed to clone\r\n"))
+        command_over(mut app)
+        app.renewed(false)
+        assert has_line(app, "stays as it was") && app.job is .None && !app.running
+        assert std.sys.Fs.read_text(join(root, "package.blood"))? == before
+        // Another one that Blood has named, and that this project does not ask for.
+        app.aged(.Some("0.0.27"))
+        assert app.ask is .Nothing
+    }
+}
+
+test "ageing: with the Blood there is, a project for an earlier one ends up running" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let app = aged_one(root, false, "")?
+        app.running = false
+        let _ = send(mut app, .Start(.Check))
+        // Windows gives back that nothing has gone wrong, and what it says is what counts.
+        let _ = carry_out(mut app)?
+        assert has_line(app, " pins Blood 0.0.28, ") && app.ask is .Lack && app.lack.old
+        let _ = send(mut app, .Reply(.Save))
+        assert carry_out(mut app)? && !has_line(app, " pins Blood ")
+        app.renewed(true)
+        assert !std.sys.Fs.read_text(join(root, "package.blood"))?.contains("0.0.28")
+        assert carry_out(mut app)? && has_line(app, "ok: check") && app.ask is .Nothing
+    }
+}
