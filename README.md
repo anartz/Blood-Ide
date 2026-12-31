@@ -34,9 +34,8 @@ Windows 7 and 8 do not work either.
 | Intel Mac | [Fleam-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-intel.zip) |
 | Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
 
-Each package has the IDE, an example and the Blood compiler, except on Apple Silicon, where the
-official one is installed separately. Start with its `README.txt`. They have no digital signature, so
-Windows and macOS warn you the first time you open them.
+Each package has the IDE, an example and the Blood compiler. Start with its `README.txt`. They have no digital
+signature, so Windows and macOS warn you the first time you open them.
 
 Blood's compiler is also there on its own, for whoever writes in Blood on a computer that has no official
 download: Intel Macs, and PCs from before 2013 or so, whose processor has no AVX2. They are the files
@@ -69,6 +68,12 @@ to run, it offers to begin a program: a `package.blood` and a `main.blood`, like
 it is in one text file: `~/.local/state/fleam/memory.txt` on Linux,
 `~/Library/Application Support/Fleam/memory.txt` on a Mac and `%LOCALAPPDATA%\Fleam\memory.txt` on
 Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not to use it.
+
+To run a program, Blood needs clang, and on Windows Microsoft's C++ tools too. If the computer lacks them, Fleam says so
+when you press F5 and offers to install them: what it does is seen below, there your password is asked for if it is
+needed, and once it is done your program runs by itself. The same with the debugger and F6. It does it with the file
+that is next to the program, `Prepare.cmd` or `prepare.sh`, and on a Mac by asking macOS for Apple's. Without that file, or
+with a clang that is too old, it only tells you.
 
 | Key | What it does |
 |---|---|
@@ -377,6 +382,7 @@ The IDE's code is in `ide/`:
 | `dictation.blood` | Speaking to the assistant: the microphone in the window |
 | `app.blood` | Window state and appearance |
 | `begin.blood` | Beginning a program, and what is asked when there is nothing to run or the whole home folder is open |
+| `fitting.blood` | Knowing that the computer lacks what builds programs, and having it installed |
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
 | `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
 | `changes.blood` | What has changed since the last commit, committing it and sending it |

@@ -3,6 +3,7 @@ rem SPDX-License-Identifier: GPL-3.0-or-later
 rem Copyright (C) 2026 anartz
 rem Installs what Blood needs to build and debug programs: clang, its debugger and the Microsoft C++ tools.
 rem What is already there is left as it is, and each thing is looked for again after installing it.
+rem Fleam starts it with an argument, to install it from its own window: nobody has to press a key at the end.
 setlocal
 chcp 65001 >nul
 set "MISSING="
@@ -87,14 +88,19 @@ echo   They are there. / Ya están.
 :over
 echo.
 if defined MISSING goto lacking
+if not "%~1"=="" goto ready_here
 echo All is ready: open Fleam and press F5.
 echo Todo listo: abre Fleam y pulsa F5.
-pause
+goto ready_end
+:ready_here
+echo All is ready. / Todo listo.
+:ready_end
+if "%~1"=="" pause
 exit /b 0
 :lacking
 echo SOMETHING IS STILL MISSING: it is said above, with how to get it. Editing and checking work without it.
 echo TODAVÍA FALTA ALGO: arriba pone qué es y cómo conseguirlo. Editar y comprobar funcionan sin ello.
-pause
+if "%~1"=="" pause
 exit /b 1
 
 :clang
