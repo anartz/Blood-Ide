@@ -1,0 +1,164 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Saber que al ordenador le falta lo que compila programas, y hacer que se instale desde la ventana.
+namespace ide
+
+/// Las palabras son las de Blood, para cada sistema.
+test "lo que falta: se entiende lo que Blood dice que falta" {
+    for (line, need) in [
+        ("hint: `clang` was not found. Blood requires Clang 16+: install via `sudo apt install clang lld` (Debian/Ubuntu), or set `BLOOD_CC=/path/to/clang`.", Need.Tools)
+        ("hint: `clang` was not found. Install Xcode Command Line Tools (`xcode-select --install`), or set `BLOOD_CC=/path/to/clang`.", Need.Tools)
+        ("hint: macOS Command Line Tools are not installed or active. Run `xcode-select --install`", Need.Tools)
+        ("hint: `clang.exe` was not found. Blood requires Clang 16+ and Windows SDK / MSVC libraries: install", Need.Tools)
+        ("hint: Windows SDK or MSVC CRT libraries were not found. Install Visual Studio Build Tools", Need.Tools)
+        ("error: [lower] rejected emit: could not start clang.exe; hint: check that the compiler exists and is executable. Blood requires Clang 16+", Need.Tools)
+        ("error: [lower] rejected emit: could not start /my/own/clang; hint: check that the compiler exists and is executable. Blood requires Clang 16+", Need.Nothing)
+        ("hint: found Clang 14 (`clang`), but Blood requires Clang 16+ (opaque `ptr` and `memory(...)` IR).", Need.Old)
+        ("hint: Blood requires Clang 16+ (emitted LLVM IR uses opaque `ptr` and `memory(...)`).", Need.Old)
+        ("hint: `wasm-ld` (`wasm-ld`) was not found. Install lld via `brew install lld`, or set `BLOOD_WASM_LD=/path/to/wasm-ld`.", Need.Nothing)
+        ("hint: add `@derive(std.Default)` on `a.B`", Need.Nothing)
+        ("my program says: hint: `clang` was not found. Blood requires Clang 16+", Need.Nothing)
+        ("", Need.Nothing)
+    ] { assert missing(["error: native link failed", line.clone()]) == need }
+    assert missing([]) == .Nothing
+}
+
+/// Solo en Linux: un Mac siempre tiene algo que se llama clang, y en Windows se busca en más sitios.
+test "lo que falta: Blood sin un clang lo dice con esas palabras" {
+    if std.os.windows() || std.os.macos() { return }
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        std.sys.write_text(join(root, "main.blood"), "namespace app\n\npub fn main() {}\n")?
+        let blood = in_path(std.sys.Env.var("PATH") ?? "", "blood")
+        assert !blood.is_empty()
+        let cmd = std.sys.Command { program: "/usr/bin/env", args: ["-i", "HOME=${root}", "PATH=${root}", blood[0].clone(), "--no-color", "run", "main.blood"], cwd: root.clone(), stdout: .Capture, stderr: .Capture, timeout_ns: 100000000000 }
+        let o = std.sys.Process.run_status(cmd)?
+        assert !(o.status is .Code { code: 0 }) && missing("${o.stdout}${o.stderr}".lines()) == .Tools
+    }
+}
+
+/// Un editor con un programa que se acaba de ejecutar, y lo que Blood ha dicho de él.
+fn after_running(root: str, said: str) -> App needs { std.sys.Fs, ui.WindowHost } fails { std.sys.IoError } {
+    std.sys.write_text(join(root, "main.blood"), "namespace app\n\npub fn main() {}\n")?
+    let app = App { tree: Tree { root: root.clone() } }
+    let _ = send(mut app, .Open(join(root, "main.blood")))
+    let _ = send(mut app, .Start(.Run))
+    app.job = .None
+    app.console.feed(std.bytes.of_str(said))
+    app
+}
+
+fn a_fitter() -> Fitter { Fitter { program: "/bin/sh", args: ["./preparar.sh", "fleam"], dir: "/opt/fleam" } }
+
+fn has_line(app: App, what: str) -> bool {
+    for l in app.console.lines { if l.contains(what) { return true } }
+    false
+}
+
+test "lo que falta: sin clang se dice, se instala, y lo que se había pedido sigue" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = after_running(normalize(t.path()), "error: native link failed\r\nhint: `clang` was not found. Blood requires Clang 16+: install\r\n")?
+        assert app.running && app.ask is .Nothing
+        app.fitter = .Some(a_fitter())
+        command_over(mut app)
+        assert app.ask is .Lack && app.lack.title == "Something is missing to run programs"
+        let shown = read_there(app, 1180.0, 760.0)
+        assert shown.contains(app.lack.title) && shown.contains("Install it") && shown.contains("Cancel") && !shown.contains("Open another folder")
+        let _ = send(mut app, .Reply(.Save))
+        assert app.ask is .Nothing && app.running && app.reads && app.cwd == "/opt/fleam"
+        assert if app.job is .Some(j) { j.program == "/bin/sh" && j.args == ["./preparar.sh", "fleam"] && j.cwd == "/opt/fleam" } else { false }
+        // No se ha podido: se dice, y nada empieza solo.
+        app.job = .None
+        command_over(mut app)
+        app.fitted(false)
+        assert app.job is .None && !app.running && has_line(app, "Something is still missing")
+        // Se ha podido: se ejecuta lo mismo que antes.
+        app.fitted(true)
+        if std.os.macos() { assert app.job is .None } else { assert if app.job is .Some(j) { j.program.is_empty() && j.args.contains("run") } else { false } }
+        assert app.attempt.action == .Some(.Run)
+    }
+}
+
+test "lo que falta: sin lo que lo instala, o con un clang antiguo, solo se dice" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for (said, sure) in [("hint: `clang` was not found. Blood requires Clang 16+", false), ("hint: found Clang 14 (`clang`), but Blood requires Clang 16+", true)] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let app = after_running(normalize(t.path()), "${said}\r\n")?
+            if sure { app.fitter = .Some(a_fitter()) }
+            command_over(mut app)
+            assert app.ask is .Lack && !app.lack.fits && app.lack.text.contains("too old") == sure
+            let shown = read_there(app, 1180.0, 760.0)
+            assert shown.contains("Understood") && !shown.contains("Install it") && !shown.contains("Open another folder")
+            let _ = send(mut app, .Reply(.Save))
+            assert app.ask is .Nothing && app.job is .None && app.naming is .None
+        }
+    }
+}
+
+test "lo que falta: a un programa que falla por sí mismo no se le dice que falta algo" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = after_running(normalize(t.path()), "clang was not found\r\nerror: it is mine\r\n")?
+        command_over(mut app)
+        assert app.ask is .Nothing
+    }
+}
+
+test "lo que falta: sin depurador se ofrece, y después empieza la depuración" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/x" }, lang: .Es }
+        // Sin nada que lo instale, quien lo ha pedido lo dice con sus palabras.
+        assert !app.no_debugger() && app.ask is .Nothing
+        app.fitter = .Some(a_fitter())
+        if std.os.macos() { assert !app.no_debugger() } else {
+            assert app.no_debugger() && app.ask is .Lack && app.lack.title == "Falta un depurador"
+            assert read_there(app, 1180.0, 760.0).contains("Instalarlo")
+            let _ = send(mut app, .Reply(.Save))
+            assert app.job is .Some(_)
+            app.job = .None
+            command_over(mut app)
+            app.fitted(true)
+            assert app.watch.orders.len() == 1 && app.watch.orders[0] is .Start
+        }
+    }
+}
+
+test "lo que falta: lo que lo instala es lo que viene con Fleam" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let dir = normalize(t.path())
+        assert fitter_in(dir) is .None
+        let name = if std.os.windows() { "Preparar.cmd" } else { "preparar.sh" }
+        std.sys.write_text(join(dir, name), "echo it was told: $1 %1\nexit 3\n")?
+        let .Some(f) = fitter_in(dir) else { assert false; return }
+        // Se ejecuta ahí, se le dice quién lo arranca, y se sabe cómo ha ido.
+        let o = std.sys.Process.run_status(std.sys.Command { program: f.program, args: f.args, cwd: f.dir, stdout: .Capture, stderr: .Capture, timeout_ns: 60000000000 })?
+        assert o.stdout.contains("fleam") && o.status is .Code { code: 3 }
+    }
+}
+
+/// Arrancado como lo hace la ventana, con un terminal propio, que en Windows no es lo mismo que desde un programa.
+test "lo que falta: funciona en la salida, y se sabe lo que dice y cómo ha ido" {
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        for (code, well) in [(0u64, true), (1, false)] {
+            let t = std.r#test.TempDir.new()?
+            defer std.r#test.TempDir.close(move t)?
+            let dir = normalize(t.path())
+            // El de Windows se escribe con sus propios finales de línea, como se empaqueta.
+            if std.os.windows() { std.sys.write_text(join(dir, "Preparar.cmd"), "@echo off\r\nchcp 65001 >nul\r\necho it was told: %1\r\necho Todavía falta\r\nif \"%~1\"==\"\" pause\r\nexit /b ${code}\r\n")? } else {
+                std.sys.write_text(join(dir, "preparar.sh"), "echo \"it was told: $1\"\necho Todavía falta\nexit ${code}\n")?
+            }
+            let app = App { tree: Tree { root: dir.clone() } }
+            app.fitter = fitter_in(dir)
+            app.fit()
+            assert carry_out(mut app)? == well && has_line(app, "it was told: fleam") && has_line(app, "Todavía falta")
+        }
+    }
+}

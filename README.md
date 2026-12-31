@@ -34,9 +34,8 @@ Windows 7 y 8 tampoco sirven.
 | Mac con Intel | [Fleam-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-intel.zip) |
 | Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
 
-Cada paquete lleva el IDE, un ejemplo y el compilador de Blood, salvo en Apple Silicon, donde se
-instala aparte el oficial. Empieza por su `LEEME.txt`. No llevan firma digital, así que Windows y
-macOS avisan la primera vez que se abren.
+Cada paquete lleva el IDE, un ejemplo y el compilador de Blood. Empieza por su `LEEME.txt`. No llevan firma
+digital, así que Windows y macOS avisan la primera vez que se abren.
 
 El compilador de Blood está además por separado, para quien escriba en Blood en un equipo sin descarga
 oficial: los Mac con Intel y los PC de antes de 2013 o así, cuyo procesador no tiene AVX2. Son los
@@ -70,6 +69,12 @@ que ejecutar, ofrece empezar un programa: un `package.blood` y un `main.blood`, 
 Todo está en un archivo de texto: `~/.local/state/fleam/memory.txt` en Linux,
 `~/Library/Application Support/Fleam/memory.txt` en un Mac y `%LOCALAPPDATA%\Fleam\memory.txt` en
 Windows. Bórralo para empezar de cero, o da a `FLEAM_MEMORY` el valor `0` para que Fleam no lo use.
+
+Para ejecutar un programa, Blood necesita clang, y en Windows también las herramientas de C++ de Microsoft. Si al
+ordenador le faltan, Fleam lo dice al pulsar F5 y ofrece instalarlas: abajo se ve lo que hace, ahí se te pide la
+contraseña si hace falta, y al terminar tu programa se ejecuta solo. Lo mismo con el depurador y F6. Lo hace con el
+archivo que está al lado del programa, `Preparar.cmd` o `preparar.sh`, y en un Mac pidiéndole a macOS las de Apple. Sin ese
+archivo, o con un clang demasiado antiguo, solo te lo dice.
 
 | Tecla | Qué hace |
 |---|---|
@@ -384,6 +389,7 @@ El código del IDE está en `ide/`:
 | `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `begin.blood` | Empezar un programa, y lo que se pregunta cuando no hay nada que ejecutar o está abierta toda la carpeta personal |
+| `fitting.blood` | Saber que al ordenador le falta lo que compila programas, y hacer que se instale |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
 | `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |
