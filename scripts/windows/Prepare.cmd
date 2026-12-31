@@ -32,10 +32,16 @@ echo   It is there. / Ya está.
 :python
 echo.
 echo [2/3] Python, for the debugger / para el depurador
-rem The debugger of LLVM does not start without the Python it was built with, and does not bring it.
+rem The debugger of LLVM does not start without a Python, and does not bring it. That of some versions takes only the one it
+rem was built with, python3NN.dll; that of others, as LLVM 23, any since 3.8, python3.dll, and then 3.13 is installed.
 set "PY="
-for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { $Matches[1] } }"') do set "PY=%%v"
+set "ANY="
+for /f %%v in ('powershell -NoProfile -Command "$f = $env:ProgramFiles + '\LLVM\bin\liblldb.dll'; if (Test-Path $f) { $t = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($f)); if ($t -match 'python3(\d+)\.dll') { $Matches[1] } elseif ($t -match 'python3\.dll') { 'any' } }"') do set "PY=%%v"
 if not defined PY goto python_no_need
+if not "%PY%"=="any" goto python_look
+set "ANY=yes"
+set "PY=13"
+:python_look
 call :python_lib
 if not errorlevel 1 goto python_there
 call :winget Python.Python.3.%PY% --scope user
@@ -109,9 +115,17 @@ where clang >nul 2>nul && where lld-link >nul 2>nul && exit /b 0
 exit /b 1
 
 :python_lib
+if defined ANY goto python_any
 if exist "%LOCALAPPDATA%\Programs\Python\Python3%PY%\python3%PY%.dll" exit /b 0
 if exist "%ProgramFiles%\Python3%PY%\python3%PY%.dll" exit /b 0
 where python3%PY%.dll >nul 2>nul && exit /b 0
+exit /b 1
+
+rem Those of before 3.8 are of no use, nor those of 32 bits, which say so in the name of their folder.
+:python_any
+for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%LOCALAPPDATA%\Programs\Python\Python3%%n\python3.dll" exit /b 0
+for %%n in (8 9 10 11 12 13 14 15 16 17 18 19 20) do if exist "%ProgramFiles%\Python3%%n\python3.dll" exit /b 0
+where python3.dll >nul 2>nul && exit /b 0
 exit /b 1
 
 rem The compiler's libraries, and those of Windows, which come in another part.
