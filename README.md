@@ -112,7 +112,7 @@ Windows. Delete it to start afresh, or set `FLEAM_MEMORY` to `0` for Fleam not t
 | Ctrl+Shift+↑, Ctrl+Shift+↓, or Alt and a click | One more cursor (⌥⌘↑ and ⌥⌘↓ on a Mac). Esc leaves only one |
 | Ctrl+E, or a click on its arrow | Fold the block of code the cursor is in, or unfold it |
 | Ctrl+Shift+E | Fold everything, or unfold it |
-| Ctrl++, Ctrl+-, Ctrl+0 | A bigger letter for the code, a smaller one, and the usual one. Also Ctrl and the wheel |
+| Ctrl++, Ctrl+-, Ctrl+0 | Everything in the window bigger, smaller, and as usual. Also Ctrl and the wheel |
 | F1 | Tell about the name at the cursor, and the whole text of its error |
 | F12, or Ctrl and a click | Go to where the name is defined |
 | A click on an address of the output, or Ctrl and a click on one of the terminal | Open it in the browser |
@@ -204,9 +204,12 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
-- The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of the letter, the
-  language, whether errors and suggestions show by themselves, and what is put in order on saving. Fleam
-  remembers them.
+- The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of everything in the
+  window, the letter of the code, the language, whether errors and suggestions show by themselves, and what is
+  put in order on saving. Fleam remembers them.
+- Everything in the window can be from 80 to 300 % of its usual size: the menus, the files, the panels and the
+  code. If what you ask for does not fit, it goes as far as it can, says so below, and grows when you make the
+  window bigger.
 - “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
@@ -356,6 +359,7 @@ The IDE's code is in `ide/`:
 | `insides.blood` | What is inside an `Option`, a `Result` or an enum, which Blood does not describe to debuggers |
 | `halves.blood` | The code in two halves |
 | `settings.blood` | The settings, and what each one changes |
+| `size.blood` | How big everything in the window is |
 | `shades.blood` | The dark and the light colours |
 | `daylight.blood` | Whether the system is light or dark |
 | `trials.blood` | The mark of each test, and running one alone |
