@@ -34,6 +34,16 @@ Windows 7 y 8 tampoco sirven.
 | Mac con Intel | [Fleam-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-intel.zip) |
 | Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
 
+En Linux, una línea lo instala para tu usuario, y la misma lo actualiza:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/castellano/scripts/linux/instalar.sh | sh
+```
+
+Solo escribe en `~/.local`: Fleam en `lib/fleam`, la orden `fleam` en `bin` y su sitio en el menú. Si falta clang o alguna
+biblioteca, las instala de tu sistema, que te pide la contraseña. Para quitarlo:
+`rm -r ~/.local/lib/fleam ~/.local/bin/fleam ~/.local/share/applications/fleam.desktop`.
+
 Cada paquete lleva el IDE, un ejemplo y el compilador de Blood. Empieza por su `LEEME.txt`. No llevan firma
 digital, así que Windows y macOS avisan la primera vez que se abren.
 
