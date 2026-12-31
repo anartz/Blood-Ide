@@ -433,6 +433,15 @@ La rama [`main`](https://github.com/anartz/Blood-Ide/tree/main) tiene el código
 la rama [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano), en castellano. El
 programa es el mismo en las dos.
 
+## Gracias
+
+- A [blahetal](https://github.com/blahetal), que usa Fleam dentro de WSL y dijo lo que faltaba: que Ctrl y la rueda lo agranden
+  todo, unas flechas más fáciles de pulsar y la línea que lo instala en Linux.
+- A [sephirothteo](https://github.com/sephirothteo), que corrigió el paso después de pausar con GDB 18: el primer cambio que
+  alguien le mandó a Fleam.
+- A [tedin7](https://github.com/tedin7), por [Phonema](https://github.com/tedin7/phonema) y
+  [Chiaro](https://github.com/tedin7/chiaro), con los que Fleam entiende tu voz.
+
 ## Licencia
 
 Copyright © 2026 anartz. Fleam Code Editor es software libre con licencia

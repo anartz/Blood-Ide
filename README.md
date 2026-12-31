@@ -458,6 +458,15 @@ The [`main`](https://github.com/anartz/Blood-Ide/tree/main) branch has the code 
 and the [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano) branch, in Spanish. The
 program is the same in both.
 
+## Thanks
+
+- [blahetal](https://github.com/blahetal), who uses Fleam inside WSL and said what was missing: Ctrl and the wheel making all of
+  it bigger, arrows that are easier to click, and the line that installs it on Linux.
+- [sephirothteo](https://github.com/sephirothteo), who put right the step after a pause with GDB 18: the first change that
+  somebody sent to Fleam.
+- [tedin7](https://github.com/tedin7), for [Phonema](https://github.com/tedin7/phonema) and
+  [Chiaro](https://github.com/tedin7/chiaro), which let Fleam understand your voice.
+
 ## Licence
 
 Copyright © 2026 anartz. Fleam Code Editor is free software under the
