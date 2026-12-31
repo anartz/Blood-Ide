@@ -29,15 +29,15 @@ Windows 7 and 8 do not work either.
 
 | System | File |
 |---|---|
-| Windows 10 and 11 | [Fleam-windows.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-windows.zip) |
-| Mac with Apple Silicon (M1 or later) | [Fleam-mac-arm64.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-arm64.zip) |
-| Intel Mac | [Fleam-mac-intel.zip](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-mac-intel.zip) |
-| Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Blood-Ide/releases/latest/download/Fleam-linux.tar.gz) |
+| Windows 10 and 11 | [Fleam-windows.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-windows.zip) |
+| Mac with Apple Silicon (M1 or later) | [Fleam-mac-arm64.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-mac-arm64.zip) |
+| Intel Mac | [Fleam-mac-intel.zip](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-mac-intel.zip) |
+| Linux | [Fleam-linux.tar.gz](https://github.com/anartz/Fleam-Code-Editor/releases/latest/download/Fleam-linux.tar.gz) |
 
 On Linux, one line installs it for your user, and the same line brings it up to date:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/anartz/Blood-Ide/main/scripts/linux/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/anartz/Fleam-Code-Editor/main/scripts/linux/install.sh | sh
 ```
 
 It writes only in `~/.local`: Fleam in `lib/fleam`, the command `fleam` in `bin`, and its place in the menu. If clang or
@@ -59,18 +59,18 @@ Since version 1.1.2, everything in a release is signed: the packages, the code t
 they come from this repository, which is anartz's. With [GitHub's program](https://cli.github.com):
 
 ```sh
-gh attestation verify Fleam-linux.tar.gz --repo anartz/Blood-Ide
+gh attestation verify Fleam-linux.tar.gz --repo anartz/Fleam-Code-Editor
 ```
 
 If a single byte has changed, or it was made somewhere else, it says so. Without that program,
 `sha256sum --ignore-missing -c SHA256SUMS.txt` only tells whether the file has arrived whole. Earlier versions with
-that file are signed too: add `--predicate-type https://github.com/anartz/Blood-Ide/release/v1`.
+that file are signed too: add `--predicate-type https://github.com/anartz/Fleam-Code-Editor/release/v1`.
 
 ## Building it on Linux
 
 ```sh
-git clone https://github.com/anartz/Blood-Ide.git
-cd Blood-Ide
+git clone https://github.com/anartz/Fleam-Code-Editor.git
+cd Fleam-Code-Editor
 ./scripts/setup.sh                       # installs whatever is missing; asks for sudo
 export PATH="$HOME/.blood/bin:$PATH"
 blood build ide.main -o fleam            # setup.sh prints the exact command at the end
@@ -454,8 +454,8 @@ to the one for Windows, so that its programs can be debugged.
 
 ## The two editions of the code
 
-The [`main`](https://github.com/anartz/Blood-Ide/tree/main) branch has the code explained in English,
-and the [`castellano`](https://github.com/anartz/Blood-Ide/tree/castellano) branch, in Spanish. The
+The [`main`](https://github.com/anartz/Fleam-Code-Editor/tree/main) branch has the code explained in English,
+and the [`castellano`](https://github.com/anartz/Fleam-Code-Editor/tree/castellano) branch, in Spanish. The
 program is the same in both.
 
 ## Thanks

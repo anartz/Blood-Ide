@@ -12,4 +12,4 @@ The program has no digital signature, so Windows warns you the first time: click
 
 It works on processors from 2011 onwards, and without a modern graphics card.
 
-Created by anartz. Source code and licence: https://github.com/anartz/Blood-Ide
+Created by anartz. Source code and licence: https://github.com/anartz/Fleam-Code-Editor
