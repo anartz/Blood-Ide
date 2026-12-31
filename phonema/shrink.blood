@@ -31,6 +31,10 @@ pub enum ShrinkProfile {
     /// QAT-matched extreme compression: HNF2_32 (2.5 bpw) on every encoder/decoder 2D linear layer,
     /// Q4_0 (4.5 bpw) on token_embedding (protects all 99 languages), F32->F16 on pos_emb/conv (~-55% vs Q5_1, ~-83% vs F16).
     Hnf2Qat
+    /// QAT-matched multilingual compression: HNF2_32 (2.5 bpw) on every encoder/decoder 2D linear layer,
+    /// Q5_1 (6.0 bpw) on token_embedding (preserves extra embedding precision across all 99/100 languages),
+    /// F32->F16 on pos_emb/conv.
+    Hnf2QatQ5Emb
 }
 
 /// 8-byte magic prefix for pure-Blood Zstd-compressed phonema model containers (`"PHNZS01\0"`).
@@ -91,16 +95,18 @@ pub fn decompress_model(bytes: [u8]) -> Vec<u8> fails { Error } {
 
 @inline
 priv fn shrink_read_u32(data: [u8], pos: u64) -> u32 fails { Error } {
-    if pos + 4 > data.len() {
-        fail .Truncated { need: pos + 4, have: data.len() }
+    if pos > data.len() || 4 > data.len() - pos {
+        let need = if pos > std.u64.MAX - 4 { std.u64.MAX } else { pos + 4 }
+        fail .Truncated { need: need, have: data.len() }
     }
     std.bytes.load_u32_le(data, pos)
 }
 
 @inline
 priv fn shrink_read_i32(data: [u8], pos: u64) -> i32 fails { Error } {
-    if pos + 4 > data.len() {
-        fail .Truncated { need: pos + 4, have: data.len() }
+    if pos > data.len() || 4 > data.len() - pos {
+        let need = if pos > std.u64.MAX - 4 { std.u64.MAX } else { pos + 4 }
+        fail .Truncated { need: need, have: data.len() }
     }
     std.bytes.load_i32_le(data, pos)
 }
@@ -148,13 +154,24 @@ pub fn quantize_row_q4_0(row: [f32], mut out: std.bytes.Bytes) {
         let base = b * 32
         let amax: f32 = 0.0
         let max_val: f32 = 0.0
-        for j in 0..32 {
+        let has_non_finite = for j in 0..32 {
             let v = row[base + j]
+            if !std.f32.is_finite(v) {
+                break true
+            }
             let av = if v < 0.0 { -v } else { v }
             if av > amax {
                 amax = av
                 max_val = v
             }
+        } else {
+            false
+        }
+        if has_non_finite {
+            for _ in 0..18 {
+                out.push_byte(0)
+            }
+            continue
         }
 
         // Standard GGML Q4_0 symmetric quantization: signed range [-8, +7] stored as [0, 15].
@@ -162,7 +179,13 @@ pub fn quantize_row_q4_0(row: [f32], mut out: std.bytes.Bytes) {
         let d_f32: f32 = max_val / -8.0
         let d_f16 = std.f32.to_f16(d_f32)
         let d_q = d_f16.to_f32()
-        let inv_d: f32 = if d_q != 0.0 && std.f32.is_finite(d_q) { 1.0 / d_q } else { 0.0 }
+        if !std.f32.is_finite(d_q) {
+            for _ in 0..18 {
+                out.push_byte(0)
+            }
+            continue
+        }
+        let inv_d: f32 = if d_q != 0.0 { 1.0 / d_q } else { 0.0 }
 
         out.push_u16_le(d_f16.to_bits())
         for j in 0..16 {
@@ -171,6 +194,89 @@ pub fn quantize_row_q4_0(row: [f32], mut out: std.bytes.Bytes) {
             let q0 = clamp_q4_nibble(std.f32.floor(x0 + 8.5))
             let q1 = clamp_q4_nibble(std.f32.floor(x1 + 8.5))
             out.push_byte((q1 << 4) | q0)
+        }
+    }
+}
+
+@inline
+priv fn clamp_q5_val(v: f32) -> u32 {
+    if !(v >= 0.0) {
+        0
+    } else if v >= 31.0 {
+        31
+    } else {
+        v.to_u32()
+    }
+}
+
+/// Quantizes a single row of f32 weights (length must be a multiple of 32) into GGML Q5_1 blocks
+/// (24 bytes per 32 weights = 6.0 bits/weight) and appends them to `out`.
+pub fn quantize_row_q5_1(row: [f32], mut out: std.bytes.Bytes) {
+    let nb = row.len() / 32
+    for b in 0..nb {
+        let base = b * 32
+        let min_val: f32 = row[base]
+        let max_val: f32 = row[base]
+        let has_non_finite = !std.f32.is_finite(min_val)
+        if !has_non_finite {
+            for j in 1..32 {
+                let v = row[base + j]
+                if !std.f32.is_finite(v) {
+                    has_non_finite = true
+                    break
+                }
+                if v < min_val { min_val = v }
+                if v > max_val { max_val = v }
+            }
+        }
+        if has_non_finite || !std.f32.is_finite(min_val) || !std.f32.is_finite(max_val) {
+            for _ in 0..24 {
+                out.push_byte(0)
+            }
+            continue
+        }
+
+        let d_f32: f32 = (max_val - min_val) / 31.0
+        let d_f16 = std.f32.to_f16(d_f32)
+        let m_f16 = std.f32.to_f16(min_val)
+        let d_q = d_f16.to_f32()
+        let m_q = m_f16.to_f32()
+        if !std.f32.is_finite(d_q) || !std.f32.is_finite(m_q) {
+            for _ in 0..24 {
+                out.push_byte(0)
+            }
+            continue
+        }
+        let inv_d: f32 = if d_q != 0.0 { 1.0 / d_q } else { 0.0 }
+
+        let qh: u32 = 0
+        let qs_buf: [u8; 16] = [0; 16]
+        for j in 0..16 {
+            let q0 = if inv_d == 0.0 {
+                0
+            } else {
+                clamp_q5_val(std.f32.floor((row[base + j] - m_q) * inv_d + 0.5))
+            }
+            let q1 = if inv_d == 0.0 {
+                0
+            } else {
+                clamp_q5_val(std.f32.floor((row[base + j + 16] - m_q) * inv_d + 0.5))
+            }
+            let ju = j.to_u32()
+            if (q0 & 0x10) != 0 {
+                qh = qh | (1 << ju)
+            }
+            if (q1 & 0x10) != 0 {
+                qh = qh | (1 << (ju + 16))
+            }
+            qs_buf[j] = (((q1 & 0x0f) << 4) | (q0 & 0x0f)).to_u8()
+        }
+
+        out.push_u16_le(d_f16.to_bits())
+        out.push_u16_le(m_f16.to_bits())
+        out.push_u32_le(qh)
+        for j in 0..16 {
+            out.push_byte(qs_buf[j])
         }
     }
 }
@@ -457,7 +563,7 @@ priv fn should_quantize_tensor_q4(
 /// - `decoder.token_embedding` has non-zero block means -> unrotated `NF3_32` (`Q4_0` for `d <= 512` in `Compact`).
 /// - `mlp.2` (`down_proj`) multiplies large post-GELU activations -> always protected in `HNF3_32` (3.5 bpw).
 /// - LayerNorm-input projections (`mlp.0`, encoder `key`/`value`, etc.) tolerate Walsh-Hadamard `HNF2_32` (2.5 bpw).
-priv fn select_target_ftype(
+priv fn select_target_ftype_with_opts(
     name: str,
     n_dims: u64,
     ftype: u32,
@@ -467,8 +573,9 @@ priv fn select_target_ftype(
     n_audio_layer: u64,
     n_text_layer: u64,
     profile: ShrinkProfile,
+    opts: ShrinkOptions,
 ) -> Option<u32> {
-    if n_dims < 2 || numel < 16384 {
+    if n_dims < 2 || numel < opts.min_elements {
         return .None
     }
 
@@ -485,6 +592,9 @@ priv fn select_target_ftype(
     }
 
     let is_emb = name.contains("token_embedding")
+    if is_emb && !opts.quantize_embeddings {
+        return .None
+    }
     let is_mlp0 = name.contains(".mlp.0.")
     let is_kv = name.contains(".key.") || name.contains(".value.")
     let is_qkv = is_kv || name.contains(".query.")
@@ -531,6 +641,13 @@ priv fn select_target_ftype(
                 FTYPE_HNF2_32
             }
         }
+        .Hnf2QatQ5Emb => {
+            if is_emb {
+                GGML_TYPE_Q5_1
+            } else {
+                FTYPE_HNF2_32
+            }
+        }
     }
 
     if target == ftype {
@@ -538,6 +655,31 @@ priv fn select_target_ftype(
     } else {
         .Some(target)
     }
+}
+
+priv fn select_target_ftype(
+    name: str,
+    n_dims: u64,
+    ftype: u32,
+    ne0: u64,
+    numel: u64,
+    n_audio_state: u64,
+    n_audio_layer: u64,
+    n_text_layer: u64,
+    profile: ShrinkProfile,
+) -> Option<u32> {
+    select_target_ftype_with_opts(
+        name,
+        n_dims,
+        ftype,
+        ne0,
+        numel,
+        n_audio_state,
+        n_audio_layer,
+        n_text_layer,
+        profile,
+        ShrinkOptions.default(),
+    )
 }
 
 priv fn shrink_ggml_impl(
@@ -587,8 +729,9 @@ priv fn shrink_ggml_impl(
     let rem_filters = total - pos
     let n_filter_elems = shrink_checked_mul(n_mel_filters, n_fft_bins, rem_filters / 4)?
     let filter_bytes = n_filter_elems * 4
-    if pos + filter_bytes > total {
-        fail .Truncated { need: pos + filter_bytes, have: total }
+    if filter_bytes > total - pos {
+        let need = if filter_bytes > std.u64.MAX - pos { std.u64.MAX } else { pos + filter_bytes }
+        fail .Truncated { need: need, have: total }
     }
     pos += filter_bytes
 
@@ -680,7 +823,7 @@ priv fn shrink_ggml_impl(
         let numel = ne0 * n_rows
 
         let target_opt: Option<u32> = if use_profile {
-            select_target_ftype(name, n_dims, ftype, ne0, numel, n_audio_state, n_audio_layer, n_text_layer, profile)
+            select_target_ftype_with_opts(name, n_dims, ftype, ne0, numel, n_audio_state, n_audio_layer, n_text_layer, profile, q4_opts)
         } else if should_quantize_tensor_q4(name, n_dims, ftype, ne0, numel, q4_opts) {
             .Some(GGML_TYPE_Q4_0)
         } else {
@@ -716,6 +859,7 @@ priv fn shrink_ggml_impl(
                 match target_ftype {
                     1 => quantize_row_f16(row_buf[0..ne0], mut out),
                     2 => quantize_row_q4_0(row_buf[0..ne0], mut out),
+                    7 => quantize_row_q5_1(row_buf[0..ne0], mut out),
                     100 => quantize_row_nf3_32(row_buf[0..ne0], mut out),
                     101 => quantize_row_hnf2_32_with_scratch(row_buf[0..ne0], mut hnf2_blk, mut out),
                     102 => quantize_row_hnf3_32_with_scratch(row_buf[0..ne0], mut hnf2_blk, mut out),
@@ -743,11 +887,22 @@ pub fn shrink_ggml_q4_0(src: [u8], opts: ShrinkOptions) -> Vec<u8> fails { Error
     shrink_ggml_impl(src, false, .Q4Balanced, opts)?
 }
 
-/// Compresses a Whisper GGML `.bin` model using a mixed-precision profile
-/// (`Q4Balanced`, `Hnf3Clean`, `Compact`, or `Ultra`).
-pub fn shrink_ggml(src: [u8], profile: ShrinkProfile) -> Vec<u8> fails { Error } {
+/// Compresses a Whisper GGML `.bin` model using a mixed-precision profile and explicit options.
+/// When `opts.quantize_embeddings` is `false`, `decoder.token_embedding.weight` is preserved verbatim
+/// (keeping e.g. `F16`, `Q8_0`, or `Q5_1` intact across all languages).
+pub fn shrink_ggml_with_options(
+    src: [u8],
+    profile: ShrinkProfile,
+    opts: ShrinkOptions,
+) -> Vec<u8> fails { Error } {
     if profile == .Q4Balanced {
-        return shrink_ggml_q4_0(src, ShrinkOptions.default())?
+        return shrink_ggml_q4_0(src, opts)?
     }
-    shrink_ggml_impl(src, true, profile, ShrinkOptions.default())?
+    shrink_ggml_impl(src, true, profile, opts)?
+}
+
+/// Compresses a Whisper GGML `.bin` model using a mixed-precision profile
+/// (`Q4Balanced`, `Hnf3Clean`, `Compact`, `Ultra`, `Hnf2Qat`, or `Hnf2QatQ5Emb`).
+pub fn shrink_ggml(src: [u8], profile: ShrinkProfile) -> Vec<u8> fails { Error } {
+    shrink_ggml_with_options(src, profile, ShrinkOptions.default())?
 }

@@ -142,6 +142,30 @@ pub fn fwht32_vec(x: [f32], mut dst: [f32]) {
     }
 }
 
+/// Checked u64 multiplication failing with `.InvalidModel` on overflow.
+pub fn checked_mul_u64(a: u64, b: u64) -> u64 fails { Error } {
+    if a == 0 || b == 0 {
+        return 0
+    }
+    if a > std.u64.MAX / b {
+        fail .InvalidModel { reason: "integer overflow" }
+    }
+    a * b
+}
+
+/// Applies block-32 normalized FWHT to `x` into caller-provided `out[0..x.len()]` with zero allocation.
+pub fn fwht32_into(x: [f32], mut out: [f32]) {
+    let n = x.len()
+    let nb = n / 32
+    let aligned = nb * 32
+    if aligned > 0 {
+        fwht32_vec(x[0..aligned], mut out[0..aligned])
+    }
+    for i in aligned..n {
+        out[i] = x[i]
+    }
+}
+
 /// Allocates and returns a block-32 FWHT-rotated copy of `x`.
 pub fn fwht32_vec_alloc(x: [f32]) -> Vec<f32> {
     let n = x.len()
@@ -159,16 +183,18 @@ pub fn fwht32_vec_alloc(x: [f32]) -> Vec<f32> {
 
 @inline
 priv fn read_u32(data: [u8], pos: u64) -> u32 fails { Error } {
-    if pos + 4 > data.len() {
-        fail .Truncated { need: pos + 4, have: data.len() }
+    if pos > data.len() || 4 > data.len() - pos {
+        let need = if pos > std.u64.MAX - 4 { std.u64.MAX } else { pos + 4 }
+        fail .Truncated { need: need, have: data.len() }
     }
     std.bytes.load_u32_le(data, pos)
 }
 
 @inline
 priv fn read_i32(data: [u8], pos: u64) -> i32 fails { Error } {
-    if pos + 4 > data.len() {
-        fail .Truncated { need: pos + 4, have: data.len() }
+    if pos > data.len() || 4 > data.len() - pos {
+        let need = if pos > std.u64.MAX - 4 { std.u64.MAX } else { pos + 4 }
+        fail .Truncated { need: need, have: data.len() }
     }
     std.bytes.load_i32_le(data, pos)
 }
@@ -297,10 +323,11 @@ pub fn parse_ggml(move data: Vec<u8>) -> GgmlFile fails { Error } {
     let n_fft_bins = checked_pos_i32(read_i32(view, pos)?, "n_fft")?
     pos += 4
 
-    let n_filter_elems = n_mel_filters * n_fft_bins
-    let filter_bytes = n_filter_elems * 4
-    if pos + filter_bytes > total {
-        fail .Truncated { need: pos + filter_bytes, have: total }
+    let n_filter_elems = checked_mul_u64(n_mel_filters, n_fft_bins)?
+    let filter_bytes = checked_mul_u64(n_filter_elems, 4)?
+    if filter_bytes > total - pos {
+        let need = if filter_bytes > std.u64.MAX - pos { std.u64.MAX } else { pos + filter_bytes }
+        fail .Truncated { need: need, have: total }
     }
     let filters = Vec.with_capacity<f32>(n_filter_elems)
     for i in 0..n_filter_elems {
@@ -311,14 +338,21 @@ pub fn parse_ggml(move data: Vec<u8>) -> GgmlFile fails { Error } {
     // Vocabulary
     let n_vocab_tokens = checked_pos_i32(read_i32(view, pos)?, "n_vocab_tokens")?
     pos += 4
-    let vocab_bytes = Vec.with_capacity<u8>(n_vocab_tokens * 6)
+    let rem = total - pos
+    if n_vocab_tokens > rem / 4 {
+        let need = if total < std.u64.MAX { total + 1 } else { total }
+        fail .Truncated { need: need, have: total }
+    }
+    let cap_vb = if n_vocab_tokens > rem / 6 { rem } else { n_vocab_tokens * 6 }
+    let vocab_bytes = Vec.with_capacity<u8>(cap_vb)
     let vocab_offsets = Vec.with_capacity<u64>(n_vocab_tokens + 1)
     vocab_offsets.push(0)
     for _ in 0..n_vocab_tokens {
         let tok_len = read_u32(view, pos)?.to_u64()
         pos += 4
-        if pos + tok_len > total {
-            fail .Truncated { need: pos + tok_len, have: total }
+        if tok_len > total - pos {
+            let need = if tok_len > std.u64.MAX - pos { std.u64.MAX } else { pos + tok_len }
+            fail .Truncated { need: need, have: total }
         }
         for k in 0..tok_len {
             vocab_bytes.push(view[pos + k])
@@ -362,8 +396,9 @@ pub fn parse_ggml(move data: Vec<u8>) -> GgmlFile fails { Error } {
             }
         }
 
-        if pos + name_len > total {
-            fail .Truncated { need: pos + name_len, have: total }
+        if name_len > total - pos {
+            let need = if name_len > std.u64.MAX - pos { std.u64.MAX } else { pos + name_len }
+            fail .Truncated { need: need, have: total }
         }
         let name = std.text.from_utf8_lossy(view[pos..pos + name_len])
         pos += name_len
@@ -377,10 +412,13 @@ pub fn parse_ggml(move data: Vec<u8>) -> GgmlFile fails { Error } {
         if ne0 % bs != 0 {
             fail .InvalidShape { name: move name, expected: "ne0 multiple of block size" }
         }
-        let n_rows = ne1 * ne2 * ne3
-        let nbytes = n_rows * (ne0 / bs) * ts
-        if pos + nbytes > total {
-            fail .Truncated { need: pos + nbytes, have: total }
+        let r12 = checked_mul_u64(ne1, ne2)?
+        let n_rows = checked_mul_u64(r12, ne3)?
+        let row_bytes = checked_mul_u64(ne0 / bs, ts)?
+        let nbytes = checked_mul_u64(n_rows, row_bytes)?
+        if nbytes > total - pos {
+            let need = if nbytes > std.u64.MAX - pos { std.u64.MAX } else { pos + nbytes }
+            fail .Truncated { need: need, have: total }
         }
         let info = TensorInfo {
             offset: pos,
@@ -683,14 +721,25 @@ pub fn dot_row_q4_0(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
         let d = f16_to_f32(read_u16_unchecked(data, off))
         let x_off = b * 32
         let qs_off = off + 2
-        let s: f32 = 0.0
-        for j in 0..16 {
-            let byte = data[qs_off + j]
-            let x0 = (byte & 0x0f).to_i32() - 8
-            let x1 = (byte >> 4).to_i32() - 8
-            s += x0.to_f32() * x[x_off + j] + x1.to_f32() * x[x_off + j + 16]
+        let s0: f32 = 0.0
+        let s1: f32 = 0.0
+        let s2: f32 = 0.0
+        let s3: f32 = 0.0
+        let j: u64 = 0
+        while j < 16 {
+            let b0 = data[qs_off + j]
+            let b1 = data[qs_off + j + 1]
+            let x0_lo = ((b0 & 0x0f).to_i32() - 8).to_f32()
+            let x0_hi = ((b0 >> 4).to_i32() - 8).to_f32()
+            let x1_lo = ((b1 & 0x0f).to_i32() - 8).to_f32()
+            let x1_hi = ((b1 >> 4).to_i32() - 8).to_f32()
+            s0 = fma1(x0_lo, x[x_off + j], s0)
+            s1 = fma1(x0_hi, x[x_off + j + 16], s1)
+            s2 = fma1(x1_lo, x[x_off + j + 1], s2)
+            s3 = fma1(x1_hi, x[x_off + j + 17], s3)
+            j += 2
         }
-        total += d * s
+        total = fma1(d, (s0 + s1) + (s2 + s3), total)
     }
     total
 }
@@ -742,6 +791,20 @@ pub fn dot_row_q5_0(data: [u8], base: u64, k: u64, x: [f32]) -> f32 {
         total += d * s
     }
     total
+}
+
+/// Writes per-32-element block sums of `x` into caller-provided `out[0..x.len() / 32]` with zero allocation.
+pub fn compute_block32_sums_into(x: [f32], mut out: [f32]) {
+    let nb = x.len() / 32
+    for b in 0..nb {
+        let off = b * 32
+        let v0 = std.simd.f32x8.load_slice(x, off)
+        let v1 = std.simd.f32x8.load_slice(x, off + 8)
+        let v2 = std.simd.f32x8.load_slice(x, off + 16)
+        let v3 = std.simd.f32x8.load_slice(x, off + 24)
+        let s = std.simd.f32x8.add(std.simd.f32x8.add(v0, v1), std.simd.f32x8.add(v2, v3))
+        out[b] = std.simd.f32x8.reduce_add(s)
+    }
 }
 
 /// Precomputes per-32-element block sums of `x` for fast Q5_1 / Q4_1 matrix-vector products.

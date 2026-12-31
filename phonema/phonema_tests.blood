@@ -441,13 +441,14 @@ priv fn append_f16_tensor(
     }
 }
 
-priv fn build_synthetic_whisper_ggml() -> Vec<u8> {
-    // Tiny valid Whisper model: n_vocab=64, d=32, 1 enc layer, 1 dec layer, n_mels=4, ctx=4
+priv fn build_synthetic_whisper_ggml() -> Vec<u8> { build_synthetic_whisper_ggml_ctx(4) }
+
+priv fn build_synthetic_whisper_ggml_ctx(n_ctx: u64) -> Vec<u8> {
+    // Tiny valid Whisper model: n_vocab=64, d=32, 1 enc layer, 1 dec layer, n_mels=4, ctx=n_ctx
     let d: u64 = 32
     let ffn: u64 = 64
     let n_vocab: u64 = 64
     let n_mels: u64 = 4
-    let n_ctx: u64 = 4
 
     let b = std.bytes.Bytes.new()
     b.push_u32_le(GGML_MAGIC)
@@ -587,24 +588,33 @@ test "shrink_ggml_q4_0_roundtrip_load_model_and_rules" {
     let shrunk = shrink_ggml_q4_0(orig, opts_with_emb)?
     assert(shrunk.len() < (orig_len * 4) / 10)
 
-    // Load both original and shrunk through load_model()
-    let orig_model = load_model(orig.clone())?
-    let shrunk_model = load_model(move shrunk)?
+    // Parse both original and shrunk through parse_ggml() (tiny 64-vocab fixture tests shrink_ggml* tensor rules)
+    let orig_f = parse_ggml(orig.clone())?
+    let shrunk_f = parse_ggml(move shrunk)?
+    assert(orig_f.tensors.len() == shrunk_f.tensors.len())
 
     // Sensitive tensors must remain F32 verbatim
-    assert(shrunk_model.e_conv1_w.ftype == GGML_TYPE_F32)
-    assert(shrunk_model.e_conv2_w.ftype == GGML_TYPE_F32)
-    let .Some(pos_info) = shrunk_model.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    let .Some(conv1_info) = shrunk_f.tensors.lookup("encoder.conv1.weight") else { assert(false); return }
+    assert(conv1_info.ftype == GGML_TYPE_F32)
+    let .Some(conv2_info) = shrunk_f.tensors.lookup("encoder.conv2.weight") else { assert(false); return }
+    assert(conv2_info.ftype == GGML_TYPE_F32)
+    let .Some(pos_info) = shrunk_f.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
     assert(pos_info.ftype == GGML_TYPE_F32)
-    let .Some(ln_info) = shrunk_model.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    let .Some(ln_info) = shrunk_f.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
     assert(ln_info.ftype == GGML_TYPE_F32)
 
     // Large 2D F32, F16, and token_embedding matrices must now be Q4_0
-    assert(shrunk_model.e_layers[0].attn_q_w.ftype == GGML_TYPE_Q4_0)
-    assert(shrunk_model.e_layers[0].attn_k_w.ftype == GGML_TYPE_Q4_0)
-    assert(shrunk_model.e_layers[0].mlp_0_w.ftype == GGML_TYPE_Q4_0)
-    assert(shrunk_model.e_layers[0].mlp_2_w.ftype == GGML_TYPE_Q4_0)
-    assert(shrunk_model.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    let .Some(eq_info) = shrunk_f.tensors.lookup("encoder.blocks.0.attn.query.weight") else { assert(false); return }
+    assert(eq_info.ftype == GGML_TYPE_Q4_0)
+    let .Some(ek_info) = shrunk_f.tensors.lookup("encoder.blocks.0.attn.key.weight") else { assert(false); return }
+    assert(ek_info.ftype == GGML_TYPE_Q4_0)
+    let .Some(orig_w) = orig_f.tensors.lookup("encoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    let .Some(shrunk_w) = shrunk_f.tensors.lookup("encoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    assert(shrunk_w.ftype == GGML_TYPE_Q4_0)
+    let .Some(em2_info) = shrunk_f.tensors.lookup("encoder.blocks.0.mlp.2.weight") else { assert(false); return }
+    assert(em2_info.ftype == GGML_TYPE_Q4_0)
+    let .Some(emb_info) = shrunk_f.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(emb_info.ftype == GGML_TYPE_Q4_0)
 
     // Dot products on quantized weight rows stay within Q4_0 tolerance of original F32 rows
     // (32 elements with weights in [-1, 1], step ~0.125, x in [-1, 1])
@@ -612,13 +622,11 @@ test "shrink_ggml_q4_0_roundtrip_load_model_and_rules" {
     for i in 0..32 {
         x.push(((i % 9).to_f32() - 4.0) * 0.25)
     }
-    let orig_w = orig_model.e_layers[0].mlp_0_w
-    let shrunk_w = shrunk_model.e_layers[0].mlp_0_w
     let mse_sum: f64 = 0.0
     let ref_sq_sum: f64 = 0.0
     for r in 0..16 {
-        let d_orig = dot_row(orig_model.file.data, orig_w, r, x)
-        let d_shrunk = dot_row(shrunk_model.file.data, shrunk_w, r, x)
+        let d_orig = dot_row(orig_f.data, orig_w, r, x)
+        let d_shrunk = dot_row(shrunk_f.data, shrunk_w, r, x)
         assert(approx_eq(d_shrunk, d_orig, 0.6))
         let diff = (d_shrunk - d_orig).to_f64()
         mse_sum += diff * diff
@@ -636,12 +644,18 @@ test "shrink_ggml_q4_0_roundtrip_load_model_and_rules" {
         min_elements: 2048,
     }
     let shrunk_keep = shrink_ggml_q4_0(orig, opts_keep_emb)?
-    let keep_model = load_model(move shrunk_keep)?
-    assert(keep_model.d_tok_emb_w.ftype == GGML_TYPE_F32)
-    assert(keep_model.e_layers[0].attn_q_w.ftype == GGML_TYPE_F32)
-    assert(keep_model.e_layers[0].attn_k_w.ftype == GGML_TYPE_F16)
-    assert(keep_model.e_layers[0].mlp_0_w.ftype == GGML_TYPE_Q4_0)
-    assert(keep_model.e_layers[0].mlp_2_w.ftype == GGML_TYPE_Q4_0)
+    let keep_f = parse_ggml(move shrunk_keep)?
+    assert(keep_f.tensors.len() == orig_f.tensors.len())
+    let .Some(k_emb) = keep_f.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(k_emb.ftype == GGML_TYPE_F32)
+    let .Some(k_eq) = keep_f.tensors.lookup("encoder.blocks.0.attn.query.weight") else { assert(false); return }
+    assert(k_eq.ftype == GGML_TYPE_F32)
+    let .Some(k_ek) = keep_f.tensors.lookup("encoder.blocks.0.attn.key.weight") else { assert(false); return }
+    assert(k_ek.ftype == GGML_TYPE_F16)
+    let .Some(k_m0) = keep_f.tensors.lookup("encoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    assert(k_m0.ftype == GGML_TYPE_Q4_0)
+    let .Some(k_m2) = keep_f.tensors.lookup("encoder.blocks.0.mlp.2.weight") else { assert(false); return }
+    assert(k_m2.ftype == GGML_TYPE_Q4_0)
 }
 
 test "shrink_ggml_q4_0_requantizes_q5_1_and_preserves_misaligned" {
@@ -1068,37 +1082,58 @@ test "shrink_ggml_compact_ultra_and_zstd_container_roundtrip" {
     assert(compact.len() < q4.len())
     assert(ultra.len() < compact.len())
 
-    // Inspect Compact layer assignments through load_model()
-    let m_compact = load_model(compact.clone())?
-    let .Some(pos_e) = m_compact.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    let orig_f = parse_ggml(orig.clone())?
+    // Inspect Compact layer assignments through parse_ggml()
+    let f_compact = parse_ggml(compact.clone())?
+    assert(f_compact.tensors.len() == orig_f.tensors.len())
+    let .Some(pos_e) = f_compact.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
     assert(pos_e.ftype == GGML_TYPE_F16)
-    let .Some(ln_e) = m_compact.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    let .Some(ln_e) = f_compact.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
     assert(ln_e.ftype == GGML_TYPE_F32)
     // Edge mlp.0 (0 and 2) & all mlp.2 (down_proj) in HNF3_32; interior mlp.0 (1) in HNF2_32
-    assert(m_compact.e_layers[0].mlp_0_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_compact.e_layers[1].mlp_2_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.e_layers[2].mlp_0_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.d_layers[0].mlp_0_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.d_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_compact.d_layers[1].mlp_2_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.d_layers[2].mlp_0_w.ftype == FTYPE_HNF3_32)
+    let .Some(c_e0m0) = f_compact.tensors.lookup("encoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    let .Some(c_e1m0) = f_compact.tensors.lookup("encoder.blocks.1.mlp.0.weight") else { assert(false); return }
+    let .Some(c_e1m2) = f_compact.tensors.lookup("encoder.blocks.1.mlp.2.weight") else { assert(false); return }
+    let .Some(c_e2m0) = f_compact.tensors.lookup("encoder.blocks.2.mlp.0.weight") else { assert(false); return }
+    let .Some(c_d0m0) = f_compact.tensors.lookup("decoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    let .Some(c_d1m0) = f_compact.tensors.lookup("decoder.blocks.1.mlp.0.weight") else { assert(false); return }
+    let .Some(c_d1m2) = f_compact.tensors.lookup("decoder.blocks.1.mlp.2.weight") else { assert(false); return }
+    let .Some(c_d2m0) = f_compact.tensors.lookup("decoder.blocks.2.mlp.0.weight") else { assert(false); return }
+    let .Some(c_e1q) = f_compact.tensors.lookup("encoder.blocks.1.attn.query.weight") else { assert(false); return }
+    let .Some(c_emb) = f_compact.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(c_e0m0.ftype == FTYPE_HNF3_32)
+    assert(c_e1m0.ftype == FTYPE_HNF2_32)
+    assert(c_e1m2.ftype == FTYPE_HNF3_32)
+    assert(c_e2m0.ftype == FTYPE_HNF3_32)
+    assert(c_d0m0.ftype == FTYPE_HNF3_32)
+    assert(c_d1m0.ftype == FTYPE_HNF2_32)
+    assert(c_d1m2.ftype == FTYPE_HNF3_32)
+    assert(c_d2m0.ftype == FTYPE_HNF3_32)
     // Attention in HNF3_32; token_embedding in Q4_0 for d <= 512 (synthetic d=64)
-    assert(m_compact.e_layers[1].attn_q_w.ftype == FTYPE_HNF3_32)
-    assert(m_compact.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    assert(c_e1q.ftype == FTYPE_HNF3_32)
+    assert(c_emb.ftype == GGML_TYPE_Q4_0)
 
     // Inspect Ultra layer assignments: all mlp.0 + enc q/k/v + interior dec k/v in HNF2_32; mlp.2 in HNF3_32; tok_emb in NF3_32
-    let m_ultra = load_model(ultra.clone())?
-    assert(m_ultra.e_layers[0].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_ultra.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_ultra.e_layers[2].mlp_2_w.ftype == FTYPE_HNF3_32)
-    assert(m_ultra.e_layers[0].attn_q_w.ftype == FTYPE_HNF2_32)
-    assert(m_ultra.e_layers[0].attn_out_w.ftype == FTYPE_HNF3_32)
-    assert(m_ultra.d_layers[0].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_ultra.d_layers[1].attn_k_w.ftype == FTYPE_HNF2_32)
-    assert(m_ultra.d_tok_emb_w.ftype == FTYPE_NF3_32)
+    let f_ultra = parse_ggml(ultra.clone())?
+    assert(f_ultra.tensors.len() == orig_f.tensors.len())
+    let .Some(u_e0m0) = f_ultra.tensors.lookup("encoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    let .Some(u_e1m0) = f_ultra.tensors.lookup("encoder.blocks.1.mlp.0.weight") else { assert(false); return }
+    let .Some(u_e2m2) = f_ultra.tensors.lookup("encoder.blocks.2.mlp.2.weight") else { assert(false); return }
+    let .Some(u_e0q) = f_ultra.tensors.lookup("encoder.blocks.0.attn.query.weight") else { assert(false); return }
+    let .Some(u_e0o) = f_ultra.tensors.lookup("encoder.blocks.0.attn.out.weight") else { assert(false); return }
+    let .Some(u_d0m0) = f_ultra.tensors.lookup("decoder.blocks.0.mlp.0.weight") else { assert(false); return }
+    let .Some(u_d1k) = f_ultra.tensors.lookup("decoder.blocks.1.attn.key.weight") else { assert(false); return }
+    let .Some(u_emb) = f_ultra.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(u_e0m0.ftype == FTYPE_HNF2_32)
+    assert(u_e1m0.ftype == FTYPE_HNF2_32)
+    assert(u_e2m2.ftype == FTYPE_HNF3_32)
+    assert(u_e0q.ftype == FTYPE_HNF2_32)
+    assert(u_e0o.ftype == FTYPE_HNF3_32)
+    assert(u_d0m0.ftype == FTYPE_HNF2_32)
+    assert(u_d1k.ftype == FTYPE_HNF2_32)
+    assert(u_emb.ftype == FTYPE_NF3_32)
 
-    // Pure-Blood Zstd container round-trip + transparent load_model() auto-decompress
+    // Pure-Blood Zstd container round-trip (.phnz)
     assert(!is_compressed_model(compact))
     let archived = compress_model(compact)
     assert(is_compressed_model(archived))
@@ -1108,10 +1143,12 @@ test "shrink_ggml_compact_ultra_and_zstd_container_roundtrip" {
         assert(restored[i] == compact[i])
     }
 
-    // load_model transparently auto-decompresses archived bytes
-    let m_from_archive = load_model(move archived)?
-    assert(m_from_archive.e_layers[1].mlp_0_w.ftype == FTYPE_HNF2_32)
-    assert(m_from_archive.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    let f_from_archive = parse_ggml(move restored)?
+    assert(f_from_archive.tensors.len() == orig_f.tensors.len())
+    let .Some(a_e1m0) = f_from_archive.tensors.lookup("encoder.blocks.1.mlp.0.weight") else { assert(false); return }
+    let .Some(a_emb) = f_from_archive.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(a_e1m0.ftype == FTYPE_HNF2_32)
+    assert(a_emb.ftype == GGML_TYPE_Q4_0)
 
     // Truncated / bad archive fails cleanly
     let bad_arch = try decompress_model([1, 2, 3, 4])
@@ -1129,29 +1166,44 @@ test "shrink_ggml_hnf3_clean_zero_25bit_profile" {
     assert(hnf3.len() < q4.len())
     assert(compact.len() < hnf3.len())
 
-    let m = load_model(move hnf3)?
+    let orig_f = parse_ggml(orig.clone())?
+    let f = parse_ggml(move hnf3)?
+    assert(f.tensors.len() == orig_f.tensors.len())
     // Large F32 positional_embedding -> F16; 1D norms stay F32
-    let .Some(pos_e) = m.file.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
+    let .Some(pos_e) = f.tensors.lookup("encoder.positional_embedding") else { assert(false); return }
     assert(pos_e.ftype == GGML_TYPE_F16)
-    let .Some(ln_e) = m.file.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
+    let .Some(ln_e) = f.tensors.lookup("encoder.ln_post.weight") else { assert(false); return }
     assert(ln_e.ftype == GGML_TYPE_F32)
 
     // Zero 2.5-bit (FTYPE_HNF2_32) anywhere: all large 2D encoder/decoder linear layers use HNF3_32
     for il in 0..3 {
-        assert(m.e_layers[il].attn_q_w.ftype == FTYPE_HNF3_32)
-        assert(m.e_layers[il].attn_k_w.ftype == FTYPE_HNF3_32)
-        assert(m.e_layers[il].attn_v_w.ftype == FTYPE_HNF3_32)
-        assert(m.e_layers[il].attn_out_w.ftype == FTYPE_HNF3_32)
-        assert(m.e_layers[il].mlp_0_w.ftype == FTYPE_HNF3_32)
-        assert(m.e_layers[il].mlp_2_w.ftype == FTYPE_HNF3_32)
-        assert(m.d_layers[il].attn_q_w.ftype == FTYPE_HNF3_32)
-        assert(m.d_layers[il].cross_attn_k_w.ftype == FTYPE_HNF3_32)
-        assert(m.d_layers[il].mlp_0_w.ftype == FTYPE_HNF3_32)
-        assert(m.d_layers[il].mlp_2_w.ftype == FTYPE_HNF3_32)
+        let ep = "encoder.blocks.$il"
+        let dp = "decoder.blocks.$il"
+        let .Some(eq) = f.tensors.lookup("$ep.attn.query.weight") else { assert(false); return }
+        let .Some(ek) = f.tensors.lookup("$ep.attn.key.weight") else { assert(false); return }
+        let .Some(ev) = f.tensors.lookup("$ep.attn.value.weight") else { assert(false); return }
+        let .Some(eo) = f.tensors.lookup("$ep.attn.out.weight") else { assert(false); return }
+        let .Some(em0) = f.tensors.lookup("$ep.mlp.0.weight") else { assert(false); return }
+        let .Some(em2) = f.tensors.lookup("$ep.mlp.2.weight") else { assert(false); return }
+        let .Some(dq) = f.tensors.lookup("$dp.attn.query.weight") else { assert(false); return }
+        let .Some(dck) = f.tensors.lookup("$dp.cross_attn.key.weight") else { assert(false); return }
+        let .Some(dm0) = f.tensors.lookup("$dp.mlp.0.weight") else { assert(false); return }
+        let .Some(dm2) = f.tensors.lookup("$dp.mlp.2.weight") else { assert(false); return }
+        assert(eq.ftype == FTYPE_HNF3_32)
+        assert(ek.ftype == FTYPE_HNF3_32)
+        assert(ev.ftype == FTYPE_HNF3_32)
+        assert(eo.ftype == FTYPE_HNF3_32)
+        assert(em0.ftype == FTYPE_HNF3_32)
+        assert(em2.ftype == FTYPE_HNF3_32)
+        assert(dq.ftype == FTYPE_HNF3_32)
+        assert(dck.ftype == FTYPE_HNF3_32)
+        assert(dm0.ftype == FTYPE_HNF3_32)
+        assert(dm2.ftype == FTYPE_HNF3_32)
     }
 
     // For d <= 512 (synthetic d=64), token_embedding uses Q4_0; for d > 512, select_target_ftype picks NF3_32
-    assert(m.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    let .Some(emb) = f.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(emb.ftype == GGML_TYPE_Q4_0)
     assert(
         select_target_ftype(
             "decoder.token_embedding.weight",
@@ -1189,45 +1241,82 @@ test "detect_loop_and_truncate_sentence_and_short_repeats" {
     ]
     assert(detect_loop(normal) == 0)
 
-    // 2. Short period (p=2) repeated only 2x is NOT a loop; repeated 3x IS a loop (truncates 2*p = 4)
-    let short2: Vec<u64> = [10, 20, 30, 40, 30, 40]
-    assert(detect_loop(short2) == 0)
-    let short3: Vec<u64> = [10, 20, 30, 40, 30, 40, 30, 40]
-    let d_short = detect_loop(short3)
-    assert(d_short == 4)
-    truncate_loop_tail(mut short3, d_short)
-    assert(short3.len() == 4)
-    assert(short3[0] == 10 && short3[1] == 20 && short3[2] == 30 && short3[3] == 40)
+    // 2. Period p=1..=2: repeated 4x is NOT a loop; repeated 5x IS a loop (truncates 4*p)
+    let single4: Vec<u64> = [5, 6, 99, 99, 99, 99]
+    assert(detect_loop(single4) == 0)
+    let single5: Vec<u64> = [5, 6, 99, 99, 99, 99, 99]
+    let d_single = detect_loop(single5)
+    assert(d_single == 4)
+    truncate_loop_tail(mut single5, d_single)
+    assert(single5.len() == 3)
+    assert(single5[2] == 99)
 
-    // 3. Single token (p=1) repeated 3x triggers and leaves one copy
-    let single3: Vec<u64> = [5, 6, 99, 99, 99]
-    let d_single = detect_loop(single3)
-    assert(d_single == 2)
-    truncate_loop_tail(mut single3, d_single)
-    assert(single3.len() == 3)
-    assert(single3[2] == 99)
+    let short4: Vec<u64> = [10, 20, 30, 40, 30, 40, 30, 40, 30, 40]
+    assert(detect_loop(short4) == 0)
+    let short5: Vec<u64> = [10, 20, 30, 40, 30, 40, 30, 40, 30, 40, 30, 40]
+    let d_short = detect_loop(short5)
+    assert(d_short == 8)
+    truncate_loop_tail(mut short5, d_short)
+    assert(short5.len() == 4)
+    assert(short5[0] == 10 && short5[1] == 20 && short5[2] == 30 && short5[3] == 40)
 
-    // 4. Sentence-level repetition (period = 15 repeated 2x) triggers and truncates duplicate tail cleanly
+    // 3. Period p=3..=6 (3-tok/char scripts like gu, lo, my, bo, bn, km):
+    //    p=3 repeated 3x and p=6 repeated 2x MUST NOT false-abort; p=3 repeated 4x triggers (3*p = 9)
+    let tri3: Vec<u64> = [1, 2, 100, 101, 102, 100, 101, 102, 100, 101, 102]
+    assert(detect_loop(tri3) == 0)
+    let tri4: Vec<u64> = [1, 2, 100, 101, 102, 100, 101, 102, 100, 101, 102, 100, 101, 102]
+    let d_tri = detect_loop(tri4)
+    assert(d_tri == 9)
+    truncate_loop_tail(mut tri4, d_tri)
+    assert(tri4.len() == 5)
+    assert(tri4[2] == 100 && tri4[4] == 102)
+
+    let hex2: Vec<u64> = [1, 200, 201, 202, 203, 204, 205, 200, 201, 202, 203, 204, 205]
+    assert(detect_loop(hex2) == 0)
+    let hex4 = Vec.new<u64>()
+    for _ in 0..4 {
+        for j in 0..6 {
+            hex4.push(200 + j)
+        }
+    }
+    assert(detect_loop(hex4) == 18)
+
+    // 4. Period p=7..=16: repeated 2x is NOT a loop; repeated 3x triggers (2*p)
+    let mid2 = Vec.new<u64>()
+    for _ in 0..2 {
+        for j in 0..10 {
+            mid2.push(300 + j)
+        }
+    }
+    assert(detect_loop(mid2) == 0)
+    let mid3 = Vec.new<u64>()
+    for _ in 0..3 {
+        for j in 0..10 {
+            mid3.push(300 + j)
+        }
+    }
+    assert(detect_loop(mid3) == 20)
+
+    // 5. Sentence-level repetition (period p=17..=64 repeated 2x) triggers and truncates duplicate tail cleanly
     let sent = Vec.new<u64>()
-    // Leading prefix tokens before the repeated sentence
     sent.push(1)
     sent.push(2)
     for _ in 0..2 {
-        for j in 0..15 {
+        for j in 0..17 {
             sent.push(500 + j)
         }
     }
-    assert(sent.len() == 32)
+    assert(sent.len() == 36)
     let dup = detect_loop(sent)
-    assert(dup == 15)
+    assert(dup == 17)
     truncate_loop_tail(mut sent, dup)
-    assert(sent.len() == 17)
-    assert(sent[0] == 1 && sent[1] == 2 && sent[2] == 500 && sent[16] == 514)
+    assert(sent.len() == 19)
+    assert(sent[0] == 1 && sent[1] == 2 && sent[2] == 500 && sent[18] == 516)
     assert(detect_loop(sent) == 0)
 
-    // 5. Truncating when pending has fewer tokens than dup_len (cross-segment repeat) safely empties pending
+    // 6. Truncating when pending has fewer tokens than dup_len (cross-segment repeat) safely empties pending
     let partial: Vec<u64> = [510, 511, 512, 513, 514]
-    truncate_loop_tail(mut partial, 15)
+    truncate_loop_tail(mut partial, 17)
     assert(partial.is_empty())
 }
 
@@ -1329,15 +1418,1893 @@ test "shrink_ggml_hnf2_qat_profile" {
     )
 }
 
-test "a text to go on from is read by its longest pieces, and up to half of what the model bears in mind" {
-    let model = load_model(build_synthetic_whisper_ggml())?
-    assert(tokens_of(model, "").is_empty())
-    model.file.hparams.n_text_ctx = 12
-    let read = tokens_of(model, "hi!hi")
-    assert(read.len() == 3 && read[0] == 0 && read[1] == 1 && read[2] == 0)
-    // What it has no piece for is left out, also a letter of several bytes.
-    let odd = tokens_of(model, "¿hi, hñ!")
-    assert(odd.len() == 2 && odd[0] == 0 && odd[1] == 1)
-    let long = tokens_of(model, "!!!!!!!!!!!!!!!!")
-    assert(long.len() == 5)
+priv fn make_logits(n_vocab: u64) -> Vec<f32> {
+    let v = Vec.with_capacity<f32>(n_vocab)
+    for _ in 0..n_vocab {
+        v.push(-10.0)
+    }
+    v
+}
+
+test "suppress_blank_phase1_and_phase3" {
+    let toks = resolve_special_tokens(51865)
+    let def_opts = TranscribeOptions.default()
+    assert(def_opts.suppress_blank)
+    assert(def_opts.suppress_non_speech)
+    assert(def_opts.max_initial_timestamp_ms == 1000)
+
+    // Phase 1 (ExpectTextAfterStartTs): suppress eot and blank token 220 (" ")
+    let logits1 = make_logits(51865)
+    logits1[toks.eot] = 50.0
+    logits1[WHISPER_BLANK_TOKEN_ID] = 40.0
+    logits1[424] = 10.0 // ordinary text token
+    assert(select_next_token(mut logits1, toks, 1, toks.beg, 51865, false, true, true, false, 1000) == 424)
+
+    // With suppress_blank = false, eot wins
+    let logits1b = make_logits(51865)
+    logits1b[toks.eot] = 50.0
+    logits1b[WHISPER_BLANK_TOKEN_ID] = 40.0
+    logits1b[424] = 10.0
+    assert(select_next_token(mut logits1b, toks, 1, toks.beg, 51865, false, true, false, false, 1000) == toks.eot)
+
+    // Phase 3 (NoTimestamps), first token: suppress eot and blank token 220
+    let logits3_first = make_logits(51865)
+    logits3_first[toks.eot] = 50.0
+    logits3_first[WHISPER_BLANK_TOKEN_ID] = 45.0
+    logits3_first[300] = 5.0
+    assert(select_next_token(mut logits3_first, toks, 3, toks.beg, 51865, false, true, true, false, 1000) == 300)
+
+    // Phase 3 after first text token (is_first_text == false): eot and 220 are allowed again
+    let logits3_later = make_logits(51865)
+    logits3_later[toks.eot] = 50.0
+    logits3_later[300] = 5.0
+    assert(select_next_token(mut logits3_later, toks, 3, toks.beg, 51865, false, false, true, false, 1000) == toks.eot)
+
+    let logits3_space = make_logits(51865)
+    logits3_space[WHISPER_BLANK_TOKEN_ID] = 45.0
+    logits3_space[300] = 5.0
+    assert(select_next_token(mut logits3_space, toks, 3, toks.beg, 51865, false, false, true, false, 1000) == WHISPER_BLANK_TOKEN_ID)
+}
+
+test "suppress_non_speech_tokens_multilingual_only" {
+    let multi = resolve_special_tokens(51865)
+    let en = resolve_special_tokens(51864)
+
+    // Verify table is sorted and strictly below eot with no mid-word '-' (12) or "'" (6)
+    assert(WHISPER_NON_SPEECH_TOKENS.len() == 82)
+    let prev: u64 = 0
+    for i in 0..82 {
+        let tid = WHISPER_NON_SPEECH_TOKENS[i]
+        assert(tid < multi.eot)
+        assert(tid != 6 && tid != 12)
+        if i > 0 {
+            assert(tid > prev)
+        }
+        prev = tid
+    }
+
+    // Multilingual with suppress_non_speech = true: music note (931), bracket (542), quote (1) suppressed
+    let logits = make_logits(51865)
+    logits[931] = 100.0  // " ♪"
+    logits[542] = 95.0   // " ["
+    logits[1] = 90.0     // "\""
+    logits[3961] = 88.0  // "♪"
+    logits[1234] = 5.0   // ordinary word
+    assert(select_next_token(mut logits, multi, 2, multi.beg, 51865, false, false, true, true, 1000) == 1234)
+
+    // Mid-word '-' (12) and "'" (6) remain allowed
+    let logits_hyph = make_logits(51865)
+    logits_hyph[12] = 50.0
+    logits_hyph[1234] = 5.0
+    assert(select_next_token(mut logits_hyph, multi, 2, multi.beg, 51865, false, false, true, true, 1000) == 12)
+
+    let logits_apos = make_logits(51865)
+    logits_apos[6] = 50.0
+    logits_apos[1234] = 5.0
+    assert(select_next_token(mut logits_apos, multi, 2, multi.beg, 51865, false, false, true, true, 1000) == 6)
+
+    // With suppress_non_speech = false: music note is allowed
+    let logits_off = make_logits(51865)
+    logits_off[931] = 100.0
+    logits_off[1234] = 5.0
+    assert(select_next_token(mut logits_off, multi, 2, multi.beg, 51865, false, false, true, false, 1000) == 931)
+
+    // English-only (51864): multilingual non-speech IDs are NOT suppressed
+    let logits_en = make_logits(51864)
+    logits_en[931] = 100.0
+    logits_en[1234] = 5.0
+    assert(select_next_token(mut logits_en, en, 2, en.beg, 51864, false, false, true, true, 1000) == 931)
+}
+
+test "max_initial_timestamp_limits_opening_only" {
+    let toks = resolve_special_tokens(51865)
+
+    // Initial start timestamp (has_segment == false) with max_initial_timestamp_ms == 1000 (50 tokens):
+    // <|3.00|> (beg + 150) is blocked; <|1.00|> (beg + 50) is allowed and chosen; <|1.02|> (beg + 51) is blocked
+    let logits = make_logits(51865)
+    logits[toks.beg + 150] = 100.0
+    logits[toks.beg + 51] = 80.0
+    logits[toks.beg + 50] = 20.0
+    logits[toks.beg + 10] = 5.0
+    assert(select_next_token(mut logits, toks, 0, toks.beg, 51865, false, false, true, true, 1000) == toks.beg + 50)
+
+    // Later segment (has_segment == true): <|3.00|> (beg + 150) IS allowed
+    let logits_seg2 = make_logits(51865)
+    logits_seg2[toks.beg + 150] = 100.0
+    logits_seg2[toks.beg + 50] = 20.0
+    assert(select_next_token(mut logits_seg2, toks, 0, toks.beg, 51865, true, false, true, true, 1000) == toks.beg + 150)
+
+    // Disabled (max_initial_timestamp_ms == 0): <|3.00|> IS allowed even initially
+    let logits_dis = make_logits(51865)
+    logits_dis[toks.beg + 150] = 100.0
+    logits_dis[toks.beg + 50] = 20.0
+    assert(select_next_token(mut logits_dis, toks, 0, toks.beg, 51865, false, false, true, true, 0) == toks.beg + 150)
+}
+
+test "premature_timestamp_cutoff_and_cross_segment_reset" {
+    // Clip duration = 7440 ms (< 30s = 480000 samples).
+    // Closing timestamp at 7000 ms (rel_ms + 500 = 7500 >= 7440) MUST NOT break prematurely!
+    assert(!should_break_on_timestamp(119040, 7000, 7440, false, true))
+    assert(!should_break_on_timestamp(119040, 7420, 7440, false, true))
+    assert(!should_break_on_timestamp(119040, 7000, 7440, true, true))
+
+    // Stops only when timestamp reaches or exceeds actual clip duration
+    assert(should_break_on_timestamp(119040, 7440, 7440, false, true))
+    assert(should_break_on_timestamp(119040, 7500, 7440, false, true))
+    assert(should_break_on_timestamp(119040, 7440, 7440, true, true))
+    // Does not stop on start ts before any segment has been emitted
+    assert(!should_break_on_timestamp(119040, 7440, 7440, true, false))
+    // Never stops early on full 30s chunks
+    assert(!should_break_on_timestamp(CHUNK_SAMPLES, 30000, 30000, false, true))
+
+    // Cross-segment reset: repeating a 6-token phrase in segment 2 must NOT false-abort
+    let pending = Vec.new<u64>()
+    let recent = Vec.new<u64>()
+    for j in 0..6 {
+        pending.push(100 + j)
+        recent.push(100 + j)
+    }
+    reset_segment_buffers(mut pending, mut recent)
+    assert(pending.is_empty())
+    assert(recent.is_empty())
+    for j in 0..6 {
+        pending.push(100 + j)
+        recent.push(100 + j)
+    }
+    assert(detect_loop(recent) == 0)
+    assert(pending.len() == 6)
+}
+
+test "utf8_safe_loop_truncation_hebrew_cjk_devanagari_emoji" {
+    // 1. Valid trailing multi-byte sequences stay untouched
+    let ok_ascii: Vec<u8> = [0x68, 0x69]
+    assert(utf8_valid_prefix_len(ok_ascii) == 2)
+    let ok_he: Vec<u8> = [0xD7, 0x90] // "א"
+    assert(utf8_valid_prefix_len(ok_he) == 2)
+    let ok_cjk: Vec<u8> = [0xE4, 0xB8, 0xAD] // "中"
+    assert(utf8_valid_prefix_len(ok_cjk) == 3)
+    let ok_dev: Vec<u8> = [0xE0, 0xA4, 0x85] // "अ"
+    assert(utf8_valid_prefix_len(ok_dev) == 3)
+    let ok_emoji: Vec<u8> = [0xF0, 0x9F, 0x98, 0x80] // "😀"
+    assert(utf8_valid_prefix_len(ok_emoji) == 4)
+
+    // 2. Truncated 2-byte Hebrew lead byte (0xD7)
+    let bad_he: Vec<u8> = [0xD7, 0x90, 0xD7]
+    assert(utf8_valid_prefix_len(bad_he) == 2)
+    assert(std.text.from_utf8_lossy(bad_he[0..utf8_valid_prefix_len(bad_he)]) == "א")
+
+    // 3. Truncated 3-byte CJK (1 byte and 2 bytes dangling)
+    let bad_cjk1: Vec<u8> = [0x61, 0xE4]
+    assert(utf8_valid_prefix_len(bad_cjk1) == 1)
+    let bad_cjk2: Vec<u8> = [0x61, 0xE4, 0xB8]
+    assert(utf8_valid_prefix_len(bad_cjk2) == 1)
+
+    // 4. Truncated 3-byte Devanagari (0xE0 0xA4)
+    let bad_dev: Vec<u8> = [0xE0, 0xA4, 0x85, 0xE0, 0xA4]
+    assert(utf8_valid_prefix_len(bad_dev) == 3)
+    assert(std.text.from_utf8_lossy(bad_dev[0..utf8_valid_prefix_len(bad_dev)]) == "अ")
+
+    // 5. Truncated 4-byte emoji (3 bytes dangling)
+    let bad_emoji: Vec<u8> = [0x61, 0xF0, 0x9F, 0x98]
+    assert(utf8_valid_prefix_len(bad_emoji) == 1)
+
+    // 6. Orphan continuation bytes at tail or entire buffer
+    let orphan_tail: Vec<u8> = [0x61, 0x80, 0xBF]
+    assert(utf8_valid_prefix_len(orphan_tail) == 1)
+    let all_orphan: Vec<u8> = [0x90, 0xA9]
+    assert(utf8_valid_prefix_len(all_orphan) == 0)
+
+    // 7. Full pipeline: WhisperModel where loop truncation leaves a dangling Hebrew 0xD7 byte
+    //    detokenize() must return clean "א" with ZERO U+FFFD!
+    // Replace vocab with Hebrew split tokens: 0 = "א" (0xD7 0x90), 1 = 0xD7, 2 = 0x91
+    let mb = std.bytes.Bytes.new()
+    mb.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut mb, 51865)
+    push_i32_le(mut mb, 4)
+    push_i32_le(mut mb, 32)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 0)
+    push_i32_le(mut mb, 4)
+    push_i32_le(mut mb, 32)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 0)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 0)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 2)
+    for _ in 0..4 { push_f32_le(mut mb, 0.5) }
+    push_i32_le(mut mb, 3)
+    mb.push_u32_le(2)
+    mb.push_byte(0xD7)
+    mb.push_byte(0x90)
+    mb.push_u32_le(1)
+    mb.push_byte(0xD7)
+    mb.push_u32_le(1)
+    mb.push_byte(0x91)
+    let mf = parse_ggml(std.bytes.Bytes.into_vec(move mb))?
+    let dummy_ti = TensorInfo {
+        offset: 0,
+        nbytes: 0,
+        ftype: GGML_TYPE_F32,
+        n_dims: 1,
+        ne0: 1,
+        ne1: 1,
+        ne2: 1,
+        ne3: 1,
+    }
+    let tok_model = WhisperModel {
+        file: move mf,
+        tokens: resolve_special_tokens(51865),
+        e_conv1_w: dummy_ti,
+        e_conv1_b: Vec.new<f32>(),
+        e_conv2_w: dummy_ti,
+        e_conv2_b: Vec.new<f32>(),
+        e_pos_emb: Vec.new<f32>(),
+        e_layers: Vec.new<EncoderLayer>(),
+        e_ln_post_w: Vec.new<f32>(),
+        e_ln_post_b: Vec.new<f32>(),
+        d_tok_emb_w: dummy_ti,
+        d_pos_emb: Vec.new<f32>(),
+        d_layers: Vec.new<DecoderLayer>(),
+        d_ln_w: Vec.new<f32>(),
+        d_ln_b: Vec.new<f32>(),
+    }
+    // pending = ["א", 0xD7, 0x91 x 5] -> p=1 repeated 5x truncates 4 tokens -> ["א", 0xD7, 0x91] -> "אב"
+    let p_ok: Vec<u64> = [0, 1, 2, 2, 2, 2, 2]
+    let d_ok = detect_loop(p_ok)
+    assert(d_ok == 4)
+    truncate_loop_tail(mut p_ok, d_ok)
+    assert(detokenize(tok_model, p_ok) == "אב")
+
+    // pending = ["א", 0xD7] (dangling Hebrew lead byte after slicing) -> clean "א", zero U+FFFD
+    let p_cut: Vec<u64> = [0, 1]
+    assert(detokenize(tok_model, p_cut) == "א")
+    let out_cut = detokenize(tok_model, p_cut)
+    assert(!out_cut.contains("\u{FFFD}"))
+}
+
+test "quantize_q5_1_roundtrip_and_hnf2_qat_embedding_preservation" {
+    // 1. Unit test quantize_row_q5_1 accuracy vs dequant_row_q5_1 & dot_row_q5_1
+    let row = Vec.with_capacity<f32>(64)
+    let x = Vec.with_capacity<f32>(64)
+    for i in 0..64 {
+        // Block 0: asymmetric positive-shifted distribution (exercises Q5_1 min offset m);
+        // Block 1: exact constant/zero block
+        let w = if i < 32 { (i.to_f32() * 0.05) + 0.7 } else { 0.0 }
+        row.push(w)
+        x.push(((i % 11).to_f32() - 5.0) * 0.2)
+    }
+    let qb = std.bytes.Bytes.new()
+    quantize_row_q5_1(row, mut qb)
+    let qv = std.bytes.Bytes.into_vec(move qb)
+    assert(qv.len() == 48) // 2 blocks * 24 bytes
+    let deq = Vec.with_capacity<f32>(64)
+    for _ in 0..64 { deq.push(0.0) }
+    dequant_row_q5_1(qv, 0, 64, mut deq)
+    for i in 0..32 {
+        assert(approx_eq(deq[i], row[i], 0.05))
+    }
+    for i in 32..64 {
+        assert(approx_eq(deq[i], 0.0, 1e-7))
+    }
+    let ref_dot: f32 = 0.0
+    for i in 0..64 { ref_dot += row[i] * x[i] }
+    assert(approx_eq(dot_row_q5_1(qv, 0, 64, x), ref_dot, 0.15))
+
+    // 2. Build synthetic model with F16 token_embedding and check all Hnf2Qat options
+    let orig = build_synthetic_3layer_whisper_ggml()
+    let opts_q4 = ShrinkOptions { quantize_embeddings: true, min_elements: 16384 }
+    let opts_keep = ShrinkOptions { quantize_embeddings: false, min_elements: 16384 }
+
+    let orig_f = parse_ggml(orig.clone())?
+
+    // Default Hnf2Qat keeps Q4_0 embeddings (existing 86.7 MiB profile)
+    let qat_default = shrink_ggml(orig, .Hnf2Qat)?
+    let f_default = parse_ggml(move qat_default)?
+    assert(f_default.tensors.len() == orig_f.tensors.len())
+    let .Some(d_emb) = f_default.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    let .Some(d_e0m2) = f_default.tensors.lookup("encoder.blocks.0.mlp.2.weight") else { assert(false); return }
+    let .Some(d_d1o) = f_default.tensors.lookup("decoder.blocks.1.attn.out.weight") else { assert(false); return }
+    assert(d_emb.ftype == GGML_TYPE_Q4_0)
+    assert(d_e0m2.ftype == FTYPE_HNF2_32)
+    assert(d_d1o.ftype == FTYPE_HNF2_32)
+
+    // Hnf2Qat with quantize_embeddings = false preserves source embedding dtype verbatim (F32 here)
+    let qat_keep = shrink_ggml_with_options(orig, .Hnf2Qat, opts_keep)?
+    let f_keep = parse_ggml(move qat_keep)?
+    assert(f_keep.tensors.len() == orig_f.tensors.len())
+    let .Some(k_emb) = f_keep.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    let .Some(k_e0m2) = f_keep.tensors.lookup("encoder.blocks.0.mlp.2.weight") else { assert(false); return }
+    let .Some(k_d1o) = f_keep.tensors.lookup("decoder.blocks.1.attn.out.weight") else { assert(false); return }
+    assert(k_emb.ftype == GGML_TYPE_F32)
+    assert(k_e0m2.ftype == FTYPE_HNF2_32)
+    assert(k_d1o.ftype == FTYPE_HNF2_32)
+
+    // Hnf2QatQ5Emb quantizes embeddings to Q5_1 while keeping HNF2_32 on all linear layers; verify .phnz roundtrip
+    let qat_q5 = shrink_ggml_with_options(orig, .Hnf2QatQ5Emb, opts_q4)?
+    let qat_q5_phnz = compress_model(qat_q5)
+    assert(is_compressed_model(qat_q5_phnz))
+    let qat_q5_rt = decompress_model(qat_q5_phnz)?
+    assert(qat_q5_rt.len() == qat_q5.len())
+    for i in 0..qat_q5.len() {
+        assert(qat_q5_rt[i] == qat_q5[i])
+    }
+    let f_q5 = parse_ggml(move qat_q5_rt)?
+    assert(f_q5.tensors.len() == orig_f.tensors.len())
+    let .Some(q5_emb) = f_q5.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    let .Some(q5_e0m2) = f_q5.tensors.lookup("encoder.blocks.0.mlp.2.weight") else { assert(false); return }
+    let .Some(q5_d1o) = f_q5.tensors.lookup("decoder.blocks.1.attn.out.weight") else { assert(false); return }
+    assert(q5_emb.ftype == GGML_TYPE_Q5_1)
+    assert(q5_e0m2.ftype == FTYPE_HNF2_32)
+    assert(q5_d1o.ftype == FTYPE_HNF2_32)
+
+    // Hnf2QatQ5Emb with quantize_embeddings = false also preserves source embedding verbatim
+    let qat_q5_keep = shrink_ggml_with_options(orig, .Hnf2QatQ5Emb, opts_keep)?
+    let f_q5_keep = parse_ggml(move qat_q5_keep)?
+    let .Some(q5k_emb) = f_q5_keep.tensors.lookup("decoder.token_embedding.weight") else { assert(false); return }
+    assert(q5k_emb.ftype == GGML_TYPE_F32)
+
+    // Target selector confirms F16/Q8_0/Q5_1 preservation with quantize_embeddings: false
+    assert(
+        select_target_ftype_with_opts(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_F16,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+            opts_keep,
+        ) == .None
+    )
+    assert(
+        select_target_ftype_with_opts(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_Q5_1,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+            opts_keep,
+        ) == .None
+    )
+    assert(
+        select_target_ftype_with_opts(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_Q8_0,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf2Qat,
+            opts_keep,
+        ) == .None
+    )
+    assert(
+        select_target_ftype_with_opts(
+            "decoder.token_embedding.weight",
+            2,
+            GGML_TYPE_F16,
+            768,
+            768 * 51865,
+            768,
+            12,
+            12,
+            .Hnf2QatQ5Emb,
+            opts_q4,
+        ) == .Some(GGML_TYPE_Q5_1)
+    )
+}
+
+priv fn push_test_vocab_tok(mut vb: Vec<u8>, mut vo: Vec<u64>, bytes: [u8]) -> u64 {
+    let id = vo.len() - 1
+    for i in 0..bytes.len() {
+        vb.push(bytes[i])
+    }
+    vo.push(vb.len())
+    id
+}
+
+priv fn make_test_logits(len: u64, fill: f32) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(len)
+    for _ in 0..len {
+        out.push(fill)
+    }
+    out
+}
+
+test "utf8_state_rfc3629_transitions_and_multibyte_guard" {
+    assert(TranscribeOptions.default().utf8_guard)
+
+    let toks = resolve_special_tokens(51865)
+
+    // 1. State transition checks (2-byte Hebrew/Cyrillic/Arabic, 3-byte Devanagari/CJK/ED, 4-byte F0/F4)
+    let s = utf8_state_init()
+    assert(s.need_cont == 0 && s.lo == 0 && s.hi == 0)
+
+    // ASCII stays clean
+    let sa = utf8_step_byte(s, 0x41)
+    assert(sa.need_cont == 0)
+
+    // 2-byte Hebrew U+05D0 = 0xD7 0x90
+    let sh1 = utf8_step_byte(s, 0xD7)
+    assert(sh1.need_cont == 1 && sh1.lo == 0x80 && sh1.hi == 0xBF)
+    let sh2 = utf8_step_byte(sh1, 0x90)
+    assert(sh2.need_cont == 0)
+
+    // 2-byte Cyrillic 0xD0 0x90 & Arabic 0xD8 0xA7
+    let sc1 = utf8_step_byte(s, 0xD0)
+    assert(sc1.need_cont == 1 && sc1.lo == 0x80 && sc1.hi == 0xBF)
+    assert(utf8_step_byte(sc1, 0x90).need_cont == 0)
+    let sar1 = utf8_step_byte(s, 0xD8)
+    assert(sar1.need_cont == 1 && sar1.lo == 0x80 && sar1.hi == 0xBF)
+    assert(utf8_step_byte(sar1, 0xA7).need_cont == 0)
+
+    // 3-byte Devanagari U+0905 (अ) = 0xE0 0xA4 0x85
+    let sd1 = utf8_step_byte(s, 0xE0)
+    assert(sd1.need_cont == 2 && sd1.lo == 0xA0 && sd1.hi == 0xBF)
+    let sd2 = utf8_step_byte(sd1, 0xA4)
+    assert(sd2.need_cont == 1 && sd2.lo == 0x80 && sd2.hi == 0xBF)
+    let sd3 = utf8_step_byte(sd2, 0x85)
+    assert(sd3.need_cont == 0)
+
+    // 3-byte CJK U+4E2D (中) = 0xE4 0xB8 0xAD
+    let sj1 = utf8_step_byte(s, 0xE4)
+    assert(sj1.need_cont == 2 && sj1.lo == 0x80 && sj1.hi == 0xBF)
+    let sj2 = utf8_step_byte(sj1, 0xB8)
+    assert(sj2.need_cont == 1 && sj2.lo == 0x80 && sj2.hi == 0xBF)
+    assert(utf8_step_byte(sj2, 0xAD).need_cont == 0)
+
+    // 3-byte 0xED surrogate ceiling: rejects >= 0xA0
+    let sed = utf8_step_byte(s, 0xED)
+    assert(sed.need_cont == 2 && sed.lo == 0x80 && sed.hi == 0x9F)
+
+    // 4-byte emoji U+1F600 = 0xF0 0x9F 0x98 0x80
+    let se1 = utf8_step_byte(s, 0xF0)
+    assert(se1.need_cont == 3 && se1.lo == 0x90 && se1.hi == 0xBF)
+    let se2 = utf8_step_byte(se1, 0x9F)
+    assert(se2.need_cont == 2 && se2.lo == 0x80 && se2.hi == 0xBF)
+    let se3 = utf8_step_byte(se2, 0x98)
+    assert(se3.need_cont == 1 && se3.lo == 0x80 && se3.hi == 0xBF)
+    assert(utf8_step_byte(se3, 0x80).need_cont == 0)
+
+    // 4-byte U+10FFFF ceiling (0xF4): 0x80..=0x8F
+    let sf4 = utf8_step_byte(s, 0xF4)
+    assert(sf4.need_cont == 3 && sf4.lo == 0x80 && sf4.hi == 0x8F)
+
+    // Build synthetic vocabulary for guard tests
+    let vb = Vec.new<u8>()
+    let vo = Vec.new<u64>()
+    vo.push(0)
+    let t_ascii = push_test_vocab_tok(mut vb, mut vo, [0x41])              // "A"
+    let t_he_lead = push_test_vocab_tok(mut vb, mut vo, [0xD7])            // Hebrew lead
+    let t_he_tail = push_test_vocab_tok(mut vb, mut vo, [0x90])            // Aleph cont (valid 0x80..0xBF)
+    let t_he_bridge = push_test_vocab_tok(mut vb, mut vo, [0x90, 0xD7])    // closes Hebrew + opens next Hebrew
+    let t_orphan2 = push_test_vocab_tok(mut vb, mut vo, [0x9A, 0x94])      // 2-byte cont tail (invalid for need=1)
+    let t_dev_over = push_test_vocab_tok(mut vb, mut vo, [0x9F])           // invalid after 0xE0 (< 0xA0)
+    let t_dev_mid = push_test_vocab_tok(mut vb, mut vo, [0xA4])            // valid 2nd byte after 0xE0
+    let t_dev_end = push_test_vocab_tok(mut vb, mut vo, [0x85])            // valid 3rd byte
+    let t_dev_bad = push_test_vocab_tok(mut vb, mut vo, [0xA4, 0x20])      // breaks 3-byte char inside token
+    let t_cjk_end2 = push_test_vocab_tok(mut vb, mut vo, [0xB8, 0xAD])     // valid 2-byte CJK tail
+    let t_ed_bad = push_test_vocab_tok(mut vb, mut vo, [0xA0])             // surrogate byte (> 0x9F)
+    let t_f0_over = push_test_vocab_tok(mut vb, mut vo, [0x8F])            // overlong after 0xF0 (< 0x90)
+    let t_f0_b2 = push_test_vocab_tok(mut vb, mut vo, [0x9F])              // valid 2nd byte after 0xF0
+    let t_f0_b3 = push_test_vocab_tok(mut vb, mut vo, [0x98])              // valid 3rd byte
+    let t_f0_b4 = push_test_vocab_tok(mut vb, mut vo, [0x80])              // valid 4th byte
+    let t_f4_over = push_test_vocab_tok(mut vb, mut vo, [0x90])            // > U+10FFFF after 0xF4
+    let t_bad_lead = push_test_vocab_tok(mut vb, mut vo, [0xC0])           // illegal lead 0xC0
+    let n_toks = vo.len() - 1
+
+    // Token spanning char boundary: [0x90, 0xD7] from need_cont=1 -> need_cont=1 (ready for next Hebrew cont)
+    let bridged = utf8_advance_token(sh1, vb, vo, n_toks, t_he_bridge)
+    assert(bridged.need_cont == 1 && bridged.lo == 0x80 && bridged.hi == 0xBF)
+
+    // 2. Hebrew 2-byte guard (phase == 2): blocks eot, timestamps (even huge logsumexp), ASCII, and 2-cont tail
+    let l_he = make_test_logits(51865, -10.0)
+    l_he[toks.eot] = 50.0
+    l_he[toks.beg] = 40.0
+    l_he[toks.beg + 1] = 40.0
+    l_he[toks.beg + 2] = 40.0
+    l_he[t_ascii] = 30.0
+    l_he[t_orphan2] = 25.0
+    l_he[t_he_tail] = 1.5
+    let pick_he = select_next_token_guarded(
+        mut l_he, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sh1, vb, vo, n_toks,
+    )
+    assert(pick_he == t_he_tail)
+    assert(utf8_advance_token(sh1, vb, vo, n_toks, pick_he).need_cont == 0)
+
+    // With utf8_guard = false, timestamp / eot wins as before
+    let l_he_off = make_test_logits(51865, -10.0)
+    l_he_off[toks.eot] = 50.0
+    l_he_off[t_he_tail] = 1.5
+    assert(
+        select_next_token_guarded(
+            mut l_he_off, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            false, sh1, vb, vo, n_toks,
+        ) == toks.eot
+    )
+
+    // 3. Devanagari 3-byte guard (0xE0 -> 0xA0..0xBF -> 0x80..0xBF)
+    let l_dev1 = make_test_logits(51865, -10.0)
+    l_dev1[toks.eot] = 100.0
+    l_dev1[toks.beg + 5] = 90.0
+    l_dev1[t_dev_over] = 80.0
+    l_dev1[t_dev_bad] = 70.0
+    l_dev1[t_ascii] = 60.0
+    l_dev1[t_dev_mid] = 2.0
+    let p_dev1 = select_next_token_guarded(
+        mut l_dev1, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sd1, vb, vo, n_toks,
+    )
+    assert(p_dev1 == t_dev_mid)
+    let st_dev2 = utf8_advance_token(sd1, vb, vo, n_toks, p_dev1)
+    assert(st_dev2.need_cont == 1 && st_dev2.lo == 0x80 && st_dev2.hi == 0xBF)
+
+    let l_dev2 = make_test_logits(51865, -10.0)
+    l_dev2[toks.eot] = 100.0
+    l_dev2[toks.beg + 10] = 95.0
+    l_dev2[t_ascii] = 50.0
+    l_dev2[t_orphan2] = 45.0
+    l_dev2[t_dev_end] = 0.5
+    let p_dev2 = select_next_token_guarded(
+        mut l_dev2, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, st_dev2, vb, vo, n_toks,
+    )
+    assert(p_dev2 == t_dev_end)
+    assert(utf8_advance_token(st_dev2, vb, vo, n_toks, p_dev2).need_cont == 0)
+
+    // 4. CJK 3-byte (0xE4) accepts 2-byte completion [0xB8, 0xAD] and completes to clean
+    let l_cjk = make_test_logits(51865, -10.0)
+    l_cjk[toks.eot] = 80.0
+    l_cjk[t_dev_bad] = 75.0
+    l_cjk[t_cjk_end2] = 3.0
+    let p_cjk = select_next_token_guarded(
+        mut l_cjk, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sj1, vb, vo, n_toks,
+    )
+    assert(p_cjk == t_cjk_end2)
+    assert(utf8_advance_token(sj1, vb, vo, n_toks, p_cjk).need_cont == 0)
+
+    // 5. 3-byte surrogate guard (0xED rejects 0xA0, accepts 0x9F)
+    let l_ed = make_test_logits(51865, -10.0)
+    l_ed[t_ed_bad] = 50.0
+    l_ed[t_dev_over] = 1.0 // 0x9F is valid upper bound for 0xED
+    assert(
+        select_next_token_guarded(
+            mut l_ed, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            true, sed, vb, vo, n_toks,
+        ) == t_dev_over
+    )
+
+    // 6. 4-byte emoji (0xF0 -> 0x9F -> 0x98 -> 0x80) rejecting overlong 0x8F & eot/timestamps
+    let l_f0a = make_test_logits(51865, -10.0)
+    l_f0a[toks.eot] = 99.0
+    l_f0a[toks.beg] = 98.0
+    l_f0a[t_f0_over] = 90.0
+    l_f0a[t_f0_b2] = 4.0
+    let pf1 = select_next_token_guarded(
+        mut l_f0a, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, se1, vb, vo, n_toks,
+    )
+    assert(pf1 == t_f0_b2)
+    let sf_a = utf8_advance_token(se1, vb, vo, n_toks, pf1)
+    assert(sf_a.need_cont == 2 && sf_a.lo == 0x80 && sf_a.hi == 0xBF)
+
+    let l_f0b = make_test_logits(51865, -10.0)
+    l_f0b[toks.eot] = 99.0
+    l_f0b[t_f0_b3] = 2.0
+    let pf2 = select_next_token_guarded(
+        mut l_f0b, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sf_a, vb, vo, n_toks,
+    )
+    assert(pf2 == t_f0_b3)
+    let sf_b = utf8_advance_token(sf_a, vb, vo, n_toks, pf2)
+    assert(sf_b.need_cont == 1)
+
+    let l_f0c = make_test_logits(51865, -10.0)
+    l_f0c[toks.beg + 1] = 99.0
+    l_f0c[t_f0_b4] = 1.0
+    let pf3 = select_next_token_guarded(
+        mut l_f0c, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sf_b, vb, vo, n_toks,
+    )
+    assert(pf3 == t_f0_b4)
+    assert(utf8_advance_token(sf_b, vb, vo, n_toks, pf3).need_cont == 0)
+
+    // 4-byte 0xF4 rejects 0x90 (> U+10FFFF), accepts 0x8F
+    let l_f4 = make_test_logits(51865, -10.0)
+    l_f4[t_f4_over] = 50.0
+    l_f4[t_f0_over] = 2.0
+    assert(
+        select_next_token_guarded(
+            mut l_f4, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            true, sf4, vb, vo, n_toks,
+        ) == t_f0_over
+    )
+
+    // 7. Clean boundary masks orphan continuation (0x90) and illegal lead (0xC0)
+    let l_clean = make_test_logits(51865, -10.0)
+    l_clean[t_he_tail] = 50.0
+    l_clean[t_bad_lead] = 45.0
+    l_clean[t_orphan2] = 40.0
+    l_clean[t_he_lead] = 5.0
+    assert(
+        select_next_token_guarded(
+            mut l_clean, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            true, s, vb, vo, n_toks,
+        ) == t_he_lead
+    )
+    let l_clean_off = make_test_logits(51865, -10.0)
+    l_clean_off[t_he_tail] = 50.0
+    l_clean_off[t_he_lead] = 5.0
+    assert(
+        select_next_token_guarded(
+            mut l_clean_off, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            false, s, vb, vo, n_toks,
+        ) == t_he_tail
+    )
+
+    // 8. Clean fallback when no vocab token satisfies continuation mask (ASCII-only vocab)
+    let vb_ascii = Vec.new<u8>()
+    let vo_ascii = Vec.new<u64>()
+    vo_ascii.push(0)
+    let only_a = push_test_vocab_tok(mut vb_ascii, mut vo_ascii, [0x41])
+    let l_fb = make_test_logits(51865, -10.0)
+    l_fb[only_a] = 12.0
+    l_fb[toks.eot] = 20.0
+    assert(
+        select_next_token_guarded(
+            mut l_fb, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+            true, sh1, vb_ascii, vo_ascii, 1,
+        ) == toks.eot
+    )
+}
+
+// ============================================================================
+// v0.3.0 Regression Tests (Agents 1, 2, 4 + Real 51865-vocab E2E)
+// ============================================================================
+
+priv fn append_q4_0_tensor(
+    mut b: std.bytes.Bytes,
+    name: str,
+    ne0: u64,
+    ne1: u64,
+    seed: u64,
+) {
+    assert(ne0 % 32 == 0)
+    let nb = ne0 / 32
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, name.len().to_i32())
+    push_i32_le(mut b, GGML_TYPE_Q4_0.to_i32())
+    push_i32_le(mut b, ne0.to_i32())
+    push_i32_le(mut b, ne1.to_i32())
+    b.push_str(name)
+    for r in 0..ne1 {
+        for blk in 0..nb {
+            push_f16_le(mut b, 0.01)
+            let base = (r * 31 + blk * 17 + seed * 13)
+            for j in 0..16 {
+                let q0 = ((base + j * 3) % 15).to_u8()
+                let q1 = ((base + j * 5 + 1) % 15).to_u8()
+                b.push_byte((q1 << 4) | q0)
+            }
+        }
+    }
+}
+
+priv fn build_synthetic_whisper_51865_custom(
+    n_vocab: u64,
+    n_audio_ctx: u64,
+    n_audio_layer: u64,
+    n_text_ctx: u64,
+    n_text_layer: u64,
+    e_pos_len: u64,
+    d_pos_len: u64,
+) -> Vec<u8> {
+    let d: u64 = 32
+    let ffn: u64 = 64
+    let n_mels: u64 = 80
+    let n_fft_bins: u64 = 201
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut b, n_vocab.to_i32())
+    push_i32_le(mut b, n_audio_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_audio_layer.to_i32())
+    push_i32_le(mut b, n_text_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_text_layer.to_i32())
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 2) // Q4_0 model ftype tag
+
+    // Mel filters: 80 x 201 (small constant weights for well-conditioned activations)
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, n_fft_bins.to_i32())
+    for i in 0..(n_mels * n_fft_bins) {
+        let v = if (i % n_fft_bins) == ((i / n_fft_bins) * 2 + 1) { 0.05 } else { 0.0 }
+        push_f32_le(mut b, v)
+    }
+
+    // Vocab: 4 tokens ("hi", "!", "ש", " ")
+    push_i32_le(mut b, 4)
+    b.push_u32_le(2)
+    b.push_str("hi")
+    b.push_u32_le(1)
+    b.push_str("!")
+    b.push_u32_le(2)
+    b.push_byte(0xD7)
+    b.push_byte(0xA9)
+    b.push_u32_le(1)
+    b.push_str(" ")
+
+    append_f32_tensor(mut b, "encoder.conv1.weight", [3, n_mels, d], 1)
+    append_f32_tensor(mut b, "encoder.conv1.bias", [d], 2)
+    append_f32_tensor(mut b, "encoder.conv2.weight", [3, d, d], 3)
+    append_f32_tensor(mut b, "encoder.conv2.bias", [d], 4)
+    append_f32_tensor(mut b, "encoder.positional_embedding", [d, e_pos_len], 5)
+    append_f32_tensor(mut b, "encoder.ln_post.weight", [d], 6)
+    append_f32_tensor(mut b, "encoder.ln_post.bias", [d], 7)
+
+    for il in 0..n_audio_layer {
+        let p = "encoder.blocks.$il"
+        let s = 10 + il * 20
+        append_f32_tensor(mut b, "$p.attn_ln.weight", [d], s)
+        append_f32_tensor(mut b, "$p.attn_ln.bias", [d], s + 1)
+        append_f32_tensor(mut b, "$p.attn.query.weight", [d, d], s + 2)
+        append_f32_tensor(mut b, "$p.attn.query.bias", [d], s + 3)
+        append_f16_tensor(mut b, "$p.attn.key.weight", [d, d], s + 4)
+        append_f32_tensor(mut b, "$p.attn.value.weight", [d, d], s + 5)
+        append_f32_tensor(mut b, "$p.attn.value.bias", [d], s + 6)
+        append_f32_tensor(mut b, "$p.attn.out.weight", [d, d], s + 7)
+        append_f32_tensor(mut b, "$p.attn.out.bias", [d], s + 8)
+        append_f32_tensor(mut b, "$p.mlp_ln.weight", [d], s + 9)
+        append_f32_tensor(mut b, "$p.mlp_ln.bias", [d], s + 10)
+        append_f32_tensor(mut b, "$p.mlp.0.weight", [d, ffn], s + 11)
+        append_f32_tensor(mut b, "$p.mlp.0.bias", [ffn], s + 12)
+        append_f16_tensor(mut b, "$p.mlp.2.weight", [ffn, d], s + 13)
+        append_f32_tensor(mut b, "$p.mlp.2.bias", [d], s + 14)
+    }
+
+    append_q4_0_tensor(mut b, "decoder.token_embedding.weight", d, n_vocab, 90)
+    append_f32_tensor(mut b, "decoder.positional_embedding", [d, d_pos_len], 91)
+    append_f32_tensor(mut b, "decoder.ln.weight", [d], 92)
+    append_f32_tensor(mut b, "decoder.ln.bias", [d], 93)
+
+    for il in 0..n_text_layer {
+        let p = "decoder.blocks.$il"
+        let s = 100 + il * 25
+        append_f32_tensor(mut b, "$p.attn_ln.weight", [d], s)
+        append_f32_tensor(mut b, "$p.attn_ln.bias", [d], s + 1)
+        append_f32_tensor(mut b, "$p.attn.query.weight", [d, d], s + 2)
+        append_f32_tensor(mut b, "$p.attn.query.bias", [d], s + 3)
+        append_f32_tensor(mut b, "$p.attn.key.weight", [d, d], s + 4)
+        append_f32_tensor(mut b, "$p.attn.value.weight", [d, d], s + 5)
+        append_f32_tensor(mut b, "$p.attn.value.bias", [d], s + 6)
+        append_f32_tensor(mut b, "$p.attn.out.weight", [d, d], s + 7)
+        append_f32_tensor(mut b, "$p.attn.out.bias", [d], s + 8)
+        append_f32_tensor(mut b, "$p.cross_attn_ln.weight", [d], s + 9)
+        append_f32_tensor(mut b, "$p.cross_attn_ln.bias", [d], s + 10)
+        append_f32_tensor(mut b, "$p.cross_attn.query.weight", [d, d], s + 11)
+        append_f32_tensor(mut b, "$p.cross_attn.query.bias", [d], s + 12)
+        append_f32_tensor(mut b, "$p.cross_attn.key.weight", [d, d], s + 13)
+        append_f32_tensor(mut b, "$p.cross_attn.value.weight", [d, d], s + 14)
+        append_f32_tensor(mut b, "$p.cross_attn.value.bias", [d], s + 15)
+        append_f32_tensor(mut b, "$p.cross_attn.out.weight", [d, d], s + 16)
+        append_f32_tensor(mut b, "$p.cross_attn.out.bias", [d], s + 17)
+        append_f32_tensor(mut b, "$p.mlp_ln.weight", [d], s + 18)
+        append_f32_tensor(mut b, "$p.mlp_ln.bias", [d], s + 19)
+        append_f32_tensor(mut b, "$p.mlp.0.weight", [d, ffn], s + 20)
+        append_f32_tensor(mut b, "$p.mlp.0.bias", [ffn], s + 21)
+        append_f32_tensor(mut b, "$p.mlp.2.weight", [ffn, d], s + 22)
+        append_f32_tensor(mut b, "$p.mlp.2.bias", [d], s + 23)
+    }
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn build_synthetic_whisper_51865_ggml() -> Vec<u8> {
+    build_synthetic_whisper_51865_custom(51865, 4, 1, 16, 1, 4, 16)
+}
+
+priv fn push_valid_ggml_header_bytes(mut b: std.bytes.Bytes, n_vocab: i32) {
+    b.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut b, n_vocab)
+    push_i32_le(mut b, 4)
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 16)
+    push_i32_le(mut b, 32)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 2)
+    push_i32_le(mut b, 0)
+}
+
+test "parse_ggml_overflow_and_oom_dos_guards" {
+    // 1. Overflow in mel filterbank dimensions (0x7fffffff * 0x7fffffff)
+    let b_mel_ov = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_mel_ov, 51865)
+    push_i32_le(mut b_mel_ov, 0x7fffffff)
+    push_i32_le(mut b_mel_ov, 0x7fffffff)
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_mel_ov))).is_err())
+
+    // 2. Truncated mel filterbank
+    let b_mel_trunc = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_mel_trunc, 51865)
+    push_i32_le(mut b_mel_trunc, 80)
+    push_i32_le(mut b_mel_trunc, 201)
+    push_f32_le(mut b_mel_trunc, 1.0)
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_mel_trunc))).is_err())
+
+    // 3. Untrusted n_vocab_tokens OOM DoS header (1 billion tokens in a tiny file)
+    let b_vocab_dos = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_vocab_dos, 51865)
+    push_i32_le(mut b_vocab_dos, 1)
+    push_i32_le(mut b_vocab_dos, 1)
+    push_f32_le(mut b_vocab_dos, 0.5)
+    push_i32_le(mut b_vocab_dos, 1000000000)
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_vocab_dos))).is_err())
+
+    // 4. Truncated vocab token payload
+    let b_vocab_trunc = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_vocab_trunc, 51865)
+    push_i32_le(mut b_vocab_trunc, 1)
+    push_i32_le(mut b_vocab_trunc, 1)
+    push_f32_le(mut b_vocab_trunc, 0.5)
+    push_i32_le(mut b_vocab_trunc, 1)
+    b_vocab_trunc.push_u32_le(50)
+    b_vocab_trunc.push_str("hi")
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_vocab_trunc))).is_err())
+
+    // 5. Overflow in tensor dimensions (ne0 * ne1 * ne2 * ne3 > u64::MAX)
+    let b_ten_ov = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_ten_ov, 51865)
+    push_i32_le(mut b_ten_ov, 1)
+    push_i32_le(mut b_ten_ov, 1)
+    push_f32_le(mut b_ten_ov, 0.5)
+    push_i32_le(mut b_ten_ov, 1)
+    b_ten_ov.push_u32_le(1)
+    b_ten_ov.push_str("a")
+    push_i32_le(mut b_ten_ov, 4) // n_dims = 4
+    push_i32_le(mut b_ten_ov, 1) // name_len = 1
+    push_i32_le(mut b_ten_ov, 0) // F32
+    push_i32_le(mut b_ten_ov, 0x40000000)
+    push_i32_le(mut b_ten_ov, 0x40000000)
+    push_i32_le(mut b_ten_ov, 0x40000000)
+    push_i32_le(mut b_ten_ov, 1)
+    b_ten_ov.push_str("t")
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_ten_ov))).is_err())
+
+    // 6. Truncated tensor data
+    let b_ten_trunc = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut b_ten_trunc, 51865)
+    push_i32_le(mut b_ten_trunc, 1)
+    push_i32_le(mut b_ten_trunc, 1)
+    push_f32_le(mut b_ten_trunc, 0.5)
+    push_i32_le(mut b_ten_trunc, 1)
+    b_ten_trunc.push_u32_le(1)
+    b_ten_trunc.push_str("a")
+    push_i32_le(mut b_ten_trunc, 1)
+    push_i32_le(mut b_ten_trunc, 1)
+    push_i32_le(mut b_ten_trunc, 0) // F32
+    push_i32_le(mut b_ten_trunc, 32)
+    b_ten_trunc.push_str("t")
+    push_f32_le(mut b_ten_trunc, 1.0) // only 4B of 128B
+    assert((try parse_ggml(std.bytes.Bytes.into_vec(move b_ten_trunc))).is_err())
+}
+
+test "load_model_validates_hparams_and_pos_emb_shapes" {
+    // 1. n_audio_layer == 0
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 4, 0, 16, 1, 4, 16))).is_err())
+    // 2. n_text_layer == 0
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 4, 1, 16, 0, 4, 16))).is_err())
+    // 3. n_audio_ctx > 1500
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 1501, 1, 16, 1, 1501, 16))).is_err())
+    // 4. n_text_ctx < 4
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 4, 1, 3, 1, 4, 3))).is_err())
+    // 5. n_vocab <= toks.beg (64 <= 50363 and 50363 == English-only beg)
+    assert((try load_model(build_synthetic_whisper_51865_custom(64, 4, 1, 16, 1, 4, 16))).is_err())
+    assert((try load_model(build_synthetic_whisper_51865_custom(50363, 4, 1, 16, 1, 4, 16))).is_err())
+    // 6. Undersized e_pos_emb (2 < 4)
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 4, 1, 16, 1, 2, 16))).is_err())
+    // 7. Undersized d_pos_emb (8 < 16)
+    assert((try load_model(build_synthetic_whisper_51865_custom(51865, 4, 1, 16, 1, 4, 8))).is_err())
+    // 8. Valid baseline succeeds
+    let ok = load_model(build_synthetic_whisper_51865_ggml())?
+    assert(ok.file.hparams.n_vocab == 51865)
+}
+
+priv fn build_synthetic_whisper_vocab_and_fft(
+    n_vocab: u64,
+    n_vocab_tokens: u64,
+    n_fft_bins: u64,
+) -> Vec<u8> {
+    let d: u64 = 32
+    let ffn: u64 = 64
+    let n_mels: u64 = 80
+    let n_audio_ctx: u64 = 4
+    let n_text_ctx: u64 = 16
+
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut b, n_vocab.to_i32())
+    push_i32_le(mut b, n_audio_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_text_ctx.to_i32())
+    push_i32_le(mut b, d.to_i32())
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, 1)
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, 2)
+
+    push_i32_le(mut b, n_mels.to_i32())
+    push_i32_le(mut b, n_fft_bins.to_i32())
+    for _ in 0..(n_mels * n_fft_bins) {
+        push_f32_le(mut b, 0.0)
+    }
+
+    push_i32_le(mut b, n_vocab_tokens.to_i32())
+    for _ in 0..n_vocab_tokens {
+        b.push_u32_le(1)
+        b.push_str("a")
+    }
+
+    append_f32_tensor(mut b, "encoder.conv1.weight", [3, n_mels, d], 1)
+    append_f32_tensor(mut b, "encoder.conv1.bias", [d], 2)
+    append_f32_tensor(mut b, "encoder.conv2.weight", [3, d, d], 3)
+    append_f32_tensor(mut b, "encoder.conv2.bias", [d], 4)
+    append_f32_tensor(mut b, "encoder.positional_embedding", [d, n_audio_ctx], 5)
+    append_f32_tensor(mut b, "encoder.ln_post.weight", [d], 6)
+    append_f32_tensor(mut b, "encoder.ln_post.bias", [d], 7)
+
+    append_f32_tensor(mut b, "encoder.blocks.0.attn_ln.weight", [d], 10)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn_ln.bias", [d], 11)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.query.weight", [d, d], 12)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.query.bias", [d], 13)
+    append_f16_tensor(mut b, "encoder.blocks.0.attn.key.weight", [d, d], 14)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.value.weight", [d, d], 15)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.value.bias", [d], 16)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.out.weight", [d, d], 17)
+    append_f32_tensor(mut b, "encoder.blocks.0.attn.out.bias", [d], 18)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp_ln.weight", [d], 19)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp_ln.bias", [d], 20)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.0.weight", [d, ffn], 21)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.0.bias", [ffn], 22)
+    append_f16_tensor(mut b, "encoder.blocks.0.mlp.2.weight", [ffn, d], 23)
+    append_f32_tensor(mut b, "encoder.blocks.0.mlp.2.bias", [d], 24)
+
+    append_q4_0_tensor(mut b, "decoder.token_embedding.weight", d, n_vocab, 90)
+    append_f32_tensor(mut b, "decoder.positional_embedding", [d, n_text_ctx], 91)
+    append_f32_tensor(mut b, "decoder.ln.weight", [d], 92)
+    append_f32_tensor(mut b, "decoder.ln.bias", [d], 93)
+
+    append_f32_tensor(mut b, "decoder.blocks.0.attn_ln.weight", [d], 100)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn_ln.bias", [d], 101)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.query.weight", [d, d], 102)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.query.bias", [d], 103)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.key.weight", [d, d], 104)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.value.weight", [d, d], 105)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.value.bias", [d], 106)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.out.weight", [d, d], 107)
+    append_f32_tensor(mut b, "decoder.blocks.0.attn.out.bias", [d], 108)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn_ln.weight", [d], 109)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn_ln.bias", [d], 110)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.query.weight", [d, d], 111)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.query.bias", [d], 112)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.key.weight", [d, d], 113)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.value.weight", [d, d], 114)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.value.bias", [d], 115)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.out.weight", [d, d], 116)
+    append_f32_tensor(mut b, "decoder.blocks.0.cross_attn.out.bias", [d], 117)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp_ln.weight", [d], 118)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp_ln.bias", [d], 119)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.0.weight", [d, ffn], 120)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.0.bias", [ffn], 121)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.2.weight", [ffn, d], 122)
+    append_f32_tensor(mut b, "decoder.blocks.0.mlp.2.bias", [d], 123)
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "load_model_official_en_and_zero_fft_bins" {
+    // Official HF pre-converted .en GGML models have n_vocab=51864, n_vocab_tokens=50257 (eot=50256)
+    let m_en = load_model(build_synthetic_whisper_vocab_and_fft(51864, 50257, 201))?
+    assert(m_en.file.hparams.n_vocab == 51864)
+    assert(m_en.file.n_vocab_tokens == 50257)
+    assert(m_en.tokens.eot == 50256)
+
+    // n_fft_bins == 0 must fail cleanly
+    assert((try load_model(build_synthetic_whisper_vocab_and_fft(51865, 4, 0))).is_err())
+}
+
+test "mel_sanitizes_non_finite_and_right_reflect_pads_full_30s" {
+    let n_mels: u64 = 2
+    let n_bins: u64 = 201
+    let filters = Vec.with_capacity<f32>(n_mels * n_bins)
+    for m in 0..n_mels {
+        for k in 0..n_bins {
+            // Flat DC/low-bin filter for sensitive power comparison
+            filters.push(if m == 0 && k == 0 { 1.0 } else if m == 1 && k == 10 { 1.0 } else { 0.0 })
+        }
+    }
+
+    // 1. NaN, +Inf, -Inf, and huge (1e18 / -1e18 / 1e20 / -1e20) PCM values produce 100% finite mel output
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let pcm_bad = Vec.with_capacity<f32>(1600)
+    for i in 0..1600 {
+        let v: f32 = match i % 8 {
+            0 => zero / zero,
+            1 => one / zero,
+            2 => -one / zero,
+            3 => 1.0e18,
+            4 => -1.0e18,
+            5 => 1.0e20,
+            6 => -1.0e20,
+            _ => 0.1,
+        }
+        pcm_bad.push(v)
+    }
+    let mel_bad = log_mel_spectrogram(pcm_bad, filters, n_mels, n_bins)
+    assert(mel_bad.len() == n_mels * N_FRAMES)
+    for i in 0..mel_bad.len() {
+        assert(std.f32.is_finite(mel_bad[i]))
+    }
+
+    // 2. Full 30s (480_000) right-side reflect pad check on frame 2999:
+    //    For frame 2999 (offset = 479840..480240), sample 479998 sits at padded[480198] (j=358)
+    //    AND reflects to padded[480200] (j=360), doubling the DC amplitude (~4x power) compared
+    //    to sample 479999 which sits only at padded[480199] (j=359) without reflection!
+    //    Use a baseline peak impulse at frame 100 so frame 2999 isn't clamped to global mmax.
+    let pcm_a = Vec.filled<f32>(CHUNK_SAMPLES, 0.0)
+    pcm_a[100 * HOP_LENGTH + 200] = 2.0
+    pcm_a[CHUNK_SAMPLES - 2] = 1.0
+    let mel_a = log_mel_spectrogram(pcm_a, filters, n_mels, n_bins)
+
+    let pcm_b = Vec.filled<f32>(CHUNK_SAMPLES, 0.0)
+    pcm_b[100 * HOP_LENGTH + 200] = 2.0
+    pcm_b[CHUNK_SAMPLES - 1] = 1.0
+    let mel_b = log_mel_spectrogram(pcm_b, filters, n_mels, n_bins)
+
+    // Frame 2999 with reflected sample 479998 is strictly higher (~+0.15 in Whisper scaled mel) than 479999
+    assert(mel_a[2999] > mel_b[2999] + 0.10)
+}
+
+test "quantize_q4_0_q5_1_edge_cases_and_xsum_parity" {
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let nan_v = zero / zero
+    let inf_v = one / zero
+
+    // 1. Constant non-zero block
+    let c_row = Vec.filled<f32>(32, 3.25)
+    let qb_q5c = std.bytes.Bytes.new()
+    quantize_row_q5_1(c_row, mut qb_q5c)
+    let q5c = std.bytes.Bytes.into_vec(move qb_q5c)
+    let deq_c = Vec.filled<f32>(32, 0.0)
+    dequant_row_q5_1(q5c, 0, 32, mut deq_c)
+    for i in 0..32 {
+        assert(std.f32.is_finite(deq_c[i]))
+        assert(approx_eq(deq_c[i], 3.25, 0.02))
+    }
+    let qb_q4c = std.bytes.Bytes.new()
+    quantize_row_q4_0(c_row, mut qb_q4c)
+    let q4c = std.bytes.Bytes.into_vec(move qb_q4c)
+    let deq_4c = Vec.filled<f32>(32, 0.0)
+    dequant_row_q4_0(q4c, 0, 32, mut deq_4c)
+    for i in 0..32 {
+        assert(std.f32.is_finite(deq_4c[i]))
+        assert(approx_eq(deq_4c[i], 3.25, 0.25))
+    }
+
+    // 2. Negative-shifted block
+    let neg_row = Vec.with_capacity<f32>(32)
+    let x = Vec.with_capacity<f32>(32)
+    for i in 0..32 {
+        neg_row.push(-10.0 + i.to_f32() * 0.1)
+        x.push(((i % 9).to_f32() - 4.0) * 0.25)
+    }
+    let qb_q5n = std.bytes.Bytes.new()
+    quantize_row_q5_1(neg_row, mut qb_q5n)
+    let q5n = std.bytes.Bytes.into_vec(move qb_q5n)
+    let deq_n = Vec.filled<f32>(32, 0.0)
+    dequant_row_q5_1(q5n, 0, 32, mut deq_n)
+    for i in 0..32 {
+        assert(approx_eq(deq_n[i], neg_row[i], 0.08))
+    }
+    // Verify dot_row_q5_1_xsum exact parity with dot_row_q5_1
+    let x_sums = compute_block32_sums(x)
+    let d_xsum = dot_row_q5_1_xsum(q5n, 0, 32, x, x_sums)
+    let d_plain = dot_row_q5_1(q5n, 0, 32, x)
+    assert(approx_eq(d_xsum, d_plain, 1e-4))
+
+    let qb_q4n = std.bytes.Bytes.new()
+    quantize_row_q4_0(neg_row, mut qb_q4n)
+    let q4n = std.bytes.Bytes.into_vec(move qb_q4n)
+    let deq_4n = Vec.filled<f32>(32, 0.0)
+    dequant_row_q4_0(q4n, 0, 32, mut deq_4n)
+    for i in 0..32 {
+        assert(std.f32.is_finite(deq_4n[i]))
+        assert(approx_eq(deq_4n[i], neg_row[i], 0.8))
+    }
+
+    // 3. NaN, +Inf, -Inf, and >65504 f16 scale/min overflow zero out the block cleanly (no NaN/Inf/trap)
+    let bad_vals: Vec<f32> = [nan_v, inf_v, -inf_v, -100000.0, 1.0e7]
+    for k in 0..bad_vals.len() {
+        let r_bad = Vec.filled<f32>(32, 0.5)
+        r_bad[7] = bad_vals[k]
+        let b5 = std.bytes.Bytes.new()
+        quantize_row_q5_1(r_bad, mut b5)
+        let v5 = std.bytes.Bytes.into_vec(move b5)
+        assert(v5.len() == 24)
+        for bi in 0..24 { assert(v5[bi] == 0) }
+    }
+    // Constant block above f16 max (min_val = 100000 > 65504 -> m_f16 = +Inf) also zeroes out cleanly
+    let r_big_min = Vec.filled<f32>(32, 100000.0)
+    let b5_min = std.bytes.Bytes.new()
+    quantize_row_q5_1(r_big_min, mut b5_min)
+    let v5_min = std.bytes.Bytes.into_vec(move b5_min)
+    assert(v5_min.len() == 24)
+    for bi in 0..24 { assert(v5_min[bi] == 0) }
+    // Q4_0: NaN, +Inf, -Inf, and 1e6 (1e6/8 = 125000 > 65504 f16 max -> Inf d_q) zero out cleanly
+    let bad_q4: Vec<f32> = [nan_v, inf_v, -inf_v, 1.0e6, -1.0e6]
+    for k in 0..bad_q4.len() {
+        let r_bad = Vec.filled<f32>(32, 0.5)
+        r_bad[7] = bad_q4[k]
+        let b4 = std.bytes.Bytes.new()
+        quantize_row_q4_0(r_bad, mut b4)
+        let v4 = std.bytes.Bytes.into_vec(move b4)
+        assert(v4.len() == 18)
+        for bi in 0..18 { assert(v4[bi] == 0) }
+    }
+}
+
+priv fn check_matvec_scratch_parity_for(ftype: u32, in_dim: u64, out_dim: u64) needs { std.tasks.Tasks } {
+    let wb = std.bytes.Bytes.new()
+    for r in 0..out_dim {
+        let row = Vec.with_capacity<f32>(in_dim)
+        for c in 0..in_dim {
+            row.push((((r * 19 + c * 7) % 31).to_f32() - 15.0) * 0.03)
+        }
+        match ftype {
+            1 => quantize_row_f16(row, mut wb),
+            2 => quantize_row_q4_0(row, mut wb),
+            7 => quantize_row_q5_1(row, mut wb),
+            101 => quantize_row_hnf2_32(row, mut wb),
+            102 => quantize_row_hnf3_32(row, mut wb),
+            _ => { assert(false) }
+        }
+    }
+    let wdata = std.bytes.Bytes.into_vec(move wb)
+    let winfo = TensorInfo {
+        offset: 0,
+        nbytes: wdata.len(),
+        ftype: ftype,
+        n_dims: 2,
+        ne0: in_dim,
+        ne1: out_dim,
+        ne2: 1,
+        ne3: 1,
+    }
+    let x = Vec.with_capacity<f32>(in_dim)
+    for c in 0..in_dim {
+        x.push(((c * 11 % 23).to_f32() - 11.0) * 0.1)
+    }
+    let bias = Vec.with_capacity<f32>(out_dim)
+    for r in 0..out_dim {
+        bias.push((r.to_f32() - 128.0) * 0.005)
+    }
+    let out_mv = Vec.filled<f32>(out_dim, 0.0)
+    let out_mv_s = Vec.filled<f32>(out_dim, 0.0)
+    let out_par = Vec.filled<f32>(out_dim, 0.0)
+    let out_par_s = Vec.filled<f32>(out_dim, 0.0)
+    let scratch_rot = Vec.filled<f32>(in_dim, 0.0)
+    let scratch_sums = Vec.filled<f32>(in_dim / 32, 0.0)
+
+    matvec_proj(x, wdata, winfo, bias, true, mut out_mv)
+    matvec_proj_scratch(x, wdata, winfo, bias, true, mut out_mv_s, mut scratch_rot, mut scratch_sums)
+    matvec_proj_par(x, wdata, winfo, bias, true, mut out_par)
+    matvec_proj_par_scratch(x, wdata, winfo, bias, true, mut out_par_s, mut scratch_rot, mut scratch_sums)
+    for r in 0..out_dim {
+        assert(approx_eq(out_mv[r], out_mv_s[r], 1e-5))
+        assert(approx_eq(out_par[r], out_par_s[r], 1e-5))
+        assert(approx_eq(out_mv[r], out_par_s[r], 1e-4))
+    }
+}
+
+test "ops_matvec_scratch_parity_layer_norm_d0_and_attn_nan_scores" {
+    // 1. matvec_proj_scratch == matvec_proj & matvec_proj_par_scratch == matvec_proj_par
+    //    (in_dim=512, out_dim=256 => 131072 elems triggers the real parallel branch!)
+    provide { std.tasks.PoolTasks } {
+        check_matvec_scratch_parity_for(GGML_TYPE_Q5_1, 512, 256)
+        check_matvec_scratch_parity_for(FTYPE_HNF2_32, 512, 256)
+        check_matvec_scratch_parity_for(FTYPE_HNF3_32, 512, 256)
+        check_matvec_scratch_parity_for(GGML_TYPE_Q4_0, 512, 256)
+        check_matvec_scratch_parity_for(GGML_TYPE_F16, 512, 256)
+    }
+
+    // 2. layer_norm with d == 0 returns cleanly without panic or division by zero
+    let empty_f32: Vec<f32> = []
+    let empty_out: Vec<f32> = []
+    layer_norm(empty_f32, empty_f32, empty_f32, mut empty_out, 4, 0)
+
+    // 3. Attention with NaN scores produces 100% finite outputs (both d_head=32 and d_head=64 fast path)
+    let zero: f32 = 0.0
+    let nan_v = zero / zero
+    let q32 = Vec.filled<f32>(128, 0.5)
+    let k32 = Vec.filled<f32>(128, 0.5)
+    let v32 = Vec.filled<f32>(128, 1.0)
+    k32[32] = nan_v // token 1 score becomes NaN
+    let out32 = Vec.filled<f32>(128, -99.0)
+    encoder_self_attn(q32, k32, v32, mut out32, 4, 1, 32)
+    for i in 0..128 {
+        assert(std.f32.is_finite(out32[i]))
+    }
+
+    let scores = Vec.filled<f32>(4, 0.0)
+    let mq32 = Vec.filled<f32>(32, 0.5)
+    let mout32 = Vec.filled<f32>(32, -99.0)
+    single_query_mha(mq32, k32, v32, 0, 4, 1, 32, mut scores, mut mout32)
+    for i in 0..32 {
+        assert(std.f32.is_finite(mout32[i]))
+    }
+
+    // d_head == 64 fast path with all-NaN scores returns clean finite zeros
+    let q64 = Vec.filled<f32>(64, nan_v)
+    let k64 = Vec.filled<f32>(256, 0.5)
+    let v64 = Vec.filled<f32>(256, 1.0)
+    let mout64 = Vec.filled<f32>(64, -99.0)
+    single_query_mha(q64, k64, v64, 0, 4, 1, 64, mut scores, mut mout64)
+    for i in 0..64 {
+        assert(std.f32.is_finite(mout64[i]))
+        assert(approx_eq(mout64[i], 0.0, 1e-6))
+    }
+}
+
+test "model_utf8_guard_fast_bridge_and_invalid_sequences" {
+    let toks = resolve_special_tokens(51865)
+    let clean = utf8_state_init()
+    let sh1 = utf8_step_byte(clean, 0xD7) // waiting for Hebrew cont byte
+
+    // Build a parsed GgmlFile including bridge tokens and call the real build_utf8_tok_tables
+    let gb = std.bytes.Bytes.new()
+    push_valid_ggml_header_bytes(mut gb, 51865)
+    push_i32_le(mut gb, 2)
+    push_i32_le(mut gb, 2)
+    for _ in 0..4 { push_f32_le(mut gb, 0.25) }
+    push_i32_le(mut gb, 5)
+    // tok 0: "A"
+    gb.push_u32_le(1)
+    gb.push_byte(0x41)
+    // tok 1: [0x90] Aleph cont
+    gb.push_u32_le(1)
+    gb.push_byte(0x90)
+    // tok 2: [0x90, 0xD7] bridge (closes 1st, opens 2nd Hebrew char)
+    gb.push_u32_le(2)
+    gb.push_byte(0x90)
+    gb.push_byte(0xD7)
+    // tok 3: [0xB8, 0xAD, 0xD7] bridge ([cont, cont, lead])
+    gb.push_u32_le(3)
+    gb.push_byte(0xB8)
+    gb.push_byte(0xAD)
+    gb.push_byte(0xD7)
+    // tok 4: [0x90, 0x41] ([cont, ASCII])
+    gb.push_u32_le(2)
+    gb.push_byte(0x90)
+    gb.push_byte(0x41)
+    let gf = parse_ggml(std.bytes.Bytes.into_vec(move gb))?
+    let t_ascii: u64 = 0
+    let t_he_tail: u64 = 1
+    let t_he_bridge: u64 = 2
+    let t_3b_bridge: u64 = 3
+    let t_cont_ascii: u64 = 4
+    let n_toks = gf.n_vocab_tokens
+    let (cls, fb) = build_utf8_tok_tables(gf)
+    let vb = gf.vocab_bytes
+    let vo = gf.vocab_offsets
+
+    // 1. Mid-Hebrew state: chooses [0x90, 0xD7] bridge token, then completes 2nd Hebrew char
+    let l_mid = make_test_logits(51865, -10.0)
+    l_mid[toks.eot] = 100.0
+    l_mid[t_he_bridge] = 40.0
+    l_mid[t_he_tail] = 5.0
+    let p1 = select_next_token_guarded_fast(
+        mut l_mid, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, sh1, vb, vo, n_toks, cls, fb,
+    )
+    assert(p1 == t_he_bridge)
+    let st_after_bridge = utf8_advance_token(sh1, vb, vo, n_toks, p1)
+    assert(st_after_bridge.need_cont == 1 && st_after_bridge.lo == 0x80 && st_after_bridge.hi == 0xBF)
+
+    let l_mid2 = make_test_logits(51865, -10.0)
+    l_mid2[t_he_tail] = 3.0
+    let p2 = select_next_token_guarded_fast(
+        mut l_mid2, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, st_after_bridge, vb, vo, n_toks, cls, fb,
+    )
+    assert(p2 == t_he_tail)
+    assert(utf8_advance_token(st_after_bridge, vb, vo, n_toks, p2).need_cont == 0)
+
+    // 2. Clean boundary: rejects [0x90, 0xD7], [0xB8, 0xAD, 0xD7], and [0x90, 0x41]
+    let l_clean = make_test_logits(51865, -10.0)
+    l_clean[t_he_bridge] = 90.0
+    l_clean[t_3b_bridge] = 85.0
+    l_clean[t_cont_ascii] = 80.0
+    l_clean[t_ascii] = 5.0
+    let pc = select_next_token_guarded_fast(
+        mut l_clean, toks, 2, toks.beg, 51865, false, false, true, false, 1000,
+        true, clean, vb, vo, n_toks, cls, fb,
+    )
+    assert(pc == t_ascii)
+
+    // 3. utf8_valid_prefix_len rejects overlong E0 80 80, surrogate ED A0 80, F0 80 80 80, F4 90 80 80
+    let ov_e0: Vec<u8> = [0x41, 0xE0, 0x80, 0x80]
+    assert(utf8_valid_prefix_len(ov_e0) == 1)
+    let sur_ed: Vec<u8> = [0x41, 0xED, 0xA0, 0x80]
+    assert(utf8_valid_prefix_len(sur_ed) == 1)
+    let ov_f0: Vec<u8> = [0x41, 0xF0, 0x80, 0x80, 0x80]
+    assert(utf8_valid_prefix_len(ov_f0) == 1)
+    let hi_f4: Vec<u8> = [0x41, 0xF4, 0x90, 0x80, 0x80]
+    assert(utf8_valid_prefix_len(hi_f4) == 1)
+}
+
+test "model_suppression_50256_chunk_start_blank_and_max_init_ts" {
+    let toks = resolve_special_tokens(51865)
+
+    // 1. Empty token 50256 masked even when logit is +100.0 and suppress_non_speech == false
+    for ph in [1u64, 2, 3] {
+        let l = make_logits(51865)
+        l[50256] = 100.0
+        l[300] = 5.0
+        let picked = select_next_token(mut l, toks, ph, toks.beg, 51865, false, false, false, false, 1000)
+        assert(picked == 300)
+    }
+
+    // 2. suppress_blank chunk-start only (is_first_text = !saw_any_segment && pending.len() == 0):
+    //    On segment 1 start (is_first_text = true), blank 220 & eot are suppressed;
+    //    on segment 2+ start (is_first_text = false), blank 220 & eot are NOT suppressed!
+    let l_seg1 = make_logits(51865)
+    l_seg1[WHISPER_BLANK_TOKEN_ID] = 50.0
+    l_seg1[toks.eot] = 60.0
+    l_seg1[424] = 5.0
+    assert(select_next_token(mut l_seg1, toks, 1, toks.beg, 51865, false, true, true, false, 1000) == 424)
+
+    let l_seg2 = make_logits(51865)
+    l_seg2[WHISPER_BLANK_TOKEN_ID] = 50.0
+    l_seg2[424] = 5.0
+    assert(select_next_token(mut l_seg2, toks, 1, toks.beg, 51865, true, false, true, false, 1000) == WHISPER_BLANK_TOKEN_ID)
+
+    // 3. max_initial_timestamp_ms = std.u64.MAX does NOT overflow and permits full range
+    let l_max = make_logits(51865)
+    l_max[toks.beg + 1500] = 50.0
+    l_max[toks.beg] = 5.0
+    assert(select_next_token(mut l_max, toks, 0, toks.beg, 51865, false, false, true, false, std.u64.MAX) == toks.beg + 1500)
+
+    // 4. max_initial_timestamp_ms = 10 caps initial timestamp to beg + 0 = beg (blocks beg + 1 = 20ms)
+    let l_10 = make_logits(51865)
+    l_10[toks.beg + 1] = 80.0
+    l_10[toks.beg] = 5.0
+    assert(select_next_token(mut l_10, toks, 0, toks.beg, 51865, false, false, true, false, 10) == toks.beg)
+}
+
+test "model_finalize_chunk_seekback_and_stall_guard" {
+    let mb = std.bytes.Bytes.new()
+    mb.push_u32_le(GGML_MAGIC)
+    push_i32_le(mut mb, 51865)
+    push_i32_le(mut mb, 4)
+    push_i32_le(mut mb, 32)
+    push_i32_le(mut mb, 1)
+    push_i32_le(mut mb, 1)
+    push_i32_le(mut mb, 16)
+    push_i32_le(mut mb, 32)
+    push_i32_le(mut mb, 1)
+    push_i32_le(mut mb, 1)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 0)
+    push_i32_le(mut mb, 2)
+    push_i32_le(mut mb, 2)
+    for _ in 0..4 { push_f32_le(mut mb, 0.25) }
+    push_i32_le(mut mb, 1)
+    mb.push_u32_le(2)
+    mb.push_str("hi")
+    let mf = parse_ggml(std.bytes.Bytes.into_vec(move mb))?
+    let dummy_ti = TensorInfo {
+        offset: 0,
+        nbytes: 0,
+        ftype: GGML_TYPE_F32,
+        n_dims: 1,
+        ne0: 1,
+        ne1: 1,
+        ne2: 1,
+        ne3: 1,
+    }
+    let model = WhisperModel {
+        file: move mf,
+        tokens: resolve_special_tokens(51865),
+        e_conv1_w: dummy_ti,
+        e_conv1_b: Vec.new<f32>(),
+        e_conv2_w: dummy_ti,
+        e_conv2_b: Vec.new<f32>(),
+        e_pos_emb: Vec.new<f32>(),
+        e_layers: Vec.new<EncoderLayer>(),
+        e_ln_post_w: Vec.new<f32>(),
+        e_ln_post_b: Vec.new<f32>(),
+        d_tok_emb_w: dummy_ti,
+        d_pos_emb: Vec.new<f32>(),
+        d_layers: Vec.new<DecoderLayer>(),
+        d_ln_w: Vec.new<f32>(),
+        d_ln_b: Vec.new<f32>(),
+    }
+    let opts = TranscribeOptions.default()
+    let toks = model.tokens
+
+    // 1. Seekback with existing segment (last_ts = 5000ms => 80000 samples): drops unclosed pending_tokens
+    let segs1: Vec<Segment> = [Segment { start_ms: 0, end_ms: 5000, text: "hello" }]
+    let pending1: Vec<u64> = [0, 0]
+    let d1 = finalize_chunk_decode(model, opts, "en", 0, CHUNK_SAMPLES, move segs1, pending1, 5000, toks.beg + 250)
+    assert(d1.advance_samples == 80000)
+    assert(d1.segments.len() == 1)
+    assert(d1.segments[0].text == "hello")
+
+    // 2. 20ms stall guard (segments.len() == 0 && last_ts_ms == 20 <= 1000): advances full chunk & flushes pending
+    let segs2 = Vec.new<Segment>()
+    let pending2: Vec<u64> = [0]
+    let d2 = finalize_chunk_decode(model, opts, "en", 0, CHUNK_SAMPLES, move segs2, pending2, 0, toks.beg + 1)
+    assert(d2.advance_samples == CHUNK_SAMPLES)
+    assert(d2.segments.len() == 1)
+    assert(d2.segments[0].text == "hi")
+
+    // 3. 20ms short-segment stall guard (segments.len() == 1 && last_ts_ms == 20 <= 1000): advances full chunk
+    let segs3: Vec<Segment> = [Segment { start_ms: 0, end_ms: 20, text: "a" }]
+    let pending3: Vec<u64> = [0]
+    let d3 = finalize_chunk_decode(model, opts, "en", 0, CHUNK_SAMPLES, move segs3, pending3, 20, toks.beg + 1)
+    assert(d3.advance_samples == CHUNK_SAMPLES)
+    assert(d3.segments.len() == 2)
+
+    // 4. Boundary last_ts_ms == 1000 (beg + 50): advances full chunk whether segments.len() == 0 or 1
+    let segs4 = Vec.new<Segment>()
+    let pending4: Vec<u64> = [0]
+    let d4 = finalize_chunk_decode(model, opts, "en", 0, CHUNK_SAMPLES, move segs4, pending4, 0, toks.beg + 50)
+    assert(d4.advance_samples == CHUNK_SAMPLES)
+    assert(d4.segments.len() == 1)
+
+    let segs5: Vec<Segment> = [Segment { start_ms: 0, end_ms: 1000, text: "one" }]
+    let pending5: Vec<u64> = [0]
+    let d5 = finalize_chunk_decode(model, opts, "en", 0, CHUNK_SAMPLES, move segs5, pending5, 1000, toks.beg + 50)
+    assert(d5.advance_samples == CHUNK_SAMPLES)
+    assert(d5.segments.len() == 2)
+}
+
+test "model_join_segments_text_and_langs_iso_aliases" {
+    let segs: Vec<Segment> = [
+        Segment { start_ms: 0, end_ms: 1000, text: "A" },
+        Segment { start_ms: 1000, end_ms: 2000, text: "B" },
+    ]
+    // Spaceless scripts join without spaces
+    for code in ["zh", "cmn", "yue", "ja", "th", "lo", "km", "my", "bo"] {
+        assert(join_segments_text(segs, code) == "AB")
+    }
+    // Space-separated scripts join with a single ASCII space
+    for code in ["en", "he", "ar", "ru"] {
+        assert(join_segments_text(segs, code) == "A B")
+    }
+
+    // Legacy / alternate ISO language aliases
+    assert(lang_id("iw") == lang_id("he"))
+    assert(lang_id("jv") == lang_id("jw"))
+    assert(lang_id("fil") == lang_id("tl"))
+    assert(lang_id("nb") == lang_id("no"))
+    assert(lang_id("in") == lang_id("id"))
+    assert(lang_id("cmn") == lang_id("zh"))
+    assert(lang_name("iw") == .Some("hebrew"))
+    assert(lang_name("cmn") == .Some("chinese"))
+}
+
+test "e2e_synthetic_51865_load_transcribe_seq_par_and_phnz" {
+    let raw = build_synthetic_whisper_51865_ggml()
+    assert(raw.len() > 900000 && raw.len() < 2000000)
+
+    // Verify load_model on raw AND auto-decompressing .phnz container
+    let phnz = compress_model(raw)
+    assert(is_compressed_model(phnz))
+    let m_raw = load_model(move raw)?
+    let m_phnz = load_model(move phnz)?
+    assert(m_raw.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+    assert(m_phnz.d_tok_emb_w.ftype == GGML_TYPE_Q4_0)
+
+    // 1. Short tonal PCM with timestamps: true and timestamps: false — seq == par!
+    let pcm = Vec.with_capacity<f32>(1600)
+    for i in 0..1600 {
+        pcm.push(0.2 * std.f32.sin(0.1 * i.to_f32()))
+    }
+    for use_ts in [true, false] {
+        let opts = TranscribeOptions {
+            lang: "en",
+            translate_to_en: false,
+            timestamps: use_ts,
+            max_tokens: 4,
+            audio_ctx: 0,
+            dynamic_audio_ctx: false,
+        }
+        let r_seq = transcribe(m_raw, pcm, opts)?
+        let r_par = provide { std.tasks.PoolTasks } {
+            transcribe_par(m_phnz, pcm, opts)?
+        }
+        assert(r_seq.detected_lang == r_par.detected_lang)
+        assert(r_seq.text == r_par.text)
+        assert(!r_seq.text.contains("\u{FFFD}"))
+        assert(r_seq.segments.len() == r_par.segments.len())
+        for i in 0..r_seq.segments.len() {
+            assert(r_seq.segments[i].start_ms == r_par.segments[i].start_ms)
+            assert(r_seq.segments[i].end_ms == r_par.segments[i].end_ms)
+            assert(r_seq.segments[i].text == r_par.segments[i].text)
+        }
+    }
+
+    // 2. Empty PCM and NaN/Inf PCM complete cleanly without error or panic
+    let opts_min = TranscribeOptions {
+        lang: "en",
+        translate_to_en: false,
+        timestamps: true,
+        max_tokens: 2,
+        audio_ctx: 0,
+        dynamic_audio_ctx: false,
+    }
+    let empty_pcm: Vec<f32> = []
+    let r_empty_seq = transcribe(m_raw, empty_pcm, opts_min)?
+    let r_empty_par = provide { std.tasks.PoolTasks } {
+        transcribe_par(m_raw, empty_pcm, opts_min)?
+    }
+    assert(r_empty_seq.text == r_empty_par.text)
+
+    let zero: f32 = 0.0
+    let one: f32 = 1.0
+    let bad_pcm: Vec<f32> = [zero / zero, one / zero, -one / zero, 1.0e25, -1.0e25]
+    let r_bad_seq = transcribe(m_raw, bad_pcm, opts_min)?
+    let r_bad_par = provide { std.tasks.PoolTasks } {
+        transcribe_par(m_raw, bad_pcm, opts_min)?
+    }
+    assert(r_bad_seq.text == r_bad_par.text)
+    assert(r_bad_seq.segments.len() == r_bad_par.segments.len())
+    assert(!r_bad_seq.text.contains("\u{FFFD}"))
+
+    // 3. Auto language detection run — seq == par and valid non-replacement text
+    let opts_auto = TranscribeOptions {
+        lang: "auto",
+        translate_to_en: false,
+        timestamps: true,
+        max_tokens: 4,
+        audio_ctx: 0,
+        dynamic_audio_ctx: false,
+    }
+    let r_auto_seq = transcribe(m_raw, pcm, opts_auto)?
+    let r_auto_par = provide { std.tasks.PoolTasks } {
+        transcribe_par(m_phnz, pcm, opts_auto)?
+    }
+    assert(r_auto_seq.detected_lang == r_auto_par.detected_lang)
+    assert(r_auto_seq.text == r_auto_par.text)
+    assert(r_auto_seq.segments.len() == r_auto_par.segments.len())
+    assert(!r_auto_seq.text.contains("\u{FFFD}"))
+
+    // 4. Pure digital zero silence returns empty text immediately with default no_speech_threshold=0.6
+    let sil = Vec.with_capacity<f32>(16000)
+    for _ in 0..16000 {
+        sil.push(0.0)
+    }
+    let r_sil_seq = transcribe(m_raw, sil, opts_auto)?
+    let r_sil_par = provide { std.tasks.PoolTasks } {
+        transcribe_par(m_phnz, sil, opts_auto)?
+    }
+    assert(r_sil_seq.text == "")
+    assert(r_sil_par.text == "")
+    assert(r_sil_seq.segments.len() == 0)
+    assert(r_sil_par.segments.len() == 0)
+}
+
+test "model_softmax_prob_and_token_logprob" {
+    let logits: Vec<f32> = [0.0, 0.0, 10.0]
+    let p2 = softmax_prob_at(logits, 2)
+    assert(p2 > 0.999)
+    let p0 = softmax_prob_at(logits, 0)
+    assert(p0 < 0.001)
+    assert(softmax_prob_at(logits, 99) == 0.0)
+
+    let lp2 = token_logprob(logits, 2)
+    assert(lp2 > -0.001 && lp2 <= 0.0)
+    let lp0 = token_logprob(logits, 0)
+    assert(lp0 < -9.9 && lp0 > -10.1)
+    assert(token_logprob(logits, 99) == -100.0)
+}
+
+test "phase0_logsumexp_prevents_premature_eot" {
+    let toks = resolve_special_tokens(51865)
+    // EOT has logit 5.0, while 10 continuation timestamps each have logit 4.0:
+    // individually 4.0 < 5.0, but summed logsumexp = 4.0 + ln(10) = 6.30 > 5.0 -> must pick best timestamp, NOT eot!
+    let logits = make_logits(51865)
+    logits[toks.eot] = 5.0
+    for k in 150..160 {
+        logits[toks.beg + k] = 4.0
+    }
+    logits[toks.beg + 155] = 4.2
+    let picked = select_next_token(mut logits, toks, 0, toks.beg + 150, 51865, true, false, true, true, 1000)
+    assert(picked == toks.beg + 155)
+
+    // When EOT clearly beats summed timestamp mass (logit 9.0 > 6.3), EOT must win
+    let logits_eot = make_logits(51865)
+    logits_eot[toks.eot] = 9.0
+    for k in 150..160 {
+        logits_eot[toks.beg + k] = 4.0
+    }
+    let picked_eot = select_next_token(mut logits_eot, toks, 0, toks.beg + 150, 51865, true, false, true, true, 1000)
+    assert(picked_eot == toks.eot)
+}
+
+test "cross_segment_loop_and_boundary_dedup" {
+    let segs = Vec.new<Segment>()
+    segs.push(Segment { start_ms: 0, end_ms: 3000, text: "Wir haben keine Standards." })
+    segs.push(Segment { start_ms: 3000, end_ms: 6000, text: "Und das ist das, was wir hier haben." })
+    // Exact >=18-byte clause repeat -> caught immediately
+    assert(segment_is_loop(segs, "Und das ist das, was wir hier haben."))
+    // Different text -> allowed
+    assert(!segment_is_loop(segs, "Ein neuer Satz."))
+    // 2-segment A-B-A-B cycle -> caught on 4th
+    segs.push(Segment { start_ms: 6000, end_ms: 9000, text: "Wir haben keine Standards." })
+    assert(segment_is_loop(segs, "Und das ist das, was wir hier haben."))
+
+    // Short (<18 byte) repeat allowed once (2x), caught on 3x consecutive
+    let short_segs = Vec.new<Segment>()
+    short_segs.push(Segment { start_ms: 0, end_ms: 1000, text: "Thank you." })
+    assert(!segment_is_loop(short_segs, "Thank you."))
+    short_segs.push(Segment { start_ms: 1000, end_ms: 2000, text: "Thank you." })
+    assert(segment_is_loop(short_segs, "Thank you."))
+
+    // Cross-chunk seekback boundary dedup skips exact >=18-byte duplicate at index 0
+    let all_s = Vec.new<Segment>()
+    all_s.push(Segment { start_ms: 0, end_ms: 29000, text: "The hospital has followed a protocol for infection control." })
+    let next_chunk = Vec.new<Segment>()
+    next_chunk.push(Segment { start_ms: 29000, end_ms: 35000, text: "The hospital has followed a protocol for infection control." })
+    next_chunk.push(Segment { start_ms: 35000, end_ms: 42000, text: "The office said there were no damages." })
+    append_chunk_segments(mut all_s, next_chunk)
+    assert(all_s.len() == 2)
+    assert(all_s[1].text == "The office said there were no damages.")
+}
+
+test "finalize_seekback_anchors_to_last_closed_segment" {
+    let raw = build_synthetic_whisper_51865_ggml()
+    let model = load_model(move raw)?
+    let opts = TranscribeOptions.default()
+    let toks = model.tokens
+    let segs = Vec.new<Segment>()
+    segs.push(Segment { start_ms: 26000, end_ms: 33000, text: "closed segment" })
+    let pending: Vec<u64> = [0]
+    // Passing last_closed_ts_tok = 7000 ms (toks.beg + 350) seeks back to 7000 ms and drops unclosed pending tokens
+    let dec = finalize_chunk_decode(
+        model,
+        opts,
+        "en",
+        26000,
+        CHUNK_SAMPLES,
+        move segs,
+        pending,
+        54000,
+        toks.beg + 350,
+    )
+    assert(dec.advance_samples == (7000 * SAMPLE_RATE) / 1000)
+    assert(dec.segments.len() == 1)
+    assert(dec.segments[0].end_ms == 33000)
+}
+
+test "detect_loop_catches_12tok_clause_and_80tok_multibyte_sentence" {
+    // 1. 13-token intra-segment clause repeat (models vp_it_44 failure pattern)
+    let clause = Vec.new<u64>()
+    for _ in 0..2 {
+        for k in 0..13 {
+            clause.push(1000 + k)
+        }
+    }
+    assert(detect_loop(clause) == 13)
+
+    // 2. 80-token multi-byte Indic/Devanagari sentence repeat (models hi_noisy50_15 >64-token loop)
+    let long_sent = Vec.new<u64>()
+    for _ in 0..2 {
+        for k in 0..80 {
+            long_sent.push(2000 + k)
+        }
+    }
+    assert(detect_loop(long_sent) == 80)
+
+    // 3. Non-repeating 160-token sequence must not false-trigger
+    let clean = Vec.new<u64>()
+    for k in 0..160 {
+        clean.push(3000 + k)
+    }
+    assert(detect_loop(clean) == 0)
+}
+
+/// A synthetic model with room to decode, as an English-only one whose special tokens fit in its vocabulary.
+priv fn synthetic_speech_model() -> WhisperModel fails { Error } {
+    let model = load_model(build_synthetic_whisper_51865_custom(51864, 32, 1, 32, 1, 32, 32))?
+    model.file.n_vocab_tokens = 2
+    model.file.vocab_offsets = [0, 2, 3]
+    model.tokens = SpecialTokens {
+        is_multilingual: false,
+        num_languages: 1,
+        eot: 2,
+        sot: 3,
+        translate: 4,
+        transcribe: 5,
+        solm: 6,
+        prev: 7,
+        nosp: 8,
+        not: 9,
+        beg: 10,
+    }
+    model
+}
+
+priv fn synthetic_tone(samples: u64) -> Vec<f32> {
+    let pcm = Vec.with_capacity<f32>(samples)
+    for i in 0..samples { pcm.push(((i % 37).to_f32() - 18.0) * 0.02) }
+    pcm
+}
+
+priv fn same_result(a: TranscribeResult, b: TranscribeResult) -> bool {
+    if a.text != b.text || a.detected_lang != b.detected_lang || a.segments.len() != b.segments.len() { return false }
+    for i in 0..a.segments.len() {
+        if a.segments[i].start_ms != b.segments[i].start_ms || a.segments[i].end_ms != b.segments[i].end_ms { return false }
+        if a.segments[i].text != b.segments[i].text { return false }
+    }
+    true
+}
+
+test "encode_audio_once_and_decode_many_matches_transcribe" {
+    let model = synthetic_speech_model()?
+    let pcm = synthetic_tone(16000)
+    let timed = TranscribeOptions.default()
+    timed.max_tokens = 12
+    let plain = TranscribeOptions.default()
+    plain.max_tokens = 5
+    plain.timestamps = false
+
+    let audio = encode_audio(model, pcm, timed)
+    let first = decode_audio(model, audio, timed)?
+    assert(!first.text.is_empty())
+    assert(same_result(first, transcribe(model, pcm, timed)?))
+    assert(same_result(decode_audio(model, audio, plain)?, transcribe(model, pcm, plain)?))
+    // Decoding leaves the encoded audio as it was.
+    assert(same_result(decode_audio(model, audio, timed)?, first))
+
+    provide { std.tasks.PoolTasks } {
+        let audio_par = encode_audio_par(model, pcm, timed)
+        assert(same_result(decode_audio_par(model, audio_par, timed)?, transcribe_par(model, pcm, timed)?))
+        assert(same_result(decode_audio_par(model, audio_par, plain)?, transcribe_par(model, pcm, plain)?))
+    }
+}
+
+test "initial_prompt_tokens_take_longest_pieces_and_keep_the_end" {
+    let model = load_model(build_synthetic_whisper_51865_custom(51864, 4, 1, 12, 1, 4, 12))?
+    model.file.n_vocab_tokens = 2
+    model.file.vocab_offsets = [0, 2, 3]
+    assert(prompt_tokens(model, "").is_empty())
+    assert(prompt_tokens(model, " \n").is_empty())
+    assert(prompt_tokens(model, "hi!hi") == [0, 1, 0])
+    // This vocabulary has just "hi" and "!": the rest is left out.
+    assert(prompt_tokens(model, "¿hi, hñ!") == [0, 1])
+    // At most 12 / 2 - 1, and the last ones.
+    assert(prompt_tokens(model, "hihihi!!!!") == [0, 1, 1, 1, 1])
+}
+
+test "initial_prompt_tokens_write_any_text" {
+    let model = load_model(build_synthetic_whisper_51865_custom(51864, 4, 1, 128, 1, 4, 128))?
+    // As in a real vocabulary: every byte, and some longer pieces, also with half a letter.
+    let pieces: Vec<Vec<u8>> = []
+    for b in 0..256 { pieces.push([b.to_u8()]) }
+    for longer in [" h", " hola", "ola", "ñ", "語"] { pieces.push(std.bytes.of_str(longer)) }
+    pieces.push([0xe6, 0x97])
+    model.tokens.eot = pieces.len()
+    model.file.n_vocab_tokens = pieces.len()
+    model.file.vocab_bytes.clear()
+    model.file.vocab_offsets = [0]
+    for piece in pieces {
+        model.file.vocab_bytes.push_bytes(piece)
+        model.file.vocab_offsets.push(model.file.vocab_bytes.len())
+    }
+    for text in ["hola, ñu", "日本語 ¿qué?", "h\0i 🎤"] {
+        assert(detokenize(model, prompt_tokens(model, text)) == " $text")
+    }
+    assert(prompt_tokens(model, "hola") == [257])
+    assert(prompt_tokens(model, "日語") == [0x20, 261, 0xa5, 260])
+}
+
+test "initial_prompt_goes_before_what_is_decoded" {
+    let model = synthetic_speech_model()?
+    // Positions weigh enough here for what is decoded to depend on what goes before.
+    for i in 0..model.d_pos_emb.len() { model.d_pos_emb[i] = model.d_pos_emb[i] * 8.0 * (1.0 + (i / 32).to_f32()) }
+    let pcm = synthetic_tone(16000)
+    let opts = TranscribeOptions.default()
+    opts.timestamps = false
+    let audio = encode_audio(model, pcm, opts)
+    let bare = decode_audio(model, audio, opts)?
+    opts.initial_prompt = "  "
+    assert(same_result(decode_audio(model, audio, opts)?, bare))
+    // The last one fills its half of the context.
+    for prompt in ["hi!hi!hi!", "hi!".repeat(40)] {
+        opts.initial_prompt = prompt.clone()
+        let prompted = decode_audio(model, audio, opts)?
+        assert(prompt.len() > 9 || prompted.text != bare.text)
+        assert(same_result(prompted, transcribe(model, pcm, opts)?))
+        provide { std.tasks.PoolTasks } {
+            assert(same_result(decode_audio_par(model, encode_audio_par(model, pcm, opts), opts)?, transcribe_par(model, pcm, opts)?))
+        }
+    }
+}
+
+test "encode_decode_audio_hardening_empty_silence_and_shape_mismatch" {
+    let model = synthetic_speech_model()?
+    let opts = TranscribeOptions.default()
+    opts.max_tokens = 8
+
+    // 1. Empty audio returns empty TranscribeResult without running encoder
+    let empty_pcm: Vec<f32> = []
+    let empty_enc = encode_audio(model, empty_pcm, opts)
+    let empty_res = decode_audio(model, empty_enc, opts)?
+    assert(empty_res.text == "")
+    assert(empty_res.segments.is_empty())
+
+    // 2. Digital silence matches transcribe() short-circuit when no_speech_threshold is active
+    let silent = Vec.filled<f32>(16000, 0.0)
+    let sil_enc = encode_audio(model, silent, opts)
+    let sil_res = decode_audio(model, sil_enc, opts)?
+    assert(sil_res.text == "")
+    assert(same_result(sil_res, transcribe(model, silent, opts)?))
+
+    // 3. Decoding with a different model shape fails cleanly with Error.InvalidShape
+    let other = synthetic_speech_model()?
+    other.file.hparams.n_text_state = model.file.hparams.n_text_state + 16
+    let tone = synthetic_tone(8000)
+    let tone_enc = encode_audio(model, tone, opts)
+    let mismatched = try decode_audio(other, tone_enc, opts)
+    assert(mismatched is .Err(.InvalidShape { .. }))
+
+    provide { std.tasks.PoolTasks } {
+        let par_empty = decode_audio_par(model, encode_audio_par(model, empty_pcm, opts), opts)?
+        assert(par_empty.text == "")
+        let par_mis = try decode_audio_par(other, tone_enc, opts)
+        assert(par_mis is .Err(.InvalidShape { .. }))
+    }
 }

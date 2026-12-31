@@ -67,6 +67,9 @@ pub fn layer_norm(
     n_rows: u64,
     d: u64,
 ) {
+    if d == 0 {
+        return
+    }
     let inv_d = 1.0 / d.to_f64()
     for r in 0..n_rows {
         let off = r * d
@@ -366,6 +369,204 @@ pub fn matvec_proj(
     }
 }
 
+/// Zero-allocation single-vector quantized linear projection using caller-provided scratch buffers.
+/// `scratch_rot` needs at least `w_info.ne0` elements (for `HNF2_32` / `HNF3_32`);
+/// `scratch_sums` needs at least `w_info.ne0 / 32` elements (for `Q5_1`).
+pub fn matvec_proj_scratch(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    mut scratch_rot: [f32],
+    mut scratch_sums: [f32],
+) {
+    let out_dim = w_info.ne1
+    let k = w_info.ne0
+    if w_info.ftype == GGML_TYPE_Q5_1 {
+        let nb = k / 32
+        if scratch_sums.len() < nb {
+            matvec_proj(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        compute_block32_sums_into(x[0..k], mut scratch_sums[0..nb])
+        let x_sums: [f32] = scratch_sums[0..nb]
+        let rb = row_nbytes(GGML_TYPE_Q5_1, k)
+        for n in 0..out_dim {
+            let s = dot_row_q5_1_xsum(data, w_info.offset + n * rb, k, x, x_sums)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    if w_info.ftype == FTYPE_HNF2_32 {
+        if scratch_rot.len() < k {
+            matvec_proj(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        fwht32_into(x[0..k], mut scratch_rot[0..k])
+        let x_rot: [f32] = scratch_rot[0..k]
+        let rb = row_nbytes(FTYPE_HNF2_32, k)
+        for n in 0..out_dim {
+            let s = dot_row_hnf2_32_rot(data, w_info.offset + n * rb, k, x_rot)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    if w_info.ftype == FTYPE_HNF3_32 {
+        if scratch_rot.len() < k {
+            matvec_proj(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        fwht32_into(x[0..k], mut scratch_rot[0..k])
+        let x_rot: [f32] = scratch_rot[0..k]
+        let rb = row_nbytes(FTYPE_HNF3_32, k)
+        for n in 0..out_dim {
+            let s = dot_row_hnf3_32_rot(data, w_info.offset + n * rb, k, x_rot)
+            out[n] = if has_bias { s + bias[n] } else { s }
+        }
+        return
+    }
+    for n in 0..out_dim {
+        let s = dot_row(data, w_info, n, x)
+        out[n] = if has_bias { s + bias[n] } else { s }
+    }
+}
+
+priv fn matvec_par_q5_1_xsum(
+    x: [f32],
+    x_sums: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    chunk_clamped: u64,
+) needs { std.tasks.Tasks } {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let rb = row_nbytes(GGML_TYPE_Q5_1, in_dim)
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+        let n0 = chunk_idx * chunk_clamped
+        let cnt = out_chunk.len()
+        for j in 0..cnt {
+            let n = n0 + j
+            let s = dot_row_q5_1_xsum(data, w_info.offset + n * rb, in_dim, x, x_sums)
+            out_chunk[j] = if has_bias { s + bias[n] } else { s }
+        }
+    }
+}
+
+priv fn matvec_par_hnf2_rot(
+    x_rot: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    chunk_clamped: u64,
+) needs { std.tasks.Tasks } {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let rb = row_nbytes(FTYPE_HNF2_32, in_dim)
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+        let n0 = chunk_idx * chunk_clamped
+        let cnt = out_chunk.len()
+        for j in 0..cnt {
+            let n = n0 + j
+            let s = dot_row_hnf2_32_rot(data, w_info.offset + n * rb, in_dim, x_rot)
+            out_chunk[j] = if has_bias { s + bias[n] } else { s }
+        }
+    }
+}
+
+priv fn matvec_par_hnf3_rot(
+    x_rot: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    chunk_clamped: u64,
+) needs { std.tasks.Tasks } {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let rb = row_nbytes(FTYPE_HNF3_32, in_dim)
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+        let n0 = chunk_idx * chunk_clamped
+        let cnt = out_chunk.len()
+        for j in 0..cnt {
+            let n = n0 + j
+            let s = dot_row_hnf3_32_rot(data, w_info.offset + n * rb, in_dim, x_rot)
+            out_chunk[j] = if has_bias { s + bias[n] } else { s }
+        }
+    }
+}
+
+/// Zero-allocation parallel single-vector quantized linear projection using caller-provided scratch buffers.
+pub fn matvec_proj_par_scratch(
+    x: [f32],
+    data: [u8],
+    w_info: TensorInfo,
+    bias: [f32],
+    has_bias: bool,
+    mut out: [f32],
+    mut scratch_rot: [f32],
+    mut scratch_sums: [f32],
+) needs { std.tasks.Tasks } {
+    let in_dim = w_info.ne0
+    let out_dim = w_info.ne1
+    let w = std.tasks.Tasks.width()
+    if w <= 1 || out_dim < 256 || in_dim * out_dim < 131072 {
+        matvec_proj_scratch(x, data, w_info, bias, has_bias, mut out, mut scratch_rot, mut scratch_sums)
+        return
+    }
+    let target_chunks = w * 4
+    let chunk_n = (out_dim + target_chunks - 1) / target_chunks
+    let chunk_clamped = if chunk_n < 64 { 64 } else { chunk_n }
+
+    if w_info.ftype == GGML_TYPE_Q5_1 {
+        let nb = in_dim / 32
+        if scratch_sums.len() < nb {
+            matvec_proj_par(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        compute_block32_sums_into(x[0..in_dim], mut scratch_sums[0..nb])
+        matvec_par_q5_1_xsum(x, scratch_sums[0..nb], data, w_info, bias, has_bias, mut out, chunk_clamped)
+        return
+    }
+
+    if w_info.ftype == FTYPE_HNF2_32 {
+        if scratch_rot.len() < in_dim {
+            matvec_proj_par(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        fwht32_into(x[0..in_dim], mut scratch_rot[0..in_dim])
+        matvec_par_hnf2_rot(scratch_rot[0..in_dim], data, w_info, bias, has_bias, mut out, chunk_clamped)
+        return
+    }
+
+    if w_info.ftype == FTYPE_HNF3_32 {
+        if scratch_rot.len() < in_dim {
+            matvec_proj_par(x, data, w_info, bias, has_bias, mut out)
+            return
+        }
+        fwht32_into(x[0..in_dim], mut scratch_rot[0..in_dim])
+        matvec_par_hnf3_rot(scratch_rot[0..in_dim], data, w_info, bias, has_bias, mut out, chunk_clamped)
+        return
+    }
+
+    std.tasks.par_for_chunks_mut(mut out[0..out_dim], chunk_clamped) { chunk_idx, mut out_chunk =>
+        let n0 = chunk_idx * chunk_clamped
+        let cnt = out_chunk.len()
+        for j in 0..cnt {
+            let n = n0 + j
+            let s = dot_row(data, w_info, n, x)
+            out_chunk[j] = if has_bias { s + bias[n] } else { s }
+        }
+    }
+}
+
 /// Parallel single-vector quantized linear projection (vocab logits and decoder projections).
 pub fn matvec_proj_par(
     x: [f32],
@@ -499,6 +700,9 @@ priv fn attn_chunk(
     d_head: u64,
     scale: f32,
 ) {
+    if n_ctx == 0 {
+        return
+    }
     let scores = Vec.with_capacity<f32>(n_ctx)
     for _ in 0..n_ctx {
         scores.push(0.0)
@@ -524,6 +728,7 @@ priv fn attn_chunk(
             let q7 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q_h, q_off + 56), sv)
 
             let max_s: f32 = -1.0e30
+            let has_max = false
             for s in 0..n_ctx {
                 let k_off = kv_head_off + s * 64
                 let a0 = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k_h, k_off))
@@ -536,16 +741,16 @@ priv fn attn_chunk(
                 a1 = fma8(q7, std.simd.f32x8.load_slice(k_h, k_off + 56), a1)
                 let dot = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a0, a1))
                 scores[s] = dot
-                if dot > max_s {
+                if std.f32.is_finite(dot) && (!has_max || dot > max_s) {
                     max_s = dot
+                    has_max = true
                 }
             }
 
             let sum_exp: f32 = 0.0
-            let cut = max_s - 18.0
             for s in 0..n_ctx {
                 let sc = scores[s]
-                if sc > cut {
+                if std.f32.is_finite(sc) && sc - max_s > -18.0 {
                     let e = std.f32.exp(sc - max_s)
                     scores[s] = e
                     sum_exp += e
@@ -553,7 +758,7 @@ priv fn attn_chunk(
                     scores[s] = 0.0
                 }
             }
-            let inv_sum = 1.0 / sum_exp
+            let inv_sum: f32 = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
 
             // Keep 8 output f32x8 accumulators in registers; skip negligible attention weights
             let o0 = std.simd.f32x8.splat(0.0)
@@ -600,21 +805,28 @@ priv fn attn_chunk(
         let kv_head_off = h * n_ctx * d_head
 
         let max_s: f32 = -1.0e30
+        let has_max = false
         for s in 0..n_ctx {
             let dot = dot_f32_simd(q_h, q_off, k_h, kv_head_off + s * d_head, d_head) * scale
             scores[s] = dot
-            if dot > max_s {
+            if std.f32.is_finite(dot) && (!has_max || dot > max_s) {
                 max_s = dot
+                has_max = true
             }
         }
 
         let sum_exp: f32 = 0.0
         for s in 0..n_ctx {
-            let e = std.f32.exp(scores[s] - max_s)
-            scores[s] = e
-            sum_exp += e
+            let sc = scores[s]
+            if std.f32.is_finite(sc) {
+                let e = std.f32.exp(sc - max_s)
+                scores[s] = e
+                sum_exp += e
+            } else {
+                scores[s] = 0.0
+            }
         }
-        let inv_sum = 1.0 / sum_exp
+        let inv_sum: f32 = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
         for s in 0..n_ctx {
             scores[s] *= inv_sum
         }
@@ -700,6 +912,12 @@ pub fn single_query_mha(
     mut out: [f32],
 ) {
     let n_state = n_head * d_head
+    if kv_len == 0 {
+        for j in 0..n_state {
+            out[j] = 0.0
+        }
+        return
+    }
     let scale = 1.0 / std.f32.sqrt(d_head.to_f32())
 
     if d_head == 64 {
@@ -716,6 +934,7 @@ pub fn single_query_mha(
             let q7 = std.simd.f32x8.mul(std.simd.f32x8.load_slice(q, h_off + 56), sv)
 
             let max_s: f32 = -1.0e30
+            let has_max = false
             for s in 0..kv_len {
                 let k_off = kv_base + s * n_state + h_off
                 let a0 = std.simd.f32x8.mul(q0, std.simd.f32x8.load_slice(k_cache, k_off))
@@ -728,15 +947,15 @@ pub fn single_query_mha(
                 a1 = fma8(q7, std.simd.f32x8.load_slice(k_cache, k_off + 56), a1)
                 let dot = std.simd.f32x8.reduce_add(std.simd.f32x8.add(a0, a1))
                 scores[s] = dot
-                if dot > max_s {
+                if std.f32.is_finite(dot) && (!has_max || dot > max_s) {
                     max_s = dot
+                    has_max = true
                 }
             }
             let sum_exp: f32 = 0.0
-            let cut = max_s - 18.0
             for s in 0..kv_len {
                 let sc = scores[s]
-                if sc > cut {
+                if std.f32.is_finite(sc) && sc - max_s > -18.0 {
                     let e = std.f32.exp(sc - max_s)
                     scores[s] = e
                     sum_exp += e
@@ -744,7 +963,7 @@ pub fn single_query_mha(
                     scores[s] = 0.0
                 }
             }
-            let inv_sum = 1.0 / sum_exp
+            let inv_sum: f32 = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
             let o0 = std.simd.f32x8.splat(0.0)
             let o1 = std.simd.f32x8.splat(0.0)
             let o2 = std.simd.f32x8.splat(0.0)
@@ -783,21 +1002,28 @@ pub fn single_query_mha(
     for h in 0..n_head {
         let h_off = h * d_head
         let max_s: f32 = -1.0e30
+        let has_max = false
         for s in 0..kv_len {
             let k_off = kv_base + s * n_state + h_off
             let dot = dot_f32_simd(q, h_off, k_cache, k_off, d_head) * scale
             scores[s] = dot
-            if dot > max_s {
+            if std.f32.is_finite(dot) && (!has_max || dot > max_s) {
                 max_s = dot
+                has_max = true
             }
         }
         let sum_exp: f32 = 0.0
         for s in 0..kv_len {
-            let e = std.f32.exp(scores[s] - max_s)
-            scores[s] = e
-            sum_exp += e
+            let sc = scores[s]
+            if std.f32.is_finite(sc) {
+                let e = std.f32.exp(sc - max_s)
+                scores[s] = e
+                sum_exp += e
+            } else {
+                scores[s] = 0.0
+            }
         }
-        let inv_sum = 1.0 / sum_exp
+        let inv_sum: f32 = if sum_exp > 0.0 { 1.0 / sum_exp } else { 0.0 }
         for j in 0..d_head {
             out[h_off + j] = 0.0
         }
