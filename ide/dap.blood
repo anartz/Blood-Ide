@@ -427,6 +427,8 @@ pub struct Talk {
     priv taken: bool = false
     priv outward: bool = false
     priv spent: u64 = 0
+    /// El hilo, la profundidad y la instrucción a la que hay que volver cuando se le pide a gdb salir.
+    priv return_to: Option<(u64, u64, u64)> = .None
     /// Los hilos que quedan por mirar buscando uno que esté en el código del programa, la pila que se
     /// enseña si no lo está ninguno, con su hilo, y si la parada es la pausa que se pidió.
     priv kin: Vec<u64> = []
@@ -717,12 +719,16 @@ pub fn Talk.step(mut t: Talk, how: Step) {
     // Fuera de su código y con algo de él debajo: salir hasta él. En cualquier otro sitio, el paso en sí.
     t.taken = t.inner || t.footing is .None
     t.outward = !t.taken
-    t.send_on(if t.taken { step_word(how) } else { "stepOut" })
+    t.send_on(if t.taken { step_word(how) } else { "stepOut" }, t.seen)
     t.resumed()
 }
 
 /// Hace seguir al programa, y recuerda que el depurador aún tiene que contestar.
-fn Talk.send_on(mut t: Talk, command: str) {
+fn Talk.send_on(mut t: Talk, command: str, at: Option<Halted> = .None) {
+    t.return_to = .None
+    if t.speaks is .Gdb && command == "stepOut" && at is .Some(h) && h.depth > 1 && h.caller != 0 {
+        t.return_to = .Some((t.thread, h.depth - 1, h.caller))
+    }
     t.going = t.seq
     t.body.push_str("{\"threadId\":${t.thread}}")
     t.ask(command, .Go)
@@ -1568,7 +1574,7 @@ const MOST_STRIDES: u64 = 400
 /// ella; de vuelta en la línea en la que empezó un paso que entra, sigue hasta entrar en la siguiente
 /// llamada de esa línea; y un paso que empezó en la biblioteca es el que se pidió solo cuando el programa
 /// vuelve a su propio código, en la línea en la que estaba, porque en otra línea el paso ya ha terminado.
-fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
+fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>, here: Option<Halted>) -> bool {
     let .Some(how) = t.stride else { return false }
     if t.reason.reason != "step" || t.pausing || calls.is_empty() || t.spent >= MOST_STRIDES { return false }
     let now = t.footing_of(calls)
@@ -1605,7 +1611,7 @@ fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>) -> bool {
     }
     t.spent += 1
     t.held = false
-    t.send_on(next)
+    t.send_on(next, here)
     true
 }
 
@@ -1660,7 +1666,14 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
         t.ask("threads", .Kin { stop: t.stop })
         return
     }
-    if t.strides(calls) { return }
+    // GDB 18 puede decir solo «stopped» al volver de una llamada sin información de depuración.
+    // Cuenta como el paso solo si ha caído justo donde esperaba quien la llamó.
+    if t.reason.reason == "stopped" && t.reason.description.is_empty() && t.reason.text.is_empty() &&
+        !t.pausing && t.stride.is_some() && here is .Some(h) && t.return_to == .Some((t.reason.thread, h.depth, h.pc)) {
+        t.reason.reason = "step"
+    }
+    t.return_to = .None
+    if t.strides(calls, here) { return }
     t.seen = move here
     t.tell(calls)
 }
