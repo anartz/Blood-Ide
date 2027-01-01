@@ -26,14 +26,14 @@ const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
 
 /// Una pregunta que espera respuesta y bloquea lo demás.
 @derive(Copy, Eq)
-pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep, Lack, Wide }
+pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep, Lack, Wide, About }
 
 @derive(Copy, Eq)
 pub enum Answer { Cancel, Save, Discard }
 
 /// Para qué se está escribiendo un nombre.
 @derive(Copy, Eq)
-pub enum Act { File, Folder, Project, Rename, Word, Given, Extract }
+pub enum Act { File, Folder, Project, Rename, Copy, Word, Given, Extract }
 
 /// Un nombre que se está escribiendo. `at` es la carpeta donde va algo nuevo, o lo que se va a renombrar: de una palabra
 /// del código, la palabra misma, que está en `spot`; y de los argumentos de un programa, dónde está, y `name` es
@@ -54,6 +54,8 @@ pub enum Msg {
     Close { tab: u64, right: bool }
     CloseActive
     Save
+    /// Todo lo que tiene cambios.
+    SaveAll
     Start(Action)
     Stop
     /// El puntero llegó al texto, lleva un rato sobre un carácter o se ha ido.
@@ -136,6 +138,8 @@ pub enum Msg {
     /// Busca en toda la carpeta, o de nuevo solo en el archivo abierto.
     FindIn { everywhere: bool, swap: bool }
     SearchTick
+    /// Se ha preguntado algo sin que nadie le diga nada a la ventana, como cuando acaba una ejecución.
+    Heed
     /// El aviso ya se ha leído.
     Noted
     /// Deshace el último cambio en muchos archivos, o lo rehace.
@@ -146,6 +150,8 @@ pub enum Msg {
     Panel { hits: bool }
     /// Algo del asistente.
     Aid(Helper)
+    /// Algo de los menús.
+    Roll(Unroll)
     /// Los ajustes: abrirlos y elegir en ellos.
     Tune(Tuning)
     Shell(Tap)
@@ -168,6 +174,8 @@ pub struct App {
     out_top: u64 = 0
     out_follow: bool = true
     ask: Ask = .Nothing
+    /// Si el teclado ya se ha llevado al sí de lo que se pregunta.
+    heeded: bool = false
     /// Por qué no se ha podido empezar algo, mientras se dice.
     lack: Lack = Lack {}
     /// Lo último que se pidió que haya que compilar, y lo que instala lo que eso necesita.
@@ -289,6 +297,11 @@ pub struct App {
     hints: bool = true
     /// Lo que se ordena al guardar.
     tidying: Tidying = .Mine
+    /// El menú que está abierto.
+    rolled: Option<Rolled> = .None
+    /// Las carpetas de otros días, la última primero; y una de ellas que hay que abrir, cosa que hace el bucle principal.
+    before: Vec<str> = []
+    turning: Option<str> = .None
     /// Con los ajustes abiertos, el que está elegido.
     tuning: Option<u64> = .None
 }
@@ -300,7 +313,7 @@ fn App.of_name(app: App) -> bool { if app.search is .Some(s) { app.show_hits && 
 pub fn App.searching(app: App) -> bool { if app.search is .Some(s) { !s.done() } else { false } }
 
 /// Hay una pregunta esperando respuesta.
-fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) || app.tuning is .Some(_) }
+fn App.busy(app: App) -> bool { app.ask != .Nothing || app.naming is .Some(_) || app.doomed is .Some(_) || app.jump is .Some(_) || app.tuning is .Some(_) || app.rolled is .Some(_) }
 
 /// El aviso de foco no llega si el editor acaba de aparecer, así que se da por hecho al pedirlo.
 fn focus_editor(mut app: App, mut cmds: ui.Cmds<Msg>) {
@@ -316,6 +329,11 @@ fn name_field() -> ui.Id { ui.key("root").child("name").child("center").child("m
 
 /// Lo primero de lo que se puede contestar en el panel que pregunta.
 fn yes_button() -> ui.Id { ui.key("root").child("ask").child("center").child("middle").child("panel").child("buttons").child("yes") }
+
+/// Si a lo que se pregunta se le puede decir que sí sin mirarlo dos veces: es guardar, o seguir con lo que se había pedido.
+fn App.safe_to_say_yes(app: App) -> bool {
+    match app.ask { .Close(_) | .Quit => true, .Lack => !app.lack.fits, _ => false }
+}
 
 /// Cambia la carpeta de la izquierda. Los archivos abiertos siguen abiertos.
 pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std.sys.Clock } {
@@ -769,6 +787,7 @@ fn ask_name(mut app: App, act: Act, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs }
         cmds.focus(name_field())
         return
     }
+    if act is .Copy { ask_copy(mut app, mut cmds); return }
     let n = Naming { act, at: on.clone() }
     if act is .Rename {
         // La propia carpeta abierta conserva su nombre.
@@ -790,6 +809,7 @@ fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     if n.act is .Given { finish_given(mut app, move n, mut cmds); return }
     if n.act is .Extract { finish_extract(mut app, move n, mut cmds); return }
     if n.act is .Project { finish_project(mut app, move n, mut cmds); return }
+    if n.act is .Copy { finish_copy(mut app, move n, mut cmds); return }
     if n.act is .Rename {
         // Una pestaña que sigue abierta sobre algo que ya no está acabaría con la misma ruta.
         let to = join(parent(n.at) ?? ".", n.field.value)
@@ -1022,7 +1042,7 @@ fn App.copied(mut app: App, done: bool) {
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     if msg is .Type { .. } | .Do { .. } | .Press { .. } | .FindWhat { .. } | .FindWith(_) | .Aid(.Typed(_)) | .Aid(.Grab { .. }) | .Git(.Write(_)) | .Shell(.Press { .. }) | .Shell(.Send(_)) | .Bug(.TypedEdit(_)) { app.untouched = false }
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
-    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
+    if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .SaveAll | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
     // Tampoco cambia nada de lo que hay detrás.
     if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick { .. } | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     // Lo que se hace en una mitad lleva la escritura a ella.
@@ -1034,9 +1054,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     let now = app.active
     let had = app.docs.len()
     // Tras pulsar un botón con el ratón se sigue escribiendo donde se estaba.
-    let resume = msg is .Save | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Lift(_) | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
+    let resume = msg is .Save | .SaveAll | .Roll(.Close) | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Lift(_) | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
     // O en el terminal, si es donde estaba, salvo que sea algo que se hace en el código.
-    let back = msg is .Save | .Stop | .Seam { .. } | .Lift(_) | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
+    let back = msg is .Save | .SaveAll | .Roll(.Close) | .Stop | .Seam { .. } | .Lift(_) | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
     // Mirar lo que tiene el programa no es ponerse con otra cosa.
     let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_)) | .Aid(.Scroll { .. })
     // Las sugerencias solo siguen mientras se escribe. Que pase el ratón no lo interrumpe.
@@ -1131,6 +1151,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Save => {
             app.notice = ""
             if open { let _ = save_doc(mut app, now, false) }
+        }
+        .SaveAll => {
+            app.notice = ""
+            let _ = save_all(mut app)
         }
         .Start(action) => {
             app.notice = ""
@@ -1322,6 +1346,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             open_find(mut app, swap, mut cmds)
             if everywhere { search_folder(mut app, false) }
         }
+        .Heed => ()
         .SearchTick => {
             let .Some(s) = std.mem.take(mut app.search) else { return }
             let begun = ui.WindowHost.now_ns()
@@ -1381,8 +1406,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Shell(tap) => app.tapped(move tap, mut cmds)
         .Git(deal) => app.dealt(move deal, mut cmds)
         .Lift(h) => { app.below = std.f32.max(h, LEAST_BELOW) }
+        .Roll(what) => on_roll(mut app, move what, mut cmds)
         .Tune(what) => on_tuning(mut app, move what, mut cmds)
         .Quit => {
+            app.rolled = .None
             app.tuning = .None
             app.naming = .None
             app.doomed = .None
@@ -1412,9 +1439,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 .Sweep => { if answer is .Save { sweep_found(mut app) } }
                 .Lack => answer_lack(mut app, answer, mut cmds)
                 .Wide => answer_wide(mut app, answer, mut cmds)
+                .About => { if answer is .Save { app.visit_house(.News) } }
             }
         }
     }
+    // Intro dice que sí a lo que se acaba de preguntar, donde con eso no se pierde nada ni se trae nada al equipo.
+    if app.safe_to_say_yes() { if !std.mem.replace(mut app.heeded, true) { cmds.focus(yes_button()) } } else { app.heeded = false }
     if resume && !app.busy() {
         if app.deck.shown && app.deck.last && back { cmds.focus(shell_view()) } else if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
     }
@@ -1473,6 +1503,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
         if app.naming is .Some(n) { draw_naming(mut v, app.shade, n, app.tree.root, app.lang) }
         draw_jump(app, mut v, area)
         draw_tuning(app, mut v, area)
+        draw_roll(app, mut v, area)
         if app.doomed is .Some(it) { draw_doomed(mut v, app.shade, it, app.tree.root, app.lang) }
         draw_notice(app, mut v)
         draw_tip(app, mut v, cell)
@@ -1594,6 +1625,8 @@ fn label_style(mut v: ui.View<Msg>, hue: Shade, color: u32, size: f32) -> ui.Sty
 
 /// Desde este ancho de la ventana caben las teclas en los botones de arriba, en cualquier idioma y sistema.
 const ROOMY: f32 = 1100.0
+/// Y desde este, también para los botones de lo que ya está en los menús.
+const AMPLE: f32 = 940.0
 
 /// Lo que dice un botón: lo que hace y, si cabe, sus teclas.
 fn with_keys(name: str, keys: str, roomy: bool) -> str { if roomy { "${name}  ${keys}" } else { name.clone() } }
@@ -1603,10 +1636,12 @@ fn draw_bar(app: App, mut v: ui.View<Msg>) {
     let dirty = app.docs.len() > 0 && app.docs[app.active].buf.dirty()
     let l = app.lang
     let shift = if std.os.macos() { "⇧" } else { l.say("Shift+", "Mayús+") }
-    let roomy = v.width() >= ROOMY
-    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
-        if PICKER { ui.kit.button(mut v, "folder", with_keys(l.say("Open folder", "Abrir carpeta"), "${CTRL}O", roomy), idle, app.shade.kit(), .PickFolder) }
-        ui.kit.button(mut v, "save", with_keys(l.say("Save", "Guardar"), "${CTRL}S", roomy), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, app.shade.kit(), .Save)
+    let (roomy, ample) = (v.width() >= ROOMY, v.width() >= AMPLE)
+    v.row("bar", ui.Box { w: .Fill, h: .Fixed { pt: BAR }, gap: 8.0, align: .Center, pad: ui.Insets { left: HEAD_X, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+        let heads = heads_width(mut v, .None, l) - HEAD_GAP
+        // Con uno abierto, se dibujan con él, en el mismo sitio.
+        if app.rolled is .Some(_) { v.spacer("heads", .Fixed { pt: heads }, .Fixed { pt: 1.0 }) } else { v.row("heads", ui.Box { w: .Fixed { pt: heads }, h: .Fill, gap: HEAD_GAP, align: .Center }) { mut v => draw_heads(app, mut v) } }
+        if ample { ui.kit.button(mut v, "save", with_keys(l.say("Save", "Guardar"), "${CTRL}S", roomy), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: !dirty }, app.shade.kit(), .Save) }
         v.spacer("gap", .Fixed { pt: 8.0 }, .Fixed { pt: 1.0 })
         if app.debugging() { draw_drive(app, mut v, roomy) } else {
             ui.kit.button(mut v, "check", with_keys(l.say("Check", "Comprobar"), "F7", roomy), idle, app.shade.kit(), .Start(.Check))
@@ -1619,7 +1654,7 @@ fn draw_bar(app: App, mut v: ui.View<Msg>) {
         // Cerrado, no se vería lo que está esperando.
         let asks = !app.parley.open && app.parley.pleas.len() > 0
         ui.kit.button(mut v, "talk", if asks { l.say("The assistant asks", "El asistente pregunta") } else { l.say("Assistant", "Asistente") }, ui.kit.ButtonStyle { kind: if asks { .Primary } else { .Secondary }, size: .Sm }, app.shade.kit(), .Aid(.Toggle))
-        ui.kit.button(mut v, "settings", l.say("Settings", "Ajustes"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.busy() }, app.shade.kit(), .Tune(.Open))
+        if ample { ui.kit.button(mut v, "settings", l.say("Settings", "Ajustes"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.busy() }, app.shade.kit(), .Tune(.Open)) }
     }
 }
 
@@ -1675,7 +1710,7 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
                     else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
                     else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
                     else { "${f.hits.len()}" }
-                v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
+                v.text_box("count", count, .Fixed { pt: if f.everywhere { if app.search is .Some(s) && s.unread > 0 { 200.0 } else { 150.0 } } else { 92.0 } }, .Hug, quiet)
                 tool(mut v, app.shade, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere, swap: f.swap })
                 tool(mut v, app.shade, "exact", "Aa", f.exact, .FindExact { area })
                 tool(mut v, app.shade, "up", "↑", false, .FindStep { down: false, area })
@@ -1698,6 +1733,7 @@ fn draw_naming(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         .File => l.say("New file", "Archivo nuevo")
         .Folder => l.say("New folder", "Carpeta nueva")
         .Project => l.say("New project", "Proyecto nuevo")
+        .Copy => l.say("Save ${n.name} with another name", "Guardar ${n.name} con otro nombre")
         .Rename => l.say("Rename ${relative(root, n.at)}", "Renombrar ${relative(root, n.at)}")
         .Word => l.say("Change `${n.at}` in the whole project", "Cambiar `${n.at}` en todo el proyecto")
         .Given => l.say("Arguments of ${n.name}", "Argumentos de ${n.name}")
@@ -1716,6 +1752,10 @@ fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("where", l.say("A folder with that name, with a small program that works, in ${n.at}", "Una carpeta con ese nombre, con un programa pequeño que ya funciona, en ${n.at}"), st)
     }
+    if n.act is .Copy {
+        let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
+        v.text("where", l.say("In ${short(n.at)}. To put it in a folder of it, write the folder too: ${example_of(n.name, l)}", "En ${short(n.at)}. Para ponerlo en una carpeta de dentro, escríbela también: ${example_of(n.name, l)}"), st)
+    }
     if n.act is .Given {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("how", l.say("With spaces between them. What has spaces inside goes between quotes.", "Separados por espacios. Lo que lleve espacios dentro va entre comillas."), st)
@@ -1728,7 +1768,7 @@ fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         v.text("trouble", n.trouble, st)
     }
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .NameDone)
+        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given | .Copy => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .NameDone)
         ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .NameCancel)
     }
 }
@@ -1918,10 +1958,11 @@ fn tally(app: App) -> str {
     if !(s.sought is .Text) { return "" }
     let n = s.hits.len()
     if !s.done() { return l.say("${n} so far…", "${n} hasta ahora…") }
-    if n == 0 { return l.say("Nothing found", "Sin resultados") }
+    let unread = if s.unread > 0 { l.say(", ${s.unread} unread", ", ${s.unread} sin leer") } else { "" }
+    if n == 0 { return "${l.say("Nothing found", "Sin resultados")}${unread}" }
     let more = if s.full { "+" } else { "" }
     let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
-    l.say("${n}${more} in ${files}", "${n}${more} en ${files}")
+    l.say("${n}${more} in ${files}${unread}", "${n}${more} en ${files}${unread}")
 }
 
 /// Cuántas filas caben en un panel así de alto.
@@ -2137,6 +2178,12 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             if app.lack.old { l.say("Bring it up to date", "Ponerlo al día") } else if app.lack.fits { l.say("Install it", "Instalarlo") } else if app.lack.tools { l.say("Understood", "Entendido") } else if app.lack.make { l.say("Begin a program here", "Empezar un programa aquí") } else { l.say("New project", "Proyecto nuevo") },
             if PICKER && !app.lack.tools { l.say("Open another folder", "Abrir otra carpeta") } else { "" },
         )
+        .About => (
+            "Fleam ${VERSION}",
+            l.say("The code editor for Blood, written in Blood. It is free, and its code is open: GPL-3.0-or-later. © 2026 anartz", "El editor de código para Blood, escrito en Blood. Es gratis y su código es abierto: GPL-3.0-or-later. © 2026 anartz"),
+            l.say("See the latest version", "Ver la última versión"),
+            "",
+        )
         .Wide => (
             l.say("The assistant would have all your files", "El asistente tendría todos tus archivos"),
             l.say("The open folder is ${app.tree.root}, with everything of yours: it could read and change any of it. It is better to open only the folder of a project.", "La carpeta abierta es ${app.tree.root}, con todo lo tuyo: podría leer y cambiar cualquier cosa. Es mejor abrir solo la carpeta de un proyecto."),
@@ -2148,23 +2195,28 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             let (what, with) = (shorten(s.what), shorten(app.find.with.value))
             let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
             let places = if s.hits.len() == 1 { l.say("1 place", "1 sitio") } else { l.say("${s.hits.len()} places", "${s.hits.len()} sitios") }
+            let unread = match s.unread {
+                0 => ""
+                1 => l.say(" Something in the folder could not be read, and is left as it is.", " Hay algo en la carpeta que no se ha podido leer, y se queda como está.")
+                n => l.say(" ${n} things in the folder could not be read, and are left as they are.", " Hay ${n} cosas en la carpeta que no se han podido leer, y se quedan como están.")
+            }
             (
                 if with.is_empty() { l.say("Delete `${what}` in the whole folder?", "¿Quitar `${what}` en toda la carpeta?") } else { l.say("Replace `${what}` with `${with}` in the whole folder?", "¿Reemplazar `${what}` por `${with}` en toda la carpeta?") },
-                l.say("It is in ${places}, in ${files}. They are saved, except those that had changes still to be saved. It can be undone.", "Está en ${places}, en ${files}. Se guardan, menos los que ya tenían cambios sin guardar. Se puede deshacer."),
+                l.say("It is in ${places}, in ${files}. They are saved, except those that had changes still to be saved. It can be undone.${unread}", "Está en ${places}, en ${files}. Se guardan, menos los que ya tenían cambios sin guardar. Se puede deshacer.${unread}"),
                 if with.is_empty() { l.say("Delete all", "Quitar todos") } else { l.say("Replace all", "Reemplazar todo") },
                 "",
             )
         }
     }
-    ui.kit.dialog(mut v, "ask", true, title, app.shade.kit(), .Reply(.Cancel)) { mut v => draw_choices(mut v, app.shade, text, yes, no, l) }
+    ui.kit.dialog(mut v, "ask", true, title, app.shade.kit(), .Reply(.Cancel)) { mut v => draw_choices(mut v, app.shade, text, yes, no, if app.ask is .About { l.say("Close", "Cerrar") } else { l.say("Cancel", "Cancelar") }) }
 }
 
-fn draw_choices(mut v: ui.View<Msg>, hue: Shade, text: str, yes: str, no: str, l: Lang) {
+fn draw_choices(mut v: ui.View<Msg>, hue: Shade, text: str, yes: str, no: str, neither: str) {
     let st = label_style(mut v, hue, 0xc8c8ceu32, 13.0)
     v.text("text", text, st)
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
         ui.kit.button(mut v, "yes", yes, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .Reply(.Save))
         if !no.is_empty() { ui.kit.button(mut v, "no", no, ui.kit.ButtonStyle { kind: .Secondary }, hue.kit(), .Reply(.Discard)) }
-        ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .Reply(.Cancel))
+        ui.kit.button(mut v, "cancel", neither, ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .Reply(.Cancel))
     }
 }
