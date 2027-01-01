@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of a program that comes to breakpoints that ask for something to stop.
+namespace ide
+
+/// A conversation with a breakpoint on a line that asks for something, stopped there once the stack is known: what the window has been told.
+fn come_to(mut t: Talk) -> Vec<Report> { stop_at(mut t, "breakpoint", "${a_call(1000, "probe.main", "/p/main.blood", 48, "0x1000")},${a_call(1001, "main", "", 0, "0x900")}") }
+
+/// The debugger says what there is where it has stopped. Returns what the window is told.
+fn say_what(mut t: Talk, vars: str) -> Vec<Report> {
+    let scopes = dap_out(mut t)
+    let out = dap_ok(mut t, seq_of(scopes, "scopes"), "{\"scopes\":[{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":50}]}")
+    let level = dap_out(mut t)
+    out.append_move(dap_ok(mut t, seq_of(level, "variables"), "{\"variables\":[${vars}]}"))
+    out
+}
+
+fn asks_at(line: u64, text: str) -> Vec<Stops> { [Stops { path: "/p/main.blood", lines: [line], whens: [When { line, text: text.clone() }] }] }
+
+test "poised: nobody is told of a stop that is not one, and of one that is, once" {
+    for speaks in [Speaks.Gdb, .Lldb] {
+        let t = started(speaks, launch_of("/b/prog"), asks_at(47, "n > 3"))
+        // While it is being seen, for the window it runs: nothing can be asked of it.
+        assert come_to(mut t).is_empty() && t.weighing()
+        t.go()
+        t.step(.Over)
+        assert !dap_lines(mut t).contains("next")
+        assert come_to(mut t).is_empty() && say_what(mut t, a_var("n", "1", "u64", 0, "")).is_empty() && !t.weighing() && t.status == .Running
+        assert dap_lines(mut t) == "continue {\"threadId\":7}\n" && t.passed == 1
+        assert come_to(mut t).is_empty()
+        let told = say_what(mut t, a_var("n", "4", "u64", 0, ""))
+        assert in_words(told) == "stopped breakpoint at main.blood:47 in probe.main main\n" && t.status == .Stopped && dap_lines(mut t) == ""
+        // What it has can be looked at as always, and it goes on as always.
+        assert open_plain(mut t, calls_in(told)[0], a_var("n", "4", "u64", 0, "")) == "vars n=4:u64\n"
+        t.go()
+        assert dap_lines(mut t) == "continue {\"threadId\":7}\n"
+        // Any other reason to stop is one.
+        assert in_words(stop_at(mut t, "pause", a_call(1, "probe.main", "/p/main.blood", 48, "0x1000"))).contains("stopped pause")
+    }
+}
+
+test "poised: a pause asked for meanwhile is a pause, and what cannot be seen stops it" {
+    let t = started(.Lldb, launch_of("/b/prog"), asks_at(47, "n > 3"))
+    assert come_to(mut t).is_empty()
+    t.pause()
+    assert in_words(say_what(mut t, a_var("n", "1", "u64", 0, ""))) == "stopped pause at main.blood:47 in probe.main main\n" && !t.wants_pause()
+    t.go()
+    assert dap_lines(mut t) == "continue {\"threadId\":7}\n" && in_words(come_to(mut t)) == "running\n"
+    assert in_words(say_what(mut t, a_var("m", "1", "u64", 0, ""))) == "stopped unsure of n > 3: There is no `n` there: only what the function has can be used. at main.blood:47 in probe.main main\n"
+    // It refuses to say anything.
+    t.go()
+    let _ = come_to(mut t)
+    let scopes = seq_of(dap_out(mut t), "scopes")
+    assert in_words(dap_no(mut t, scopes, "no")).contains("stopped unsure of n > 3")
+    // It goes on by itself, or ends, before anything is known: nothing is left behind.
+    t.go()
+    let _ = come_to(mut t)
+    assert dap_event(mut t, "continued", "{\"threadId\":7,\"allThreadsContinued\":true}").is_empty() && !t.weighing() && t.status == .Running
+    let _ = come_to(mut t)
+    assert in_words(dap_event(mut t, "exited", "{\"exitCode\":3}")) == "" && in_words(dap_event(mut t, "terminated", "{}")) == "ended 3\n" && !t.weighing() && t.status == .Over
+}
+
+test "poised: of two breakpoints that end up on a line any will do, and one that asks for nothing is enough" {
+    for (first, second, n, what) in [("n == 1", "n == 2", "1", "stopped"), ("n == 1", "n == 2", "2", "stopped"), ("n == 1", "n == 2", "3", ""), ("n == 1", "", "3", "at once"), ("", "n == 2", "3", "at once")] {
+        let t = Talk.new(.Lldb, launch_of("/b/prog"), .En)
+        let all = Stops { path: "/p/main.blood", lines: [46, 47] }
+        if !first.is_empty() { all.whens.push(When { line: 46, text: first.clone() }) }
+        if !second.is_empty() { all.whens.push(When { line: 47, text: second.clone() }) }
+        t.stops([all])
+        let hello = dap_out(mut t)
+        let _ = dap_ok(mut t, seq_of(hello, "initialize"), ABLE)
+        let _ = dap_event(mut t, "initialized", "{}")
+        let told = dap_out(mut t)
+        // The debugger has them both on the same line.
+        let _ = dap_ok(mut t, seq_of(told, "setBreakpoints"), "{\"breakpoints\":[{\"id\":1,\"verified\":true,\"line\":48},{\"id\":2,\"verified\":true,\"line\":48}]}")
+        let _ = dap_ok(mut t, seq_of(told, "launch"), "{}")
+        let _ = dap_event(mut t, "process", "{\"systemProcessId\":4242}")
+        let now = in_words(come_to(mut t)).contains("stopped breakpoint")
+        let then = !now && in_words(say_what(mut t, a_var("n", n, "u64", 0, ""))).contains("stopped breakpoint")
+        assert (if now { "at once" } else if then { "stopped" } else { "" }) == what
+    }
+}
+
+/// A program that goes round many times and calls a function in each.
+const ROUNDS: str = r#"namespace probe
+
+fn square(n: u64, name: str) -> u64 {
+    let r = n * n
+    r + name.len()
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let total: u64 = 0
+    let i: u64 = 0
+    let list: Vec<u64> = []
+    while i < 40 {
+        total += square(i, "")
+        list.push(total)
+        i += 1
+    }
+    std.sys.Stdio.write_out("${total} ${list.len()}\n")?
+}
+"#
+
+/// Breakpoints at some lines, from zero, with what each asks for.
+fn asking(path: str, all: [(u64, str)]) -> Vec<Stops> {
+    let out = Stops { path: path.clone(), lines: [] }
+    for (line, text) in all {
+        out.lines.push(line)
+        if !text.is_empty() { out.whens.push(When { line, text: text.clone() }) }
+    }
+    [out]
+}
+
+/// Until it stops or ends, and what has been said, without the breakpoints: how many times it has told that it runs, and where it is.
+fn until_told(mut d: Debugger, mut got: Vec<Report>) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    got.clear()
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    let out = ""
+    for line in in_words(got).split("\n") {
+        if line.starts_with("marked") || line.starts_with("say") || line.is_empty() { continue }
+        // What is below the program is for each system to say.
+        let end = std.text.find(line, " in probe") catch { NotFound {} => line.len() }
+        let own = std.text.find_from(line, "probe.main", end) catch { NotFound {} => line.len() }
+        out.push("${line[0..std.num.min<u64>(own + 10, line.len())]}; ")
+    }
+    out
+}
+
+fn with_conditions(mut d: Debugger, path: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    // The first is in the function, when it is given a 7; all those before go unseen.
+    w.same("the first", until_told(mut d, mut got), "running; stopped breakpoint at main.blood:3 in probe.square probe.main; ")
+    w.same("what it was given", var_named(inside(mut d, calls_in(got)[0]), "n").text, "7")
+    // Then where it was called from, once there is enough in total and as many in the list.
+    d.go()
+    w.same("the second", until_told(mut d, mut got), "running; stopped breakpoint at main.blood:14 in probe.main; ")
+    let here = inside(mut d, calls_in(got)[0])
+    w.same("what there is then", "${var_named(here, "total").text} ${var_named(here, "i").text}", "204 8")
+    // A step over the line that calls it is not lost to the breakpoint that is in there and is not to stop.
+    d.mark(asking(path, [(3, "n > 1000"), (12, "")]))
+    d.go()
+    w.same("on the line that calls", until_told(mut d, mut got), "running; stopped breakpoint at main.blood:12 in probe.main; ")
+    d.step(.Over)
+    w.same("a step over it", until_told(mut d, mut got), "running; stopped step at main.blood:13 in probe.main; ")
+    w.same("one step and no more", var_named(inside(mut d, calls_in(got)[0]), "i").text, "9")
+    // But one into it gets there, whatever the breakpoint says.
+    d.go()
+    let _ = until_told(mut d, mut got)
+    d.step(.Into)
+    let into = until_told(mut d, mut got)
+    w.unless("a step into it: ${into}", into.starts_with("running; stopped step at main.blood:2 in probe.square") || into.starts_with("running; stopped step at main.blood:3 in probe.square"))
+    // And one out of it ends where it was called.
+    d.mark(asking(path, [(4, "n > 1000"), (14, "total == 0")]))
+    d.step(.Out)
+    let out = until_told(mut d, mut got)
+    w.unless("a step out of it: ${out}", out == "running; stopped step at main.blood:12 in probe.main; ")
+    w.same("the same round", var_named(inside(mut d, calls_in(got)[0]), "i").text, "10")
+    // A step that comes to one is over, and is a step.
+    d.step(.Over)
+    w.same("the next line", until_told(mut d, mut got), "running; stopped step at main.blood:13 in probe.main; ")
+    d.step(.Over)
+    w.same("a step to one that is not to stop", until_told(mut d, mut got), "running; stopped step at main.blood:14 in probe.main; ")
+    // What cannot be told stops it, and it is said why.
+    d.mark(asking(path, [(14, "list.len() == 15 && list[3] == 14 && totla > 1")]))
+    d.go()
+    w.same("what cannot be told", until_told(mut d, mut got), "running; stopped unsure of list.len() == 15 && list[3] == 14 && totla > 1: There is no `totla` there: only what the function has can be used. at main.blood:14 in probe.main; ")
+    w.same("when it came to it", var_named(inside(mut d, calls_in(got)[0]), "i").text, "14")
+    // None is to stop any more: it ends, and has done what it had to.
+    d.mark(asking(path, [(3, "name == \"x\""), (14, "total == 1 || i == 99")]))
+    d.go()
+    got.clear()
+    let _ = pump(mut d, 60000, mut got) { g => is_done(g) }
+    w.same("to the end", wrote_text(got), "20540 40\n")
+    w.unless("nothing is told of those: ${in_words(got)}", !has_stopped(got) && in_words(got).ends_with("ended 0\n"))
+    w.all
+}
+
+test "debugger: with gdb, breakpoints that ask for something stop only when it is so, and no step is lost" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("rounds")?, ROUNDS)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", asking(path, [(3, "n == 7"), (14, "total > 200 && list.len() > 8")]), false)? else { return }
+        defer Debugger.stop(move d)
+        assert with_conditions(mut d, path) == ""
+    }
+}
+
+test "debugger: with lldb, breakpoints that ask for something stop only when it is so, and no step is lost" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("rounds")?, ROUNDS)?
+        let .Some(d) = session(.Lldb, parent(path) ?? "", asking(path, [(3, "n == 7"), (14, "total > 200 && list.len() > 8")]), false)? else { return }
+        defer Debugger.stop(move d)
+        assert with_conditions(mut d, path) == ""
+    }
+}

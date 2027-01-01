@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Breakpoints that stop only when something is true, such as `total > 100`.
+///
+/// It is worked out here, from the values that the window shows when a program is stopped, and not by the debugger:
+/// `lldb` knows nothing of Blood and would not take it, and `gdb` would read it as if it were C. So it is the same on
+/// every system, and it is known how to say what is wrong with it.
+namespace ide
+
+/// How long one can be, and how many things inside of others there can be in it.
+const MOST_TERM: u64 = 1000
+const MOST_INWARD: u64 = 40
+
+/// What a breakpoint asks to stop: on which line it is, and what it has to be true.
+@derive(Eq)
+pub struct When { line: u64, text: str }
+
+/// What is under a number has not been looked at yet, and is needed to go on.
+pub struct Wanting { ref: u64 }
+
+/// What it is written with. `from` is where it begins.
+@derive(Eq)
+enum Token { Name(str), Whole(u64), Real(f64), Text(str), Sign(str), End }
+struct Stroke { ink: Token, from: u64 }
+
+/// What something is worth. A text may be only its beginning: `whole` is how long it all is, in bytes. Of a list only
+/// how many things it has is known; `Blank` is what is not looked at, for it makes no difference.
+enum Worth { Yes(bool), Whole { minus: bool, size: u64 }, Real(f64), Text { text: str, whole: u64 }, Case(str), List(u64), Else(str), Blank }
+
+/// Something a function has, with the way it was got to, or what has been worked out.
+enum Weight { Seen { v: Var, said: str }, Known(Worth) }
+
+/// What there is to weigh it with. `blank` says that what comes now makes no difference, or that only how it is
+/// written is being looked at.
+struct Scales { text: str, strokes: Vec<Stroke>, at: u64 = 0, levels: Vec<Level>, root: u64, blank: bool = false, deep: u64 = 0 }
+
+const TWO_SIGNS: str = " == != <= >= && || "
+const ONE_SIGN: str = "<>+-*/%!()[]{}.,_"
+
+fn both_ways(en: str, es: str) -> Trouble { Trouble { en: en.clone(), es: es.clone() } }
+
+/// What it does not understand, from where it is.
+fn lost_at(text: str, from: u64) -> Trouble {
+    let rest = text[from..text.len()].trim()
+    if rest.is_empty() { return both_ways("Something is missing at the end.", "Falta algo al final.") }
+    if rest.starts_with("=") { return both_ways("To see whether two things are the same, write `==`.", "Para ver si dos cosas son iguales, escribe `==`.") }
+    if rest.starts_with("&") || rest.starts_with("|") { return both_ways("For two things at once write `&&`, and for either of them `||`.", "Para que se cumplan dos cosas escribe `&&`, y para que se cumpla una de ellas `||`.") }
+    both_ways("This is not understood: `${rest}`.", "Esto no se entiende: `${rest}`.")
+}
+
+/// The number that is written from a place, without its `_`, and where it ends. Blood lets its type come after it.
+fn number_written(text: str, from: u64, plain: bool) -> (Token, u64) fails { Trouble } {
+    let digits = ""
+    let i = from
+    let real = false
+    let hex = !plain && text[from..text.len()].starts_with("0x")
+    if hex { i += 2 }
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == '_' { i += 1; continue }
+        let point = c == '.' && !real && !plain && !hex && i + 1 < text.len() && std.text.is_ascii_digit(text.byte(i + 1))
+        let power = (c == 'e' || c == 'E') && !plain && !hex && i + 1 < text.len() && (std.text.is_ascii_digit(text.byte(i + 1)) || (text.byte(i + 1) == '-' && i + 2 < text.len() && std.text.is_ascii_digit(text.byte(i + 2))))
+        if power { digits.push("e"); i += 1; real = true; if text.byte(i) == '-' { digits.push("-"); i += 1 }; continue }
+        if !(std.text.is_ascii_digit(c) || point || (hex && std.text.is_ascii_hexdigit(c))) { break }
+        if point { real = true }
+        digits.push(text[i..i + 1])
+        i += 1
+    }
+    let end = i
+    while i < text.len() && is_word(text.byte(i)) { i += 1 }
+    let kind = text[end..i]
+    if !kind.is_empty() && !in_list(" u8 u16 u32 u64 i8 i16 i32 i64 f32 f64 ", kind) { fail lost_at(text, from) }
+    if real || kind.starts_with("f") { return (.Real(std.num.parse_f64(digits) catch { _ => fail lost_at(text, from) }), i) }
+    if !hex { return (.Whole(std.num.parse_u64(digits) catch { _ => fail lost_at(text, from) }), i) }
+    let n: u64 = 0
+    if digits.is_empty() || digits.len() > 16 { fail lost_at(text, from) }
+    for c in std.bytes.of_str(digits) { n = (n << 4) | (if c <= '9' { c - '0' } else { (c | 32u8) - 'a' + 10u8 }).to_u64() }
+    (.Whole(n), i)
+}
+
+/// The text between quotes that begins at a place, as what it says, and where it ends. Nothing if it is not closed.
+fn out_of_quotes(text: str, from: u64, quote: u8) -> Option<(str, u64)> {
+    let out = std.bytes.Bytes.new()
+    let i = from + 1
+    while i < text.len() {
+        let c = text.byte(i)
+        if c == quote { return .Some(((try out.to_str()).ok()?, i + 1)) }
+        if c != '\\' || i + 1 >= text.len() { out.push_byte(c); i += 1; continue }
+        let next = text.byte(i + 1)
+        i += 2
+        if next == 'n' { out.push_byte('\n') } else if next == 'r' { out.push_byte('\r') } else if next == 't' { out.push_byte('\t') } else if next == '0' { out.push_byte(0u8) }
+        else if next == 'x' && i + 2 <= text.len() {
+            let n: u8 = 0
+            for k in i..i + 2 {
+                let h = text.byte(k)
+                if !std.text.is_ascii_hexdigit(h) { return .None }
+                n = n * 16u8 + (if h <= '9' { h - '0' } else { (h | 32u8) - 'a' + 10u8 })
+            }
+            out.push_byte(n)
+            i += 2
+        } else { out.push_byte(next) }
+    }
+    .None
+}
+
+/// Takes apart what is written.
+fn strokes_of(text: str) -> Vec<Stroke> fails { Trouble } {
+    let out: Vec<Stroke> = []
+    let i: u64 = 0
+    while i < text.len() {
+        let c = text.byte(i)
+        let from = i
+        if c == ' ' || c == '\t' { i += 1; continue }
+        if std.text.is_ascii_digit(c) {
+            // After a point it is which of the things of a tuple.
+            let plain = out.len() > 1 && out[out.len() - 1].ink == .Sign(".")
+            let (ink, end) = number_written(text, i, plain)?
+            out.push(Stroke { ink: move ink, from })
+            i = end
+        } else if c == '"' || c == '\'' {
+            let .Some((said, end)) = out_of_quotes(text, i, c) else { fail both_ways("There is a quote that is not closed.", "Hay unas comillas sin cerrar.") }
+            if c == '"' { out.push(Stroke { ink: .Text(move said), from }) } else {
+                // A letter is the number of its byte.
+                if said.len() != 1 { fail lost_at(text, from) }
+                out.push(Stroke { ink: .Whole(said.byte(0).to_u64()), from })
+            }
+            i = end
+        } else if is_word(c) && !(c == '_' && (i + 1 == text.len() || !is_word(text.byte(i + 1)))) {
+            while i < text.len() && is_word(text.byte(i)) { i += 1 }
+            out.push(Stroke { ink: .Name(text[from..i].clone()), from })
+        } else if i + 1 < text.len() && text.byte(i + 1) < 128u8 && c < 128u8 && in_list(TWO_SIGNS, text[i..i + 2]) {
+            i += 2
+            out.push(Stroke { ink: .Sign(text[from..i].clone()), from })
+        } else if c < 128u8 && ONE_SIGN.contains(text[i..i + 1]) {
+            i += 1
+            out.push(Stroke { ink: .Sign(text[from..i].clone()), from })
+        } else { fail lost_at(text, from) }
+    }
+    out.push(Stroke { ink: .End, from: text.len() })
+    out
+}
+
+/// What a value of the program is worth, from how it is shown.
+fn worth_of(v: Var, said: str) -> Worth fails { Trouble } {
+    let t = v.text
+    if !v.known { fail both_ways("`${said}` cannot be known there: ${t}.", "Ahí no se puede saber `${said}`: ${t}.") }
+    if t == "true" || t == "false" { return .Yes(t == "true") }
+    if t.starts_with("\"") {
+        let .Some((text, end)) = out_of_quotes(t, 0, '"') else { return .Else(v.kind.clone()) }
+        let rest = t[end..t.len()]
+        if rest.is_empty() { let whole = text.len(); return .Text { text: move text, whole } }
+        // `… (3000 bytes)`
+        let open = std.text.find(rest, "(") catch { NotFound {} => return .Else(v.kind.clone()) }
+        let many = rest[open + 1..rest.len()].clone()
+        let whole = std.num.parse_u64(many.split(" ")[0]) catch { _ => return .Else(v.kind.clone()) }
+        return .Text { text: move text, whole }
+    }
+    if t.starts_with(".") { return .Case(t.clone()) }
+    let words = t.split(" ")
+    if words.len() == 2 && in_list(" item items elemento elementos ", words[1]) { if (try std.num.parse_u64(words[0])).ok() is .Some(n) { return .List(n) } }
+    if byte_row_of(v.kind) is .Some(n) { return .List(n) }
+    if v.kind == "f32" || v.kind == "f64" { if (try std.num.parse_f64(t)).ok() is .Some(x) { return .Real(x) } }
+    let minus = t.starts_with("-")
+    if (try std.num.parse_u64(if minus { t[1..t.len()] } else { t })).ok() is .Some(size) { return .Whole { minus: minus && size > 0, size } }
+    .Else(v.kind.clone())
+}
+
+/// How many things there are in a row, from its type: `[str; 4]`.
+fn byte_row_of(kind: str) -> Option<u64> {
+    if !kind.starts_with("[") || !kind.ends_with("]") { return .None }
+    let within = kind[1..kind.len() - 1].clone()
+    let parts = within.split("; ")
+    if parts.len() < 2 { return .None }
+    (try std.num.parse_u64(parts[parts.len() - 1])).ok()
+}
+
+/// What kind of thing it is, in words.
+fn Worth.word(w: Worth) -> Trouble {
+    match w {
+        .Yes(_) => both_ways("something true or false", "algo verdadero o falso")
+        .Whole { .. } | .Real(_) => both_ways("a number", "un número")
+        .Text { .. } => both_ways("a text", "un texto")
+        .Case(_) => both_ways("one of the cases of a type", "uno de los casos de un tipo")
+        .List(_) => both_ways("a list", "una lista")
+        .Else(kind) => if kind.is_empty() { both_ways("something else", "otra cosa") } else { both_ways("a `${kind}`", "un `${kind}`") }
+        .Blank => both_ways("", "")
+    }
+}
+
+/// The name of a case, without what it has inside: `.Some(5)` is `Some`.
+fn case_name(text: str) -> str {
+    let end: u64 = 1
+    while end < text.len() && is_word(text.byte(end)) { end += 1 }
+    text[1..end].clone()
+}
+
+fn as_real(minus: bool, size: u64) -> f64 { if minus { -size.to_f64() } else { size.to_f64() } }
+
+fn cannot_compare(a: Worth, b: Worth) -> Trouble {
+    let (x, y) = (a.word(), b.word())
+    if x.en == y.en { return both_ways("Two of those cannot be compared: each is ${x.en}.", "No se pueden comparar: cada uno es ${x.es}.") }
+    both_ways("They cannot be compared: one is ${x.en} and the other is ${y.en}.", "No se pueden comparar: uno es ${x.es} y el otro es ${y.es}.")
+}
+
+fn too_big() -> Trouble { both_ways("The numbers get too big.", "Los números se hacen demasiado grandes.") }
+
+/// What is not a number, such as what comes of dividing zero by zero, goes neither before nor after anything.
+fn real_order(x: f64, y: f64) -> Option<std.Ordering> { if x < y { .Some(.Less) } else if x > y { .Some(.Greater) } else if x == y { .Some(.Equal) } else { .None } }
+
+/// Whether one goes before the other, if it can be told; nothing if they are not in any order, as what is not a number.
+fn order_of(a: Worth, b: Worth) -> Option<std.Ordering> fails { Trouble } {
+    match (a, b) {
+        (.Whole { minus, size }, .Whole { minus: less, size: other }) => .Some(if minus != less { if minus { .Less } else { .Greater } } else if minus { other.cmp(size) } else { size.cmp(other) })
+        (.Whole { minus, size }, .Real(y)) => real_order(as_real(minus, size), y)
+        (.Real(x), .Whole { minus, size }) => real_order(x, as_real(minus, size))
+        (.Real(x), .Real(y)) => real_order(x, y)
+        (.Text { text, whole }, .Text { text: other, whole: all }) => {
+            // Of a text that is not all here, what there is may be enough.
+            if text.len() < whole || other.len() < all {
+                let n = std.num.min<u64>(text.len(), other.len())
+                for i in 0..n { if text.byte(i) != other.byte(i) { return .Some(text.byte(i).cmp(other.byte(i))) } }
+                if (n == whole || n == all) && whole != all { return .Some(whole.cmp(all)) }
+                fail both_ways("A text is too long to tell.", "Hay un texto demasiado largo para saberlo.")
+            }
+            .Some(text.cmp(other))
+        }
+        _ => fail cannot_compare(a, b)
+    }
+}
+
+fn same_worth(a: Worth, b: Worth) -> bool fails { Trouble } {
+    match (a, b) {
+        (.Yes(x), .Yes(y)) => x == y
+        (.Text { whole, .. }, .Text { whole: all, .. }) => whole == all && order_of(a, b)? == .Some(.Equal)
+        (.Case(x), .Case(y)) => {
+            if case_name(x) != case_name(y) { return false }
+            let bare = x.len() == case_name(x).len() + 1 || y.len() == case_name(y).len() + 1
+            if (bare && x != y) || x.contains("…") || y.contains("…") { fail both_ways("To see only which case it is, write `is .${case_name(x)}`.", "Para ver solo qué caso es, escribe `is .${case_name(x)}`.") }
+            x == y
+        }
+        _ => order_of(a, b)? == .Some(.Equal)
+    }
+}
+
+/// Adds two whole numbers.
+fn whole_sum(am: bool, a: u64, bm: bool, b: u64) -> Worth fails { Trouble } {
+    if am == bm { return .Whole { minus: am, size: std.u64.checked_add(a, b) catch { _ => fail too_big() } } }
+    if a >= b { .Whole { minus: am && a > b, size: a - b } } else { .Whole { minus: bm, size: b - a } }
+}
+
+fn work_out(a: Worth, sign: str, b: Worth, blank: bool) -> Worth fails { Trouble } {
+    if a is .Blank || b is .Blank || blank { if !(a is .Blank | .Whole { .. } | .Real(_)) || !(b is .Blank | .Whole { .. } | .Real(_)) { fail not_numbers() }; return .Whole { minus: false, size: 0 } }
+    match (a, b) {
+        (.Whole { minus: am, size: x }, .Whole { minus: bm, size: y }) => {
+            if sign == "+" { return whole_sum(am, x, bm, y)? }
+            if sign == "-" { return whole_sum(am, x, !bm && y > 0, y)? }
+            if sign == "*" { let size = std.u64.checked_mul(x, y) catch { _ => fail too_big() }; return .Whole { minus: am != bm && size > 0, size } }
+            if y == 0 { fail both_ways("Something is divided by zero.", "Se divide algo entre cero.") }
+            // As in Blood, what is left over has the sign of what is divided.
+            let size = if sign == "/" { x / y } else { x % y }
+            .Whole { minus: (if sign == "/" { am != bm } else { am }) && size > 0, size }
+        }
+        _ => {
+            let x = match a { .Whole { minus, size } => as_real(minus, size), .Real(x) => x, _ => fail not_numbers() }
+            let y = match b { .Whole { minus, size } => as_real(minus, size), .Real(y) => y, _ => fail not_numbers() }
+            .Real(if sign == "+" { x + y } else if sign == "-" { x - y } else if sign == "*" { x * y } else if sign == "/" { x / y } else { x % y })
+        }
+    }
+}
+
+fn not_numbers() -> Trouble { both_ways("Only numbers can be added, taken away, multiplied or divided.", "Solo se pueden sumar, restar, multiplicar o dividir números.") }
+
+fn Scales.ink(s: Scales) -> Token { s.strokes[s.at].ink.clone() }
+
+/// Whether this sign comes now.
+fn Scales.sees(s: Scales, sign: str) -> bool { if s.strokes[s.at].ink is .Sign(x) { x == sign } else { false } }
+
+/// Goes past it if it does.
+fn Scales.takes(mut s: Scales, sign: str) -> bool {
+    if !s.sees(sign) { return false }
+    s.at += 1
+    true
+}
+
+fn Scales.lost(s: Scales) -> Trouble { lost_at(s.text, s.strokes[s.at].from) }
+
+fn Scales.needs(mut s: Scales, sign: str) fails { Trouble } { if !s.takes(sign) { fail s.lost() } }
+
+/// Whether something is true.
+fn Scales.truth(s: Scales, w: Worth) -> bool fails { Trouble } {
+    match w {
+        .Yes(x) => x
+        .Blank => false
+        _ => { let it = w.word(); fail both_ways("It has to be something true or false, such as `total > 100`, and it is ${it.en}.", "Tiene que ser algo verdadero o falso, como `total > 100`, y es ${it.es}.") }
+    }
+}
+
+fn Scales.level(s: Scales, ref: u64) -> Level fails { Wanting } {
+    for l in s.levels { if l.of == ref { return l.clone() } }
+    fail Wanting { ref }
+}
+
+/// `a || b`. What comes after what settles it makes no difference, and is not looked at.
+fn Scales.either(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    let left = s.both()?
+    while s.takes("||") {
+        let a = s.truth(left)?
+        let was = s.blank
+        if a { s.blank = true }
+        let right = s.both()?
+        let b = s.truth(right)?
+        s.blank = was
+        left = .Yes(a || b)
+    }
+    left
+}
+
+fn Scales.both(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    let left = s.compared()?
+    while s.takes("&&") {
+        let a = s.truth(left)?
+        let was = s.blank
+        if !a { s.blank = true }
+        let right = s.compared()?
+        let b = s.truth(right)?
+        s.blank = was
+        left = .Yes(a && b)
+    }
+    left
+}
+
+fn Scales.compared(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    let a = s.sum()?
+    if s.ink() == .Name("is") {
+        s.at += 1
+        let name = s.case_asked()?
+        return match a {
+            .Case(text) => .Yes(case_name(text) == name)
+            .Blank => .Yes(false)
+            _ => { let it = a.word(); fail both_ways("`is` is for the cases of a type, and it is ${it.en}.", "`is` es para los casos de un tipo, y es ${it.es}.") }
+        }
+    }
+    let .Sign(sign) = s.ink() else { return a }
+    if !in_list(" == != < <= > >= ", sign) { return a }
+    s.at += 1
+    let b = s.sum()?
+    if a is .Blank || b is .Blank { return .Yes(false) }
+    if sign == "==" { return .Yes(same_worth(a, b)?) }
+    if sign == "!=" { return .Yes(!same_worth(a, b)?) }
+    let o = order_of(a, b)?
+    .Yes(if sign == "<" { o == .Some(.Less) } else if sign == ">" { o == .Some(.Greater) } else if sign == "<=" { o == .Some(.Less) || o == .Some(.Equal) } else { o == .Some(.Greater) || o == .Some(.Equal) })
+}
+
+/// The case after `is`. What it has inside can only be passed over: `.Some(_)`, `.Bad { .. }`.
+fn Scales.case_asked(mut s: Scales) -> str fails { Trouble } {
+    s.needs(".")?
+    let .Name(name) = s.ink() else { fail s.lost() }
+    s.at += 1
+    for (open, close) in [("(", ")"), ("{", "}")] {
+        if !s.takes(open) { continue }
+        while !s.takes(close) {
+            if s.takes("_") || s.takes(",") || s.takes(".") { continue }
+            if s.ink() is .End { fail s.lost() }
+            fail both_ways("After `is`, only which case it is can be asked: `is .${name}`.", "Después de `is` solo se puede preguntar qué caso es: `is .${name}`.")
+        }
+    }
+    name
+}
+
+fn Scales.sum(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    let left = s.product()?
+    loop {
+        let sign = if s.takes("+") { "+" } else if s.takes("-") { "-" } else { return left }
+        let right = s.product()?
+        left = work_out(left, sign, right, s.blank)?
+    }
+}
+
+fn Scales.product(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    let left = s.single()?
+    loop {
+        let sign = if s.takes("*") { "*" } else if s.takes("/") { "/" } else if s.takes("%") { "%" } else { return left }
+        let right = s.single()?
+        left = work_out(left, sign, right, s.blank)?
+    }
+}
+
+/// Something with what goes before it, `!` or `-`, and after it: what is inside of it, and what can be asked of it.
+fn Scales.single(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    s.deep += 1
+    if s.deep > MOST_INWARD { fail both_ways("There are too many things inside of others.", "Hay demasiadas cosas unas dentro de otras.") }
+    let out = s.alone()?
+    s.deep -= 1
+    out
+}
+
+fn Scales.alone(mut s: Scales) -> Worth fails { Trouble, Wanting } {
+    if s.takes("!") {
+        let w = s.single()?
+        return if w is .Blank { .Blank } else { .Yes(!s.truth(w)?) }
+    }
+    if s.takes("-") { let w = s.single()?; return work_out(.Whole { minus: false, size: 0 }, "-", w, s.blank)? }
+    let it = s.first()?
+    loop {
+        if s.takes("[") {
+            let w = s.either()?
+            s.needs("]")?
+            it = s.inside(it, match w { .Whole { minus: false, size } => "[${size}]", .Blank => "", _ => fail not_place(w) })?
+        } else if s.takes(".") {
+            match s.ink() {
+                .Whole(n) => { s.at += 1; it = s.inside(it, "${n}")? }
+                .Name(name) => {
+                    s.at += 1
+                    if s.takes("(") { it = .Known(s.asked(it, name)?) } else { it = s.inside(it, name)? }
+                }
+                _ => fail s.lost()
+            }
+        } else { break }
+    }
+    worth_now(it)?
+}
+
+fn not_place(w: Worth) -> Trouble { let it = w.word(); both_ways("Between `[` and `]` goes the number of one of the things, and it is ${it.en}.", "Entre `[` y `]` va el número de una de las cosas, y es ${it.es}.") }
+
+fn worth_now(it: Weight) -> Worth fails { Trouble } { match it { .Seen { v, said } => worth_of(v, said)?, .Known(w) => w.clone() } }
+
+/// What it can begin with.
+fn Scales.first(mut s: Scales) -> Weight fails { Trouble, Wanting } {
+    let ink = s.ink()
+    if s.takes("(") {
+        let w = s.either()?
+        s.needs(")")?
+        return .Known(move w)
+    }
+    if s.takes(".") {
+        let .Name(name) = s.ink() else { fail s.lost() }
+        s.at += 1
+        if s.sees("(") || s.sees("{") { fail both_ways("To see which case it is, write `is .${name}`.", "Para ver qué caso es, escribe `is .${name}`.") }
+        return .Known(.Case(".${name}"))
+    }
+    match move ink {
+        .Whole(size) => { s.at += 1; .Known(.Whole { minus: false, size }) }
+        .Real(x) => { s.at += 1; .Known(.Real(x)) }
+        .Text(text) => { s.at += 1; let whole = text.len(); .Known(.Text { text: move text, whole }) }
+        .Name(name) => {
+            if name == "is" { fail s.lost() }
+            s.at += 1
+            if name == "true" || name == "false" { return .Known(.Yes(name == "true")) }
+            if s.sees("(") { fail both_ways("Functions cannot be called there.", "Ahí no se puede llamar a funciones.") }
+            if s.blank { return .Known(.Blank) }
+            let all = s.level(s.root)?
+            let found: Option<Var> = .None
+            // Of two with the same name, the last is the one that the code of that line sees.
+            for v in all.vars { if v.name == name { found = .Some(v.clone()) } }
+            if found is .Some(v) { return .Seen { v: move v, said: move name } }
+            fail both_ways("There is no `${name}` there: only what the function has can be used.", "Ahí no hay ningún `${name}`: solo se puede usar lo que tiene la función.")
+        }
+        _ => fail s.lost()
+    }
+}
+
+/// What something has inside under a name: a field, or one of its things, `[3]`.
+fn Scales.inside(s: Scales, it: Weight, name: str) -> Weight fails { Trouble, Wanting } {
+    let .Seen { v, said } = it else { return if it is .Known(.Blank) { .Known(.Blank) } else { fail s.lost() } }
+    if s.blank { return .Known(.Blank) }
+    let whole = if name.starts_with("[") { "${said}${name}" } else { "${said}.${name}" }
+    if v.ref != 0 {
+        let level = s.level(v.ref)?
+        for w in level.vars { if w.name == name { return .Seen { v: w.clone(), said: move whole } } }
+        if level.more { fail both_ways("Only the first ${level.vars.len()} of `${said}` can be seen.", "De `${said}` solo se ven los ${level.vars.len()} primeros.") }
+    }
+    fail both_ways("There is no `${whole}`.", "No hay ningún `${whole}`.")
+}
+
+/// What is asked of something, once past the `(`.
+fn Scales.asked(mut s: Scales, it: Weight, name: str) -> Worth fails { Trouble, Wanting } {
+    let with = in_list(" contains starts_with ends_with ", name)
+    if !with && !in_list(" len is_empty is_some is_none is_ok is_err ", name) {
+        fail both_ways("`${name}` cannot be asked there; `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `is_some` and `is_none` can.", "Ahí no se puede preguntar `${name}`; sí `len`, `is_empty`, `contains`, `starts_with`, `ends_with`, `is_some` e `is_none`.")
+    }
+    let given: Worth = if with { s.either()? } else { .Blank }
+    s.needs(")")?
+    let w = worth_now(it)?
+    let many: Option<u64> = match w { .Text { whole, .. } => .Some(whole), .List(n) => .Some(n), _ => .None }
+    if w is .Blank { return if name == "len" { .Whole { minus: false, size: 0 } } else { .Yes(false) } }
+    if name == "len" && many is .Some(size) { return .Whole { minus: false, size } }
+    if name == "is_empty" && many is .Some(size) { return .Yes(size == 0) }
+    if name.starts_with("is_") && name != "is_empty" && w is .Case(text) {
+        let bare = case_name(text)
+        return .Yes(std.text.lower(bare) == name[3..name.len()])
+    }
+    if with && w is .Text { text, whole } {
+        if given is .Blank { return .Yes(false) }
+        if given is .Text { text: part, .. } {
+            let cut = text.len() < whole
+            let yes = if name == "contains" { text.contains(part) } else if name == "starts_with" { text.starts_with(part) } else { !cut && text.ends_with(part) }
+            if !yes && cut && !(name == "starts_with" && part.len() <= text.len()) { fail both_ways("A text is too long to tell.", "Hay un texto demasiado largo para saberlo.") }
+            return .Yes(yes)
+        }
+    }
+    let what = w.word()
+    fail both_ways("`${name}` cannot be asked of ${what.en}.", "`${name}` no se le puede preguntar a ${what.es}.")
+}
+
+/// Whether what a breakpoint asks for is true, with what the function in which it is has: what is under `root`, and
+/// what is inside of that, as far as it has been looked at.
+pub fn term_holds(text: str, root: u64, levels: Vec<Level>) -> bool fails { Trouble, Wanting } {
+    let s = Scales { text: text.clone(), strokes: strokes_of(text)?, levels: levels.clone(), root }
+    let w = s.either()?
+    if !(s.ink() is .End) { fail s.lost() }
+    s.truth(w)?
+}
+
+/// What is wrong with how it is written, if there is something: what is not known until the program stops is not seen.
+pub fn badly_put(text: str) -> Option<Trouble> {
+    if text.len() > MOST_TERM { return .Some(both_ways("It is too long: ${MOST_TERM} letters is the most there can be.", "Es demasiado largo: caben ${MOST_TERM} letras como mucho.")) }
+    let s = Scales { text: text.clone(), strokes: strokes_of(text) catch { t => return .Some(move t) }, levels: [], root: 0, blank: true }
+    let w = s.either() catch { Trouble { en, es } => return .Some(Trouble { en, es }), Wanting { .. } => return .None }
+    if !(s.ink() is .End) { return .Some(s.lost()) }
+    s.truth(w) catch { t => return .Some(move t) }
+    .None
+}

@@ -22,8 +22,8 @@ const MOST_NODES: u64 = 50000
 @derive(Copy, Eq, Show)
 pub enum Speaks { Gdb, Lldb }
 
-/// The lines of a file to stop at, counted from zero as the editor counts them.
-pub struct Stops { path: str, lines: Vec<u64> }
+/// The lines of a file to stop at, counted from zero as the editor counts them, and what some of them ask for to stop.
+pub struct Stops { path: str, lines: Vec<u64>, whens: Vec<When> = [] }
 
 /// Where a breakpoint really is: the line that was asked for and, if the debugger took it, the
 /// one it stops at, which may be further down. Both from zero.
@@ -50,6 +50,8 @@ pub enum Halt {
     Trap(str)
     /// The system or the debugger stopped it, and this is what the debugger says of it.
     Signal(str)
+    /// What its breakpoint asks for to stop cannot be told to be true or not, and why.
+    Unsure { what: str, why: str }
 }
 
 @derive(Copy, Eq, Show)
@@ -427,6 +429,12 @@ pub struct Talk {
     priv taken: bool = false
     priv outward: bool = false
     priv spent: u64 = 0
+    /// It is coming out of a function called from the line of the step: see `Talk.climbs`.
+    priv climb: bool = false
+    /// A stop that the window has not been told of: see `poised.blood`.
+    priv poised: Option<Poised> = .None
+    /// How many stops have been passed over without telling of them.
+    passed: u64 = 0
     /// The thread, depth and instruction to return to when gdb is asked to step out.
     priv return_to: Option<(u64, u64, u64)> = .None
     /// The threads still to look at for one that is in the program's own code, the stack to show
@@ -651,7 +659,7 @@ pub fn Talk.urge(mut t: Talk) {
 /// list has none.
 pub fn Talk.stops(mut t: Talk, all: Vec<Stops>) {
     t.want.clear()
-    for s in all { if !s.lines.is_empty() { t.want.push(Stops { path: s.path.clone(), lines: s.lines.clone() }) } }
+    for s in all { if !s.lines.is_empty() { t.want.push(s.clone()) } }
     t.sync()
 }
 
@@ -700,7 +708,7 @@ fn Talk.sync(mut t: Talk) {
 
 /// The program goes on.
 pub fn Talk.go(mut t: Talk) {
-    if !(t.status is .Stopped) { return }
+    if !(t.status is .Stopped) || t.weighing() { return }
     t.send_on("continue")
     t.resumed()
 }
@@ -712,10 +720,11 @@ fn step_word(how: Step) -> str { match how { .Over => "next", .Into => "stepIn",
 /// It is a step of the program's own code: if the program is inside the library, in something
 /// its code called, it is taken out to its code first. See `Talk.strides`.
 pub fn Talk.step(mut t: Talk, how: Step) {
-    if !(t.status is .Stopped) { return }
+    if !(t.status is .Stopped) || t.weighing() { return }
     t.stride = .Some(how)
     t.began = t.footing.clone()
     t.spent = 0
+    t.climb = false
     // Outside its code and with some of it below: out to it. Anywhere else, the step itself.
     t.taken = t.inner || t.footing is .None
     t.outward = !t.taken
@@ -760,6 +769,8 @@ pub fn Talk.insist(mut t: Talk) {
 }
 
 pub fn Talk.pause(mut t: Talk) {
+    // It is stopped already, and nobody has been told.
+    if t.weighing() { t.pausing = true; return }
     if !(t.status is .Running) || t.pausing { return }
     t.pausing = true
     // One that was on its way to tell the debugger something will do.
@@ -781,7 +792,9 @@ pub fn Talk.parted(t: Talk) -> bool { t.parted }
 
 /// It is running again: whatever was known of where it had stopped is of no use.
 fn Talk.resumed(mut t: Talk) {
-    let was = t.status
+    // If the window does not know that it had stopped, there is nothing to tell.
+    let was = if t.weighing() { Status.Running } else { t.status }
+    t.poised = .None
     t.held = false
     t.status = .Running
     t.stop += 1
@@ -798,10 +811,14 @@ fn Talk.node(mut t: Talk, move n: Node) -> u64 {
 
 /// Asks for what is under `ref`: the answer comes later, as `Vars`.
 pub fn Talk.open(mut t: Talk, ref: u64) {
-    if !(t.status is .Stopped) || ref == 0 || ref > t.nodes.len() {
+    if !(t.status is .Stopped) || t.weighing() || ref == 0 || ref > t.nodes.len() {
         t.reports.push(.Vars { of: ref, vars: [], more: false })
         return
     }
+    t.look(ref)
+}
+
+fn Talk.look(mut t: Talk, ref: u64) {
     let id = t.next_list
     t.next_list += 1
     let list = Listing { id, of: ref, frame: 0 }
@@ -1219,7 +1236,7 @@ fn Talk.settled(mut t: Talk, at: u64) {
     let list = t.lists.remove(at) catch { NotFound {} => return }
     let vars: Vec<Var> = []
     for d in list.rows { vars.push(Var { name: d.var.name.clone(), text: d.var.text.clone(), kind: d.var.kind.clone(), ref: d.var.ref, known: d.var.known }) }
-    t.reports.push(.Vars { of: list.of, vars: move vars, more: list.more })
+    if t.weighing() { t.weighed(Level { of: list.of, vars: move vars, more: list.more }) } else { t.reports.push(.Vars { of: list.of, vars: move vars, more: list.more }) }
 }
 
 /// The answer to a request about a list, which may no longer be wanted.
@@ -1580,7 +1597,9 @@ fn Talk.strides(mut t: Talk, calls: Vec<TheirCall>, here: Option<Halted>) -> boo
     let now = t.footing_of(calls)
     // Whether the innermost call is the program's own.
     let home = if now is .Some(f) { f.depth == calls.len() } else { false }
-    let next = if !home {
+    let next = if home && t.climb && now is .Some(f) && t.climbs(f, how) is .Some(word) {
+        word
+    } else if !home {
         // In the library. With none of the program's code below there is nowhere to go back to: it has
         // left the last of it, and what is left, up to its end, is the system's.
         if now is .None {
@@ -1673,13 +1692,19 @@ fn Talk.stopped(mut t: Talk, calls: Vec<TheirCall>) {
         t.reason.reason = "step"
     }
     t.return_to = .None
-    if t.strides(calls, here) { return }
+    if t.weigh(calls, here) || t.strides(calls, here) { return }
     t.seen = move here
     t.tell(calls)
 }
 
 /// Tells the window that the program has stopped, with these calls.
 fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
+    let (why, out, at) = t.as_told(calls)
+    t.reports.push(.Stopped { why: move why, calls: move out, at })
+}
+
+/// What is to be told of it, and what is under each of its calls can be asked for from now on.
+fn Talk.as_told(mut t: Talk, calls: Vec<TheirCall>) -> (Halt, Vec<Call>, Option<u64>) {
     t.held = false
     t.status = .Stopped
     t.stride = .None
@@ -1709,7 +1734,7 @@ fn Talk.tell(mut t: Talk, calls: Vec<TheirCall>) {
     t.kin.clear()
     t.spare.clear()
     t.spare_of = 0
-    t.reports.push(.Stopped { why: move why, calls: move out, at })
+    (why, out, at)
 }
 
 /// The most threads that are looked at for the one to show after a pause.
@@ -1883,6 +1908,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
 fn Talk.fail(mut t: Talk, en: str, es: str) {
     if t.status is .Over { return }
     t.status = .Over
+    t.poised = .None
     t.reports.push(.Failed { why: Trouble { en: en.clone(), es: es.clone() } })
 }
 
@@ -1966,6 +1992,7 @@ fn Talk.happened(mut t: Talk, m: Packet) {
     } else if m.event == "terminated" {
         if t.status is .Over { return }
         t.status = .Over
+        t.poised = .None
         t.lists.clear()
         t.reports.push(.Ended { code: t.code })
     }

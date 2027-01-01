@@ -43,12 +43,15 @@ struct Change {
 }
 
 /// After an edit and its undoing, the breakpoints that have to be put again, for they are lost on the
-/// way, and those to take away, for they end up on a line that had none.
-struct Debt { lost: Vec<u64> = [], extra: Vec<u64> = [] }
+/// way, and those to take away, for they end up on a line that had none. And what has to be asked again on some lines: an
+/// empty text, nothing.
+struct Debt { lost: Vec<u64> = [], extra: Vec<u64> = [], whens: Vec<When> = [] }
 
 /// What goes from having the breakpoints on some lines to having them on others.
-fn Debt.between(have: Vec<u64>, want: Vec<u64>) -> Debt {
-    Debt { lost: [l for l in want if !have.contains(l)], extra: [l for l in have if !want.contains(l)] }
+fn Debt.between(have: Vec<u64>, asked: Vec<When>, want: Vec<u64>, asks: Vec<When>) -> Debt {
+    let whens: Vec<When> = []
+    for line in want { if when_at(asked, line) != when_at(asks, line) { whens.push(When { line, text: when_at(asks, line) }) } }
+    Debt { lost: [l for l in want if !have.contains(l)], extra: [l for l in have if !want.contains(l)], whens }
 }
 
 /// The lines `top..mid` and `mid..end`, which change places.
@@ -96,6 +99,8 @@ pub struct Buffer {
     flags: Vec<Flag> = []
     /// The lines with a breakpoint, in order. They move with the text.
     stops: Vec<u64> = []
+    /// What some of them ask for to stop.
+    whens: Vec<When> = []
     priv undo: Vec<Change> = []
     priv redo: Vec<Change> = []
     priv next_id: u64 = 1
@@ -335,11 +340,11 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Debt {
     if b.flags.is_empty() && b.stops.is_empty() { return Debt {} }
     let grown = end.line - from.line
     let gap = Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest }
-    let before = b.stops.clone()
-    move_stops(mut b.stops, gap)
-    let back = b.stops.clone()
-    move_stops(mut back, Gap { to: end, grown: to.line - from.line, ..gap })
-    let debt = Debt.between(back, before)
+    let (before, asks) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut b.stops, mut b.whens, gap)
+    let (back, asked) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut back, mut asked, Gap { to: end, grown: to.line - from.line, ..gap })
+    let debt = Debt.between(back, asked, before, asks)
     let kept: Vec<Flag> = []
     let old = std.mem.take(mut b.flags)
     for f in move old {
@@ -373,6 +378,7 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
     if b.at_all { b.more = [Caret { at: t.carry(c.at), anchor: t.carry(c.anchor), goal: c.goal } for c in others] }
     b.flags.append_move(move carried)
     for i in 0..b.stops.len() { if b.stops[i] >= t.top && b.stops[i] < t.end { b.stops[i] = t.place(b.stops[i]) } }
+    for i in 0..b.whens.len() { if b.whens[i].line >= t.top && b.whens[i].line < t.end { b.whens[i].line = t.place(b.whens[i].line) } }
     b.stops.sort()
     Debt {}
 }
@@ -382,40 +388,62 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
 @derive(Copy)
 struct Gap { from: Pos, to: Pos, grown: u64, bare: bool, rest: bool }
 
-/// Moves the breakpoints to where the code of their line ends up.
-fn move_stops(mut stops: Vec<u64>, g: Gap) {
+/// Moves the breakpoints to where the code of their line ends up, with what they ask for. Of two that end up on the same
+/// line the first is left.
+fn move_stops(mut stops: Vec<u64>, mut whens: Vec<When>, g: Gap) {
     let (from, to) = (g.from, g.to)
     // With as many lines as before each one keeps its own, as when they are all indented.
     if to.line - from.line == g.grown { return }
-    let old = std.mem.take(mut stops)
+    let (old, asks) = (std.mem.take(mut stops), std.mem.take(mut whens))
     for at in old {
         let line = if at > to.line { at - to.line + from.line + g.grown }
             else if at < from.line || (at == from.line && !g.bare) { at }
             else if at == to.line && g.rest { from.line + g.grown }
             else if from.line == to.line { at }
             else { continue }
-        if stops.len() == 0 || stops[stops.len() - 1] < line { stops.push(line) }
+        if stops.len() > 0 && stops[stops.len() - 1] >= line { continue }
+        stops.push(line)
+        let text = when_at(asks, at)
+        if !text.is_empty() { whens.push(When { line, text: move text }) }
     }
 }
 
 /// Leaves the breakpoints on some lines after an edit that did not know where they go. `was` is where they
 /// were before it, and where they will be again if it is undone.
-fn Buffer.restop(mut b: Buffer, move lines: Vec<u64>, was: Vec<u64>) {
-    let again = Debt.between(b.stops, lines)
+fn Buffer.restop(mut b: Buffer, move lines: Vec<u64>, move whens: Vec<When>, was: Vec<u64>, asked: Vec<When>) {
+    let again = Debt.between(b.stops, b.whens, lines, whens)
     b.stops = move lines
     b.stops.sort()
+    b.whens = move whens
     let n = b.undo.len()
     if n == 0 { return }
     let c = b.undo[n - 1]
     let to = end_of(c.at, c.inserted)
-    let back = b.stops.clone()
-    move_stops(mut back, Gap { from: c.at, to, grown: end_of(c.at, c.removed).line - c.at.line, bare: is_blank(b.lines[c.at.line], c.at.col), rest: to.col < b.lines[to.line].len() })
-    b.undo[n - 1].debt = Debt.between(back, was)
+    let (back, asks) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut back, mut asks, Gap { from: c.at, to, grown: end_of(c.at, c.removed).line - c.at.line, bare: is_blank(b.lines[c.at.line], c.at.col), rest: to.col < b.lines[to.line].len() })
+    b.undo[n - 1].debt = Debt.between(back, asks, was, asked)
     b.undo[n - 1].again = move again
+}
+
+/// What the breakpoint of a line asks for to stop, or an empty text.
+pub fn when_at(whens: Vec<When>, line: u64) -> str {
+    for w in whens { if w.line == line { return w.text.clone() } }
+    ""
+}
+
+/// Has the breakpoint of a line, which is put if there is none, stop only when something is true; or always, with an empty text.
+pub fn Buffer.stop_when(mut b: Buffer, line: u64, text: str) {
+    b.whens.retain { w => w.line != line }
+    if !b.stops.contains(line) {
+        b.stops.push(line)
+        b.stops.sort()
+    }
+    if !text.is_empty() { b.whens.push(When { line, text: text.clone() }) }
 }
 
 /// Puts a breakpoint on a line, or takes away the one there is.
 pub fn Buffer.toggle_stop(mut b: Buffer, line: u64) {
+    b.whens.retain { w => w.line != line }
     if b.stops.contains(line) { b.stops.retain { l => l != line }; return }
     b.stops.push(line)
     b.stops.sort()
@@ -451,6 +479,8 @@ fn change(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group, turn: Opti
             b.undo[n - 1].at = from
             b.undo[n - 1].debt.lost.append_move(move debt.lost)
             b.undo[n - 1].debt.extra.append_move(move debt.extra)
+            // Of one line, what it asked for before the first of them.
+            for w in debt.whens { if !b.undo[n - 1].debt.whens.any({ x => x.line == w.line }) { b.undo[n - 1].debt.whens.push(w.clone()) } }
             b.undo[n - 1].id = id
             return
         }
@@ -481,6 +511,11 @@ fn Buffer.settle_debt(mut b: Buffer, d: Debt) {
     b.stops.retain { l => !d.extra.contains(l) }
     for l in d.lost { if !b.stops.contains(l) { b.stops.push(l) } }
     b.stops.sort()
+    for w in d.whens {
+        b.whens.retain { x => x.line != w.line }
+        if !w.text.is_empty() { b.whens.push(w.clone()) }
+    }
+    b.whens.retain { w => b.stops.contains(w.line) }
 }
 
 pub fn Buffer.undo(mut b: Buffer) -> bool {
