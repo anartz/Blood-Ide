@@ -46,12 +46,16 @@ pub struct Doc {
     /// The bracket at the cursor and the one that goes with it, and what the text and the cursor were then.
     pair: Option<(Pos, Pos)> = .None
     paired: Option<(u64, Pos, Pos)> = .None
+    /// The name at the cursor then, if there was one.
+    echo: Option<str> = .None
     /// How it was at the last commit.
     past: Since = Since {}
     /// What the assistant has just written in it.
     lit: Lit = Lit {}
-    /// How it was when what has been written since could not be put in order on saving.
+    /// How it was before what has been saved without putting it in order: by itself, or with something half written.
     rough: Option<Vec<str>> = .None
+    /// What there is to save by itself.
+    still: Still = Still {}
     /// Its tab is in the half on the right. With `buf.other`, it has one in each.
     right: bool = false
 }
@@ -107,7 +111,7 @@ pub fn Doc.reveal(mut d: Doc, area: Area) {
     let top = d.buf.down_to(d.top)
     if y + 1.0 > top + tall { top = y + 1.0 - tall }
     if y < top { top = y }
-    d.top = d.buf.up_from(std.f32.clamp(top, 0.0, d.bottom(area)))
+    d.top = d.buf.up_from(d.under_heads(y, std.f32.clamp(top, 0.0, d.bottom(area)), area))
     let x = visual(d.buf.lines[d.buf.caret.line], d.buf.caret.col).to_f32()
     let room = (area.w - INSET - PAD * 2.0) / area.cell
     if x > d.left + room { d.left = x - room + 8.0 }
@@ -118,7 +122,7 @@ pub fn Doc.reveal(mut d: Doc, area: Area) {
 pub fn Doc.shows(d: Doc, line: u64, area: Area) -> bool {
     if d.buf.hides(line) { return false }
     let y = (d.buf.row(line).to_f32() - d.buf.down_to(d.top)) * area.line
-    y > -0.5 && y + area.line < area.h + 0.5
+    y > d.heads(d.top, area).len().to_f32() * area.line - 0.5 && y + area.line < area.h + 0.5
 }
 
 /// Keeps the view in the text, when what there is now is shorter.
@@ -385,6 +389,8 @@ pub struct Mode {
     typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None
     /// There are two halves; and if the writing is in the other one, the width that one has for the code: what is typed goes there.
     parted: bool = false, theirs: Option<f32> = .None
+    /// How many lines stay at the top.
+    heads: u64 = 0
 }
 
 /// Underlines what an error is about and tells it after the end of the line.
@@ -419,6 +425,20 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
     let seen = d.buf.seen(first, (h / tall).to_u64() + 2)
     let end = seen[seen.len() - 1] + 1
     let caret = eye.caret
+    let heads = d.heads(eye.top, area)
+    // What there is in each line, which is known before drawing anything.
+    let rows: Vec<Vec<Part>> = []
+    let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
+    let painter = d.marks[mark].clone()
+    let spans: Vec<syntax.Span> = []
+    // The line that `painter` is at.
+    let at = mark * STRIDE
+    for i in seen {
+        let parts: Vec<Part> = []
+        if i / STRIDE * STRIDE > at && i / STRIDE < d.marks.len() { at = i / STRIDE * STRIDE; painter = d.marks[i / STRIDE].clone() }
+        while at <= i { painter.line(d.buf.lines[at], mut spans, mut parts); at += 1 }
+        rows.push(move parts)
+    }
     v.row("editor", ui.Box { w: .Fill, h: .Fixed { pt: h } }) { mut v =>
         let clip = v.style(ui.Style { clip_children: true, bg: .Some(hue.rgb(0x111113u32)) })
         v.stack("gutter", ui.Box { w: .Fixed { pt: gutter }, h: .Fill, style: clip }) { mut v =>
@@ -453,6 +473,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                 let (from, to) = h.span(count)
                 for i in seen { if i >= from && i < to { draw_mark(mut v, hue, h, gutter, (d.buf.row(i).to_f32() - up) * tall, tall, h.now >= count) } }
             }
+            draw_tops(mut v, hue, d, heads, .Some(gutter), area)
         }
         v.stack("code", ui.Box { w: .Fill, h: .Fill, style: clip }) { mut v =>
             let (from, to) = eye.selection()
@@ -461,6 +482,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
             for i in seen { if i < d.lit.marks.len() && d.lit.marks[i] != 0u8 { draw_lit(mut v, hue, d.lit.marks[i], d.lit.made, from == to && i == caret.line, (d.buf.row(i).to_f32() - up) * tall, w, tall) } }
             if signs.outer is .Some(at) { if !d.buf.hides(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (d.buf.row(at).to_f32() - up) * tall, w, tall), fill: hue.rgb(0x2b2618u32) }) } }
             if signs.here is .Some(at) { if !d.buf.hides(at) { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, (d.buf.row(at).to_f32() - up) * tall, w, tall), fill: hue.rgb(0x4a3a14u32) }) } }
+            if !find.open && mode.theirs is .None && d.menu is .None && d.echo is .Some(name) { draw_echoes(mut v, hue, d, name, seen, rows, up, left, area) }
             if find.open {
                 for at in find.hits {
                     if at.line < first || at.line >= end || d.buf.hides(at.line) { continue }
@@ -505,18 +527,9 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
             }
 
             let cover = if mode.theirs is .None && d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, eye, area) } else { Cover {} }
-            let mark = std.num.min<u64>(first / STRIDE, d.marks.len() - 1)
-            let painter = d.marks[mark].clone()
-            let spans: Vec<syntax.Span> = []
-            let parts: Vec<Part> = []
-            // The line that `painter` is at.
-            let at = mark * STRIDE
-            for i in seen {
-                if i / STRIDE * STRIDE > at && i / STRIDE < d.marks.len() { at = i / STRIDE * STRIDE; painter = d.marks[i / STRIDE].clone() }
-                while at < i { painter.line(d.buf.lines[at], mut spans, mut parts); at += 1 }
-                at = i + 1
+            for k in 0..seen.len() {
+                let i = seen[k]
                 let line = d.buf.lines[i]
-                painter.line(line, mut spans, mut parts)
                 let shut = d.buf.folded(i)
                 let s = Slot { y: (d.buf.row(i).to_f32() - up) * tall, left, first: eye.left.to_u64(), last: (eye.left + w / cell).to_u64() + 1, cell, tall, size, pad: INSET, taken: if shut is .Some(_) { d.chip_cells(i) } else { 0 } }
                 if eye.left == 0.0 && (shut is .Some(_) || d.buf.opens(i)) { draw_arrow(mut v, hue, shut is .Some(_), s.y, tall) }
@@ -527,14 +540,16 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                 else if !covered && signs.at(i) == .Some(.Empty) { draw_after(mut v, hue, line, l.say("The program has no code on this line", "El programa no tiene código en esta línea"), s, w, 0x77777fu32) }
                 if covered {
                     // The list hides part of this line: only what is at its sides gets drawn.
-                    if cover.first > s.first { paint_parts(mut v, hue, line, parts, Slot { last: std.num.min<u64>(cover.first - 1, s.last), ..s }) }
-                    if cover.last < s.last { paint_parts(mut v, hue, line, parts, Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
-                } else { paint_parts(mut v, hue, line, parts, s) }
+                    if cover.first > s.first { paint_parts(mut v, hue, line, rows[k], Slot { last: std.num.min<u64>(cover.first - 1, s.last), ..s }) }
+                    if cover.last < s.last { paint_parts(mut v, hue, line, rows[k], Slot { first: std.num.max<u64>(cover.last + 1, s.first), ..s }) }
+                } else { paint_parts(mut v, hue, line, rows[k], s) }
             }
             if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, hue, m, cover, up, area) } else if card is .Some(c) { draw_card(mut v, hue, c, cover, up, area) }
+            draw_tops(mut v, hue, d, heads, .None, area)
         }
     }
     let code = extension(d.path) == "blood"
+    let mode = Mode { heads: heads.len(), ..mode }
     v.on_input { move e => if mode.blocked { .Pass } else if wheeled(e) is .Some(by) { .Send(.Zoom { by }) } else { on_editor(move e, area, gutter, mode, code) } }
 }
 
@@ -570,7 +585,7 @@ fn place_menu(d: Doc, m: Menu, area: Area) -> Cover {
     let x = std.f32.clamp(INSET + (visual(d.buf.lines[caret.line], m.from).to_f32() - d.left - 1.0) * cell, 0.0, std.f32.max(area.w - w - 2.0, 0.0))
     let (row, up) = (d.buf.row(caret.line), d.buf.down_to(d.top))
     let fits = ((row + 1 + rows).to_f32() - up) * area.line + 4.0 <= area.h
-    let above = !fits && row >= rows && (row - rows).to_f32() >= up
+    let above = !fits && row >= rows && (row - rows).to_f32() >= up + d.heads(d.top, area).len().to_f32()
     let from = std.f32.max((x - INSET) / cell + d.left, 0.0)
     Cover {
         x, w, rows, names, cols
@@ -611,6 +626,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
     match move e.kind {
         .Down { button, clicks } => {
             if !(button is .Left) { return .Pass }
+            if y >= 0.0 && y < mode.heads.to_f32() * area.line { return .Send(.Head { which: (y / area.line).to_u64(), area }) }
             // The margin is for breakpoints, where there can be any; its edge, for what has changed.
             if x < 0.0 && x >= -MARK_REACH { return .Send(.PastAt { y, area }) }
             if x < 0.0 && code && e.x < TEST_REACH * area.cell { return .Send(.TestAt { down: .Some(y / area.line), right: area.right }) }

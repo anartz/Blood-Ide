@@ -1,0 +1,151 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of what saves itself.
+namespace ide
+
+fn on_disk_now(path: str) -> str needs { std.sys.Fs } { load(path) ?? "?" }
+
+test "autosave: a second after the last change, and not before" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.txt")?
+        std.sys.write_text(path, "one")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        assert open_file(mut app, path)
+        assert !app.save_still(5) && app.stirs is .None
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        assert !app.save_still(10) && app.stirs == .Some(10 + STILL_NS)
+        let _ = send(mut app, .Type { text: "y", area: AREA })
+        // Each change starts it again.
+        assert !app.save_still(STILL_NS) && app.stirs == .Some(2 * STILL_NS)
+        assert !app.save_still(2 * STILL_NS - 1) && on_disk_now(path) == "one"
+        assert app.save_still(2 * STILL_NS) && app.stirs is .None && on_disk_now(path) == "xyone"
+        assert !any_dirty(app) && app.docs[0].stamp == stamp(path) && app.notice == ""
+        // It can still be undone, and that saves itself too.
+        assert app.docs[0].buf.undo() && any_dirty(app)
+        let _ = app.save_still(3 * STILL_NS)
+        assert app.save_still(4 * STILL_NS) && on_disk_now(path) == app.docs[0].buf.text() && on_disk_now(path) != "xyone"
+        // Nothing is saved while there is a question or a panel, and it is right after.
+        let _ = send(mut app, .Type { text: "z", area: AREA })
+        let _ = app.save_still(5 * STILL_NS)
+        let _ = send(mut app, .Tune(.Open))
+        assert !app.save_still(7 * STILL_NS) && any_dirty(app)
+        let _ = send(mut app, .Tune(.Close))
+        assert app.save_still(7 * STILL_NS) && !any_dirty(app)
+        // Nor ever, if that is what is wanted.
+        app.saves = false
+        let _ = send(mut app, .Type { text: "w", area: AREA })
+        for k in 8..12u64 { assert !app.save_still(k * STILL_NS) }
+        assert any_dirty(app) && app.stirs is .None
+    }
+}
+
+test "autosave: what others have changed or deleted is left for whoever is at the window" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(a, "one")?
+        std.sys.write_text(b, "two")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        for p in [a.clone(), b.clone()] {
+            assert open_file(mut app, p)
+            let _ = send(mut app, .Type { text: "x", area: AREA })
+        }
+        std.sys.write_text(a, "of another program")?
+        std.sys.Fs.remove(b)?
+        let _ = app.save_still(0)
+        assert !app.save_still(STILL_NS) && app.ask is .Nothing && app.notice == ""
+        assert on_disk_now(a) == "of another program" && !taken(b) && app.docs[0].buf.dirty() && app.docs[1].buf.dirty()
+        // It is not tried again and again.
+        assert app.stirs is .None && !app.save_still(2 * STILL_NS)
+        // By hand, it asks, and it brings back the one that was deleted.
+        assert save_doc(mut app, 1, false) && on_disk_now(b) == "xtwo"
+        assert !save_doc(mut app, 0, false) && app.ask == .Overwrite(0)
+    }
+}
+
+test "autosave: what cannot be saved is told once, and it is tried again when it changes" {
+    // There is no folder without permission for who runs the tests of Windows, nor for root.
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        // A folder where the file was has no way of being written.
+        let path = t.join("a")?
+        std.sys.Fs.make_dir_all(path)?
+        app.docs.push(Doc.new(path, "one", stamp(path)))
+        let _ = send(mut app, .Type { text: "x", area: AREA })
+        let _ = app.save_still(0)
+        assert !app.save_still(STILL_NS)
+        assert !app.notice.is_empty() && any_dirty(app)
+        app.notice = ""
+        assert !app.save_still(2 * STILL_NS)
+        let _ = send(mut app, .Type { text: "y", area: AREA })
+        app.notice = ""
+        let _ = app.save_still(3 * STILL_NS)
+        assert !app.save_still(4 * STILL_NS) && app.notice.is_empty() && app.docs[0].still.tried && any_dirty(app)
+    }
+}
+
+test "autosave: nothing moves under who writes, and what was written is put in order on saving by hand" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = t.join("a.blood")?
+        for (tidying, wanted) in [(Tidying.Mine, "fn old( ) { }\nfn new() { a(1, 2) }\n"), (.All, "fn old() {}\nfn new() { a(1, 2) }\n"), (.Off, "fn old( ) { }\nfn new( ) { a( 1,2 ) }\n")] {
+            std.sys.write_text(path, "fn old( ) { }\n")?
+            let app = App { tree: Tree { root: t.path().clone() }, tidying }
+            assert open_file(mut app, path)
+            let rough = "fn old( ) { }\nfn new( ) { a( 1,2 ) }\n"
+            // In two times.
+            put_at_end(mut app, 1, "fn new( ) { a(")
+            let _ = app.save_still(0)
+            assert app.save_still(STILL_NS)
+            put_at_end(mut app, 1, " 1,2 ) }\n")
+            let _ = app.save_still(STILL_NS)
+            assert app.save_still(2 * STILL_NS) && app.docs[0].buf.text() == rough && on_disk_now(path) == rough && !any_dirty(app)
+            let _ = send(mut app, .Save)
+            assert app.docs[0].buf.text() == wanted && on_disk_now(path) == wanted && !any_dirty(app) && app.docs[0].rough is .None
+            // And it is the same when everything is saved, before running it.
+            if tidying is .Off { continue }
+            assert app.docs[0].buf.undo() && app.docs[0].buf.text() == rough
+            // Who undoes it wants it like that.
+            let _ = app.save_still(3 * STILL_NS)
+            assert app.save_still(4 * STILL_NS) && on_disk_now(path) == rough
+            put_at_end(mut app, 2, "fn x( ) { }\n")
+            let _ = app.save_still(5 * STILL_NS)
+            assert app.save_still(6 * STILL_NS) && save_all(mut app)
+            assert on_disk_now(path).ends_with("fn x() {}\n") && !any_dirty(app)
+        }
+    }
+}
+
+test "autosave: closing a tab or the window asks nothing when it can be saved" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (a, b) = (t.join("a.txt")?, t.join("b.txt")?)
+        std.sys.write_text(a, "one")?
+        std.sys.write_text(b, "two")?
+        let app = App { tree: Tree { root: t.path().clone() } }
+        for p in [a.clone(), b.clone()] {
+            assert open_file(mut app, p)
+            let _ = send(mut app, .Type { text: "x", area: AREA })
+        }
+        let _ = send(mut app, .CloseActive)
+        assert app.ask is .Nothing && app.docs.len() == 1 && on_disk_now(b) == "xtwo" && on_disk_now(a) == "one"
+        // What another program has changed is asked about.
+        std.sys.write_text(a, "of another program")?
+        assert !send(mut app, .Quit) && app.ask is .Quit
+        let _ = send(mut app, .Reply(.Cancel))
+        let _ = send(mut app, .CloseActive)
+        assert app.ask == .Close(0) && on_disk_now(a) == "of another program"
+        let _ = send(mut app, .Reply(.Discard))
+        assert app.docs.is_empty()
+        assert open_file(mut app, b)
+        let _ = send(mut app, .Type { text: "y", area: AREA })
+        assert send(mut app, .Quit) && on_disk_now(b) == "yxtwo"
+    }
+}
