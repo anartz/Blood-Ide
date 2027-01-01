@@ -90,6 +90,12 @@ La ventana sale en el idioma del sistema: español, también si está en catalá
 inglés en los demás casos. Para elegirlo tú, usa los ajustes (Ctrl+,), o da a la variable `FLEAM_LANG` el
 valor `es` o `en`, que va antes que ellos.
 
+Arriba a la izquierda hay cuatro menús, **Archivo**, **Editar**, **Ver** y **Ayuda**, con lo que se puede hacer y sus teclas al
+lado; lo que no se puede hacer en ese momento sale apagado. Desde **Archivo** se empieza un proyecto, un archivo o una carpeta,
+se vuelven a abrir las carpetas de antes, y lo que estás escribiendo se guarda con otro nombre. Se usan con el ratón, y con las
+flechas, Intro y Esc. En una ventana de menos de 940 puntos de ancho, los botones de guardar y de los ajustes dejan su sitio,
+y los dos están en los menús.
+
 Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos, por dónde ibas en ellos y lo que
 tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta; la primera vez,
 en Windows y Mac pregunta cuál, y si no eliges ninguna abre el ejemplo. En una carpeta vacía, o con F5 donde no hay nada
@@ -111,6 +117,7 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | Tecla | Qué hace |
 |---|---|
 | Ctrl+S | Guardar |
+| Ctrl+Mayús+S | Guardar con otro nombre. El archivo que había se queda como estaba, y no se escribe encima de ninguno |
 | Ctrl+W | Cerrar la pestaña |
 | Ctrl+N | Archivo nuevo |
 | F2 | Renombrar |
@@ -386,6 +393,7 @@ El código del IDE está en `ide/`:
 | `extract.blood` | Sacar lo seleccionado a una función aparte |
 | `sweep.blood` | Un cambio en muchos archivos a la vez, hecho y deshecho en todos o en ninguno |
 | `commands.blood` | La lista de todo lo que se puede hacer, y las teclas de cada cosa |
+| `menus.blood` | Los menús de arriba a la izquierda, y guardar con otro nombre |
 | `errors.blood` | Los errores de la salida, para marcarlos sobre el código |
 | `mend.blood` | De una marca a la siguiente, y deshacer lo que ha corregido el lint |
 | `server.blood` | La conversación con el servidor de lenguaje de Blood |
