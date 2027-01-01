@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The box where one writes to the assistant takes several lines, and it is always the same text that is seen and sent.
+namespace ide
+
+/// A text of a few lines, with words of every length, letters of more than one byte and spaces anywhere.
+fn some_note(mut rng: std.rand.Rng, most: u64) -> str {
+    let out = ""
+    for _ in 0..rng.below(most) { out.push(["a", "word", " ", "  ", "\n", "ñandú", "漢字", "a-very-long-word-that-does-not-fit", "é", ", "][rng.below(10)]) }
+    out
+}
+
+test "note: its rows have all of it, none is wider than the box, and every place is in one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..80u64 {
+        let text = some_note(mut rng, 30)
+        let cols = 4 + rng.below(20)
+        let rows = note_rows(text, cols)
+        assert rows.len() > 0 && rows[0].0 == 0 && rows[rows.len() - 1].1 <= text.len()
+        for k in 0..rows.len() {
+            let (a, z) = rows[k]
+            assert a <= z && visual(text[a..z], z - a) <= cols
+            // What is between one and the next is only the spaces where it is cut, or an end of line.
+            let next = if k + 1 < rows.len() { rows[k + 1].0 } else { text.len() }
+            assert z <= next && text[z..next].trim().is_empty() && std.text.count(text[z..next], "\n") <= 1
+        }
+        let at: u64 = 0
+        loop {
+            let (row, cell) = note_spot(text, rows, at, cols)
+            assert row < rows.len() && rows[row].0 <= at && cell <= cols
+            // Going to where it is seen is going back to it, but for the spaces that are not seen.
+            if at <= rows[row].1 { assert note_at(text, rows, row, cell) == at || (at == rows[row].1 && row + 1 < rows.len() && rows[row + 1].0 == at) }
+            if at >= text.len() { break }
+            at = ui.doc.boundary(text, at + 1, .After)
+        }
+    }
+}
+
+test "note: what is written in it keeps its lines, and can be undone" {
+    let f = ui.TextField {}
+    write_in(mut f, "one two")
+    write_in(mut f, "\r\nthree\tfour")
+    assert f.value == "one two\nthree four" && f.selection.caret == f.value.len()
+    f.select(3, 4)
+    // A space and an end of line are the same for the field, and not for who writes.
+    write_in(mut f, "\n")
+    assert f.value == "one\ntwo\nthree four" && f.selection.caret == 4
+    let back = ui.FieldChange { operation: .Undo, selection: f.selection }
+    let seen: Vec<str> = []
+    for _ in 0..4u64 { back.selection = f.selection; let _ = f.apply_change(back); seen.push(f.value.clone()) }
+    assert seen.contains("one two\nthree four") && seen[3] == ""
+    write_over(mut f, "a\nb")
+    assert f.value == "a\nb"
+}
+
+test "note: whatever is done in it, the text is the one that is written and the cursor is in view" (seed: u64) {
+    provide { std.sys.Host, ui.WindowHost } {
+        let rng = std.rand.seeded(seed)
+        let app = talking("/p")
+        let text = ""
+        let (anchor, caret) = (0u64, 0u64)
+        let cols = 6 + rng.below(20)
+        for step in 0..120u64 {
+            let (from, to) = (std.num.min<u64>(anchor, caret), std.num.max<u64>(anchor, caret))
+            match rng.below(8) {
+                0 | 1 | 2 => {
+                    let new = ["x", "long words ", "ñ", "漢", " "][rng.below(5)]
+                    if text[from..to] != new {
+                        tell(mut app, .Edit { change: ui.FieldChange { operation: .Type, selection: app.parley.field.selection, text: new.clone(), time_ns: step }, cols })
+                        text = "${text[0..from]}${new}${text[to..text.len()]}"
+                        caret = from + new.len()
+                        anchor = caret
+                    }
+                }
+                3 | 4 => {
+                    tell(mut app, .Break(cols))
+                    text = "${text[0..from]}\n${text[to..text.len()]}"
+                    caret = from + 1
+                    anchor = caret
+                }
+                5 => tell(mut app, .Roam { how: .Wheel { top: rng.below(9) }, extend: false, cols })
+                _ => {
+                    let how = match rng.below(6) { 0 => Roam.Up, 1 => Roam.Down, 2 => Roam.Home, 3 => Roam.End, 4 => Roam.Press { row: rng.below(12), cell: rng.below(30), clicks: 1u32 }, _ => Roam.Press { row: rng.below(12), cell: rng.below(30), clicks: 2u32 } }
+                    tell(mut app, .Roam { how, extend: rng.below(3) == 0, cols })
+                    let s = app.parley.field.selection
+                    assert s.caret <= text.len() && text.floor_char_boundary(s.caret) == s.caret && text.floor_char_boundary(s.anchor) == s.anchor
+                    anchor = s.anchor
+                    caret = s.caret
+                    let rows = note_rows(text, cols)
+                    let (row, _) = note_spot(text, rows, caret, cols)
+                    assert app.parley.note.top <= row && row < app.parley.note.top + NOTE_ROWS
+                }
+            }
+            assert app.parley.field.value == text
+            assert app.parley.field.selection.caret == caret && app.parley.field.selection.anchor == anchor
+            if step % 20 == 0 { draw(app, mut ui.View.new<Msg>(1024, 1180.0, 760.0)) }
+        }
+    }
+}
+
+fn go(mut p: Parley, how: Roam, extend: bool) -> u64 { p.roam(how, extend, 40); p.field.selection.caret }
+
+test "note: up and down keep the same column, and the ends of a row are its own" {
+    let p = Parley {}
+    write_over(mut p.field, "a longer line\nb\nanother line")
+    assert go(mut p, .Up, false) == 15 && go(mut p, .Up, false) == 12 && go(mut p, .Up, false) == 0
+    assert go(mut p, .End, false) == 13 && go(mut p, .Home, false) == 0
+    assert go(mut p, .Down, false) == 14 && go(mut p, .Down, false) == 16 && go(mut p, .Down, false) == 28
+    // With Shift it selects.
+    let _ = go(mut p, .Home, true)
+    assert p.field.selected() == "another line"
+    // A word that is cut in two: its end is where the next row begins, and the end of the row is before that.
+    write_over(mut p.field, "abcdefghij")
+    p.roam(.Home, false, 4)
+    assert p.field.selection.caret == 8
+    p.roam(.Up, false, 4)
+    assert p.field.selection.caret == 4
+    p.roam(.End, false, 4)
+    assert p.field.selection.caret == 7
+    // Two clicks take a word, and three a line.
+    write_over(mut p.field, "one two\nthree")
+    p.roam(.Press { row: 0, cell: 5, clicks: 2u32 }, false, 40)
+    assert p.field.selected() == "two"
+    p.roam(.Press { row: 1, cell: 2, clicks: 3u32 }, false, 40)
+    assert p.field.selected() == "three"
+}
+
+test "note: in the window it grows with what is written, and is sent as it is seen" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let app = talking(normalize(t.path()))
+        answered(mut app, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+        app.parley.with = false
+        app.lang = .En
+        let w = Desk.new(move app)
+        w.scene.eph.focus = talk_field()
+        w.draw()
+        let wide = w.heard.app.talk_width(WIDE)
+        let small = w.heard.app.note_shape(wide, w.cell)
+        assert small.tall() == 30.0
+        w.does(.Commit { text: "first" })
+        assert w.heard.app.note_shape(wide, w.cell).tall() == 30.0
+        w.does(.Key { key: .Enter, mods: ui.Mods { shift: true } })
+        w.does(.Commit { text: "second" })
+        w.does(.Key { key: .Enter, mods: ui.Mods { shift: true } })
+        w.does(.Commit { text: "third á" })
+        assert w.heard.app.parley.field.value == "first\nsecond\nthird á"
+        let big = w.heard.app.note_shape(wide, w.cell)
+        assert big.rows.len() == 3 && big.tall() == OUT_LINE * 3.0 + 12.0
+        // The keys go by its rows.
+        w.does(.Key { key: .Up })
+        w.does(.Key { key: .Home })
+        w.does(.Commit { text: "the " })
+        assert w.heard.app.parley.field.value == "first\nthe second\nthird á"
+        // And the mouse: a click in the first row, and dragging.
+        let (x, y) = (WIDE - wide + 10.0 + NOTE_PAD, TALL - STATUS - 6.0 - big.tall() + 6.0)
+        w.does(.Down { x: x + w.cell * 2.0, y: y + OUT_LINE * 0.5 })
+        w.does(.Up { x: x + w.cell * 2.0, y: y + OUT_LINE * 0.5 })
+        assert w.heard.app.parley.field.selection.caret == 2 && w.heard.app.parley.field.selection.empty()
+        w.does(.Down { x: x + w.cell * 4.0, y: y + OUT_LINE * 1.5 })
+        w.does(.Move { x: x + w.cell * 10.0, y: y + OUT_LINE * 1.5 })
+        w.does(.Up { x: x + w.cell * 10.0, y: y + OUT_LINE * 1.5 })
+        assert w.heard.app.parley.field.selected() == "second" && !w.heard.app.parley.note.held
+        // The window takes the keyboard back to the field, which here has to be done by hand.
+        w.scene.eph.focus = talk_field()
+        w.draw()
+        w.does(.Commit { text: "2nd" })
+        assert w.heard.app.parley.field.value == "first\nthe 2nd\nthird á"
+        w.does(.Key { key: .Enter })
+        assert w.heard.app.parley.field.value.is_empty() && out_of(mut w.heard.app).contains(r#""text":"first\nthe 2nd\nthird á""#)
+        assert w.heard.app.note_shape(wide, w.cell).tall() == 30.0
+        // With more than there is room for, it stays as tall as it can be.
+        for i in 0..20u64 { tell(mut w.heard.app, .Break(big.cols)) }
+        w.draw()
+        assert w.heard.app.note_shape(wide, w.cell).tall() == OUT_LINE * NOTE_ROWS.to_f32() + 12.0 && w.heard.app.parley.note.top == 13
+        w.does(.Wheel { x: x + 4.0, y: TALL - STATUS - 40.0, dy: -2000.0 })
+        assert w.heard.app.parley.note.top == 0 && w.heard.app.parley.field.selection.caret == 20
+        w.does(.Commit { text: "z" })
+        assert w.heard.app.parley.note.top == 13
+    }
+}
+
+test "note: what could not be told comes back with its lines" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = talking("/p")
+        write_over(mut app.parley.field, "one\ntwo")
+        tell(mut app, .Say)
+        assert app.parley.field.value == ""
+        write_over(mut app.parley.field, "three\nfour")
+        tell(mut app, .Hush)
+        assert app.parley.field.value == "one\ntwo three\nfour" && app.parley.pasted.is_empty()
+        // A long one goes apart, but for how it begins.
+        let long = talking("/p")
+        long.parley.field.set("look at this")
+        long.parley.pasted = ["x\n".repeat(20).trim_end().clone()]
+        tell(mut long, .Say)
+        tell(mut long, .Part)
+        assert long.parley.field.value == "look at this" && long.parley.pasted.len() == 1 && std.text.count(long.parley.pasted[0], "x") == 20
+    }
+}

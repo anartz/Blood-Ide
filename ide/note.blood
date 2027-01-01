@@ -1,0 +1,201 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The box where one writes to the assistant, which grows with what is written. While it fits in one row it is a field of
+/// the window like any other. With more, the same field goes on taking what is typed, pasted and undone, and over it
+/// its rows are drawn.
+namespace ide
+
+/// How many rows of it are in view at once: the rest is reached with the wheel, or by going there.
+const NOTE_ROWS: u64 = 8
+/// How far its letters are from its edge, and how wide is the button that sends it, which is as wide as what it says.
+const NOTE_PAD: f32 = 8.0
+const SEND_EN: f32 = 48.0
+const SEND_ES: f32 = 54.0
+
+/// Where one is in it: the first row in view, whether it is there because of the wheel and not of the cursor, the cell
+/// that is kept while going up and down, and whether the mouse is selecting.
+@derive(Copy)
+pub struct Note { top: u64 = 0, free: bool = false, goal: Option<u64> = .None, held: bool = false }
+
+/// A way to move in it. Those of the mouse say the row and the cell.
+@derive(Copy)
+pub enum Roam { Up, Down, Home, End, Press { row: u64, cell: u64, clicks: u32 }, Pull { row: u64, cell: u64 }, Drop, Wheel { top: u64 } }
+
+/// How the box is in a column of some width: how wide, how many cells each row has, the rows, and how many are in view.
+pub struct NoteShape { w: f32, cols: u64, rows: Vec<(u64, u64)>, seen: u64 }
+
+fn NoteShape.tall(s: NoteShape) -> f32 { if s.rows.len() < 2 { 30.0 } else { s.seen.to_f32() * OUT_LINE + 12.0 } }
+
+/// The rows that a text takes, from where to where in it. They are cut between words where they can be, and the spaces
+/// where one is cut are of none.
+fn note_rows(text: str, cols: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < text.len() && text.byte(end) != '\n' { end += 1 }
+        fold_text(text, at, end, std.num.max<u64>(cols, 1), true, mut out)
+        if end == text.len() { return out }
+        at = end + 1
+    }
+}
+
+/// The row that a place of the text is in, and how many cells there are before it there.
+fn note_spot(text: str, rows: Vec<(u64, u64)>, at: u64, cols: u64) -> (u64, u64) {
+    let k: u64 = 0
+    while k + 1 < rows.len() && rows[k + 1].0 <= at { k += 1 }
+    (k, std.num.min<u64>(visual_from(text, rows[k].0, std.num.max<u64>(at, rows[k].0), 0), std.num.max<u64>(cols, 1)))
+}
+
+/// The place of a row that is closest to a cell. Where a word is cut in two, its end is already the next row.
+fn note_at(text: str, rows: Vec<(u64, u64)>, row: u64, cell: u64) -> u64 {
+    let k = std.num.min<u64>(row, rows.len() - 1)
+    let (from, to) = rows[k]
+    let at = from + col_at(text[from..to], cell)
+    if at == to && at > from && k + 1 < rows.len() && rows[k + 1].0 == to { ui.doc.boundary(text, to - 1, .Before) } else { at }
+}
+
+/// Writes in a field with its ends of line, which by itself it would take as spaces.
+fn write_in(mut f: ui.TextField, text: str) {
+    let clean = std.text.join([ui.field_single_line(l) for l in lines_in(text)], "\n")
+    if clean.is_empty() { return }
+    if !clean.contains("\n") { let _ = f.paste(clean); return }
+    // What is the same but for that would not be a change for it.
+    if f.selected() == clean.replace("\n", " ") { let _ = f.cut() }
+    let at = f.selection.start()
+    let _ = f.paste(clean)
+    f.value = "${f.value[0..at]}${clean}${f.value[at + clean.len()..f.value.len()]}"
+}
+
+/// The same with all of it: there is nothing of before to go back to.
+fn write_over(mut f: ui.TextField, text: str) {
+    f.set("")
+    write_in(mut f, text)
+}
+
+/// Keeps the cursor in view after something is written or it goes somewhere.
+fn Parley.keep_up(mut p: Parley, cols: u64) {
+    let rows = note_rows(p.field.value, cols)
+    let (row, _) = note_spot(p.field.value, rows, p.field.selection.caret, cols)
+    let seen = std.num.min<u64>(rows.len(), NOTE_ROWS)
+    p.note.free = false
+    p.note.top = std.num.min<u64>(std.num.max<u64>(std.num.min<u64>(p.note.top, row), (row + 1).saturating_sub(seen)), rows.len() - seen)
+}
+
+/// Goes somewhere in it, `extend`ing what is selected or not.
+fn Parley.roam(mut p: Parley, how: Roam, extend: bool, cols: u64) {
+    let text = p.field.value.clone()
+    let rows = note_rows(text, cols)
+    let here = p.field.selection
+    let (row, cell) = note_spot(text, rows, here.caret, cols)
+    let goal = if p.note.goal is .Some(g) { g } else { cell }
+    p.note.goal = .None
+    let to = match how {
+        .Up => { p.note.goal = .Some(goal); if row == 0 { 0 } else { note_at(text, rows, row - 1, goal) } }
+        .Down => { p.note.goal = .Some(goal); if row + 1 == rows.len() { text.len() } else { note_at(text, rows, row + 1, goal) } }
+        .Home => rows[row].0
+        .End => note_at(text, rows, row, std.u32.MAX.to_u64())
+        .Press { row, cell, clicks } => {
+            p.note.held = true
+            let at = note_at(text, rows, row, cell)
+            if clicks > 1u32 {
+                let (a, z) = (at, at)
+                while a > 0 && (if clicks == 2u32 { is_word(text.byte(a - 1)) } else { text.byte(a - 1) != '\n' }) { a -= 1 }
+                while z < text.len() && (if clicks == 2u32 { is_word(text.byte(z)) } else { text.byte(z) != '\n' }) { z += 1 }
+                p.field.select(a, z)
+                p.keep_up(cols)
+                return
+            }
+            at
+        }
+        .Pull { row, cell } => { if !p.note.held { return }; note_at(text, rows, row, cell) }
+        .Drop => { p.note.held = false; return }
+        .Wheel { top } => { p.note.top = std.num.min<u64>(top, rows.len().saturating_sub(NOTE_ROWS)); p.note.free = true; return }
+    }
+    p.field.select(if extend || how is .Pull { .. } { here.anchor } else { to }, to)
+    p.keep_up(cols)
+}
+
+/// How the box is now in a column that wide, with letters that wide.
+fn App.note_shape(app: App, w: f32, cell: f32) -> NoteShape {
+    let wide = std.f32.max(w - 20.0 - 28.0 - 12.0 - (if app.lang is .Es { SEND_ES } else { SEND_EN }), 60.0)
+    let cols = std.num.max<u64>(((wide - NOTE_PAD * 2.0) / std.f32.max(cell, 1.0)).to_u64(), 4)
+    let rows = note_rows(app.parley.field.value, cols)
+    let seen = std.num.min<u64>(rows.len(), NOTE_ROWS)
+    NoteShape { w: wide, cols, rows: move rows, seen }
+}
+
+/// The box: the field and, when it does not fit in one row, its rows over it.
+fn draw_note(app: App, mut v: ui.View<Msg>, s: NoteShape, talk: u64, cell: f32) {
+    let (l, hue, cols) = (app.lang, app.shade, s.cols)
+    let f = app.parley.field
+    let many = s.rows.len() > 1
+    v.stack("box", ui.Box { w: .Fixed { pt: s.w }, h: .Fixed { pt: s.tall() } }) { mut v =>
+        let st = input_style(mut v, hue, v.scope_id().child("line"), f.value.is_empty(), if f.value.is_empty() { .None } else { .Some(code_font(USUAL)) })
+        // How another line is made, if there is room to say it.
+        let (short, long) = (l.say("Tell the assistant…", "Dile al asistente…"), l.say("Tell the assistant… (Shift+Enter: new line)", "Dile al asistente… (Mayús+Intro: otra línea)"))
+        let says = if v.measure_text(long, ui.Font.sized(12.5, ui.FACE_REGULAR)) + NOTE_PAD * 2.0 <= s.w { long } else { short }
+        v.text_field("line", says, f, ui.FieldSpec { h: .Fill, style: st }) { move change => .Aid(.Edit { change: move change, cols }) }
+        v.on_key(.Enter, ui.Mods {}, .Aid(.Say))
+        v.on_key(.Enter, ui.Mods { shift: true }, .Aid(.Break(cols)))
+        v.on_key(typed('v'), ui.Mods { cmd: true }, .Aid(.Paste))
+        // Where there is nothing written, all that can be taken is the conversation.
+        if f.value.is_empty() { v.on_key(typed('a'), ui.Mods { cmd: true }, .Aid(.Grasp(talk))) }
+        // With nothing selected in the field, what is copied is what is selected in the conversation.
+        if app.parley.clasp is .Some(held) { if !held.empty() && f.selection.empty() { v.on_key(typed('c'), ui.Mods { cmd: true }, .Aid(.CopyClasp)) } }
+        v.on_key(.Escape, ui.Mods {}, .Aid(.Back))
+        if !many { return }
+        for shift in [false, true] {
+            for (key, how) in [(ui.KeyIn.Up, Roam.Up), (ui.KeyIn.Down, Roam.Down), (ui.KeyIn.Home, Roam.Home), (ui.KeyIn.End, Roam.End)] { v.on_key(key, ui.Mods { shift }, .Aid(.Roam { how, extend: shift, cols })) }
+        }
+        v.col("over", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets.all(2.0) }) { mut v => draw_written(app, mut v, s, cell) }
+    }
+}
+
+fn draw_written(app: App, mut v: ui.View<Msg>, s: NoteShape, cell: f32) {
+    let (hue, cols, seen, count) = (app.shade, s.cols, s.seen, s.rows.len())
+    let f = app.parley.field
+    let (row, at) = note_spot(f.value, s.rows, f.selection.caret, cols)
+    let most = count - seen
+    // What is written by others, such as the voice, leaves the cursor in view too.
+    let top = if app.parley.note.free { std.num.min<u64>(app.parley.note.top, most) } else { std.num.min<u64>(std.num.max<u64>(std.num.min<u64>(app.parley.note.top, row), (row + 1).saturating_sub(seen)), most) }
+    let (from, to) = (f.selection.start(), f.selection.end())
+    let left = NOTE_PAD - 2.0
+    v.row("rows", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.decorative()
+        v.stack("text", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { clip_children: true, radius: 3.0, bg: .Some(hue.rgb(0x111113u32)) }) }) { mut v =>
+            for k in top..top + seen {
+                let (a, z) = s.rows[k]
+                let y = (k - top).to_f32() * OUT_LINE + 4.0
+                // The spaces where a row is cut, and its end of line, are seen as one more letter of it.
+                let next = if k + 1 < count { s.rows[k + 1].0 } else { z }
+                if from < to && from < next && to > a {
+                    let first = visual_from(f.value, a, std.num.min<u64>(std.num.max<u64>(from, a), z), 0)
+                    let last = visual_from(f.value, a, std.num.min<u64>(to, z), 0) + if to > z && next > z { 1 } else { 0 }
+                    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + first.to_f32() * cell, y, (last - std.num.min<u64>(first, last)).to_f32() * cell, OUT_LINE), fill: hue.rgb(0x2f4870u32) })
+                }
+                let _ = paint_span(mut v, f.value, a, z, 0, Slot { y: y - 2.0 - (LINE - OUT_LINE) / 2.0, left: 0.0, first: 0, last: 100000, cell, pad: left }, hue.rgb(0xe4e4e7u32))
+            }
+            if row >= top && row < top + seen {
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(left + at.to_f32() * cell - 1.0, (row - top).to_f32() * OUT_LINE + 5.0, 2.0, OUT_LINE - 2.0), fill: hue.rgb(if app.focused && !app.typing && !app.deck.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
+            }
+        }
+    }
+    let (blocked, held) = (app.busy(), app.parley.note.held)
+    v.on_input { move e =>
+        if blocked { return .Pass }
+        if wheeled(e) is .Some(by) { return .Send(.Zoom { by }) }
+        // Dragging past an edge goes on to what there is beyond it.
+        let under = if held && e.y < 2.0 { top.saturating_sub(1) } else { top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64() }
+        let over = (std.f32.max(e.x - left, 0.0) / std.f32.max(cell, 1.0) + 0.5).to_u64()
+        let extend = e.mods.shift
+        match e.kind {
+            .Wheel { dy, .. } => if most == 0 { .Pass } else { .Send(.Aid(.Roam { how: .Wheel { top: wheel_to(top, dy, most) }, extend: false, cols })) }
+            .Down { button: .Left, clicks } => .Send(.Aid(.Roam { how: .Press { row: under, cell: over, clicks }, extend, cols }))
+            .Move => if held { .Send(.Aid(.Roam { how: .Pull { row: under, cell: over }, extend: true, cols })) } else { .Pass }
+            .Up { button: .Left } => .Send(.Aid(.Roam { how: .Drop, extend: false, cols }))
+            .Cancel => .Send(.Aid(.Roam { how: .Drop, extend: false, cols }))
+            _ => .Pass
+        }
+    }
+}
