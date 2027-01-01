@@ -89,6 +89,12 @@ The window follows the system language: Spanish, also when it is in Catalan, Bas
 English otherwise. To choose it yourself, use the settings (Ctrl+,), or set the variable `FLEAM_LANG` to
 `en` or `es`, which goes before them.
 
+At the top left there are four menus, **File**, **Edit**, **View** and **Help**, with what there is to do and its keys at the
+side; what cannot be done right now is dimmed. From **File** a project, a file or a folder is begun, the folders you
+opened before are opened again, and what you are writing is saved with another name. They work with the mouse, and with the
+arrows, Enter and Esc. In a window under 940 points wide, the buttons that save and open the settings give up their
+place, and both are in the menus.
+
 Fleam remembers your settings and, for each folder, the files that were open, where you were in them and
 what you had folded. Started on its own, from a menu or with a double click, it opens the last folder; the first time,
 Windows and Mac ask which one, and with none chosen it is the example. In an empty folder, or with F5 where there is nothing
@@ -110,6 +116,7 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | Key | What it does |
 |---|---|
 | Ctrl+S | Save |
+| Ctrl+Shift+S | Save with another name. The file there was stays as it was, and none is written over |
 | Ctrl+W | Close the tab |
 | Ctrl+N | New file |
 | F2 | Rename |

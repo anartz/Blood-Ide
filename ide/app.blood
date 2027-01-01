@@ -176,8 +176,6 @@ pub struct App {
     ask: Ask = .Nothing
     /// Whether the keyboard has already been taken to the yes of what is asked.
     heeded: bool = false
-    trace: str = ""
-    ticks: u64 = 0
     /// Why something could not be started, while it is told.
     lack: Lack = Lack {}
     /// What was asked for last that has to be built, and what installs what that needs.
@@ -1041,27 +1039,7 @@ fn App.copied(mut app: App, done: bool) {
     app.notice = if done { "" } else { app.lang.say("Nothing was copied: another program is using the clipboard. Try again.", "No se ha copiado nada: otro programa está usando el portapapeles. Repítelo.") }
 }
 
-fn App.jot(mut app: App, text: str) needs { ui.WindowHost, std.sys.Fs } {
-    if app.trace.len() > 40000 { app.trace = app.trace[app.trace.floor_char_boundary(20000)..app.trace.len()].clone() }
-    app.trace.push("${ui.WindowHost.now_ns() / 1000000} ${text}\n")
-    std.sys.Fs.write(if std.os.windows() { "C:/Users/Public/fleam-trace.txt" } else { "/tmp/fleam-trace.txt" }, std.bytes.of_str(app.trace)) catch { std.sys.IoError { .. } => return }
-}
-
 pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
-    match msg {
-        .Window(f) => app.jot("focus ${f}")
-        .Swap { all, .. } => app.jot("swap all=${all} busy=${app.busy()} searching=${app.searching()}")
-        .FindIn { everywhere, swap } => app.jot("find in everywhere=${everywhere} swap=${swap} busy=${app.busy()}")
-        .FindWhat { .. } => app.jot("what")
-        .FindWith(_) => app.jot("with")
-        .FindClose => app.jot("close")
-        .FindStep { .. } => app.jot("step searching=${app.searching()}")
-        .Type { text, .. } => app.jot("type ${text}")
-        .Save => app.jot("save busy=${app.busy()}")
-        .Reply(a) => app.jot("reply yes=${a is .Save} sweep=${app.ask is .Sweep}")
-        .SearchTick => { app.ticks += 1 }
-        _ => ()
-    }
     if msg is .Type { .. } | .Do { .. } | .Press { .. } | .FindWhat { .. } | .FindWith(_) | .Aid(.Typed(_)) | .Aid(.Grab { .. }) | .Git(.Write(_)) | .Shell(.Press { .. }) | .Shell(.Send(_)) | .Bug(.TypedEdit(_)) { app.untouched = false }
     // While a question is showing, the window's keyboard shortcuts do nothing.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .SaveAll | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
@@ -1373,11 +1351,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let .Some(s) = std.mem.take(mut app.search) else { return }
             let begun = ui.WindowHost.now_ns()
             while !s.done() && ui.WindowHost.now_ns() - begun < SEARCH_NS { s.advance(app.docs, 131072) }
-            let (over, words) = (s.done(), "search over ticks=${app.ticks} hits=${s.hits.len()} files=${s.files} missed=${std.text.join(s.missed, "; ")}")
-            if over { app.jot(words); app.ticks = 0 }
             app.search = .Some(move s)
             if app.sweeping && !app.searching() { found_all(mut app, mut cmds) }
-            if app.ask is .Sweep { app.jot("asked") }
         }
         .HitPick { i, area } => { if go_to_hit(mut app, i, area) { focus_editor(mut app, mut cmds) } }
         .HitScroll(top) => { app.hits_top = top }
@@ -1461,7 +1436,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                     .Save => { let _ = save_doc(mut app, i, true) }
                     .Discard => reload(mut app, i)
                 }
-                .Sweep => { if answer is .Save { sweep_found(mut app); let n = app.notice.clone(); app.jot("swept: ${n}") } }
+                .Sweep => { if answer is .Save { sweep_found(mut app) } }
                 .Lack => answer_lack(mut app, answer, mut cmds)
                 .Wide => answer_wide(mut app, answer, mut cmds)
                 .About => { if answer is .Save { app.visit_house(.News) } }
@@ -1735,7 +1710,7 @@ fn draw_find(app: App, mut v: ui.View<Msg>, area: Area) {
                     else if f.hits.is_empty() { l.say("Nothing found", "Sin resultados") }
                     else if f.current(app.docs[app.active].buf) is .Some(i) { "${i + 1} / ${f.hits.len()}" }
                     else { "${f.hits.len()}" }
-                v.text_box("count", count, .Fixed { pt: if f.everywhere { 150.0 } else { 92.0 } }, .Hug, quiet)
+                v.text_box("count", count, .Fixed { pt: if f.everywhere { if app.search is .Some(s) && s.unread > 0 { 200.0 } else { 150.0 } } else { 92.0 } }, .Hug, quiet)
                 tool(mut v, app.shade, "all", l.say("Whole folder", "Toda la carpeta"), f.everywhere, .FindIn { everywhere: !f.everywhere, swap: f.swap })
                 tool(mut v, app.shade, "exact", "Aa", f.exact, .FindExact { area })
                 tool(mut v, app.shade, "up", "↑", false, .FindStep { down: false, area })
@@ -1983,10 +1958,11 @@ fn tally(app: App) -> str {
     if !(s.sought is .Text) { return "" }
     let n = s.hits.len()
     if !s.done() { return l.say("${n} so far…", "${n} hasta ahora…") }
-    if n == 0 { return l.say("Nothing found", "Sin resultados") }
+    let unread = if s.unread > 0 { l.say(", ${s.unread} unread", ", ${s.unread} sin leer") } else { "" }
+    if n == 0 { return "${l.say("Nothing found", "Sin resultados")}${unread}" }
     let more = if s.full { "+" } else { "" }
     let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
-    l.say("${n}${more} in ${files}", "${n}${more} en ${files}")
+    l.say("${n}${more} in ${files}${unread}", "${n}${more} en ${files}${unread}")
 }
 
 /// How many rows fit in a panel that tall.
@@ -2219,9 +2195,14 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             let (what, with) = (shorten(s.what), shorten(app.find.with.value))
             let files = if s.files == 1 { l.say("1 file", "1 archivo") } else { l.say("${s.files} files", "${s.files} archivos") }
             let places = if s.hits.len() == 1 { l.say("1 place", "1 sitio") } else { l.say("${s.hits.len()} places", "${s.hits.len()} sitios") }
+            let unread = match s.unread {
+                0 => ""
+                1 => l.say(" Something in the folder could not be read, and is left as it is.", " Hay algo en la carpeta que no se ha podido leer, y se queda como está.")
+                n => l.say(" ${n} things in the folder could not be read, and are left as they are.", " Hay ${n} cosas en la carpeta que no se han podido leer, y se quedan como están.")
+            }
             (
                 if with.is_empty() { l.say("Delete `${what}` in the whole folder?", "¿Quitar `${what}` en toda la carpeta?") } else { l.say("Replace `${what}` with `${with}` in the whole folder?", "¿Reemplazar `${what}` por `${with}` en toda la carpeta?") },
-                l.say("It is in ${places}, in ${files}. They are saved, except those that had changes still to be saved. It can be undone.", "Está en ${places}, en ${files}. Se guardan, menos los que ya tenían cambios sin guardar. Se puede deshacer."),
+                l.say("It is in ${places}, in ${files}. They are saved, except those that had changes still to be saved. It can be undone.${unread}", "Está en ${places}, en ${files}. Se guardan, menos los que ya tenían cambios sin guardar. Se puede deshacer.${unread}"),
                 if with.is_empty() { l.say("Delete all", "Quitar todos") } else { l.say("Replace all", "Reemplazar todo") },
                 "",
             )
