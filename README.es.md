@@ -20,7 +20,7 @@ hacían las sangrías.
 |---|---|---|
 | Linux de 64 bits | PC de 2011 | Ubuntu 24.04, Linux Mint 22, Debian 13 o posteriores |
 | Windows 10 y 11 de 64 bits | PC de 2011 | Con cualquier tarjeta gráfica o sin ella: la ventana la dibuja el procesador |
-| Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 |
+| Mac con Apple Silicon | 2020 | Para ejecutar programas, Blood pide macOS 15 y las herramientas de Apple 16.3 |
 | Mac con Intel | 2012, con macOS 10.15 | Experimental: Blood no lo admite oficialmente. Para ejecutar programas hace falta clang 16, que llega con macOS 13.5 |
 
 En un Mac de 2011 no funciona con macOS: el último que admite es el 10.13, y hace falta el 10.15. Con
@@ -80,7 +80,7 @@ blood build ide.main -o fleam            # la orden exacta la dice setup.sh al t
 ./fleam ruta/a/tu/proyecto
 ```
 
-`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.29 en `~/.blood`. Ese compilador oficial
+`setup.sh` instala paquetes del sistema con `apt` y Blood 0.0.30 en `~/.blood`. Ese compilador oficial
 necesita un procesador de 2013 o posterior; para uno más antiguo, usa el paquete ya compilado, que
 lleva el suyo.
 

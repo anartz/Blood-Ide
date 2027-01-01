@@ -1,8 +1,8 @@
 **Fleam Code Editor, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
-**New in 1.1.4: Blood 0.0.29 inside**
-- **Fleam comes with Blood 0.0.29,** released on 31 December, and is built with it. Its own program takes up about 5% less on Linux.
-- **A project made for an earlier Blood is brought up to date with a click.** Blood 0.0.29 does not take the projects that say they are for 0.0.28 or earlier, like those that come out of [Lovablood](https://github.com/adirbenyossef/lovablood) today. When you run, debug, test or check one, Fleam says so and offers to do it: it changes the version in its `workspace.blood` or `package.blood`, and has Blood bring its packages of 0.0.29. If they cannot be brought, the project stays as it was. If something in its code has to change too, Blood says where, as always.
+**New in 1.1.4: Blood 0.0.30 inside**
+- **Fleam comes with Blood 0.0.30,** released on 1 January, and is built with it. Its own program takes up about 5% less on Linux.
+- **A project made for an earlier Blood is brought up to date with a click.** Blood 0.0.30 does not take the projects that say they are for 0.0.29 or earlier, like those made with the Fleam before this one. When you run, debug, test or check one, Fleam says so and offers to do it: it changes the version in its `workspace.blood` or `package.blood`, and has Blood bring its packages of 0.0.30. If they cannot be brought, the project stays as it was. If something in its code has to change too, Blood says where, as always.
 - **The voice comes with [Phonema](https://github.com/tedin7/phonema) 0.3.1,** by tedin7, which now has what Fleam had added to it. In our trials in Spanish it hears just as well, in a little less time.
 - The debugger looks inside the structures that Blood 0.0.29 lets be marked with `@sealed`.
 - On Windows, all that a program writes shows, up to the last letter. With the computer very busy, a very short one could seem to have written nothing.
@@ -17,7 +17,7 @@ On a Mac it is ⌘ instead of Ctrl.
 
 An assistant is a program with your permissions, like any other that you run: it can read your files, run commands and send what it reads to its company. What each one asks before doing depends on its mode and its own settings, and some start without asking.
 
-**Fleam comes with Blood 0.0.29.** Every package has it inside, and Fleam itself is built with it. The one for Macs with Apple Silicon is the official one, as it is; the others are built here from its code, for older computers.
+**Fleam comes with Blood 0.0.30.** Every package has it inside, and Fleam itself is built with it. The one for Macs with Apple Silicon is the official one, as it is; the others are built here from its code, for older computers.
 
 The debugger is GDB on Linux and LLDB on Windows and Mac: Fleam talks to them, it does not include them.
 
@@ -32,7 +32,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 
 **To run programs you need** (Fleam offers to install it the first time that it is missing)
 - **Windows:** clang and the Microsoft C++ tools, several GB if you have neither. The included `.cmd` file installs what is missing. If the last one you used came with 0.5.0 or earlier, open the new one once: the debugger needs one more piece.
-- **Mac with Apple Silicon:** macOS 15 and Apple's command line tools.
+- **Mac with Apple Silicon:** macOS 15 and Apple's command line tools, version 16.3 or later: Blood 0.0.30 no longer takes earlier ones.
 - **Intel Mac:** macOS 13.5 or later and Apple's command line tools. Blood does not officially support these machines, so this is experimental.
 - **Linux:** the packages that the included `.sh` file installs. If the last one you used came with 0.6.0 or earlier, run the new one once: the window needs others now.
 
@@ -44,7 +44,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 - The terminal does not show images, and its letter, like that of the output, only changes with everything else. Closing Fleam ends what is running in it.
 - Claude Agent has been used with a real account on Linux and on Windows 11. On an Intel Mac, without one: that it starts, and tells how to sign in. Codex, Gemini CLI and OpenCode, with their own programs but without an account; the others, only against the protocol. If yours does something odd, please [tell it](https://github.com/anartz/Fleam-Code-Editor/issues).
 - On a Mac, debugging needs Xcode 16 or its command line tools, version 16 or later.
-- The debugger does not show the variable of a `for` that goes through texts or structures: Blood does not describe it to debuggers yet, nor a `Result` that a structure is taken from with `if x is .Ok(y)` (`y` is shown). Nor does it open an `Option` or an enum that has itself inside, or a type of Blood's library that Fleam does not know. A text written in the program that a small function is given may be missing in it: Blood 0.0.29 does not describe it either.
+- The debugger does not show the variable of a `for` that goes through texts or structures: Blood does not describe it to debuggers yet, nor a `Result` that a structure is taken from with `if x is .Ok(y)` (`y` is shown). Nor does it open an `Option` or an enum that has itself inside, or a type of Blood's library that Fleam does not know. A text written in the program that a small function is given may be missing in it: Blood does not describe it either.
 - On Windows, a list of structures only says how many it has if two of your types share that name.
 - Of an enum with something in its cases, the program only says how big it is. If a library has another with the same name and size, its values may be shown as if they were of yours.
 - On Mac, the debugger cannot tell apart two types with the same name, and to it all tuples have the same one. It says so.
@@ -55,9 +55,9 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 
 ## Español
 
-**Novedades de la 1.1.4: con Blood 0.0.29 dentro**
-- **Fleam trae Blood 0.0.29,** publicada el 31 de diciembre, y está construido con ella. Su propio programa ocupa cerca de un 5 % menos en Linux.
-- **Un proyecto hecho para un Blood anterior se pone al día con un clic.** Blood 0.0.29 no admite los proyectos que dicen ser para la 0.0.28 o una anterior, como los que salen hoy de [Lovablood](https://github.com/adirbenyossef/lovablood). Cuando ejecutas, depuras, pruebas o compruebas uno, Fleam lo dice y ofrece hacerlo: cambia la versión en su `workspace.blood` o su `package.blood`, y hace que Blood traiga sus paquetes de la 0.0.29. Si no se pueden traer, el proyecto se queda como estaba. Si además hay que cambiar algo de su código, Blood dice dónde, como siempre.
+**Novedades de la 1.1.4: con Blood 0.0.30 dentro**
+- **Fleam trae Blood 0.0.30,** publicada el 1 de enero, y está construido con ella. Su propio programa ocupa cerca de un 5 % menos en Linux.
+- **Un proyecto hecho para un Blood anterior se pone al día con un clic.** Blood 0.0.30 no admite los proyectos que dicen ser para la 0.0.29 o una anterior, como los hechos con el Fleam de antes. Cuando ejecutas, depuras, pruebas o compruebas uno, Fleam lo dice y ofrece hacerlo: cambia la versión en su `workspace.blood` o su `package.blood`, y hace que Blood traiga sus paquetes de la 0.0.30. Si no se pueden traer, el proyecto se queda como estaba. Si además hay que cambiar algo de su código, Blood dice dónde, como siempre.
 - **La voz va con [Phonema](https://github.com/tedin7/phonema) 0.3.1,** de tedin7, que ya tiene lo que Fleam le había añadido. En nuestras pruebas en español oye igual de bien, en un poco menos de tiempo.
 - El depurador mira dentro de las estructuras que Blood 0.0.29 deja marcar con `@sealed`.
 - En Windows se ve todo lo que escribe un programa, hasta la última letra. Con el equipo muy ocupado, podía parecer que uno muy corto no había escrito nada.
@@ -72,7 +72,7 @@ En un Mac es ⌘ en vez de Ctrl.
 
 Un asistente es un programa con tus permisos, como cualquier otro que ejecutes: puede leer tus archivos, ejecutar órdenes y enviar a su empresa lo que lee. Lo que cada uno pregunta antes de hacer algo depende de su modo y de sus propios ajustes, y algunos arrancan sin preguntar.
 
-**Fleam trae Blood 0.0.29.** Todos los paquetes la llevan dentro, y el propio Fleam está construido con ella. La de los Mac con Apple Silicon es la oficial, tal cual; las demás se compilan aquí con su código, para equipos más antiguos.
+**Fleam trae Blood 0.0.30.** Todos los paquetes la llevan dentro, y el propio Fleam está construido con ella. La de los Mac con Apple Silicon es la oficial, tal cual; las demás se compilan aquí con su código, para equipos más antiguos.
 
 El depurador es GDB en Linux y LLDB en Windows y Mac: Fleam habla con ellos, no los incluye.
 
@@ -87,7 +87,7 @@ Descomprímelo y empieza por `LEEME.txt`. Los programas no llevan el certificado
 
 **Para ejecutar programas hace falta** (Fleam ofrece instalarlo la primera vez que falte)
 - **Windows:** clang y las herramientas de C++ de Microsoft, varios GB si no tienes nada. El archivo `.cmd` incluido instala lo que falte. Si el último que usaste venía con la 0.5.0 o una anterior, abre el nuevo una vez: el depurador necesita una pieza más.
-- **Mac con Apple Silicon:** macOS 15 y las herramientas de Apple.
+- **Mac con Apple Silicon:** macOS 15 y las herramientas de Apple, versión 16.3 o posterior: Blood 0.0.30 ya no admite las anteriores.
 - **Mac con Intel:** macOS 13.5 o posterior y las herramientas de Apple. Blood no admite oficialmente estos equipos, así que es experimental.
 - **Linux:** los paquetes que instala el archivo `.sh` incluido. Si el último que usaste venía con la 0.6.0 o una anterior, ejecuta el nuevo una vez: la ventana necesita ahora otros.
 

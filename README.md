@@ -20,7 +20,7 @@ Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used
 |---|---|---|
 | 64-bit Linux | 2011 PCs | Ubuntu 24.04, Linux Mint 22, Debian 13 or later |
 | 64-bit Windows 10 and 11 | 2011 PCs | With any graphics card or none: the processor draws the window |
-| Mac with Apple Silicon | 2020 | To run programs, Blood requires macOS 15 |
+| Mac with Apple Silicon | 2020 | To run programs, Blood requires macOS 15 and Apple's tools 16.3 |
 | Intel Mac | 2012, with macOS 10.15 | Experimental: Blood does not officially support it. Running programs needs clang 16, which arrives with macOS 13.5 |
 
 It does not work on a 2011 Mac with macOS: the last one for it is 10.13, and this needs 10.15. With
@@ -80,7 +80,7 @@ blood build ide.main -o fleam            # setup.sh prints the exact command at 
 ./fleam path/to/your/project
 ```
 
-`setup.sh` installs system packages with `apt`, and Blood 0.0.29 in `~/.blood`. That official compiler
+`setup.sh` installs system packages with `apt`, and Blood 0.0.30 in `~/.blood`. That official compiler
 needs a processor from 2013 or later; for an older one, use the ready-made package, which has its own.
 
 ## Using it
