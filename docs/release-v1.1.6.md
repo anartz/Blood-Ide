@@ -1,7 +1,7 @@
 **Fleam Code Editor, by [anartz](https://github.com/anartz)** · GPL-3.0-or-later · [Español más abajo](#español)
 
 **New in 1.1.6: see the code your AI writes**
-- **What the assistant has just written is lit in the code.** At a glance you know what is new, in every file it has touched: their names turn violet. A strip under the code says how many lines there are, and Ctrl+F3 takes you from one place to the next (⌥⌘F3 on a Mac). It goes out when you say something else to it, or with Esc.
+- **What the assistant has just written is lit in the code.** At a glance you know what is new, in every file it has touched: their names turn violet. A strip under the code says how many lines there are, and Ctrl+F3 takes you from one place to the next, from file to file (⌥⌘F3 on a Mac). It goes out when you say something else to it, or with Esc.
 - **The box where you write to it grows with you.** It has as many lines as you need, with Shift+Enter for a new one, and Enter sends them. The arrows, the mouse and undoing work in it as you would expect, and what you dictate comes out there too.
 - **The menus with the keyboard.** On Windows and Linux, Alt and the letter underlined in its name opens each: Alt+F for File. Then the arrows and Enter.
 - On Windows, Alt and a letter also reach what runs in the terminal: they did nothing. And on Linux they no longer write that letter in the code.
@@ -55,7 +55,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 ## Español
 
 **Novedades de la 1.1.6: ver el código que escribe tu IA**
-- **Lo que acaba de escribir el asistente se ilumina en el código.** De un vistazo sabes qué es nuevo, en todos los archivos que ha tocado: su nombre se pone violeta. Una franja debajo del código dice cuántas líneas son, y Ctrl+F3 te lleva de un sitio al siguiente (⌥⌘F3 en un Mac). Se apaga cuando le dices otra cosa, o con Esc.
+- **Lo que acaba de escribir el asistente se ilumina en el código.** De un vistazo sabes qué es nuevo, en todos los archivos que ha tocado: su nombre se pone violeta. Una franja debajo del código dice cuántas líneas son, y Ctrl+F3 te lleva de un sitio al siguiente, de archivo en archivo (⌥⌘F3 en un Mac). Se apaga cuando le dices otra cosa, o con Esc.
 - **La caja donde le escribes crece contigo.** Tiene las líneas que necesites, con Mayús+Intro para otra nueva, e Intro las envía. Las flechas, el ratón y deshacer van en ella como cabe esperar, y lo que dictas también sale ahí.
 - **Los menús con el teclado.** En Windows y Linux, Alt y la letra subrayada de su nombre abre cada uno: Alt+A para Archivo. Luego, las flechas e Intro.
 - En Windows, Alt y una letra llegan también a lo que corre en el terminal: antes no hacían nada. Y en Linux ya no escriben esa letra en el código.

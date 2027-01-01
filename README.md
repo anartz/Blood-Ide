@@ -12,7 +12,7 @@ take shape, read it, and change what you want.
 
 Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used for bloodletting.
 
-![Fleam with the code in two halves, what has changed since the last commit marked in the margin, the tests in green, and a made-up assistant that asks whether it may run something](docs/screenshot.png)
+![Fleam with the code in two halves, what has changed since the last commit marked in the margin, the tests in green, and what a made-up assistant has just written lit in violet, while it asks whether it may run something](docs/screenshot.png)
 
 ## Where it works
 
