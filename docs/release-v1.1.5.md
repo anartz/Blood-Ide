@@ -8,6 +8,7 @@
 - In a narrow window the buttons that save and open the settings give up their place, so that none is cut. Both are in the menus.
 - An error that takes several lines is read well next to the code: there was a little square where each line ended.
 - If something in the folder cannot be read, looking in the whole folder says so, and so does replacing before you say yes. It was passed by in silence.
+- On Linux, with the system set to a language that is not installed in it, debugging a project in a folder with accents in its name stayed stuck when the program ended. It ends now.
 
 **What 1.1.4 brought**
 - Blood 0.0.30, and projects made for an earlier one brought up to date with a click. The voice, with [Phonema](https://github.com/tedin7/phonema) 0.3.1, by tedin7.
@@ -64,6 +65,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 - En una ventana estrecha, los botones de guardar y de los ajustes dejan su sitio para que no se corte ninguno. Los dos están en los menús.
 - Un error de varias líneas se lee bien al lado del código: salía un cuadradito donde acababa cada línea.
 - Si algo de la carpeta no se puede leer, la búsqueda en toda la carpeta lo dice, y también reemplazar antes de que digas que sí. Antes se lo saltaba sin decir nada.
+- En Linux, con el sistema puesto en un idioma que no tiene instalado, depurar un proyecto en una carpeta con eñes o acentos en el nombre se quedaba colgado al terminar el programa. Ahora termina.
 
 **Lo que trajo la 1.1.4**
 - Blood 0.0.30, y los proyectos hechos para uno anterior, al día con un clic. La voz, con [Phonema](https://github.com/tedin7/phonema) 0.3.1, de tedin7.
