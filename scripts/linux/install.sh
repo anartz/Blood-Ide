@@ -36,7 +36,7 @@ main() {
   new=$(mktemp -d "$place.new.XXXXXX")
   trap 'rm -rf "$new"' EXIT
   trap 'exit 1' HUP INT TERM
-  say "Downloading Fleam $last (about 150 MB)..." "Descargando Fleam $last (unos 150 MB)..."
+  say "Downloading Fleam $last (more than 100 MB)..." "Descargando Fleam $last (más de 100 MB)..."
   curl -fL --progress-bar --retry 3 -o "$new/fleam.tar.gz" "$site/download/Fleam-linux.tar.gz" ||
     stop "The download failed." "La descarga ha fallado."
   tar -xzf "$new/fleam.tar.gz" -C "$new" ||
