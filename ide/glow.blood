@@ -131,42 +131,57 @@ fn lit_as(g: Glow, b: Buffer) -> Lit {
 /// Hay algo iluminado en el archivo donde se escribe.
 pub fn App.glowing(app: App) -> bool { app.docs.len() > 0 && !app.docs[app.active].lit.places.is_empty() }
 
-/// Va al siguiente sitio iluminado, o al anterior. Después del último viene el primero.
-fn App.to_lit(mut app: App, down: bool, area: Area) -> bool {
-    let _ = light_up(mut app)
-    if !app.glowing() { return false }
-    let i = app.active
-    let line = app.docs[i].buf.caret.line
-    let all = app.docs[i].lit.places.clone()
-    let to = if down { 0 } else { all.len() - 1 }
-    for k in 0..all.len() {
-        let which = if down { k } else { all.len() - 1 - k }
-        // Desde dentro de uno, su primera línea no es otro.
-        if (down && all[which].0 > line) || (!down && all[which].1 <= line) { to = which; break }
+/// A dónde ir en este archivo desde el cursor. Nada más allá del último sitio, ni antes del primero: ahí toca otro archivo.
+fn Doc.lit_from(d: Doc, down: bool) -> Option<u64> {
+    let line = d.buf.caret.line
+    let n = d.lit.places.len()
+    if n == 0 { return .None }
+    for k in 0..n {
+        if line < d.lit.places[k].0 || line >= d.lit.places[k].1 { continue }
+        return if down && k + 1 < n { .Some(k + 1) } else if !down && k > 0 { .Some(k - 1) } else { .None }
     }
-    let at = all[to].0
-    app.docs[i].buf.place(Pos { line: at, col: indent_of(app.docs[i].buf.lines[at]) }, false)
+    for k in 0..n {
+        let which = if down { k } else { n - 1 - k }
+        if (down && d.lit.places[which].0 > line) || (!down && d.lit.places[which].1 <= line) { return .Some(which) }
+    }
+    .Some(if down { 0 } else { n - 1 })
+}
+
+/// Va a uno de los sitios iluminados del archivo que está a la vista.
+fn App.to_lit(mut app: App, k: u64, area: Area) {
+    let i = app.active
+    let (from, end) = app.docs[i].lit.places[k]
+    app.docs[i].buf.place(Pos { line: from, col: indent_of(app.docs[i].buf.lines[from]) }, false)
     let here = Area { right: app.right(), ..area }
     // Entero, si cabe, y en cualquier caso con su primera línea a la vista.
     app.docs[i].buf.open_up()
-    if !app.docs[i].shows(all[to].1 - 1, here) || !app.docs[i].shows(at, here) { app.docs[i].top = app.docs[i].buf.at_row(app.docs[i].buf.row(at).saturating_sub(2)).to_f32() }
+    if !app.docs[i].shows(end - 1, here) || !app.docs[i].shows(from, here) { app.docs[i].top = app.docs[i].buf.at_row(app.docs[i].buf.row(from).saturating_sub(2)).to_f32() }
     app.docs[i].reveal(here)
     app.over = .None
-    true
 }
 
-/// Va a lo que está iluminado: aquí o, si en el archivo a la vista no hay nada, en otro.
+/// Va al siguiente sitio iluminado, o al anterior, por todos los archivos que tienen algo. Después del último viene el primero.
 fn light_step(mut app: App, down: bool, area: Area, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
     let _ = light_up(mut app)
-    if !app.glowing() {
-        if app.parley.glows.is_empty() { app.notice = app.lang.say("There is nothing that the assistant has just written.", "No hay nada que el asistente acabe de escribir."); return }
-        let path = app.parley.glows[if down { 0 } else { app.parley.glows.len() - 1 }].path.clone()
-        if !go_to(mut app, Bookmark { path: move path, at: Pos {} }, area, false) { return }
-        let _ = light_up(mut app)
-        // A lo que empieza en la primera línea ya se ha llegado.
-        if app.glowing() && app.docs[app.active].lit.places[0].0 == 0 && down { focus_editor(mut app, mut cmds); return }
+    let was = app.here()
+    let (lost, next): (bool, Option<u64>) = (false, if app.docs.is_empty() { .None } else { app.docs[app.active].lit_from(down) })
+    if next is .None {
+        let n = app.parley.glows.len()
+        let here: Option<u64> = .None
+        for k in 0..n { if app.parley.glows[k].path == was { here = .Some(k) } }
+        for step in 1..n + 1 {
+            let k = if here is .Some(h) { if down { (h + step) % n } else { (h + n - step) % n } } else if down { step - 1 } else { n - step }
+            let path = app.parley.glows[k].path.clone()
+            if app.here() != path && !go_to(mut app, Bookmark { path: move path, at: Pos {} }, area, false) { lost = true; continue }
+            let _ = light_up(mut app)
+            if app.glowing() { next = .Some(if down { 0 } else { app.docs[app.active].lit.places.len() - 1 }); break }
+        }
     }
-    let _ = app.to_lit(down, area)
+    let .Some(k) = next else {
+        if !lost { app.notice = app.lang.say("There is nothing that the assistant has just written.", "No hay nada que el asistente acabe de escribir.") }
+        return
+    }
+    app.to_lit(k, area)
     focus_editor(mut app, mut cmds)
 }
 
@@ -180,8 +195,22 @@ fn draw_lit(mut v: ui.View<Msg>, hue: Shade, mark: u8, made: bool, here: bool, y
     if mark & GONE_UNDER != 0u8 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + tall - 1.0, 28.0, 2.0), fill: hue.rgb(0xa78bfau32) }) }
 }
 
-/// Lo que dice la franja: quién, cuánto y dónde.
-fn App.told_lit(app: App) -> str {
+/// Lo que ocupa una letra de la franja, algo más de lo normal, y lo que hay al lado de su texto como mucho.
+const GLOW_LETTER: f32 = 6.0
+const GLOW_BESIDE: f32 = 215.0
+
+/// Lo que dice la franja: quién, cuánto y dónde. Con poco sitio, solo cuánto.
+fn App.told_lit(app: App, w: f32) -> str {
+    let whole = app.told_whole()
+    if std.text.char_count(whole).to_f32() * GLOW_LETTER <= w - GLOW_BESIDE { return whole }
+    let l = app.lang
+    let lit = app.docs[app.active].lit
+    if lit.made { return if lit.count == 1 { l.say("New file: 1 line", "Archivo nuevo: 1 línea") } else { l.say("New file: ${lit.count} lines", "Archivo nuevo: ${lit.count} líneas") } }
+    if lit.count == 0 { return l.say("Lines taken away", "Líneas quitadas") }
+    if lit.count == 1 { l.say("1 new line", "1 línea nueva") } else { l.say("${lit.count} new lines", "${lit.count} líneas nuevas") }
+}
+
+fn App.told_whole(app: App) -> str {
     let l = app.lang
     let lit = app.docs[app.active].lit
     let who = helper_name(app.parley.command)
@@ -190,17 +219,20 @@ fn App.told_lit(app: App) -> str {
     if lit.count == 1 { l.say("${who} has just written 1 line here", "${who} acaba de escribir 1 línea aquí") } else { l.say("${who} has just written ${lit.count} lines here", "${who} acaba de escribir ${lit.count} líneas aquí") }
 }
 
-/// La franja de debajo del código.
-pub fn draw_glow(app: App, mut v: ui.View<Msg>, area: Area) {
+/// La franja que hay debajo del código, de `w` puntos de ancho.
+pub fn draw_glow(app: App, mut v: ui.View<Msg>, area: Area, w: f32) {
     let (hue, l) = (app.shade, app.lang)
     let lit = app.docs[app.active].lit
     v.row("glow", ui.Box { w: .Fill, h: .Fixed { pt: GLOW }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(hue.rgb(0x262038u32)), clip_children: true }) }) { mut v =>
-        v.text_box("told", app.told_lit(), .Fill, .Hug, label_style(mut v, hue, 0xd4d4d8u32, 12.0))
-        if lit.places.len() > 1 {
+        v.text_box("told", app.told_lit(w), .Fill, .Hug, label_style(mut v, hue, 0xd4d4d8u32, 12.0))
+        let files = app.parley.glows.len()
+        if lit.places.len() > 1 || files > 1 {
             let line = app.docs[app.active].buf.caret.line
             let at: Option<u64> = .None
             for k in 0..lit.places.len() { if line >= lit.places[k].0 && line < lit.places[k].1 { at = .Some(k) } }
-            let told = if at is .Some(k) { "${k + 1} / ${lit.places.len()}" } else { l.say("${lit.places.len()} places", "${lit.places.len()} sitios") }
+            let here = if at is .Some(k) { "${k + 1} / ${lit.places.len()}" } else { l.say("${lit.places.len()} places", "${lit.places.len()} sitios") }
+            let all = l.say("${files} files", "${files} archivos")
+            let told = if files < 2 { here } else if lit.places.len() < 2 { all } else { "${here} · ${all}" }
             v.text_box("which", told, .Hug, .Hug, label_style(mut v, hue, 0xa1a1aau32, 12.0))
             tool(mut v, hue, "up", "↑", false, .Aid(.Lit { down: false, area }))
             tool(mut v, hue, "down", "↓", false, .Aid(.Lit { down: true, area }))
