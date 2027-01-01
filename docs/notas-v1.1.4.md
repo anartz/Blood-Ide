@@ -5,6 +5,8 @@
 - **A project made for an earlier Blood is brought up to date with a click.** Blood 0.0.29 does not take the projects that say they are for 0.0.28 or earlier, like those that come out of [Lovablood](https://github.com/adirbenyossef/lovablood) today. When you run, debug, test or check one, Fleam says so and offers to do it: it changes the version in its `workspace.blood` or `package.blood`, and has Blood bring its packages of 0.0.29. If they cannot be brought, the project stays as it was. If something in its code has to change too, Blood says where, as always.
 - **The voice comes with [Phonema](https://github.com/tedin7/phonema) 0.3.1,** by tedin7, which now has what Fleam had added to it. In our trials in Spanish it hears just as well, in a little less time.
 - The debugger looks inside the structures that Blood 0.0.29 lets be marked with `@sealed`.
+- On Windows, all that a program writes shows, up to the last letter. With the computer very busy, a very short one could seem to have written nothing.
+- On Windows, your assistant is told which version of Blood you have: a file was missing from the download.
 
 **What 1.1.3 brought**
 - On a Mac with a Touch Bar, Fleam could close by itself while macOS looked for what to show there. [adirbenyossef](https://github.com/adirbenyossef), the author of Lovablood, told us with exactly what was needed to find it.
@@ -58,6 +60,8 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 - **Un proyecto hecho para un Blood anterior se pone al día con un clic.** Blood 0.0.29 no admite los proyectos que dicen ser para la 0.0.28 o una anterior, como los que salen hoy de [Lovablood](https://github.com/adirbenyossef/lovablood). Cuando ejecutas, depuras, pruebas o compruebas uno, Fleam lo dice y ofrece hacerlo: cambia la versión en su `workspace.blood` o su `package.blood`, y hace que Blood traiga sus paquetes de la 0.0.29. Si no se pueden traer, el proyecto se queda como estaba. Si además hay que cambiar algo de su código, Blood dice dónde, como siempre.
 - **La voz va con [Phonema](https://github.com/tedin7/phonema) 0.3.1,** de tedin7, que ya tiene lo que Fleam le había añadido. En nuestras pruebas en español oye igual de bien, en un poco menos de tiempo.
 - El depurador mira dentro de las estructuras que Blood 0.0.29 deja marcar con `@sealed`.
+- En Windows se ve todo lo que escribe un programa, hasta la última letra. Con el equipo muy ocupado, podía parecer que uno muy corto no había escrito nada.
+- En Windows, a tu asistente se le dice qué versión de Blood tienes: faltaba un archivo en la descarga.
 
 **Lo que trajo la 1.1.3**
 - En un Mac con Touch Bar, Fleam podía cerrarse solo mientras macOS buscaba qué poner en ella. [adirbenyossef](https://github.com/adirbenyossef), que hace Lovablood, nos lo contó con los datos justos para encontrarlo.
