@@ -144,6 +144,7 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | F6 | Run it under the debugger, or pause it |
 | Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
 | F9, or a click on the margin | Put or take away a breakpoint |
+| Shift+F9, or a right click on the margin | Have the breakpoint stop only when something is true, such as `total > 100` |
 | F10, F11, Shift+F11 | While it is stopped: next line, into the function, out of it (⌘', ⌘; and ⇧⌘; on a Mac) |
 | Shift+F5 | Stop whatever is running |
 | Ctrl+Z, Ctrl+Y | Undo, redo |
@@ -184,6 +185,8 @@ The four that go somewhere open the same list: `:`, `@` or `#` as the first char
 
 On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of Alt+←. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
+- What you write saves itself a second after you stop, and when you close it. It is saved as it is, and put in order when you
+  save it yourself. What another program has changed meanwhile is left for you to decide. The settings turn it off.
 - Checking, testing and running save every modified file first.
 - The package (`package.blood`) used is that of the file you are looking at.
 - Errors are marked on the code while you write, about a second after you stop (three in a large
@@ -237,6 +240,11 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
   read all of it. Two windows can debug the same project at once, and what one that was cut off leaves in
   that folder goes when Fleam is opened again.
+- A breakpoint may ask for something to stop: `total > 100`, `name == "Ana" && list.len() == 3`, `x is .Some`. It is written
+  with the variables of the function where it is, and it is Fleam that works it out, the same on every system. Its number has
+  a `?`, and what it asks for is at the end of the line. If it cannot be told whether it is true, the program stops there and
+  Fleam says why. Each time that it goes by without stopping takes a moment, so a line that is gone through many thousands
+  of times is slow.
 - While a program runs, with F5 or with F6, you can type for it under the output: Enter sends the line,
   and Ctrl+D says that there is nothing more to read. If it asks something as soon as it starts, and you have not typed
   anything else, the keyboard goes there by itself, and comes back to the code when it ends.
@@ -252,6 +260,8 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   the cursor has to be inside. Its sign is red if there is an error in it. Fleam does not remember what was
   folded once the file is closed.
 - Colours tell apart the definition of a function, its calls, its parameters, variables and fields.
+- Each pair of brackets has a colour, and the one inside of it another. The name at the cursor is marked wherever else it is
+  in the code in view. When the beginning of a function goes out of sight, its line stays at the top: a click goes there.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
 - The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of everything in the
@@ -350,7 +360,7 @@ come out where you write, to be read over and corrected, and Enter again sends t
 
 - Go to definitions inside Blood's library: Blood's language server does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name, once there is a letter.
-- Debug the tests, change a variable, or stop only when something is true.
+- Debug the tests, or change a variable.
 - Show in the debugger the variable of a `for` that goes through texts or structures: Blood does not describe
   it to debuggers yet. Nor what is inside an `Option` or an enum that has itself inside, or a type of Blood's
   library that Fleam does not know. Nor, sometimes, a text that a small function is given, if it is one of those written
@@ -377,6 +387,7 @@ The IDE's code is in `ide/`:
 | `pairs.blood` | Brackets and quotes that close by themselves |
 | `carets.blood` | Several cursors at once |
 | `folds.blood` | Blocks of code that are folded |
+| `heads.blood` | The line of a function that stays at the top while there is something of it in view |
 | `jump.blood` | Going to a file, a line or a name by writing it |
 | `editor.blood` | Keyboard, mouse, colours and drawing of the code |
 | `project.blood` | Folders, reading and saving, which command to start |
@@ -384,10 +395,12 @@ The IDE's code is in `ide/`:
 | `paths.blood` | Paths with each system's rules |
 | `console.blood` | Output text and links to errors |
 | `colors.blood` | What each piece of code is, for its colour |
+| `echoes.blood` | The name at the cursor, wherever else it is in view |
 | `complete.blood` | Autocompletion: the names it knows and what it suggests |
 | `sleuth.blood` | What type is what comes before a dot, and which one is expected where one writes |
 | `tidy.blood` | Putting code in order: the indentation and the spaces of each line |
 | `neat.blood` | Putting in order what is open, on saving or when asked |
+| `autosave.blood` | What is written saves itself |
 | `files.blood` | Creating, renaming and deleting |
 | `find.blood` | Find and replace |
 | `search.blood` | Find in every file of the folder |
@@ -413,6 +426,9 @@ The IDE's code is in `ide/`:
 | `given.blood` | The arguments of the program, and what is typed for it |
 | `terminal.blood` | The terminal of the program that is debugged |
 | `watching.blood` | The debugger in the window |
+| `provided.blood` | What a breakpoint asks for to stop, in the window |
+| `poised.blood` | Seeing whether it is true when the program gets there, and having it go on if not |
+| `weigh.blood` | Working it out from the values of the program |
 | `insides.blood` | What is inside an `Option`, a `Result` or an enum, which Blood does not describe to debuggers |
 | `halves.blood` | The code in two halves |
 | `settings.blood` | The settings, and what each one changes |
@@ -436,6 +452,7 @@ The IDE's code is in `ide/`:
 | `dictation.blood` | Speaking to the assistant: the microphone in the window |
 | `app.blood` | Window state and appearance |
 | `begin.blood` | Beginning a program, and what is asked when there is nothing to run or the whole home folder is open |
+| `onward.blood` | Going to another project when something has to be stopped first |
 | `fitting.blood` | Knowing that the computer lacks what builds programs, and having it installed |
 | `ageing.blood` | Knowing that a project is for an earlier Blood, and bringing it up to date |
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
@@ -461,6 +478,7 @@ finish it:
 | `forge finish` | On Windows or a Mac, turns it into a program |
 | `forge compiler` | The same with the Blood compiler itself, for computers with no official download |
 | `forge package` | Puts the IDE and the compiler together |
+| `forge emblem` | Draws Fleam's emblem where the repository has it written down. In the packages it draws it by itself |
 | `forge window` | Opens the IDE, types in it and checks the result |
 | `forge voice` | Brings the voice with the IDE, as whoever uses it does, and tries the microphone |
 | `forge aide` | A made-up assistant, for that check: it reads a file, changes it, asks leave and makes another |
