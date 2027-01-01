@@ -71,6 +71,7 @@ Name=Fleam
 Comment=Code editor for Blood
 Comment[es]=Editor de código para Blood
 Exec="$place/fleam" %f
+Icon=$place/fleam.png
 Terminal=false
 Categories=Development;IDE;
 END

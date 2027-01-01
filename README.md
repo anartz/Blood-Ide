@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="" width="96" align="right">
+
 # Fleam Code Editor
 
 **English** · [Castellano](README.es.md)
