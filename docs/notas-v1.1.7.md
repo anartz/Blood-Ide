@@ -8,6 +8,7 @@
 - **The line of the function stays at the top** while you read what is inside it. Click it to go there.
 - **Fleam has its own icon**: a drop of blood with an F, in the window, the bar of tasks and the menu.
 - **New project can be used while a program is running**: it asks whether to stop it, instead of being dimmed.
+- A click on a dimmed button no longer takes the keyboard away from the code: you go on writing where you were.
 - On Linux the download is 16 MB smaller, and takes 41 MB less once extracted.
 
 **What 1.1.6 brought**
@@ -66,6 +67,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 - **La línea de la función se queda arriba** mientras lees lo que hay dentro. Con un clic vas a ella.
 - **Fleam tiene su propio icono**: una gota de sangre con una F, en la ventana, la barra de tareas y el menú.
 - **«Nuevo proyecto» se puede usar con un programa en marcha**: pregunta si lo detiene, en vez de estar apagado.
+- Un clic en un botón apagado ya no le quita el teclado al código: sigues escribiendo donde estabas.
 - En Linux la descarga ocupa 16 MB menos, y 41 MB menos una vez extraída.
 
 **Lo que trajo la 1.1.6**
