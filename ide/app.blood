@@ -26,14 +26,14 @@ const CREDIT: str = "Fleam Code Editor · © 2026 anartz"
 
 /// Una pregunta que espera respuesta y bloquea lo demás.
 @derive(Copy, Eq)
-pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep, Lack, Wide, About }
+pub enum Ask { Nothing, Close(u64), Quit, Overwrite(u64), Sweep, Lack, Wide, Halt, About }
 
 @derive(Copy, Eq)
 pub enum Answer { Cancel, Save, Discard }
 
 /// Para qué se está escribiendo un nombre.
 @derive(Copy, Eq)
-pub enum Act { File, Folder, Project, Rename, Copy, Word, Given, Extract }
+pub enum Act { File, Folder, Project, Rename, Copy, Word, Given, When, Extract }
 
 /// Un nombre que se está escribiendo. `at` es la carpeta donde va algo nuevo, o lo que se va a renombrar: de una palabra
 /// del código, la palabra misma, que está en `spot`; y de los argumentos de un programa, dónde está, y `name` es
@@ -74,6 +74,8 @@ pub enum Msg {
     GoBack { area: Area }
     /// Pone o quita un punto de parada: a esa altura del margen de una mitad, o en la línea del cursor.
     Breakpoint { down: Option<f32>, right: bool }
+    /// Pregunta qué se tiene que cumplir para que el punto de parada de una línea pare el programa.
+    When { down: Option<f32>, right: bool }
     /// Un clic en el borde del margen, donde se marcan los cambios desde el último commit.
     PastAt { y: f32, area: Area }
     /// Ejecuta una sola prueba: la que empieza a esa altura del margen de una mitad, o aquella en la que está el cursor.
@@ -83,6 +85,8 @@ pub enum Msg {
     /// Devuelve lo que había donde está el cursor.
     PastBack
     Press { x: f32, y: f32, clicks: u32, extend: bool, more: bool = false, area: Area }
+    /// A una de las líneas que se quedan arriba en una mitad.
+    Head { which: u64, area: Area }
     Drag { x: f32, y: f32, area: Area }
     Release
     Scroll { dx: f32, dy: f32, area: Area }
@@ -111,6 +115,8 @@ pub enum Msg {
     Quit
     Reply(Answer)
     PickFolder
+    /// Lo que estaba en marcha ha terminado, y había adónde ir.
+    Onward
     Name(Act)
     NameEdit(ui.FieldChange)
     NameDone
@@ -297,11 +303,16 @@ pub struct App {
     hints: bool = true
     /// Lo que se ordena al guardar.
     tidying: Tidying = .Mine
+    /// Si lo que se escribe se guarda solo, y cuándo mirar si hay algo que guardar.
+    saves: bool = true
+    stirs: Option<u64> = .None
     /// El menú que está abierto.
     rolled: Option<Rolled> = .None
     /// Las carpetas de otros días, la última primero; y una de ellas que hay que abrir, cosa que hace el bucle principal.
     before: Vec<str> = []
     turning: Option<str> = .None
+    /// Adónde ir cuando termine lo que está en marcha, una vez que se ha preguntado.
+    onward: Option<Onward> = .None
     /// Con los ajustes abiertos, el que está elegido.
     tuning: Option<u64> = .None
 }
@@ -405,7 +416,7 @@ pub fn open_file(mut app: App, path: str, here: bool = false) -> bool needs { st
 fn take_stops(mut app: App, i: u64) {
     let old = std.mem.take(mut app.stops)
     for s in move old {
-        if s.path == app.docs[i].path { put_stops(mut app.docs[i].buf, s.lines) } else { app.stops.push(move s) }
+        if s.path == app.docs[i].path { put_stops(mut app.docs[i].buf, s) } else { app.stops.push(move s) }
     }
 }
 
@@ -416,9 +427,10 @@ fn take_folds(mut app: App, i: u64) {
 }
 
 /// Los puntos de parada de un texto que puede tener menos líneas que cuando se pusieron.
-fn put_stops(mut b: Buffer, lines: Vec<u64>) {
+fn put_stops(mut b: Buffer, s: Stops) {
     b.stops.clear()
-    for line in lines { if line < b.lines.len() { b.stops.push(line) } }
+    for line in s.lines { if line < b.lines.len() { b.stops.push(line) } }
+    b.whens = [w.clone() for w in s.whens if w.line < b.lines.len()]
 }
 
 /// Pone en un documento las marcas de sus errores: las de la última orden, salvo que el texto haya
@@ -646,8 +658,15 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
         }
     }
     app.tidy_saving(i)
+    write_doc(mut app, i)
+}
+
+/// Escribe un documento en el disco tal como está. Lo que no se ha podido hacer se dice.
+fn write_doc(mut app: App, i: u64) -> bool needs { std.sys.Fs } {
+    let path = app.docs[i].path.clone()
     try { store(path, app.docs[i].buf.text())? } catch { Trouble { en, es } => { app.notice = app.lang.say(en, es); return false } }
     app.docs[i].buf.mark_saved()
+    app.docs[i].still = Still {}
     app.docs[i].stamp = stamp(path)
     app.tree.looked += 1
     if extension(path) == "blood" { app.index.put(path, app.docs[i].buf.text()) }
@@ -661,6 +680,7 @@ fn save_doc(mut app: App, i: u64, force: bool) -> bool needs { std.sys.Fs } {
 /// los que guardar haría volver.
 fn save_all(mut app: App, gone: bool = true) -> bool needs { std.sys.Fs } {
     for i in 0..app.docs.len() {
+        if !app.docs[i].buf.dirty() { app.tidy_rough(i) }
         if !app.docs[i].buf.dirty() || (!gone && stamp(app.docs[i].path) is .None) { continue }
         if !save_doc(mut app, i, false) { return false }
     }
@@ -678,13 +698,14 @@ fn drop_doc(mut app: App, i: u64) {
     if app.picked == gone.path { app.picked = "" }
     app.insight.gone.push(gone.path.clone())
     app.new_history(gone.path)
-    if !gone.buf.stops.is_empty() { app.stops.push(Stops { path: gone.path.clone(), lines: gone.buf.stops.clone() }) }
+    if !gone.buf.stops.is_empty() { app.stops.push(gone.breaks()) }
     if !gone.buf.folds.is_empty() { app.folded.push(Folded { path: gone.path.clone(), folds: gone.buf.folds.clone() }) }
     settle_halves(mut app, i)
 }
 
 /// Cierra un documento, o pregunta antes si tiene cambios sin guardar.
-fn close_doc(mut app: App, i: u64) {
+fn close_doc(mut app: App, i: u64) needs { std.sys.Fs } {
+    app.save_going(.Some(i))
     if app.docs[i].buf.dirty() {
         turn_to(mut app, i)
         app.ask = .Close(i)
@@ -707,7 +728,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
         d.buf.place(app.docs[i].buf.caret, false)
         d.top = app.docs[i].top
         d.left = app.docs[i].left
-        put_stops(mut d.buf, app.docs[i].buf.stops)
+        put_stops(mut d.buf, app.docs[i].breaks())
         d.right = app.docs[i].right
         if app.docs[i].buf.other is .Some(e) { d.buf.other = .Some(Eye { top: std.f32.min(e.top, (d.buf.lines.len() - 1).to_f32()), caret: d.buf.clamp(e.caret), anchor: d.buf.clamp(e.anchor), ..e }) }
         app.docs[i] = move d
@@ -716,6 +737,7 @@ fn reload(mut app: App, i: u64) needs { std.sys.Fs } {
     app.docs[i].stamp = at
     app.docs[i].buf.mark_saved()
     if app.docs[i].buf.rev == rev { return }
+    app.docs[i].rough = .None
     app.docs[i].menu = .None
     app.docs[i].buf.flags.clear()
     app.docs[i].stay()
@@ -807,6 +829,7 @@ fn finish_name(mut app: App, mut cmds: ui.Cmds<Msg>) needs { std.sys.Fs } {
     let .Some(n) = std.mem.take(mut app.naming) else { return }
     if n.act is .Word { finish_word(mut app, move n, mut cmds); return }
     if n.act is .Given { finish_given(mut app, move n, mut cmds); return }
+    if n.act is .When { finish_when(mut app, move n, mut cmds); return }
     if n.act is .Extract { finish_extract(mut app, move n, mut cmds); return }
     if n.act is .Project { finish_project(mut app, move n, mut cmds); return }
     if n.act is .Copy { finish_copy(mut app, move n, mut cmds); return }
@@ -1044,7 +1067,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // Con una pregunta en pantalla, los atajos de teclado de la ventana no hacen nada.
     if app.busy() && msg is .Explain { .. } | .Define { .. } | .Uses | .Follow { .. } | .GoBack { .. } | .Point { .. } | .Rest | .Save | .SaveAll | .Start(_) | .Close { .. } | .CloseActive | .Split | .Whole | .Half(_) | .Across | .Beside(_) | .Seam { .. } | .PickFolder | .Name(_) | .Jump(_) | .Tune(.Open) | .Doom | .FindOpen { .. } | .FindStep { .. } | .Flaw { .. } | .PastStep { .. } | .Aid(.Lit { .. } | .Dim) | .Bug(.Debug) | .Bug(.Drive(_)) | .Shell(.Toggle | .Show) | .Git(.Open { .. } | .Commit { .. } | .Push) { return }
     // Tampoco cambia nada de lo que hay detrás.
-    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Breakpoint { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick { .. } | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
+    if app.busy() && msg is .Type { .. } | .Do { .. } | .Press { .. } | .Head { .. } | .Breakpoint { .. } | .When { .. } | .PastAt { .. } | .TestAt { .. } | .PastBack | .Drag { .. } | .Swap { .. } | .FindWhat { .. } | .FindWith(_) | .FindExact { .. } | .FindIn { .. } | .HitPick { .. } | .TurnSweep | .Open(_) | .Fold(_) | .Pick { .. } | .OutPick { .. } | .Bug(.Side { .. }) | .Bug(.CallPick(_)) | .Bug(.VarPick(_)) | .Bug(.TypedEdit(_)) | .Bug(.TypedSend) | .Bug(.TypedEnd) { return }
     // Lo que se hace en una mitad lleva la escritura a ella.
     if half_of(msg) is .Some(right) && app.split is .Some(s) && s.right != right {
         turn_half(mut app)
@@ -1062,6 +1085,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // Las sugerencias solo siguen mientras se escribe. Que pase el ratón no lo interrumpe.
     if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .Seam { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
     // En una tarjeta que hace algo, el clic es para ella, y no para el texto que tapa.
+    let asks = msg is .When { .. }
     let used = msg is .Press { x, y, area, .. } && click_card(mut app, x, y, area)
     if !looking && !used && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // La respuesta puede tardar: a nadie se le lleva a otro sitio si ya está con otra cosa.
@@ -1176,7 +1200,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 start(mut app, .Test, .Some(name))
             } else if down is .Some(_) { app.docs[now].buf.toggle_stop(line) } else { app.notice = app.lang.say("The cursor is not in a test.", "El cursor no está en ningún test.") }
         }
-        .Breakpoint { down, .. } => {
+        .Breakpoint { down, .. } | .When { down, .. } => {
             // Solo el código de un programa de Blood puede pararse.
             if !open || extension(app.docs[now].path) != "blood" { return }
             let line = app.docs[now].buf.caret.line
@@ -1185,7 +1209,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 let .Some(under) = app.docs[now].line_under(at) else { return }
                 line = under
             }
-            app.docs[now].buf.toggle_stop(line)
+            if asks { ask_when(mut app, line, mut cmds) } else { app.docs[now].buf.toggle_stop(line) }
         }
         .Press { x, y, clicks, extend, more, area } => {
             if used { return look_again(mut app) }
@@ -1202,6 +1226,11 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             else if clicks == 2u32 { app.docs[now].buf.select_word(p) }
             else if clicks > 2u32 { app.docs[now].buf.select_line(p.line) }
             else { app.docs[now].buf.place(p, extend) }
+        }
+        .Head { which, area } => {
+            if !open { return }
+            app.typing = true
+            app.docs[now].to_head(which, area)
         }
         .Drag { x, y, area } => {
             if !open { return }
@@ -1286,10 +1315,12 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if focused { app.sky.wake = .None }
             app.focused = focused
         }
-        .PickFolder => { app.picking = PICKER && !app.running }
+        .PickFolder => { if PICKER { app.go_onward(.Pick, mut cmds) } }
+        .Onward => { if app.may_go() && std.mem.take(mut app.onward) is .Some(to) { app.go_onward(move to, mut cmds) } }
         .Name(act) => {
             app.notice = ""
             match act {
+                .Project => app.go_onward(.Project, mut cmds)
                 .Word => ask_word(mut app, mut cmds)
                 .Given => ask_given(mut app, mut cmds)
                 .Extract => ask_extract(mut app, mut cmds)
@@ -1416,6 +1447,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.naming = .None
             app.doomed = .None
             close_jump(mut app)
+            app.onward = .None
+            app.save_going(.None)
             if any_dirty(app) { app.ask = .Quit } else { cmds.quit() }
         }
         .Reply(answer) => {
@@ -1440,6 +1473,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
                 }
                 .Sweep => { if answer is .Save { sweep_found(mut app) } }
                 .Lack => answer_lack(mut app, answer, mut cmds)
+                .Halt => answer_halt(mut app, answer)
                 .Wide => answer_wide(mut app, answer, mut cmds)
                 .About => { if answer is .Save { app.visit_house(.News) } }
             }
@@ -1742,6 +1776,7 @@ fn draw_naming(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         .Rename => l.say("Rename ${relative(root, n.at)}", "Renombrar ${relative(root, n.at)}")
         .Word => l.say("Change `${n.at}` in the whole project", "Cambiar `${n.at}` en todo el proyecto")
         .Given => l.say("Arguments of ${n.name}", "Argumentos de ${n.name}")
+        .When => l.say("Stop at line ${n.spot.line + 1} only when…", "Parar en la línea ${n.spot.line + 1} solo si…")
         .Extract => l.say("Take what is selected out to a function", "Sacar lo seleccionado a una función")
     }
     ui.kit.dialog(mut v, "name", true, title, hue.kit(), .NameCancel) { mut v => draw_name(mut v, hue, n, root, l) }
@@ -1765,15 +1800,19 @@ fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
         v.text("how", l.say("With spaces between them. What has spaces inside goes between quotes.", "Separados por espacios. Lo que lleve espacios dentro va entre comillas."), st)
     }
+    if n.act is .When {
+        let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
+        v.text("how", l.say("Something that is true or not, with what the function has: total > 100, name == \"Ana\", list.len() == 3. Empty, it always stops.", "Algo que se cumpla o no, con lo que tiene la función: total > 100, name == \"Ana\", list.len() == 3. Vacío, para siempre."), st)
+    }
     let st = input_style(mut v, hue, v.scope_id().child("field"), n.field.value.is_empty())
-    v.text_field("field", if n.act is .Given { l.say("Arguments", "Argumentos") } else { l.say("Name", "Nombre") }, n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
+    v.text_field("field", match n.act { .Given => l.say("Arguments", "Argumentos"), .When => l.say("Only when", "Solo si"), _ => l.say("Name", "Nombre") }, n.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .NameEdit(move change) }
     v.on_key(.Enter, ui.Mods {}, .NameDone)
     if !n.trouble.is_empty() {
         let st = label_style(mut v, hue, 0xf47067u32, 12.0)
         v.text("trouble", n.trouble, st)
     }
     v.row("buttons", ui.Box { w: .Fill, gap: 8.0 }) { mut v =>
-        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given | .Copy => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .NameDone)
+        ui.kit.button(mut v, "yes", match n.act { .Rename => l.say("Rename", "Renombrar"), .Word => l.say("Change", "Cambiar"), .Given | .When | .Copy => l.say("Save", "Guardar"), _ => l.say("Create", "Crear") }, ui.kit.ButtonStyle { kind: .Primary }, hue.kit(), .NameDone)
         ui.kit.button(mut v, "cancel", l.say("Cancel", "Cancelar"), ui.kit.ButtonStyle { kind: .Ghost }, hue.kit(), .NameCancel)
     }
 }
@@ -1940,7 +1979,7 @@ fn draw_empty(app: App, mut v: ui.View<Msg>, h: f32) {
         v.text("b", if app.tree.rows.is_empty() { l.say("This folder is empty.", "Esta carpeta está vacía.") } else { l.say("Pick one from the list on the left.", "Elige uno en la lista de la izquierda.") }, text)
         v.spacer("gap", .Fixed { pt: 1.0 }, .Fixed { pt: 6.0 })
         v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
-            let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.running }
+            let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
             ui.kit.button(mut v, "new", l.say("New project", "Proyecto nuevo"), kind, hue.kit(), .Name(.Project))
             if PICKER { ui.kit.button(mut v, "folder", l.say("Open a folder", "Abrir una carpeta"), kind, hue.kit(), .PickFolder) }
             if !app.parley.open { ui.kit.button(mut v, "assistant", l.say("Ask the assistant", "Pedírselo al asistente"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, hue.kit(), .Aid(.Toggle)) }
@@ -2182,6 +2221,12 @@ fn draw_ask(app: App, mut v: ui.View<Msg>) {
             app.lack.text.clone(),
             if app.lack.old { l.say("Bring it up to date", "Ponerlo al día") } else if app.lack.fits { l.say("Install it", "Instalarlo") } else if app.lack.tools { l.say("Understood", "Entendido") } else if app.lack.make { l.say("Begin a program here", "Empezar un programa aquí") } else { l.say("New project", "Proyecto nuevo") },
             if PICKER && !app.lack.tools { l.say("Open another folder", "Abrir otra carpeta") } else { "" },
+        )
+        .Halt => (
+            l.say("Stop what is running?", "¿Detener lo que está en marcha?"),
+            l.say("There is a program or a command running, and it has to end before going to another project.", "Hay un programa o una orden en marcha, y tiene que terminar antes de ir a otro proyecto."),
+            l.say("Stop it and go on", "Detenerlo y seguir"),
+            "",
         )
         .About => (
             "Fleam ${VERSION}",

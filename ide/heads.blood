@@ -1,0 +1,131 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// La línea que dice de qué función es el código a la vista: cuando dejaría de verse, se queda arriba.
+///
+/// Está encima de las primeras líneas del código, como si siguieran por debajo de ella, y nada más se mueve por
+/// ella: lo que quedaría debajo se baja cuando es la línea del cursor.
+namespace ide
+
+/// Cuántas hay como mucho, de una función y de aquello en lo que está, y cuántas líneas tienen que estar a la
+/// vista para que haya alguna.
+const MOST_HEADS: u64 = 2
+const LEAST_ROWS: f32 = 8.0
+/// Hasta dónde se busca hacia arriba.
+const MOST_UP: u64 = 5000
+
+/// Lo que le da nombre al bloque que se abre detrás, en cualquier lenguaje, y lo que puede ir delante.
+const NAMERS: str = " fn struct enum union trait service impl test bench class interface def func function fun module mod namespace protocol extension record object "
+const BEFORE: str = " pub priv export default async extern static public private protected internal abstract final sealed partial unsafe const inline open override virtual data "
+/// Lo que abre un bloque sin nombre propio, delante de un paréntesis.
+const NAMELESS: str = " if else for foreach while switch match do try catch except with using lock return let var loop select when "
+
+/// Si el bloque que se abre en una línea tiene nombre ahí. En los lenguajes sin una palabra para las funciones, es
+/// lo que tiene paréntesis y abre una llave al final.
+fn names_block(line: str, blood: bool) -> bool {
+    let i = indent_of(line)
+    let first = true
+    while word_at(line, i) is .Some((from, to)) {
+        let word = line[from..to]
+        if in_list(NAMERS, word) { return true }
+        if first && in_list(NAMELESS, word) { return false }
+        if !in_list(BEFORE, word) { break }
+        first = false
+        i = to
+        // Como en `pub(crate)`.
+        if i < line.len() && line.byte(i) == '(' { while i < line.len() && line.byte(i) != ')' { i += 1 }; i += 1 }
+        while i < line.len() && blank(line.byte(i)) { i += 1 }
+    }
+    !blood && i < line.len() && is_word(line.byte(i)) && line.contains("(") && !line.contains("=") && std.text.trim_end(line).ends_with("{")
+}
+
+/// Lo que no es código aunque esté ahí: sin nada, un comentario, o lo que es solo para el compilador.
+fn aside(line: str) -> bool {
+    let n = indent_of(line)
+    n == line.len() || line.byte(n) == '#' || (n + 1 < line.len() && line.byte(n) == '/' && (line.byte(n + 1) == '/' || line.byte(n + 1) == '*'))
+}
+
+/// Las líneas que abren los bloques con nombre en los que se está, de fuera adentro: los de más adentro, si hay
+/// más.
+fn Doc.named_over(d: Doc, line: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let all = d.buf.lines
+    let at = line
+    while at < all.len() && aside(all[at]) { at += 1 }
+    if at >= all.len() { return out }
+    let blood = extension(d.path) == "blood"
+    // Lo que abre un bloque está más afuera que lo que hay en él, salvo lo que lo cierra.
+    let limit = (depth_of(all[at]) ?? 0) + if is_close(all[at].byte(indent_of(all[at]))) { 1 } else { 0 }
+    let i = line
+    let last = line.saturating_sub(MOST_UP)
+    while i > last && limit > 0 && out.len() < MOST_HEADS {
+        i -= 1
+        if aside(all[i]) { continue }
+        let k = depth_of(all[i]) ?? 0
+        if k >= limit { continue }
+        // La que cierra antes de abrir, como `} else {` o `) -> u64 {`, sigue con algo que empieza más arriba.
+        if is_close(all[i].byte(indent_of(all[i]))) { limit = k + 1; continue }
+        limit = k
+        if names_block(all[i], blood) { out.push(i) }
+    }
+    out.reverse()
+    out
+}
+
+/// Las líneas que se quedan arriba cuando el texto se ve desde `top`, primero la de más afuera.
+pub fn Doc.heads(d: Doc, top: f32, area: Area) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if top <= 0.0 || area.h < LEAST_ROWS * area.line || d.marks[0].lexer.language is .Plain | .Json | .Sql | .Diff { return out }
+    let up = d.buf.down_to(top)
+    for k in 0..MOST_HEADS {
+        // Cada una está mientras quede algo de su bloque por debajo.
+        let all = d.named_over(d.buf.at_row(up.to_u64() + k + 1))
+        if all.len() <= k { break }
+        let hidden = for i in 0..k + 1 { if d.buf.row(all[i]).to_f32() >= up + i.to_f32() { break false } } else { true }
+        if !hidden { break }
+        all.truncate(k + 1)
+        out = move all
+    }
+    out
+}
+
+/// Cuánto tiene que bajar la línea del cursor para verse, si es lo que se quiere: mueve `top`, en filas, hasta
+/// ahí.
+fn Doc.under_heads(d: Doc, row: f32, top: f32, area: Area) -> f32 {
+    let out = top
+    for _ in 0..MOST_HEADS + 1 {
+        let n = d.heads(d.buf.up_from(out), area).len().to_f32()
+        if row >= out + n || out <= 0.0 { break }
+        out = std.f32.max(row - n, 0.0)
+    }
+    out
+}
+
+/// Va a una de las líneas de arriba.
+fn Doc.to_head(mut d: Doc, which: u64, area: Area) {
+    let all = d.heads(d.top, area)
+    if which >= all.len() { return }
+    let line = all[which]
+    d.buf.place(Pos { line, col: indent_of(d.buf.lines[line]) }, false)
+    d.top = d.buf.at_row(d.buf.row(line).saturating_sub(which)).to_f32()
+    d.left = 0.0
+    d.reveal(area)
+}
+
+/// Las dibuja encima de lo que se ha dibujado: sus números, en el margen, o el código.
+fn draw_tops(mut v: ui.View<Msg>, hue: Shade, d: Doc, all: Vec<u64>, margin: Option<f32>, area: Area) {
+    if all.is_empty() { return }
+    let tall = all.len().to_f32() * area.line
+    let look = v.style(ui.Style { clip_children: true, bg: .Some(hue.rgb(0x1d1d22u32)) })
+    v.stack("heads", ui.Box { w: .Fill, h: .Fixed { pt: tall + 1.0 }, style: look }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, tall, 20000.0, 1.0), fill: hue.rgb(0x3f3f46u32) })
+        for k in 0..all.len() {
+            let y = k.to_f32() * area.line
+            if margin is .Some(gutter) {
+                let n = "${all[k] + 1}"
+                let _ = v.paint_text(n, ui.PaintText { at: ui.Rect.new(gutter - (n.len() + 1).to_f32() * area.cell, y + area.line * DROP, gutter, area.line), color: hue.rgb(0x8b8b95u32), font: code_font(area.size) })
+            } else {
+                paint_parts(mut v, hue, d.buf.lines[all[k]], d.parts_of(all[k]), Slot { y, left: 0.0, first: 0, last: (area.w / area.cell).to_u64() + 1, cell: area.cell, tall: area.line, size: area.size, pad: INSET })
+            }
+        }
+    }
+}

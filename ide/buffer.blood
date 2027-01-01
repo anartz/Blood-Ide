@@ -42,13 +42,16 @@ struct Change {
     again: Debt = Debt {}
 }
 
-/// Tras un cambio y deshacerlo, los puntos de parada que hay que volver a poner, porque se pierden por el
-/// camino, y los que hay que quitar, porque acaban en una línea que no tenía ninguno.
-struct Debt { lost: Vec<u64> = [], extra: Vec<u64> = [] }
+/// Después de un cambio y de deshacerlo, los puntos de parada que hay que volver a poner, porque se pierden por el
+/// camino, y los que hay que quitar, porque acaban en una línea que no tenía. Y lo que hay que volver a pedir en
+/// algunas líneas: un texto vacío, nada.
+struct Debt { lost: Vec<u64> = [], extra: Vec<u64> = [], whens: Vec<When> = [] }
 
 /// Lo que va de tener los puntos de parada en unas líneas a tenerlos en otras.
-fn Debt.between(have: Vec<u64>, want: Vec<u64>) -> Debt {
-    Debt { lost: [l for l in want if !have.contains(l)], extra: [l for l in have if !want.contains(l)] }
+fn Debt.between(have: Vec<u64>, asked: Vec<When>, want: Vec<u64>, asks: Vec<When>) -> Debt {
+    let whens: Vec<When> = []
+    for line in want { if when_at(asked, line) != when_at(asks, line) { whens.push(When { line, text: when_at(asks, line) }) } }
+    Debt { lost: [l for l in want if !have.contains(l)], extra: [l for l in have if !want.contains(l)], whens }
 }
 
 /// Las líneas `top..mid` y `mid..end`, que se cambian de sitio.
@@ -96,6 +99,8 @@ pub struct Buffer {
     flags: Vec<Flag> = []
     /// Las líneas con un punto de parada, en orden. Se mueven con el texto.
     stops: Vec<u64> = []
+    /// Lo que piden algunos para parar.
+    whens: Vec<When> = []
     priv undo: Vec<Change> = []
     priv redo: Vec<Change> = []
     priv next_id: u64 = 1
@@ -335,11 +340,11 @@ fn splice(mut b: Buffer, from: Pos, to: Pos, text: str) -> Debt {
     if b.flags.is_empty() && b.stops.is_empty() { return Debt {} }
     let grown = end.line - from.line
     let gap = Gap { from, to, grown, bare: is_blank(b.lines[from.line], from.col), rest }
-    let before = b.stops.clone()
-    move_stops(mut b.stops, gap)
-    let back = b.stops.clone()
-    move_stops(mut back, Gap { to: end, grown: to.line - from.line, ..gap })
-    let debt = Debt.between(back, before)
+    let (before, asks) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut b.stops, mut b.whens, gap)
+    let (back, asked) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut back, mut asked, Gap { to: end, grown: to.line - from.line, ..gap })
+    let debt = Debt.between(back, asked, before, asks)
     let kept: Vec<Flag> = []
     let old = std.mem.take(mut b.flags)
     for f in move old {
@@ -373,6 +378,7 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
     if b.at_all { b.more = [Caret { at: t.carry(c.at), anchor: t.carry(c.anchor), goal: c.goal } for c in others] }
     b.flags.append_move(move carried)
     for i in 0..b.stops.len() { if b.stops[i] >= t.top && b.stops[i] < t.end { b.stops[i] = t.place(b.stops[i]) } }
+    for i in 0..b.whens.len() { if b.whens[i].line >= t.top && b.whens[i].line < t.end { b.whens[i].line = t.place(b.whens[i].line) } }
     b.stops.sort()
     Debt {}
 }
@@ -382,40 +388,63 @@ fn rewrite(mut b: Buffer, from: Pos, to: Pos, text: str, turn: Option<Turn>) -> 
 @derive(Copy)
 struct Gap { from: Pos, to: Pos, grown: u64, bare: bool, rest: bool }
 
-/// Lleva los puntos de parada a donde acaba el código de su línea.
-fn move_stops(mut stops: Vec<u64>, g: Gap) {
+/// Mueve los puntos de parada adonde acaba el código de su línea, con lo que piden. De dos que acaban en la misma
+/// se queda el primero.
+fn move_stops(mut stops: Vec<u64>, mut whens: Vec<When>, g: Gap) {
     let (from, to) = (g.from, g.to)
     // Con tantas líneas como antes cada una conserva el suyo, como cuando se les cambia a todas la sangría.
     if to.line - from.line == g.grown { return }
-    let old = std.mem.take(mut stops)
+    let (old, asks) = (std.mem.take(mut stops), std.mem.take(mut whens))
     for at in old {
         let line = if at > to.line { at - to.line + from.line + g.grown }
             else if at < from.line || (at == from.line && !g.bare) { at }
             else if at == to.line && g.rest { from.line + g.grown }
             else if from.line == to.line { at }
             else { continue }
-        if stops.len() == 0 || stops[stops.len() - 1] < line { stops.push(line) }
+        if stops.len() > 0 && stops[stops.len() - 1] >= line { continue }
+        stops.push(line)
+        let text = when_at(asks, at)
+        if !text.is_empty() { whens.push(When { line, text: move text }) }
     }
 }
 
 /// Deja los puntos de parada en unas líneas después de una edición que no sabía adónde van. `was` es dónde
 /// estaban antes, y dónde volverán a estar si se deshace.
-fn Buffer.restop(mut b: Buffer, move lines: Vec<u64>, was: Vec<u64>) {
-    let again = Debt.between(b.stops, lines)
+fn Buffer.restop(mut b: Buffer, move lines: Vec<u64>, move whens: Vec<When>, was: Vec<u64>, asked: Vec<When>) {
+    let again = Debt.between(b.stops, b.whens, lines, whens)
     b.stops = move lines
     b.stops.sort()
+    b.whens = move whens
     let n = b.undo.len()
     if n == 0 { return }
     let c = b.undo[n - 1]
     let to = end_of(c.at, c.inserted)
-    let back = b.stops.clone()
-    move_stops(mut back, Gap { from: c.at, to, grown: end_of(c.at, c.removed).line - c.at.line, bare: is_blank(b.lines[c.at.line], c.at.col), rest: to.col < b.lines[to.line].len() })
-    b.undo[n - 1].debt = Debt.between(back, was)
+    let (back, asks) = (b.stops.clone(), b.whens.clone())
+    move_stops(mut back, mut asks, Gap { from: c.at, to, grown: end_of(c.at, c.removed).line - c.at.line, bare: is_blank(b.lines[c.at.line], c.at.col), rest: to.col < b.lines[to.line].len() })
+    b.undo[n - 1].debt = Debt.between(back, asks, was, asked)
     b.undo[n - 1].again = move again
+}
+
+/// Lo que pide el punto de parada de una línea para parar, o un texto vacío.
+pub fn when_at(whens: Vec<When>, line: u64) -> str {
+    for w in whens { if w.line == line { return w.text.clone() } }
+    ""
+}
+
+/// Hace que el punto de parada de una línea, que se pone si no hay, pare solo cuando se cumple algo; o siempre, con
+/// un texto vacío.
+pub fn Buffer.stop_when(mut b: Buffer, line: u64, text: str) {
+    b.whens.retain { w => w.line != line }
+    if !b.stops.contains(line) {
+        b.stops.push(line)
+        b.stops.sort()
+    }
+    if !text.is_empty() { b.whens.push(When { line, text: text.clone() }) }
 }
 
 /// Pone un punto de parada en una línea, o quita el que haya.
 pub fn Buffer.toggle_stop(mut b: Buffer, line: u64) {
+    b.whens.retain { w => w.line != line }
     if b.stops.contains(line) { b.stops.retain { l => l != line }; return }
     b.stops.push(line)
     b.stops.sort()
@@ -451,6 +480,8 @@ fn change(mut b: Buffer, from: Pos, to: Pos, text: str, group: Group, turn: Opti
             b.undo[n - 1].at = from
             b.undo[n - 1].debt.lost.append_move(move debt.lost)
             b.undo[n - 1].debt.extra.append_move(move debt.extra)
+            // De una línea, lo que pedía antes de la primera.
+            for w in debt.whens { if !b.undo[n - 1].debt.whens.any({ x => x.line == w.line }) { b.undo[n - 1].debt.whens.push(w.clone()) } }
             b.undo[n - 1].id = id
             return
         }
@@ -481,6 +512,11 @@ fn Buffer.settle_debt(mut b: Buffer, d: Debt) {
     b.stops.retain { l => !d.extra.contains(l) }
     for l in d.lost { if !b.stops.contains(l) { b.stops.push(l) } }
     b.stops.sort()
+    for w in d.whens {
+        b.whens.retain { x => x.line != w.line }
+        if !w.text.is_empty() { b.whens.push(w.clone()) }
+    }
+    b.whens.retain { w => b.stops.contains(w.line) }
 }
 
 pub fn Buffer.undo(mut b: Buffer) -> bool {

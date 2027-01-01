@@ -1,3 +1,5 @@
+<img src="docs/logo.png" alt="" width="96" align="right">
+
 # Fleam Code Editor
 
 [English](https://github.com/anartz/Fleam-Code-Editor/blob/main/README.md) · **Castellano**
@@ -143,6 +145,7 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
 | Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
 | F9, o clic en el margen | Poner o quitar un punto de parada |
+| Mayús+F9, o clic derecho en el margen | Que el punto de parada pare solo cuando se cumpla algo, como `total > 100` |
 | F10, F11, Mayús+F11 | Con el programa parado: siguiente línea, entrar en la función, salir de ella (⌘', ⌘; y ⇧⌘; en un Mac) |
 | Mayús+F5 | Detener lo que esté en marcha |
 | Ctrl+Z, Ctrl+Y | Deshacer, rehacer |
@@ -183,6 +186,8 @@ Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como prim
 
 En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Alt+←. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
+- Lo que escribes se guarda solo un segundo después de parar, y al cerrarlo. Se guarda tal como está, y se ordena cuando lo
+  guardas tú. Lo que otro programa haya cambiado mientras tanto se deja para que decidas tú. En los ajustes se apaga.
 - Comprobar, probar y ejecutar guardan antes todos los archivos modificados.
 - Se usa el paquete (`package.blood`) del archivo que tengas a la vista.
 - Los errores se marcan sobre el código mientras escribes, más o menos un segundo después de parar (tres
@@ -237,6 +242,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
   ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
   en esa carpeta una que se cortó se va al volver a abrir Fleam.
+- Un punto de parada puede pedir algo para parar: `total > 100`, `nombre == "Ana" && lista.len() == 3`, `x is .Some`. Se
+  escribe con las variables de la función en la que está, y lo calcula Fleam, igual en todos los sistemas. Su número lleva
+  un `?`, y lo que pide está al final de la línea. Si no se puede saber si se cumple, el programa para ahí y Fleam dice por
+  qué. Cada vez que pasa de largo cuesta un momento, así que una línea por la que se pasa muchos miles de veces va despacio.
 - Mientras un programa está en marcha, con F5 o con F6, puedes escribirle debajo de la salida: Intro manda
   la línea, y Ctrl+D dice que ya no hay nada más que leer. Si pregunta algo nada más arrancar, y no has escrito en
   otro sitio, el teclado va ahí solo, y vuelve al código cuando termina.
@@ -253,6 +262,9 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   una vez cerrado el archivo.
 - Los colores distinguen la definición de una función, sus llamadas, sus parámetros, las variables y
   los campos.
+- Cada pareja de paréntesis o llaves tiene un color, y la de dentro otro. El nombre en el que está el cursor se marca en los
+  demás sitios del código a la vista. Cuando el principio de una función deja de verse, su línea se queda arriba: un clic
+  lleva allí.
 - Si otro programa cambia un archivo, el IDE recarga el que no hayas tocado, y Ctrl+Z trae lo que había.
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
@@ -355,7 +367,7 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 
 - Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre, desde la primera letra.
-- Depurar las pruebas, cambiar una variable o parar solo cuando se cumpla algo.
+- Depurar las pruebas o cambiar una variable.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
   describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
   de un tipo de la biblioteca de Blood que Fleam no conoce. Ni, a veces, un texto que recibe una función pequeña, si es de
@@ -382,6 +394,7 @@ El código del IDE está en `ide/`:
 | `pairs.blood` | Corchetes y comillas que se cierran solos |
 | `carets.blood` | Varios cursores a la vez |
 | `folds.blood` | Bloques de código plegados |
+| `heads.blood` | La línea de una función que se queda arriba mientras se ve algo de ella |
 | `jump.blood` | Ir a un archivo, una línea o un nombre escribiéndolo |
 | `editor.blood` | Teclado, ratón, colores y dibujo del código |
 | `project.blood` | Carpetas, lectura y guardado, qué orden lanzar |
@@ -389,10 +402,12 @@ El código del IDE está en `ide/`:
 | `paths.blood` | Rutas con las reglas de cada sistema |
 | `console.blood` | Texto de la salida y enlaces a los errores |
 | `colors.blood` | Qué es cada trozo de código, para darle su color |
+| `echoes.blood` | El nombre en el que está el cursor, en los demás sitios a la vista |
 | `complete.blood` | Autocompletado: los nombres que conoce y lo que sugiere |
 | `sleuth.blood` | De qué tipo es lo que hay antes de un punto, y cuál se espera donde se escribe |
 | `tidy.blood` | Ordenar el código: la sangría y los espacios de cada línea |
 | `neat.blood` | Ordenar lo que está abierto, al guardar o al pedirlo |
+| `autosave.blood` | Lo que se escribe se guarda solo |
 | `files.blood` | Crear, renombrar y borrar |
 | `find.blood` | Buscar y reemplazar |
 | `search.blood` | Buscar en todos los archivos de la carpeta |
@@ -418,6 +433,9 @@ El código del IDE está en `ide/`:
 | `given.blood` | Los argumentos del programa, y lo que se le escribe |
 | `terminal.blood` | La terminal del programa que se depura |
 | `watching.blood` | El depurador en la ventana |
+| `provided.blood` | Lo que pide un punto de parada para parar, en la ventana |
+| `poised.blood` | Ver si se cumple cuando el programa llega ahí, y hacerlo seguir si no |
+| `weigh.blood` | Calcularlo con los valores del programa |
 | `insides.blood` | Lo que hay dentro de un `Option`, un `Result` o un enum, que Blood no describe a los depuradores |
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
@@ -441,6 +459,7 @@ El código del IDE está en `ide/`:
 | `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
 | `begin.blood` | Empezar un programa, y lo que se pregunta cuando no hay nada que ejecutar o está abierta toda la carpeta personal |
+| `onward.blood` | Ir a otro proyecto cuando antes hay que detener algo |
 | `fitting.blood` | Saber que al ordenador le falta lo que compila programas, y hacer que se instale |
 | `ageing.blood` | Saber que un proyecto es de un Blood anterior, y ponerlo al día |
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
@@ -466,6 +485,7 @@ para terminarlo:
 | `forge finish` | En Windows o Mac, lo convierte en programa |
 | `forge compiler` | Lo mismo con el propio compilador de Blood, para los equipos sin descarga oficial |
 | `forge package` | Junta el IDE y el compilador |
+| `forge emblem` | Dibuja el emblema de Fleam donde lo tiene escrito el repositorio. En los paquetes lo dibuja por su cuenta |
 | `forge window` | Abre el IDE, escribe en él y comprueba el resultado |
 | `forge voice` | Trae la voz con el IDE, como quien lo usa, y prueba el micrófono |
 | `forge aide` | Un asistente de mentira, para esa comprobación: lee un archivo, lo cambia, pide permiso y hace otro |
