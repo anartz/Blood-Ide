@@ -92,8 +92,9 @@ English otherwise. To choose it yourself, use the settings (Ctrl+,), or set the 
 At the top left there are four menus, **File**, **Edit**, **View** and **Help**, with what there is to do and its keys at the
 side; what cannot be done right now is dimmed. From **File** a project, a file or a folder is begun, the folders you
 opened before are opened again, and what you are writing is saved with another name. They work with the mouse, and with the
-arrows, Enter and Esc. In a window under 940 points wide, the buttons that save and open the settings give up their
-place, and both are in the menus.
+arrows, Enter and Esc; on Windows and Linux, Alt and the letter underlined in its name opens one, unless you are in the terminal,
+where those keys are for what runs in it. In a window under 940 points wide, the buttons that save and open the settings give up
+their place, and both are in the menus.
 
 Fleam remembers your settings and, for each folder, the files that were open, where you were in them and
 what you had folded. Started on its own, from a menu or with a double click, it opens the last folder; the first time,
@@ -136,6 +137,7 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | Shift+F7 | Look for what could be better (`blood lint`) |
 | F4, Shift+F4 | Go to the next error or advice, in whatever file it is, or to the one before |
 | Alt+F3, Shift+Alt+F3 | Go to the next change since the last commit, or to the one before |
+| Ctrl+F3, Ctrl+Shift+F3 | Go to the next place where the assistant has just written, or to the one before (⌥⌘F3 and ⇧⌥⌘F3 on a Mac) |
 | F5 | Run (`blood run`) the program of the package, or the only one of the project, or go on when the debugger has it stopped |
 | F6 | Run it under the debugger, or pause it |
 | Shift+F6 | Say what arguments the program is given, by itself and under the debugger |
@@ -170,8 +172,10 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | Ctrl+J | Open the terminal, or go to it; again, back to the code |
 | Ctrl+Shift+G | What has changed since the last commit, to commit and push it (⌃⇧G on a Mac) |
 | Ctrl+Shift+A | Open the assistant, or go to it |
+| Shift+Enter | One more line, while you write to the assistant |
 | Ctrl+Shift+M | Speak to the assistant |
 | Ctrl+, | Settings |
+| Alt and the letter underlined in its name | Open a menu (on Windows and Linux) |
 | Ctrl+Q | Quit |
 
 The four that go somewhere open the same list: `:`, `@` or `#` as the first character change what it looks for. It needs neither the compiler nor code without errors.
@@ -311,6 +315,11 @@ Each one has its own account and its own terms, and that is between you and it.
   goes on with what is there.
 - What it writes is opened in the middle by itself, on the line that has changed, also what it makes with commands. If you
   are typing, or the file you are in is not saved, it only gets its tab, and you stay where you are.
+- What it has just written is lit in the code, until you say something else to it or press Esc. Under the code it says how many
+  lines there are, and Ctrl+F3 goes from one place to the next, also in another file: those with something lit have their
+  name in violet. Where it only took lines away there is a mark.
+- The box where you write to it grows with what you write, up to eight lines in view. Shift+Enter makes another line, and
+  Enter sends it.
 - What you say to each other can be selected with the mouse and copied, with Ctrl+C or with “Copy”; Ctrl+A takes all of it.
   Over each piece of code there is “Copy the code”. What you paste with several lines goes whole, and is seen over
   where you write until you send it.
@@ -419,6 +428,8 @@ The IDE's code is in `ide/`:
 | `parley.blood`, `parley_view.blood` | The assistant in the window |
 | `clasp.blood` | Selecting and copying what is said with the assistant, and what is pasted for it |
 | `fresh.blood` | Showing in the middle what the assistant writes |
+| `glow.blood` | The light on what the assistant has just written, and going from one place to the next |
+| `note.blood` | The box where you write to the assistant |
 | `grid.blood` | The tables that the assistant writes |
 | `dictation.blood` | Speaking to the assistant: the microphone in the window |
 | `app.blood` | Window state and appearance |

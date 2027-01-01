@@ -93,8 +93,9 @@ valor `es` o `en`, que va antes que ellos.
 Arriba a la izquierda hay cuatro menús, **Archivo**, **Editar**, **Ver** y **Ayuda**, con lo que se puede hacer y sus teclas al
 lado; lo que no se puede hacer en ese momento sale apagado. Desde **Archivo** se empieza un proyecto, un archivo o una carpeta,
 se vuelven a abrir las carpetas de antes, y lo que estás escribiendo se guarda con otro nombre. Se usan con el ratón, y con las
-flechas, Intro y Esc. En una ventana de menos de 940 puntos de ancho, los botones de guardar y de los ajustes dejan su sitio,
-y los dos están en los menús.
+flechas, Intro y Esc; en Windows y Linux, Alt y la letra subrayada de su nombre abre uno, salvo si estás en el terminal, donde esas
+teclas son para lo que corre en él. En una ventana de menos de 940 puntos de ancho, los botones de guardar y de los ajustes dejan
+su sitio, y los dos están en los menús.
 
 Fleam recuerda tus ajustes y, de cada carpeta, los archivos que tenías abiertos, por dónde ibas en ellos y lo que
 tenías plegado. Si lo abres sin decirle nada, desde un menú o con doble clic, abre la última carpeta; la primera vez,
@@ -137,6 +138,7 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | Mayús+F7 | Buscar lo que se puede mejorar (`blood lint`) |
 | F4, Mayús+F4 | Ir al siguiente error o consejo, esté en el archivo que esté, o al anterior |
 | Alt+F3, Mayús+Alt+F3 | Ir al siguiente cambio desde el último commit, o al anterior |
+| Ctrl+F3, Ctrl+Mayús+F3 | Ir al siguiente sitio donde acaba de escribir el asistente, o al anterior (⌥⌘F3 y ⇧⌥⌘F3 en un Mac) |
 | F5 | Ejecutar (`blood run`) el programa del paquete, o el único del proyecto, o seguir cuando el depurador lo tiene parado |
 | F6 | Ejecutar con el depurador, o ponerlo en pausa |
 | Mayús+F6 | Decir qué argumentos recibe el programa, él solo y con el depurador |
@@ -171,8 +173,10 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | Ctrl+J | Abrir el terminal, o ir a él; otra vez, de vuelta al código |
 | Ctrl+Mayús+G | Lo que ha cambiado desde el último commit, para hacer commit y push (⌃⇧G en un Mac) |
 | Ctrl+Mayús+A | Abrir el asistente, o ir a él |
+| Mayús+Intro | Otra línea, mientras le escribes al asistente |
 | Ctrl+Mayús+M | Hablar al asistente |
 | Ctrl+, | Ajustes |
+| Alt y la letra subrayada de su nombre | Abrir un menú (en Windows y Linux) |
 | Ctrl+Q | Salir |
 
 Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca. No le hace falta ni el compilador ni que el código esté sin errores.
@@ -318,6 +322,11 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
   con lo que hay.
 - Lo que escribe se abre solo en el centro, en la línea que ha cambiado, también lo que hace con órdenes. Si estás
   escribiendo, o el archivo en el que estás no está guardado, solo se le pone su pestaña, y tú sigues donde estás.
+- Lo que acaba de escribir se ilumina en el código, hasta que le dices otra cosa o pulsas Esc. Debajo del código pone cuántas
+  líneas son, y Ctrl+F3 va de un sitio al siguiente, también en otro archivo: los que tienen algo iluminado llevan el nombre
+  en violeta. Donde solo ha quitado líneas hay una marca.
+- La caja donde le escribes crece con lo que escribes, hasta ocho líneas a la vista. Mayús+Intro hace otra línea, e Intro lo
+  envía.
 - Lo que os decís se puede seleccionar con el ratón y copiar, con Ctrl+C o con «Copiar»; Ctrl+A lo coge todo. Encima de
   cada trozo de código está «Copiar el código». Lo que pegas con varias líneas va entero, y se ve encima de donde
   escribes hasta que lo envías.
@@ -426,6 +435,8 @@ El código del IDE está en `ide/`:
 | `parley.blood`, `parley_view.blood` | El asistente en la ventana |
 | `clasp.blood` | Seleccionar y copiar lo que se habla con el asistente, y lo que se le pega |
 | `fresh.blood` | Enseñar en el centro lo que escribe el asistente |
+| `glow.blood` | La luz de lo que acaba de escribir el asistente, e ir de un sitio al siguiente |
+| `note.blood` | La caja donde se le escribe al asistente |
 | `grid.blood` | Las tablas que escribe el asistente |
 | `dictation.blood` | Hablar al asistente: el micrófono en la ventana |
 | `app.blood` | Estado de la ventana y su aspecto |
