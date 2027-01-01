@@ -69,11 +69,14 @@ priv struct WinProcessInfo {
     thread_id: u32,
 }
 
-/// Post-exit ConPTY output drain state persisted across repeated `read_within` calls.
+/// What is known of the output of a child that has ended, across repeated `read_within` calls: for a while it is
+/// waited for, until nothing comes; then the console is asked to go, and it gives all that it had left before the
+/// pipe breaks. How long that takes depends on how busy the computer is, so no time is enough by itself.
 @derive(std.Eq, std.Show, Copy)
 priv enum WinExitDrain {
     Running,
     DrainingUntil(u64),
+    Closing(u64),
     Eof,
 }
 
@@ -406,6 +409,7 @@ priv fn win_fill_overlapped(mut ov: Vec<u64>, h_event: u64) {
 priv fn win_exit_drain_on_bytes(state: WinExitDrain, now_ms: u64) -> WinExitDrain {
     match state {
         .DrainingUntil(_) => .DrainingUntil(std.u64.saturating_add(now_ms, WIN_EOF_DRAIN_MS)),
+        .Closing(_) => .Closing(std.u64.saturating_add(now_ms, WIN_DRAIN_LIMIT_MS)),
         .Running => .Running,
         .Eof => .Eof,
     }
@@ -417,11 +421,12 @@ priv fn win_exit_drain_on_empty(state: WinExitDrain, proc_exited: bool, now_ms: 
         .Eof => .Eof,
         .DrainingUntil(deadline_ms) => {
             if now_ms >= deadline_ms {
-                .Eof
+                .Closing(std.u64.saturating_add(now_ms, WIN_DRAIN_LIMIT_MS))
             } else {
                 .DrainingUntil(deadline_ms)
             }
         },
+        .Closing(limit_ms) => if now_ms >= limit_ms { .Eof } else { .Closing(limit_ms) },
         .Running => {
             if proc_exited {
                 .DrainingUntil(std.u64.saturating_add(now_ms, WIN_EOF_DRAIN_MS))
@@ -967,7 +972,7 @@ priv fn win_drain_pending(
         if n == 0u64 {
             break false
         }
-        if exit_drain is .DrainingUntil(_) {
+        if !(exit_drain is .Running) {
             exit_drain = win_exit_drain_on_bytes(exit_drain, PtySys.win_get_tick_count64())
         }
     }
@@ -1008,9 +1013,10 @@ priv fn win_drain_discard(h_out_r: u64, mut scratch: std.bytes.Bytes) -> bool ne
 /// Never blocks indefinitely in `ReadFile` while `HPCON` is alive: serves buffered `pending` bytes
 /// first, reads only up to `bytes_avail`, and persists a 50 ms `GetTickCount64` post-exit drain
 /// deadline in `exit_drain` (stored on `Pty`) across repeated short/zero-timeout calls (extending
-/// it whenever late bytes arrive, and reporting EOF once elapsed before raising `IoKind.TimedOut`).
+/// it whenever late bytes arrive). Once elapsed it has the console closed, and reports EOF when its host has written
+/// what it had left and the pipe breaks, before raising `IoKind.TimedOut`.
 priv fn win_read_poll(
-    st: WinPty,
+    mut st: WinPty,
     program: str,
     mut pending: std.bytes.Bytes,
     mut pending_off: u64,
@@ -1052,7 +1058,7 @@ priv fn win_read_poll(
             let n: u64 = win_read_pipe_now(st.h_out_r, program, mut into, want, mut eof)?
             if eof {
                 exit_drain = .Eof
-            } else if n > 0u64 && exit_drain is .DrainingUntil(_) {
+            } else if n > 0u64 {
                 exit_drain = win_exit_drain_on_bytes(exit_drain, PtySys.win_get_tick_count64())
             }
             return n
@@ -1064,7 +1070,9 @@ priv fn win_read_poll(
             true
         }
         let now_ms: u64 = if proc_exited { PtySys.win_get_tick_count64() } else { 0u64 }
+        let waited: bool = exit_drain is .DrainingUntil(_)
         exit_drain = win_exit_drain_on_empty(exit_drain, proc_exited, now_ms)
+        if waited && exit_drain is .Closing(_) && !win_dismiss_console(mut st) { exit_drain = .Eof }
         let sleep_cap_ms: u32 = match exit_drain {
             .Eof => {
                 eof = true
@@ -1075,6 +1083,7 @@ priv fn win_read_poll(
                 let cap_u64: u64 = WIN_EOF_DRAIN_SLICE_MS.to_u64()
                 if rem_ms < cap_u64 { rem_ms.to_u32() } else { WIN_EOF_DRAIN_SLICE_MS }
             },
+            .Closing(_) => WIN_EOF_DRAIN_SLICE_MS,
             .Running => WIN_READ_SLEEP_MS,
         }
         let sleep_ms: u32 = match deadline {
@@ -1093,7 +1102,7 @@ priv fn win_read_poll(
 }
 
 priv fn win_read_some(
-    st: WinPty,
+    mut st: WinPty,
     program: str,
     mut pending: std.bytes.Bytes,
     mut pending_off: u64,
@@ -1101,11 +1110,11 @@ priv fn win_read_some(
     mut into: std.bytes.Bytes,
     mut eof: bool,
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
-    win_read_poll(st, program, mut pending, mut pending_off, mut exit_drain, mut into, .None, mut eof)?
+    win_read_poll(mut st, program, mut pending, mut pending_off, mut exit_drain, mut into, .None, mut eof)?
 }
 
 priv fn win_read_within(
-    st: WinPty,
+    mut st: WinPty,
     program: str,
     mut pending: std.bytes.Bytes,
     mut pending_off: u64,
@@ -1116,7 +1125,7 @@ priv fn win_read_within(
 ) -> u64 needs { PtySys } fails { std.sys.IoError } {
     let now: u64 = std.perf.now_ns()
     let deadline: u64 = if std.u64.MAX - now < timeout_ns { std.u64.MAX } else { now + timeout_ns }
-    win_read_poll(st, program, mut pending, mut pending_off, mut exit_drain, mut into, .Some(deadline), mut eof)?
+    win_read_poll(mut st, program, mut pending, mut pending_off, mut exit_drain, mut into, .Some(deadline), mut eof)?
 }
 
 /// Cancels an in-flight overlapped write on `h_in_w` and blocks in `GetOverlappedResult(..., 1)`
@@ -1416,16 +1425,34 @@ priv const WIN_CLOSE_STACK: u64 = 262144
 /// `STACK_SIZE_PARAM_IS_A_RESERVATION`.
 priv const WIN_STACK_IS_RESERVE: u32 = 65536
 
+/// Asks the console of a child that has ended to go, without waiting for it: before it does, its host writes in the
+/// output what it had yet to write, and then the pipe breaks. What the child left working goes first, which would
+/// hold it back. Returns false if it could not be asked, and then the console is still there.
+priv fn win_dismiss_console(mut st: WinPty) -> bool needs { PtySys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(st.h_pc) { return false }
+    let _ = win_terminate_tree(st, WIN_KILL_EXIT_CODE)
+    // It takes one address and nothing else, as the start of a thread does.
+    let closer = PtySys.win_create_thread(.None, WIN_CLOSE_STACK, PtySys.win_close_pseudo_console_entry(), st.h_pc, WIN_STACK_IS_RESERVE, .None)
+    if closer == 0u64 { return false }
+    win_close_handle_quiet(closer)
+    st.h_pc = 0u64
+    true
+}
+
+/// Gives the output of a console that is going to somebody who reads it to its end and closes it. It does not wait.
+priv fn win_leave_output(h_out_r: u64) needs { PtySys } {
+    if std.os.target_os() != 2u8 || !win_handle_valid(h_out_r) { return }
+    let drain = PtySys.win_create_thread(.None, WIN_CLOSE_STACK, PtySys.win_drain_entry(), h_out_r, WIN_STACK_IS_RESERVE, .None)
+    if drain == 0u64 { win_close_handle_quiet(h_out_r) } else { win_close_handle_quiet(drain) }
+}
+
 /// Takes ownership of both handles and does not wait. Before Windows 11 24H2, `ClosePseudoConsole`
 /// waits without limit for its console host to exit, and the host can deadlock when its output pipe
 /// breaks while it shuts down: one thread closes the console while another keeps reading its output,
 /// as Microsoft documents.
 priv fn win_close_console(h_pc: u64, h_out_r: u64) needs { PtySys } {
     if std.os.target_os() != 2u8 { return }
-    if win_handle_valid(h_out_r) {
-        let drain = PtySys.win_create_thread(.None, WIN_CLOSE_STACK, PtySys.win_drain_entry(), h_out_r, WIN_STACK_IS_RESERVE, .None)
-        if drain == 0u64 { win_close_handle_quiet(h_out_r) } else { win_close_handle_quiet(drain) }
-    }
+    win_leave_output(h_out_r)
     // It takes one address and nothing else, as the start of a thread does.
     let closer = PtySys.win_create_thread(.None, WIN_CLOSE_STACK, PtySys.win_close_pseudo_console_entry(), h_pc, WIN_STACK_IS_RESERVE, .None)
     if closer == 0u64 { PtySys.win_close_pseudo_console(h_pc) } else { win_close_handle_quiet(closer) }
@@ -1461,7 +1488,8 @@ priv fn win_close_pseudo_and_pipes(h_in_w: u64, h_out_r: u64, h_pc: u64) needs {
     if win_handle_valid(h_pc) {
         win_close_console(h_pc, h_out_r)
     } else {
-        win_close_handle_quiet(h_out_r)
+        // It may have been asked to go already, and still be going.
+        win_leave_output(h_out_r)
     }
 }
 
