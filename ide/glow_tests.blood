@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the assistant has just written is lit where it is, and only that.
+namespace ide
+
+/// What each line has: `+` if it has just been written, `^` if something is gone over it and `_` if it is under it.
+fn lights(d: Doc) -> str {
+    let out = ""
+    for i in 0..d.lit.marks.len() {
+        let m = d.lit.marks[i]
+        if m != 0u8 { out.push("${i}${if m & LIT != 0u8 { "+" } else { "" }}${if m & GONE_OVER != 0u8 { "^" } else { "" }}${if m & GONE_UNDER != 0u8 { "_" } else { "" }} ") }
+    }
+    out.trim_end().clone()
+}
+
+fn glow_as(g: Glow, text: str) -> str {
+    let d = Doc.new("/p/a.txt", text, .None)
+    d.lit = lit_as(g, d.buf)
+    lights(d)
+}
+
+test "glow: what it writes is lit, and where it takes something away there is a mark" {
+    for (was, now, want) in [
+        ("a\nb\nc\n", "a\nB\nc\n", "1+"), ("a\nb\nc\n", "a\nb\nx\ny\nc\n", "2+ 3+"), ("a\nb\nc\n", "a\nc\n", "1^"), ("a\nb\nc", "a\nb", "1_")
+        ("a\nb\nc\n", "a\nb\nc\n", ""), ("a\r\nb\r\n", "a\nb\n", ""), ("a\nb\nc\nd\n", "x\nb\nc\ny\n", "0+ 3+"), ("", "a\n", "0+")
+    ] {
+        let g = glow_of(.None, "/p/a.txt", .Some(was.clone()), now)
+        assert !g.made && glow_as(g, now) == want
+    }
+    // In a file that it has just made there is nothing that stands out, and then what it changes does.
+    let new = glow_of(.None, "/p/a.txt", .None, "a\nb\nc\n")
+    assert new.made && glow_as(new, "a\nb\nc\n") == "0+ 1+ 2+ 3+"
+    let same = glow_of(.Some(new), "/p/a.txt", .Some("a\nb\nc\n"), "a\nb\nc\n")
+    assert same.made && glow_as(same, "a\nb\nc\n") == "0+ 1+ 2+ 3+"
+    let then = glow_of(.Some(same), "/p/a.txt", .Some("a\nb\nc\n"), "a\nb\nC\n")
+    assert !then.made && glow_as(then, "a\nb\nC\n") == "2+"
+    // What it had written before in the same turn stays lit, wherever it goes.
+    let more = glow_of(.Some(then), "/p/a.txt", .Some("a\nb\nC\n"), "z\na\nb\nC\n")
+    assert glow_as(more, "z\na\nb\nC\n") == "0+ 3+"
+    // Told again, nothing changes.
+    let again = glow_of(.Some(more), "/p/a.txt", .Some("a\nb\nC\n"), "z\na\nb\nC\n")
+    assert glow_as(again, "z\na\nb\nC\n") == "0+ 3+"
+    // And what somebody else changes is not its.
+    assert glow_as(again, "z\na\nmine\nb\nmy C\n") == "0+"
+}
+
+test "glow: a line is lit if the last one to write it was the assistant, whatever happens around it" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..60u64 {
+        // Every line is different from any other that there has ever been, with who wrote it.
+        let count: u64 = 0
+        let lines: Vec<(str, bool)> = []
+        for _ in 0..rng.below(12) { count += 1; lines.push(("l${count}", false)) }
+        let glow: Option<Glow> = .None
+        for _ in 0..8u64 {
+            let its = rng.below(3) != 0
+            let was = std.text.join([l.0.clone() for l in lines], "\n")
+            for _ in 0..1 + rng.below(3) {
+                let at = rng.below(lines.len() + 1)
+                let gone = std.num.min<u64>(rng.below(3), lines.len() - at)
+                for _ in 0..gone { let _ = lines.remove(at)? }
+                for _ in 0..rng.below(4) { count += 1; lines.insert(at, ("l${count}", its))? }
+            }
+            let now = std.text.join([l.0.clone() for l in lines], "\n")
+            if its { glow = .Some(glow_of(glow, "/p/a.txt", .Some(was), now)) }
+            let .Some(g) = glow else { continue }
+            let b = Buffer.new(now)
+            let lit = lit_as(g, b)
+            assert lit.marks.len() == b.lines.len()
+            if lines.is_empty() { continue }
+            let total: u64 = 0
+            for i in 0..lines.len() {
+                assert (lit.marks[i] & LIT != 0u8) == lines[i].1
+                if lines[i].1 { total += 1 }
+            }
+            assert lit.count == total
+            // The places are in order, do not overlap, and have every mark.
+            let marked: u64 = 0
+            for k in 0..lit.places.len() {
+                let (from, to) = lit.places[k]
+                assert from < to && to <= b.lines.len() && (k == 0 || lit.places[k - 1].1 <= from)
+                marked += to - from
+            }
+            assert marked == lit.marks.filter({ m => m != 0u8 }).len()
+        }
+    }
+}
+
+test "glow: what it writes in the window is lit until it is read, or until it is told something else" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let (a, b) = (join(root, "a.txt"), join(root, "b.txt"))
+        std.sys.write_text(a, "1\n2\n3\n4\n5\n6\n")?
+        let app = talking(root)
+        let _ = send(mut app, .Open(a.clone()))
+        assert !app.glowing() && app.code_height(760.0) > 0.0
+        let tall = app.code_height(760.0)
+        // Through the editor.
+        answered(mut app, write_request(4, a, "1\ntwo\n3\n4\nfive\n6\n"))
+        assert light_up(mut app) && !light_up(mut app)
+        assert lights(app.docs[0]) == "1+ 4+" && app.glowing() && app.code_height(760.0) == tall - GLOW
+        assert app.told_lit() == "aide has just written 2 lines here"
+        // By itself, on the disk.
+        std.sys.write_text(a, "1\ntwo\n3\n4\nfive\n6\n7\n")?
+        answered(mut app, does("e", "\"title\":\"Edit\",\"kind\":\"edit\",\"status\":\"completed\",\"content\":[${diff_of(a, "\"6\"", "6\n7")}]"))
+        resync(mut app)
+        let _ = light_up(mut app)
+        assert lights(app.docs[0]) == "1+ 4+ 6+"
+        // From one to the next, and round again.
+        let at: Vec<u64> = []
+        for down in [true, true, true, true, false, false] {
+            tell(mut app, .Lit { down, area: AREA })
+            at.push(app.docs[0].buf.caret.line)
+        }
+        assert at == [1, 4, 6, 1, 6, 4]
+        // What somebody writes over it is theirs, and undoing that gives it back.
+        let _ = send(mut app, .Type { text: "my ", area: AREA })
+        assert lights(app.docs[0]) == "1+ 6+"
+        let _ = send(mut app, .Do { cmd: .Undo, area: AREA })
+        assert lights(app.docs[0]) == "1+ 4+ 6+"
+        // Esc puts it out, but first what is over the code.
+        let _ = send(mut app, .FindOpen { swap: false })
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert !app.find.open && app.glowing()
+        let _ = send(mut app, .Do { cmd: .All, area: AREA })
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        app.docs[0].buf.place(Pos {}, false)
+        assert app.glowing()
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert !app.glowing() && app.parley.glows.is_empty() && lights(app.docs[0]) == ""
+        // Whoever is writing stays where it is: what is made meanwhile is a step away. And once it stops, it comes into view.
+        assert app.typing && !app.docs[0].buf.dirty()
+        answered(mut app, write_request(8, join(root, "c.txt"), "z\n"))
+        assert show_fresh(mut app) && app.docs[app.active].path == a
+        let _ = light_up(mut app)
+        assert !app.glowing()
+        tell(mut app, .Lit { down: true, area: AREA })
+        assert app.docs[app.active].name == "c.txt" && app.glowing() && app.told_lit() == "aide has just made this file: 1 line"
+        let _ = send(mut app, .Do { cmd: .Escape, area: AREA })
+        assert app.parley.glows.is_empty()
+        let _ = send(mut app, .Open(a.clone()))
+        let _ = send(mut app, .Typing(false))
+        // One that it makes, and then one in another tab.
+        answered(mut app, write_request(5, b, "x\ny\n"))
+        assert show_fresh(mut app) && app.docs[app.active].path == b
+        let _ = light_up(mut app)
+        assert app.docs[app.active].lit.made && app.told_lit() == "aide has just made this file: 2 lines"
+        let _ = send(mut app, .Open(a.clone()))
+        assert app.docs[app.active].path == a && !app.glowing()
+        tell(mut app, .Lit { down: true, area: AREA })
+        assert app.docs[app.active].path == b && app.docs[app.active].buf.caret.line == 0
+        // Another turn, and what it did before is not what it has just done.
+        app.with_chat { mut c => {
+            hears(mut c, r#"{"jsonrpc":"2.0","id":2,"result":{"stopReason":"end_turn"}}"#)
+            assert c.say("go on")
+            let _ = posted(mut c)
+        } }
+        let aide = Aide.new()
+        defer Aide.stop(move aide)
+        let _ = converse(mut app, mut aide, 0)
+        let _ = light_up(mut app)
+        assert !app.glowing() && app.parley.glows.is_empty()
+        tell(mut app, .Lit { down: true, area: AREA })
+        assert app.notice == "There is nothing that the assistant has just written."
+    }
+}
+
+test "glow: what it makes with a command is lit too" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let (a, n, shut) = (join(root, "a.txt"), join(root, "n.txt"), join(root, "shut.txt"))
+        std.sys.write_text(a, "1\n2\n")?
+        std.sys.write_text(shut, "s\n")?
+        let app = talking(root)
+        let _ = send(mut app, .Open(a.clone()))
+        app.parley.sifted = .Some(Sifted { since: 0, files: versions(root) })
+        std.sys.write_text(a, "1\n2\nthree\n")?
+        std.sys.write_text(n, "new\n")?
+        std.sys.write_text(shut, "other text\n")?
+        assert sift(mut app)
+        // What there was in one that was not open is not known.
+        let lit = [short(g.path) for g in app.parley.glows]
+        lit.sort()
+        assert lit == ["a.txt", "n.txt"]
+        resync(mut app)
+        let _ = light_up(mut app)
+        assert lights(app.docs[0]) == "2+"
+    }
+}
+
+test "glow: the strip says it, in both languages and halves" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let root = normalize(t.path())
+        let a = join(root, "a.txt")
+        std.sys.write_text(a, "1\n2\n3\n4\n5\n6\n")?
+        for (w, h) in [(1180.0f32, 760.0f32), (760.0, 520.0), (400.0, 200.0)] {
+            for lang in [Lang.En, Lang.Es] {
+                let app = talking(root)
+                app.lang = lang
+                let _ = send(mut app, .Open(a.clone()))
+                if h > 700.0 { let _ = send(mut app, .Split) }
+                answered(mut app, write_request(4, a, "one\n2\n3\n4\n5\n${w}\n"))
+                let _ = light_up(mut app)
+                let s = ui.Scene.open<Msg>(1024, w, h)
+                let sh = ui.FakeShell {}
+                let _ = s.step_with(app, mut sh, ui.OutlineText {}, draw)
+                let (nodes, gone, text): (Vec<ui.engine.A11yNode>, Vec<u64>, Vec<u8>) = ([], [], [])
+                let _ = s.a11y.pack_full(mut nodes, mut gone, mut text)
+                let shown = std.text.from_utf8_lossy(text)
+                assert h < 520.0 || (shown.contains(lang.say("has just written 2 lines here", "acaba de escribir 2 líneas aquí")) && shown.contains(lang.say("Got it", "Visto")))
+                std.sys.write_text(a, "1\n2\n3\n4\n5\n6\n")?
+            }
+        }
+    }
+}

@@ -1,0 +1,210 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// What the assistant has just written, lit in the code: all of it since the last thing that it was told. A line that
+/// somebody else changes is not its any more, and whoever has read it puts the light out.
+namespace ide
+
+/// How tall the strip under the code is, which says how much there is and goes from one place to the next.
+const GLOW: f32 = 28.0
+/// What a line has: it has just been written, something that was right over it is gone, or right under it.
+const LIT: u8 = 1
+const GONE_OVER: u8 = 2
+const GONE_UNDER: u8 = 4
+
+/// A file as it left it, and what each of its lines has. `made` is that there was no file: then all of it is new, and
+/// nothing stands out in it.
+pub struct Glow { path: str, lines: Vec<str>, marks: Vec<u8>, made: bool = false, rev: u64 = 0 }
+
+/// The same in an open document, as its text is now: `of` is which version of the light it comes from, and `rev` of the
+/// text. `places` are the lines from and to of each group of them, and `count` how many there are in all.
+pub struct Lit { of: u64 = 0, rev: Option<u64> = .None, marks: Vec<u8> = [], places: Vec<(u64, u64)> = [], count: u64 = 0, made: bool = false }
+
+/// What the lines of a text have once it is another one: those that stay keep theirs.
+fn carried(marks: Vec<u8>, changes: Vec<Hunk>, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(count)
+    let i: u64 = 0
+    for h in changes {
+        while i < h.was && i < marks.len() { out.push(marks[i]); i += 1 }
+        for _ in 0..h.made { out.push(0u8) }
+        i = h.was + h.lost
+    }
+    while i < marks.len() { out.push(marks[i]); i += 1 }
+    out
+}
+
+/// The light of a file after the assistant leaves `now` where there was `was`, or no file. What was lit before stays so,
+/// but in a file that it has just made: there, what it changes next is what has to be seen.
+fn glow_of(old: Option<Glow>, path: str, was: Option<str>, now: str) -> Glow {
+    let lines = lines_in(now)
+    let n = lines.len()
+    let .Some(before) = was else { return Glow { path: path.clone(), marks: std.Vec.filled<u8>(n, LIT), lines: move lines, made: true } }
+    let there = lines_in(before)
+    let marks = std.Vec.filled<u8>(there.len(), 0u8)
+    let made = false
+    if old is .Some(g) {
+        if !g.made { marks = carried(g.marks, compare(g.lines, there), there.len()) } else if there == lines { made = true; marks = g.marks.clone() }
+    }
+    let changes = compare(there, lines)
+    let out = carried(marks, changes, n)
+    for h in changes {
+        for j in h.now..h.now + h.made { out[j] = LIT }
+        if h.made == 0 { if h.now < n { out[h.now] = out[h.now] | GONE_OVER } else { out[n - 1] = out[n - 1] | GONE_UNDER } }
+    }
+    Glow { path: path.clone(), lines: move lines, marks: move out, made }
+}
+
+/// The assistant has left `now` in a file where there was `was`, or no file.
+fn App.glows(mut app: App, path: str, was: Option<str>, now: str) needs { std.sys.Fs } {
+    // By the name that its tab has, if it is open.
+    let key = if doc_of(app, path) is .Some(i) { app.docs[i].path.clone() } else { path.clone() }
+    let old: Option<Glow> = .None
+    let rest: Vec<Glow> = []
+    for g in move std.mem.take(mut app.parley.glows) { if g.path == key { old = .Some(move g) } else { rest.push(move g) } }
+    let new = glow_of(old, key, was, now)
+    app.parley.lights += 1
+    new.rev = app.parley.lights
+    if new.marks.any({ m => m != 0u8 }) { rest.push(move new) }
+    app.parley.glows = move rest
+}
+
+/// What it has told that it has changed by itself, with what there is in the file now. Where what there was before
+/// cannot be known, nothing is lit.
+fn App.glows_by(mut app: App, path: str, swaps: Vec<Swap>, now: str) needs { std.sys.Fs } {
+    let known = back_from(now, swaps)
+    if known is .Some(was) { app.glows(path, was, now); return }
+    let last: Option<str> = .None
+    let key = if doc_of(app, path) is .Some(i) { app.docs[i].path.clone() } else { path.clone() }
+    for g in app.parley.glows { if g.path == key { last = .Some(std.text.join(g.lines, "\n")) } }
+    // It may be from before it wrote, if nobody has read it again.
+    if last is .None && doc_of(app, path) is .Some(i) { if !app.docs[i].buf.dirty() { last = .Some(app.docs[i].buf.text()) } }
+    if last is .Some(_) { app.glows(path, last, now) }
+}
+
+/// It has been told something else: what it did before that is not what it has just done.
+fn Parley.dim_all(mut p: Parley) { p.glows.clear() }
+
+/// Whoever reads a file has seen it.
+fn App.dim(mut app: App) -> bool {
+    if app.docs.is_empty() || app.docs[app.active].lit.of == 0 { return false }
+    let path = app.docs[app.active].path.clone()
+    app.parley.glows.retain { g => g.path != path }
+    app.docs[app.active].lit = Lit {}
+    true
+}
+
+/// Puts the light on what is in view, as the text is now. Gives whether there is something else to draw.
+pub fn light_up(mut app: App) -> bool {
+    if app.docs.is_empty() { return false }
+    let news = false
+    for i in [app.active, if app.split is .Some(s) { s.other } else { app.active }] {
+        let of: Option<u64> = .None
+        for k in 0..app.parley.glows.len() { if app.parley.glows[k].path == app.docs[i].path { of = .Some(k) } }
+        let .Some(k) = of else {
+            if app.docs[i].lit.of != 0 { app.docs[i].lit = Lit {}; news = true }
+            continue
+        }
+        if app.docs[i].lit.of == app.parley.glows[k].rev && app.docs[i].lit.rev == .Some(app.docs[i].buf.rev) { continue }
+        let new = lit_as(app.parley.glows[k], app.docs[i].buf)
+        if new.marks != app.docs[i].lit.marks || new.made != app.docs[i].lit.made { news = true }
+        app.docs[i].lit = move new
+    }
+    news
+}
+
+fn lit_as(g: Glow, b: Buffer) -> Lit {
+    let marks = carried(g.marks, compare(g.lines, b.lines, MOST_MARKED), b.lines.len())
+    let out = Lit { of: g.rev, rev: .Some(b.rev), made: g.made }
+    let i: u64 = 0
+    while i < marks.len() {
+        if marks[i] == 0u8 { i += 1; continue }
+        let from = i
+        while i < marks.len() && marks[i] & LIT != 0u8 { i += 1 }
+        // The one that is left empty after the last end of line is not a line for anybody.
+        out.count += i - from - if i == marks.len() && i > from && b.lines[i - 1].is_empty() { 1 } else { 0 }
+        if i == from { i += 1 }
+        out.places.push((from, i))
+    }
+    out.marks = move marks
+    out
+}
+
+/// There is something lit in the file where the writing is.
+pub fn App.glowing(app: App) -> bool { app.docs.len() > 0 && !app.docs[app.active].lit.places.is_empty() }
+
+/// Goes to the next place that is lit, or to the one before. After the last one comes the first.
+fn App.to_lit(mut app: App, down: bool, area: Area) -> bool {
+    let _ = light_up(mut app)
+    if !app.glowing() { return false }
+    let i = app.active
+    let line = app.docs[i].buf.caret.line
+    let all = app.docs[i].lit.places.clone()
+    let to = if down { 0 } else { all.len() - 1 }
+    for k in 0..all.len() {
+        let which = if down { k } else { all.len() - 1 - k }
+        // From inside of one, its first line is not another one.
+        if (down && all[which].0 > line) || (!down && all[which].1 <= line) { to = which; break }
+    }
+    let at = all[to].0
+    app.docs[i].buf.place(Pos { line: at, col: indent_of(app.docs[i].buf.lines[at]) }, false)
+    let here = Area { right: app.right(), ..area }
+    // All of it, if there is room, with its first line in view in any case.
+    app.docs[i].buf.open_up()
+    if !app.docs[i].shows(all[to].1 - 1, here) || !app.docs[i].shows(at, here) { app.docs[i].top = app.docs[i].buf.at_row(app.docs[i].buf.row(at).saturating_sub(2)).to_f32() }
+    app.docs[i].reveal(here)
+    app.over = .None
+    true
+}
+
+/// Goes to what is lit: here or, if there is nothing in the file in view, in another one.
+fn light_step(mut app: App, down: bool, area: Area, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let _ = light_up(mut app)
+    if !app.glowing() {
+        if app.parley.glows.is_empty() { app.notice = app.lang.say("There is nothing that the assistant has just written.", "No hay nada que el asistente acabe de escribir."); return }
+        let path = app.parley.glows[if down { 0 } else { app.parley.glows.len() - 1 }].path.clone()
+        if !go_to(mut app, Bookmark { path: move path, at: Pos {} }, area, false) { return }
+        let _ = light_up(mut app)
+        // What begins in the first line is there already.
+        if app.glowing() && app.docs[app.active].lit.places[0].0 == 0 && down { focus_editor(mut app, mut cmds); return }
+    }
+    let _ = app.to_lit(down, area)
+    focus_editor(mut app, mut cmds)
+}
+
+/// Lights a line of code, behind everything else.
+fn draw_lit(mut v: ui.View<Msg>, hue: Shade, mark: u8, made: bool, here: bool, y: f32, w: f32, tall: f32) {
+    if mark & LIT != 0u8 {
+        if !made { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, w, tall), fill: hue.rgb(if here { 0x332a4cu32 } else { 0x262038u32 }) }) }
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y, 2.0, tall), fill: hue.rgb(0xa78bfau32) })
+    }
+    if mark & GONE_OVER != 0u8 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y - 1.0, 28.0, 2.0), fill: hue.rgb(0xa78bfau32) }) }
+    if mark & GONE_UNDER != 0u8 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(0.0, y + tall - 1.0, 28.0, 2.0), fill: hue.rgb(0xa78bfau32) }) }
+}
+
+/// What the strip says: who, how much and where.
+fn App.told_lit(app: App) -> str {
+    let l = app.lang
+    let lit = app.docs[app.active].lit
+    let who = helper_name(app.parley.command)
+    if lit.made { return if lit.count == 1 { l.say("${who} has just made this file: 1 line", "${who} acaba de crear este archivo: 1 línea") } else { l.say("${who} has just made this file: ${lit.count} lines", "${who} acaba de crear este archivo: ${lit.count} líneas") } }
+    if lit.count == 0 { return l.say("${who} has just taken lines away here", "${who} acaba de quitar líneas aquí") }
+    if lit.count == 1 { l.say("${who} has just written 1 line here", "${who} acaba de escribir 1 línea aquí") } else { l.say("${who} has just written ${lit.count} lines here", "${who} acaba de escribir ${lit.count} líneas aquí") }
+}
+
+/// The strip under the code.
+pub fn draw_glow(app: App, mut v: ui.View<Msg>, area: Area) {
+    let (hue, l) = (app.shade, app.lang)
+    let lit = app.docs[app.active].lit
+    v.row("glow", ui.Box { w: .Fill, h: .Fixed { pt: GLOW }, align: .Center, gap: 6.0, pad: ui.Insets.xy(12.0, 0.0), style: v.style(ui.Style { bg: .Some(hue.rgb(0x262038u32)), clip_children: true }) }) { mut v =>
+        v.text_box("told", app.told_lit(), .Fill, .Hug, label_style(mut v, hue, 0xd4d4d8u32, 12.0))
+        if lit.places.len() > 1 {
+            let line = app.docs[app.active].buf.caret.line
+            let at: Option<u64> = .None
+            for k in 0..lit.places.len() { if line >= lit.places[k].0 && line < lit.places[k].1 { at = .Some(k) } }
+            let told = if at is .Some(k) { "${k + 1} / ${lit.places.len()}" } else { l.say("${lit.places.len()} places", "${lit.places.len()} sitios") }
+            v.text_box("which", told, .Hug, .Hug, label_style(mut v, hue, 0xa1a1aau32, 12.0))
+            tool(mut v, hue, "up", "↑", false, .Aid(.Lit { down: false, area }))
+            tool(mut v, hue, "down", "↓", false, .Aid(.Lit { down: true, area }))
+        }
+        tool(mut v, hue, "seen", l.say("Got it", "Visto"), false, .Aid(.Dim))
+    }
+}
