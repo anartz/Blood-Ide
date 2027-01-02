@@ -25,9 +25,9 @@ pub fn code_font(size: f32) -> ui.Font { ui.Font.sized(size, ui.FACE_MONO) }
 pub fn line_of(size: f32) -> f32 { std.f32.round(size * LINE / USUAL) }
 
 /// The visible area of the code; how wide a letter is, how tall a line, and the size of the letter. In points.
-/// And whether it is the half on the right.
+/// And whether it is the half on the right, and how wide the code seen from afar is, beside it.
 @derive(Copy, Eq)
-pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL, right: bool = false }
+pub struct Area { w: f32 = 800.0, h: f32 = 400.0, cell: f32 = 8.0, line: f32 = LINE, size: f32 = USUAL, right: bool = false, afar: f32 = 0.0 }
 
 pub struct Doc {
     path: str
@@ -58,6 +58,8 @@ pub struct Doc {
     still: Still = Still {}
     /// Its tab is in the half on the right. With `buf.other`, it has one in each.
     right: bool = false
+    /// How it is with the keys of Vim.
+    vim: Vim = Vim {}
 }
 
 pub fn Doc.new(path: str, text: str, stamp: Option<Stamp>) -> Doc {
@@ -106,13 +108,14 @@ pub fn Doc.scroll_other(mut d: Doc, dx: f32, dy: f32, area: Area) { if d.buf.oth
 /// Moves the view just enough to show the cursor.
 pub fn Doc.reveal(mut d: Doc, area: Area) {
     d.buf.open_up()
-    let y = d.buf.row(d.buf.caret.line).to_f32()
+    let p = d.looks_at(d.buf.caret)
+    let y = d.buf.row(p.line).to_f32()
     let tall = area.h / area.line
     let top = d.buf.down_to(d.top)
     if y + 1.0 > top + tall { top = y + 1.0 - tall }
     if y < top { top = y }
     d.top = d.buf.up_from(d.under_heads(y, std.f32.clamp(top, 0.0, d.bottom(area)), area))
-    let x = visual(d.buf.lines[d.buf.caret.line], d.buf.caret.col).to_f32()
+    let x = visual(d.buf.lines[p.line], p.col).to_f32()
     let room = (area.w - INSET - PAD * 2.0) / area.cell
     if x > d.left + room { d.left = x - room + 8.0 }
     if x < d.left { d.left = std.f32.max(x - 8.0, 0.0) }
@@ -131,7 +134,8 @@ fn Doc.stay(mut d: Doc) { d.top = std.f32.min(d.top, (d.buf.lines.len() - 1).to_
 /// Leaves the cursor in view. If its line was out of sight, with some context above.
 pub fn Doc.show(mut d: Doc, area: Area) {
     d.buf.open_up()
-    if !d.shows(d.buf.caret.line, area) { d.top = d.buf.up_from(std.f32.clamp(d.buf.row(d.buf.caret.line).to_f32() - area.h / area.line / 3.0, 0.0, d.bottom(area))) }
+    let line = d.looks_at(d.buf.caret).line
+    if !d.shows(line, area) { d.top = d.buf.up_from(std.f32.clamp(d.buf.row(line).to_f32() - area.h / area.line / 3.0, 0.0, d.bottom(area))) }
     d.reveal(area)
 }
 
@@ -171,6 +175,8 @@ pub enum Cmd {
     Fold { all: bool }
     /// Puts the code in order.
     Tidy
+    /// Half of what is in view, up or down: only with the keys of Vim.
+    Half { down: bool }
 }
 
 /// The command of a key. On Windows and Linux the Ctrl key arrives as `cmd`, like ⌘ on a Mac.
@@ -278,7 +284,7 @@ pub fn Doc.run(mut d: Doc, cmd: Cmd, host: u64) -> bool needs { ui.WindowHost } 
         .Same { all } => if all { d.buf.select_all_same() } else { d.buf.select_same() }
         .Escape => d.buf.only_one()
         .Fold { all } => d.fold_here(all)
-        .Complete | .Tidy => ()
+        .Complete | .Tidy | .Half { .. } => ()
         .Undo => { let _ = d.buf.undo() }
         .Redo => { let _ = d.buf.redo() }
         // What is cut is only deleted if it has really reached the clipboard.
@@ -389,6 +395,10 @@ pub struct Mode {
     typing: bool = false, dragging: bool = false, blocked: bool = false, over: Option<Frame> = .None
     /// There are two halves; and if the writing is in the other one, the width that one has for the code: what is typed goes there.
     parted: bool = false, theirs: Option<f32> = .None
+    /// What is seen from afar is being dragged.
+    afar: bool = false
+    /// The letters are orders and not text, as in Vim; and the cursor is on that place, as a block.
+    orders: bool = false
     /// How many lines stay at the top.
     heads: u64 = 0
 }
@@ -417,6 +427,8 @@ fn draw_after(mut v: ui.View<Msg>, hue: Shade, line: str, text: str, s: Slot, w:
 pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, card: Option<Card>, w: f32, area: Area, mode: Mode, signs: Signs, l: Lang) {
     let count = d.buf.lines.len()
     let Area { h, cell, line: tall, size, .. } = area
+    // The code seen from afar is at the right of all.
+    let w = w - area.afar
     let gutter = w - area.w
     let left = eye.left * cell
     // How far down it starts and the lines that are seen, in rows: some may be folded.
@@ -467,7 +479,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                 if asks { let _ = v.paint_text("?", ui.PaintText { at: ui.Rect.new(gutter - (n.len() + 2).to_f32() * cell, y + tall * DROP, cell, tall), color: hue.rgb(if stop { 0xffffffu32 } else if here { 0x1b1b1fu32 } else { 0xc93c37u32 }), font: code_font(size) }) }
                 let _ = v.paint_text(n, ui.PaintText {
                     at: ui.Rect.new(gutter - (n.len() + 1).to_f32() * cell, y + tall * DROP, gutter, tall)
-                    color: hue.rgb(if stop { 0xffffffu32 } else if here { 0x1b1b1fu32 } else if d.buf.flag_at(i) is .Some(k) { if d.buf.flags[k].advice { 0xe6c66cu32 } else { 0xf47067u32 } } else if i == caret.line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
+                    color: hue.rgb(if stop { 0xffffffu32 } else if here { 0x1b1b1fu32 } else if d.buf.flag_at(i) is .Some(k) { if d.buf.flags[k].advice { 0xe6c66cu32 } else { 0xf47067u32 } } else if i == d.looks_at(caret).line { 0xd4d4d8u32 } else { 0x5b5b66u32 })
                     font: code_font(size)
                 })
             }
@@ -524,9 +536,11 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
                         })
                     }
                 }
-                if caret.line < first || caret.line >= end || d.buf.hides(caret.line) { continue }
-                let x = INSET + visual(d.buf.lines[caret.line], caret.col).to_f32() * cell - left
-                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - 1.0, (d.buf.row(caret.line).to_f32() - up) * tall + 2.0, 2.0, tall - 4.0), fill: hue.rgb(if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
+                let at = if mode.orders { d.letter_under(caret) } else { caret }
+                if at.line < first || at.line >= end || d.buf.hides(at.line) { continue }
+                let x = INSET + visual(d.buf.lines[at.line], at.col).to_f32() * cell - left
+                let wide = if mode.orders { (visual(d.buf.lines[at.line], d.buf.past(at).col) - visual(d.buf.lines[at.line], at.col)).to_f32() * cell } else { 2.0 }
+                let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(if mode.orders { x } else { x - 1.0 }, (d.buf.row(at.line).to_f32() - up) * tall + 2.0, std.f32.max(wide, if mode.orders { cell } else { 2.0 }), tall - 4.0), fill: hue.rgb(if mode.orders { if mode.typing { 0x6b7aa8u32 } else { 0x3f4250u32 } } else if mode.typing { 0xf4f4f5u32 } else { 0x5b5b66u32 }) })
             }
 
             let cover = if mode.theirs is .None && d.menu is .Some(m) { place_menu(d, m, area) } else if card is .Some(c) { place_card(d, c, eye, area) } else { Cover {} }
@@ -554,6 +568,7 @@ pub fn draw_doc(mut v: ui.View<Msg>, hue: Shade, d: Doc, eye: Eye, find: Find, c
             if mode.theirs is .None && d.menu is .Some(m) { draw_menu(mut v, hue, m, cover, up, area) } else if card is .Some(c) { draw_card(mut v, hue, c, cover, up, area) }
             draw_tops(mut v, hue, d, heads, .None, area)
         }
+        if area.afar > 0.0 { draw_afar(mut v, hue, d, eye, find, signs, area) }
     }
     let code = extension(d.path) == "blood"
     let mode = Mode { heads: heads.len(), ..mode }
@@ -626,7 +641,7 @@ fn draw_menu(mut v: ui.View<Msg>, hue: Shade, m: Menu, c: Cover, top: f32, area:
 fn written_in(area: Area, mode: Mode) -> Area { if mode.theirs is .Some(w) { Area { w, right: !area.right, ..area } } else { area } }
 
 fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: bool) -> ui.Reply<Msg> {
-    let area = Area { w: e.rect.w - gutter, h: e.rect.h, ..seen }
+    let area = Area { w: e.rect.w - gutter - seen.afar, h: e.rect.h, ..seen }
     let x = e.x - gutter
     let y = e.y
     let mods = e.mods
@@ -635,6 +650,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             // What a breakpoint asks for is written with the other button.
             if button is .Right && code && x < -MARK_REACH && y >= mode.heads.to_f32() * area.line { return .Send(.When { down: .Some(y / area.line), right: area.right }) }
             if !(button is .Left) { return .Pass }
+            if area.afar > 0.0 && x >= area.w { return .Send(.Afar { what: if x >= area.w + area.afar - RULE { .Rule } else { .Press }, y, area }) }
             if y >= 0.0 && y < mode.heads.to_f32() * area.line { return .Send(.Head { which: (y / area.line).to_u64(), area }) }
             // The margin is for breakpoints, where there can be any; its edge, for what has changed.
             if x < 0.0 && x >= -MARK_REACH { return .Send(.PastAt { y, area }) }
@@ -647,6 +663,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             .Send(.Press { x, y, clicks, extend: mods.shift, more, area })
         }
         .Move => {
+            if mode.afar { return .Send(.Afar { what: .Drag, y, area }) }
             if mode.dragging { return .Send(.Drag { x, y, area }) }
             // Once it is on the text, the main loop follows it.
             let frame = Frame { x: e.rect.x + gutter, y: e.rect.y, area }
@@ -654,7 +671,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
             .Send(.Point { frame, x: e.rect.x + e.x, y: e.rect.y + y })
         }
         .Leave => if mode.over is .Some(_) { .Send(.Away) } else { .Pass }
-        .Up { .. } | .Cancel => if mode.dragging { .Send(.Release) } else { .Pass }
+        .Up { .. } | .Cancel => if mode.dragging || mode.afar { .Send(.Release) } else { .Pass }
         .Wheel { dx, dy, precise } => {
             // One step of an ordinary wheel arrives as 24 points (40 on a Mac).
             let notch: f32 = if std.os.macos() { 40.0 } else { 24.0 }
@@ -666,6 +683,7 @@ fn on_editor(move e: ui.InputEvent, seen: Area, gutter: f32, mode: Mode, code: b
         .Key { key, .. } => {
             let area = written_in(area, mode)
             let page = std.num.max<u64>((area.h / area.line).to_u64(), 2) - 1
+            if mode.orders { if vim_key(key, mods) is .Some(cmd) { return .Send(.Do { cmd, area }) } }
             if command(key, mods, page) is .Some(cmd) { .Send(.Do { cmd, area }) } else { .Pass }
         }
         .Text { text } => .Send(.Type { text: move text, area: written_in(area, mode) })

@@ -1,0 +1,187 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of the code seen from afar: where a press on it goes, what it shows and how much room it takes.
+namespace ide
+
+/// A document of so many lines, one of each five further in.
+fn many_lines(n: u64) -> Doc {
+    let text = ""
+    for i in 0..n { text.push(if i % 5 == 0 { "fn f${i}() {\n" } else { "    let a = ${i}\n" }) }
+    Doc.new("/p/long.blood", text, .None)
+}
+
+fn close_to(a: f32, b: f32) -> bool { std.f32.abs(a - b) < 0.02 }
+
+fn tick_at(line: u64, each: f32) -> u64 { (line.to_f32() * each / TICK).to_u64() }
+
+test "from afar: a text that fits stays still, and one that does not ends when the code does" {
+    let area = Area { h: 400.0, line: 20.0, afar: AFAR }
+    // 101 lines, with the empty one at the end: 202 points of 400.
+    let short = many_lines(100)
+    let c = short.chart(30.0, area)
+    assert c.rows == 101.0 && c.seen == 20.0 && c.moved == 0.0 && c.pace == AFAR_LINE && c.scale(400.0) == AFAR_LINE
+    // 1001 lines: 2002 points.
+    let long = many_lines(1000)
+    let bottom = long.bottom(area)
+    let (top, middle, end) = (long.chart(0.0, area), long.chart(bottom / 2.0, area), long.chart(bottom, area))
+    assert top.moved == 0.0 && close_to(end.moved, 2002.0 - 400.0) && close_to(middle.moved, end.moved / 2.0)
+    // What is in view goes from the top of the drawing to its bottom.
+    assert close_to(bottom * end.pace + end.seen * AFAR_LINE, 400.0 + PAD / area.line * AFAR_LINE)
+    assert close_to(long.chart(0.0, area).scale(400.0), 400.0 / 1001.0)
+}
+
+test "from afar: a press leaves what was there in the middle, and dragging goes from one end to the other" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let area = Area { w: 700.0, h: 400.0, line: 20.0, afar: AFAR }
+        let app = App { tree: Tree { root: "/p" }, docs: [many_lines(1000)] }
+        let bottom = app.docs[0].bottom(area)
+        // At 300 points down, at the beginning, there is the line 150.
+        let _ = send(mut app, .Afar { what: .Press, y: 300.0, area })
+        assert app.docs[0].top == 140.0 && app.towed is .Some(_) && app.typing && app.docs[0].buf.caret == Pos {}
+        // And it is dragged from there.
+        let _ = send(mut app, .Afar { what: .Drag, y: 300.0, area })
+        assert close_to(app.docs[0].top, 140.0)
+        let _ = send(mut app, .Afar { what: .Drag, y: 9000.0, area })
+        assert app.docs[0].top == bottom
+        let _ = send(mut app, .Afar { what: .Drag, y: -9000.0, area })
+        assert app.docs[0].top == 0.0
+        let _ = send(mut app, .Release)
+        assert app.towed is .None
+        // Once let go, it does not follow the pointer.
+        let _ = send(mut app, .Afar { what: .Drag, y: 200.0, area })
+        assert app.docs[0].top == 0.0
+        // What is in view is taken where it is, and does not jump.
+        app.docs[0].top = 500.0
+        let at = 500.0 * app.docs[0].chart(500.0, area).pace
+        let _ = send(mut app, .Afar { what: .Press, y: at + 5.0, area })
+        assert app.docs[0].top == 500.0
+        let _ = send(mut app, .Release)
+        // The rule is as tall as the file: half way down it, the middle line.
+        let _ = send(mut app, .Afar { what: .Rule, y: 200.0, area })
+        assert close_to(app.docs[0].top, 1001.0 / 2.0 - 10.0)
+        // What opens over the code lets it go.
+        let _ = send(mut app, .Tune(.Open))
+        assert app.towed is .None
+    }
+}
+
+test "from afar: with two views of a file, each one moves its own, and what is folded takes no room" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let area = Area { w: 700.0, h: 400.0, line: 20.0, afar: AFAR }
+        let app = App { tree: Tree { root: "/p" }, docs: [many_lines(1000)] }
+        app.docs[0].buf.other = .Some(Eye { top: 7.0 })
+        app.split = .Some(Split { right: false, other: 0 })
+        let _ = send(mut app, .Afar { what: .Press, y: 300.0, area: Area { right: true, ..area } })
+        assert app.docs[0].top == 0.0 && app.docs[0].buf.other is .Some(e) && e.top > 100.0
+        let _ = send(mut app, .Release)
+        let _ = send(mut app, .Afar { what: .Press, y: 300.0, area })
+        assert app.docs[0].top == 140.0
+    }
+    let d = Doc.new("/p/a.blood", "fn a() {\n    1\n    2\n    3\n}\nfn b() { 4 }\n", .None)
+    let area = Area { h: 400.0, line: 20.0, afar: AFAR }
+    assert d.chart(0.0, area).rows == 7.0 && d.buf.fold(0)
+    let folded = d.chart(0.0, area).rows
+    assert folded < 7.0
+    // What is wrong inside of it is marked where it is folded.
+    d.buf.flags = [Flag { line: 2, text: "bad", advice: false }]
+    let (_, right) = d.ticks(Find {}, 400.0, 2.0)
+    assert right[0] is .Wrong && !right[1..right.len()].any({ t => t is .Wrong })
+}
+
+test "from afar: the rule says what has changed, what is new from the assistant, what is found and what is wrong" {
+    let d = many_lines(1000)
+    d.past.hunks = [Hunk { was: 100, lost: 0, now: 100, made: 50 }, Hunk { was: 300, lost: 5, now: 350, made: 5 }, Hunk { was: 500, lost: 9, now: 545, made: 0 }]
+    d.lit.places = [(700, 710)]
+    d.buf.flags = [Flag { line: 900, text: "bad", advice: false }, Flag { line: 200, text: "better", advice: true }]
+    let find = Find { open: true, hits: [Pos { line: 200 }, Pos { line: 400 }] }
+    let each = 400.0 / 1001.0
+    let (left, right) = d.ticks(find, 400.0, each)
+    assert left.len() == 200 && right.len() == 200
+
+    for (line, what) in [(100u64, Tick.New), (140, .New), (350, .Other), (545, .Gone), (705, .Lit), (0, .None), (999, .None)] { assert left[tick_at(line, each)] == what }
+    // Of two things in the same place, what matters most.
+    for (line, what) in [(200u64, Tick.Advice), (400, .Found), (900, .Wrong), (0, .None)] { assert right[tick_at(line, each)] == what }
+    // With nothing being looked for, what was found does not show.
+    let (_, shut) = d.ticks(Find { hits: [Pos { line: 400 }] }, 400.0, each)
+    assert shut[tick_at(400, each)] is .None
+    // A mark at the very end, and a file that has nothing.
+    let (_, last) = d.ticks(Find { open: true, hits: [Pos { line: 1000 }] }, 400.0, each)
+    assert last[199] is .Found
+    let (one, two) = Doc.new("/p/e.txt", "", .None).ticks(Find {}, 1.0, 2.0)
+    assert one.len() == 1 && two.len() == 1
+}
+
+test "from afar: it is beside a code with room for it, unless it is not wanted, and a press on it reaches it" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let p = Pressed { app: App { tree: Tree { root: "/p" }, docs: [many_lines(1000)] } }
+        let w = ui.Scene.open<Msg>(4096, 1180.0, 760.0)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+        let main = ui.key("root").child("app").child("body").child("main")
+        let (row, afar, code) = (main.child("editor"), main.child("editor").child("afar"), main.child("editor").child("code"))
+        let .Some(there) = w.rect_of(afar) else { assert false; return }
+        let .Some(whole) = w.rect_of(row) else { assert false; return }
+        let .Some(text) = w.rect_of(code) else { assert false; return }
+        assert there.w == AFAR && there.x + there.w == whole.x + whole.w && text.x + text.w == there.x
+        // Pressed, dragged and let go.
+        w.input_with(mut p, .Down { x: there.x + 20.0, y: there.y + 200.0 }, draw_whole, on_far)
+        let down = p.app.docs[0].top
+        assert down > 50.0 && p.app.towed is .Some(_) && !p.app.dragging && p.app.docs[0].buf.caret == Pos {}
+        w.input_with(mut p, .Move { x: there.x - 300.0, y: there.y + 260.0 }, draw_whole, on_far)
+        assert p.app.docs[0].top > down && !p.app.docs[0].buf.has_selection()
+        w.input_with(mut p, .Up { x: there.x - 300.0, y: there.y + 260.0 }, draw_whole, on_far)
+        assert p.app.towed is .None
+        // The code is still the code.
+        w.input_with(mut p, .Down { x: text.x + 60.0, y: text.y + 100.0 }, draw_whole, on_far)
+        w.input_with(mut p, .Up { x: text.x + 60.0, y: text.y + 100.0 }, draw_whole, on_far)
+        assert p.app.docs[0].buf.caret.line > 50 && p.app.towed is .None
+        // Not wanted, or in a half that is narrow.
+        p.app.maps = false
+        w.invalidate()
+        let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+        assert w.rect_of(afar) is .None && w.rect_of(code) is .Some(r) && r.x + r.w == whole.x + whole.w
+        p.app.maps = true
+        assert p.app.afar_width(AFAR_FROM - 1.0) == 0.0 && p.app.afar_width(AFAR_FROM) == AFAR
+    }
+}
+
+fn on_far(mut p: Pressed, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> needs { ui.WindowHost, std.sys.Fs } {
+    let out = cmds
+    update(mut p.app, move msg, mut out)
+    out
+}
+
+test "from afar: each word is a stroke of its colour, with the blanks between them, and nothing goes past the edge" {
+    let d = Doc.new("/p/a.blood", "fn a() {\n\tlet ñandú = \"two words\" // and more\n    ${"x".repeat(300)}\n}\n", .None)
+    let v = ui.View.new<Msg>(1024, 1180.0, 760.0)
+    draw_afar(mut v, .Dark, d, Eye {}, Find {}, Signs {}, Area { h: 400.0, afar: AFAR })
+    let tall = AFAR_LINE - 0.75
+    let strokes = v.decl.paints.filter({ p => p.mark.at.h == tall })
+    assert !strokes.is_empty() && strokes.all({ p => p.mark.at.x >= AFAR_PAD && p.mark.at.x + p.mark.at.w <= AFAR - RULE })
+    // The third line: one that fills all there is, from its fourth cell.
+    let third = strokes.filter({ p => p.mark.at.y == 2.0 * AFAR_LINE })
+    assert third.len() == 1 && third[0].mark.at.x == AFAR_PAD + 4.0 && third[0].mark.at.w == (AFAR_CELLS - 4).to_f32()
+    // The second: `let`, the name, the sign, two words of a text and three pieces of a comment.
+    let second = strokes.filter({ p => p.mark.at.y == AFAR_LINE })
+    assert second.len() == 8 && second[0].mark.at.x == AFAR_PAD + 4.0 && second[0].mark.at.w == 3.0 && second[1].mark.at.w == 5.0
+}
+
+test "from afar: it is shown or not from the menu, and where it has no room that is told" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let app = App { tree: Tree { root: "/p" }, docs: [many_lines(50)] }
+        let (wide, narrow) = (Area { w: AFAR_FROM - AFAR, afar: AFAR }, Area { w: AFAR_FROM - 1.0 })
+        assert app.can(.Map)
+        let _ = send(mut app, .Roll(.Press(.See)))
+        let _ = send(mut app, .Roll(.Do { deed: .Map, area: wide }))
+        assert !app.maps && app.notice.is_empty() && app.rolled is .None
+        let _ = send(mut app, .Map { area: wide })
+        assert app.maps && app.notice.is_empty()
+        let _ = send(mut app, .Map { area: narrow })
+        assert !app.maps && app.notice.is_empty()
+        let _ = send(mut app, .Map { area: narrow })
+        assert app.maps && app.notice.contains("more room")
+        // With nothing open there is no code to see from afar.
+        app.docs.clear()
+        assert !app.can(.Map)
+    }
+}

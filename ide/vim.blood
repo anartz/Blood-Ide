@@ -1,0 +1,1336 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The keys of Vim, for whoever has them in their hands: the letters move and change the text, and only after one such as `i`
+/// do they write. They are off until they are asked for, and the keys with Ctrl go on being those of the window.
+///
+/// What is pressed is kept until it is a whole order: see `wish_of`. Then it is done on the document: see `App.vim_do`.
+namespace ide
+
+/// How a document is with these keys.
+pub struct Vim {
+    /// What is typed is written.
+    writing: bool = false
+    /// What has been pressed of an order that is not whole yet.
+    keys: str = ""
+    /// What is being selected.
+    grip: Option<Pinch> = .None
+    /// Where the writing began.
+    began: Option<Pen> = .None
+    /// The changes that are undone at once: before the first of them, and the last.
+    strides: Vec<Stride> = []
+}
+
+/// What was written at once: the change before the first one and the last, where the cursor was and where the writing began.
+@derive(Copy)
+pub struct Stride { before: u64 = 0, last: u64 = 0, was: Pos = Pos {}, from: Pos = Pos {} }
+
+/// What is selected goes from a letter to another, both included, or takes the whole lines.
+@derive(Copy, Eq, Show)
+struct Pinch { from: Pos, at: Pos, whole: bool }
+
+/// From where something is being written: what comes after it is so many lines and so many bytes of its own one, and the last
+/// change before was `id`. It is written `times`, with a line of its own each time, over the other or under it.
+@derive(Copy, Eq)
+struct Pen { from: Pos, lines: u64, bytes: u64, id: u64, was: Pos, times: u64 = 1, line: Option<bool> = .None }
+
+/// What is the same for all the documents.
+pub struct Modal {
+    on: bool = false
+    /// What has been taken, in each of the places where it can be. The usual one is 0.
+    stores: Vec<(u8, Taken)> = []
+    /// The last change, and what was written in it.
+    again: Option<(Chord, str)> = .None
+    /// The letter that was looked for in the line.
+    letter: Option<Trip> = .None
+    /// The finder has been opened from here, and if it is to go up.
+    slash: Option<bool> = .None
+    /// What is being looked for.
+    quarry: Option<Quarry> = .None
+}
+
+pub struct Taken { text: str = "", whole: bool = false }
+
+pub struct Quarry { what: str, up: bool = false, whole: bool = false, exact: bool = false }
+
+/// What is done with a piece of the text.
+@derive(Copy, Eq, Show)
+enum Craft { Cut, Change, Take, Right, Left, Tidy, Lower, Upper, Turn }
+
+/// A way to go to another place.
+@derive(Copy, Eq, Show)
+enum Trip {
+    Left, Right, Up, Down, Edge, First, End, Cell
+    /// By words, or by what there is between blanks.
+    Word { big: bool }, Back { big: bool }, Tip { big: bool }
+    Top, Bottom, Match, Above, Below, High, Middle, Low, LineDown, LineUp, Line
+    /// To a letter of the line, or up to it; and the last one again.
+    Letter { c: u32, up: bool, short: bool }, Again { up: bool }
+}
+
+@derive(Copy, Eq, Show)
+enum Onto {
+    Go(Trip)
+    /// What is around the cursor: a word, what is between brackets…
+    Block { c: u8, around: bool }
+    Rows
+    /// What is selected, or its whole lines; and as much as was selected then.
+    Grip { whole: bool }, As { lines: u64, cells: u64, whole: bool }
+    /// A letter by itself, or after `g`, `z` and `Z`; and the one to put in place of another.
+    Key(u8), Mark(u8), Fold(u8), Leave(u8), Put(u32)
+}
+
+@derive(Copy, Eq, Show)
+pub struct Chord { count: Option<u64> = .None, store: u8 = 0u8, craft: Option<Craft> = .None, what: Onto }
+
+/// What has been pressed is part of something, is nothing, or is all of it.
+enum Gist { More, None, Whole(Chord) }
+
+// ---- What the keys say ----
+
+/// The number that is written there, if there is one. It is left behind.
+fn times_at(keys: str, mut i: u64) -> Option<u64> {
+    if i >= keys.len() || keys.byte(i) < '1' || keys.byte(i) > '9' { return .None }
+    let n: u64 = 0
+    while i < keys.len() && keys.byte(i) >= '0' && keys.byte(i) <= '9' {
+        n = std.num.min<u64>(n * 10 + (keys.byte(i) - '0').to_u64(), 99999)
+        i += 1
+    }
+    .Some(n)
+}
+
+enum Lead { More, None, To(Trip) }
+
+/// The way that is written from there to the end.
+fn path_at(keys: str, i: u64) -> Lead {
+    let c = keys.byte(i)
+    let next: Option<u8> = if i + 1 < keys.len() { .Some(keys.byte(i + 1)) } else { .None }
+    if c == 'g' { return match next { .None => .More, .Some(n) => if n == 'g' { .To(.Top) } else { .None } } }
+    if c == 'f' || c == 'F' || c == 't' || c == 'T' {
+        if next is .None { return .More }
+        return .To(.Letter { c: std.text.decode_char(keys, i + 1).c, up: c == 'F' || c == 'T', short: c == 't' || c == 'T' })
+    }
+    .To(match c {
+        'h' => .Left
+        'l' | ' ' => .Right
+        'k' => .Up
+        'j' => .Down
+        '0' => .Edge
+        '^' => .First
+        '$' => .End
+        '|' => .Cell
+        'w' => .Word { big: false }
+        'W' => .Word { big: true }
+        'b' => .Back { big: false }
+        'B' => .Back { big: true }
+        'e' => .Tip { big: false }
+        'E' => .Tip { big: true }
+        'G' => .Bottom
+        '%' => .Match
+        '{' => .Above
+        '}' => .Below
+        'H' => .High
+        'M' => .Middle
+        'L' => .Low
+        '+' => .LineDown
+        '-' => .LineUp
+        '_' => .Line
+        ';' => .Again { up: false }
+        ',' => .Again { up: true }
+        _ => return .None
+    })
+}
+
+fn craft_of(c: u8, next: u8, held: bool) -> Option<Craft> {
+    .Some(match c {
+        'd' => .Cut
+        'c' => .Change
+        'y' => .Take
+        '>' => .Right
+        '<' => .Left
+        '=' => .Tidy
+        'g' => match next { 'u' => .Lower, 'U' => .Upper, '~' => .Turn, _ => return .None }
+        // With something selected there is no need to say on what.
+        'x' | 'X' | 'D' => if held { .Cut } else { return .None }
+        's' | 'S' | 'C' | 'R' => if held { .Change } else { return .None }
+        'Y' => if held { .Take } else { return .None }
+        'u' => if held { .Lower } else { return .None }
+        'U' => if held { .Upper } else { return .None }
+        '~' => if held { .Turn } else { return .None }
+        _ => return .None
+    })
+}
+
+fn is_block(c: u8) -> bool { c == 'w' || c == 'W' || c == 'p' || c == 'b' || c == 'B' || c == '"' || c == '\'' || c == '`' || is_open(c) || is_close(c) || c == '<' || c == '>' }
+
+/// The two brackets that one of them, or its letter, asks for.
+fn pair_of(c: u8) -> (u8, u8) { match c { '(' | ')' | 'b' => ('(', ')'), '{' | '}' | 'B' => ('{', '}'), '[' | ']' => ('[', ']'), _ => ('<', '>') } }
+
+/// What is asked for with those keys. `held` is whether something is selected.
+fn wish_of(keys: str, held: bool) -> Gist {
+    let i: u64 = 0
+    let n = keys.len()
+    let store = 0u8
+    if n > 0 && keys.byte(0) == '"' {
+        if n < 2 { return .More }
+        store = keys.byte(1)
+        i = 2
+    }
+    let count = times_at(keys, mut i)
+    if i >= n { return .More }
+    let c = keys.byte(i)
+    let next = if i + 1 < n { keys.byte(i + 1) } else { 0u8 }
+    if (c == 'g' || c == 'z' || c == 'Z' || c == 'r') && next == 0u8 { return .More }
+    if craft_of(c, next, held) is .Some(craft) {
+        if held { return .Whole(Chord { count, store, craft: .Some(craft), what: .Grip { whole: c == 'X' || c == 'D' || c == 'S' || c == 'C' || c == 'R' || c == 'Y' } }) }
+        let sign = if c == 'g' { next } else { c }
+        i += if c == 'g' { 2 } else { 1 }
+        let more = times_at(keys, mut i)
+        let count: Option<u64> = if more is .Some(m) { .Some(std.num.min<u64>((count ?? 1) * m, 99999)) } else { count }
+        if i >= n { return .More }
+        let d = keys.byte(i)
+        // The same twice is for the whole line.
+        if d == sign { return .Whole(Chord { count, store, craft: .Some(craft), what: .Rows }) }
+        if d == 'i' || d == 'a' {
+            if i + 1 >= n { return .More }
+            return if is_block(keys.byte(i + 1)) { .Whole(Chord { count, store, craft: .Some(craft), what: .Block { c: keys.byte(i + 1), around: d == 'a' } }) } else { .None }
+        }
+        return match path_at(keys, i) {
+            .More => .More
+            .None => .None
+            .To(w) => .Whole(Chord { count, store, craft: .Some(craft), what: .Go(w) })
+        }
+    }
+    if c == 'g' && next != 'g' { return if next == 'd' || next == 'r' || next == 't' || next == 'T' { .Whole(Chord { count, what: .Mark(next) }) } else { .None } }
+    if c == 'z' { return if next == 'z' || next == 't' || next == 'b' || next == 'a' || next == 'o' || next == 'c' || next == 'R' || next == 'M' { .Whole(Chord { count, what: .Fold(next) }) } else { .None } }
+    if c == 'Z' { return if next == 'Z' || next == 'Q' { .Whole(Chord { what: .Leave(next) }) } else { .None } }
+    if c == 'r' { return .Whole(Chord { count, what: .Put(std.text.decode_char(keys, i + 1).c) }) }
+    if held && (c == 'i' || c == 'a') {
+        if next == 0u8 { return .More }
+        return if is_block(next) { .Whole(Chord { count, what: .Block { c: next, around: c == 'a' } }) } else { .None }
+    }
+    // Those that are others, for short.
+    let (craft, what): (Option<Craft>, Onto) = match c {
+        'x' => (.Some(.Cut), .Go(.Right))
+        'X' => (.Some(.Cut), .Go(.Left))
+        'D' => (.Some(.Cut), .Go(.End))
+        'C' => (.Some(.Change), .Go(.End))
+        's' => (.Some(.Change), .Go(.Right))
+        'S' => (.Some(.Change), .Rows)
+        'Y' => (.Some(.Take), .Rows)
+        'i' | 'I' | 'a' | 'A' | 'o' | 'O' | 'v' | 'V' | 'p' | 'P' | 'J' | 'u' | '~' | '.' | 'n' | 'N' | '*' | '#' | '/' | '?' | ':' | 'K' => (.None, .Key(c))
+        _ => match path_at(keys, i) {
+            .More => return .More
+            .None => return .None
+            .To(w) => (.None, .Go(w))
+        }
+    }
+    .Whole(Chord { count, store, craft, what })
+}
+
+// ---- Where things are ----
+
+/// What a byte is, to go by words: nothing, part of a word, or a sign.
+fn class_of(c: u8, big: bool) -> u8 { if c == ' ' || c == '\t' { 0u8 } else if big || is_word(c) { 1u8 } else { 2u8 } }
+
+/// The place after the letter that there is at another.
+fn Buffer.past(b: Buffer, p: Pos) -> Pos { if p.col < b.lines[p.line].len() { Pos { line: p.line, col: ui.doc.boundary(b.lines[p.line], p.col + 1, .After) } } else { p } }
+
+/// What is selected up to a letter takes it too; and up to the end of a line, its line break.
+fn Buffer.over(b: Buffer, p: Pos) -> Pos { if p.col >= b.lines[p.line].len() && p.line + 1 < b.lines.len() { Pos { line: p.line + 1 } } else { b.past(p) } }
+
+/// The last thing before that place: a letter, or the line break of the line before.
+fn Buffer.under(b: Buffer, p: Pos) -> Pos { if p.col == 0 && p.line > 0 { Pos { line: p.line - 1, col: b.lines[p.line - 1].len() } } else { b.short_of(p) } }
+
+/// Where the letter before that place begins, in its line.
+fn Buffer.short_of(b: Buffer, p: Pos) -> Pos { if p.col > 0 { Pos { line: p.line, col: ui.doc.boundary(b.lines[p.line], p.col - 1, .Before) } } else { p } }
+
+/// The cursor is always on a letter: at the end of a line, on its last one.
+fn Buffer.on_letter(b: Buffer, p: Pos) -> Pos { if p.col >= b.lines[p.line].len() { b.short_of(Pos { line: p.line, col: b.lines[p.line].len() }) } else { p } }
+
+fn Buffer.first_letter(b: Buffer, line: u64) -> Pos { Pos { line, col: indent_of(b.lines[line]) } }
+
+fn Buffer.end(b: Buffer) -> Pos { let n = b.lines.len() - 1; Pos { line: n, col: b.lines[n].len() } }
+
+/// The next word. An empty line is one too.
+fn Buffer.word_on(b: Buffer, p: Pos, big: bool) -> Option<Pos> {
+    let line = b.lines[p.line]
+    let c = p.col
+    if c < line.len() {
+        let sort = class_of(line.byte(c), big)
+        while sort != 0u8 && c < line.len() && class_of(line.byte(c), big) == sort { c += 1 }
+        while c < line.len() && class_of(line.byte(c), big) == 0u8 { c += 1 }
+        if c < line.len() { return .Some(Pos { line: p.line, col: c }) }
+    }
+    for i in p.line + 1..b.lines.len() {
+        let at = indent_of(b.lines[i])
+        if at < b.lines[i].len() || b.lines[i].is_empty() { return .Some(Pos { line: i, col: at }) }
+    }
+    .None
+}
+
+/// The beginning of this word, or of the one before.
+fn Buffer.word_back(b: Buffer, p: Pos, big: bool) -> Pos {
+    let (row, c) = (p.line, p.col)
+    loop {
+        let line = b.lines[row]
+        while c > 0 && class_of(line.byte(c - 1), big) == 0u8 { c -= 1 }
+        if c > 0 {
+            let sort = class_of(line.byte(c - 1), big)
+            while c > 0 && class_of(line.byte(c - 1), big) == sort { c -= 1 }
+            return Pos { line: row, col: c }
+        }
+        if row == 0 { return Pos {} }
+        if line.is_empty() && row != p.line { return Pos { line: row } }
+        row -= 1
+        c = b.lines[row].len()
+    }
+}
+
+/// The last letter of this word, or of the next one. If it is already on that and `stay`, it is that one.
+fn Buffer.word_tip(b: Buffer, p: Pos, big: bool, stay: bool) -> Pos {
+    let (row, c) = (p.line, if stay { p.col } else { b.past(p).col })
+    while c >= b.lines[row].len() || class_of(b.lines[row].byte(c), big) == 0u8 {
+        if c < b.lines[row].len() { c += 1; continue }
+        if row + 1 >= b.lines.len() { return b.on_letter(b.end()) }
+        row += 1
+        c = 0
+    }
+    let line = b.lines[row]
+    let sort = class_of(line.byte(c), big)
+    while c < line.len() && class_of(line.byte(c), big) == sort { c += 1 }
+    b.short_of(Pos { line: row, col: c })
+}
+
+/// A way goes up to a place, or takes the letter that is there too, or is of whole lines.
+@derive(Copy, Eq, Show)
+enum Bound { Before, Upon, Rows }
+
+/// How many rows the code has in view.
+fn rows_in(area: Area) -> u64 { std.num.max<u64>((area.h / area.line).to_u64(), 1) }
+
+/// Where a way leads from a place. Nothing if there is nowhere to go.
+fn Doc.leads(d: Doc, w: Trip, count: Option<u64>, from: Pos, craft: Option<Craft>, area: Area) -> Option<(Pos, Bound)> {
+    let n = count ?? 1
+    let b = d.buf
+    let line = b.lines[from.line]
+    let last = b.row(b.lines.len() - 1)
+    let row = b.row(from.line)
+    .Some(match w {
+        .Left => {
+            let p = from
+            for _ in 0..n { if p.col == 0 { break }; p = b.short_of(p) }
+            (p, .Before)
+        }
+        .Right => {
+            let p = from
+            for _ in 0..n { if p.col >= line.len() { break }; p = b.past(p) }
+            (p, .Before)
+        }
+        .Up => { if row == 0 { return .None }; (Pos { line: b.at_row(row.saturating_sub(n)), col: 0 }, .Rows) }
+        .Down => { if row >= last { return .None }; (Pos { line: b.at_row(std.num.min<u64>(row + n, last)), col: 0 }, .Rows) }
+        .Edge => (Pos { line: from.line }, .Before)
+        .First => (b.first_letter(from.line), .Before)
+        .End => { if n > 1 && row == last { return .None }; let i = b.at_row(std.num.min<u64>(row + n - 1, last)); (Pos { line: i, col: b.lines[i].len() }, .Upon) }
+        .Cell => (Pos { line: from.line, col: col_at(line, n - 1) }, .Before)
+        .Word { big } => {
+            let p = from
+            // Changing a word leaves what separates it from the next.
+            if craft == .Some(.Change) && from.col < line.len() && class_of(line.byte(from.col), big) != 0u8 {
+                for k in 0..n { p = b.word_tip(p, big, k == 0) }
+                return .Some((p, .Upon))
+            }
+            for k in 0..n {
+                let next = b.word_on(p, big)
+                // And doing something with the last one of a line does not reach the next line.
+                if k + 1 == n && craft is .Some(_) && (next is .None || (next is .Some(q) && q.line > p.line)) {
+                    // An empty one goes whole.
+                    p = if b.lines[p.line].is_empty() && p.line + 1 < b.lines.len() { Pos { line: p.line + 1 } } else { Pos { line: p.line, col: b.lines[p.line].len() } }
+                    break
+                }
+                p = next ?? b.end()
+            }
+            (p, .Before)
+        }
+        .Back { big } => {
+            if from == (Pos {}) { return .None }
+            let p = from
+            for _ in 0..n { if p == (Pos {}) { break }; p = b.word_back(p, big) }
+            (p, .Before)
+        }
+        .Tip { big } => {
+            let p = from
+            for _ in 0..n { p = b.word_tip(p, big, false) }
+            (p, .Upon)
+        }
+        .Top => (b.first_letter(std.num.min<u64>(n, b.lines.len()) - 1), .Rows)
+        .Bottom => (b.first_letter(if count is .Some(k) { std.num.min<u64>(k, b.lines.len()) - 1 } else { b.lines.len() - 1 }), .Rows)
+        .Match => {
+            // With a number, so far down in the file, of a hundred.
+            if count is .Some(k) { if k > 100 { return .None }; return .Some((b.first_letter((k * b.lines.len() + 99) / 100 - 1), .Rows)) }
+            let c = from.col
+            while c < line.len() && !is_open(line.byte(c)) && !is_close(line.byte(c)) { c += 1 }
+            if c >= line.len() { return .None }
+            let at = Pos { line: from.line, col: c }
+            (if is_open(line.byte(c)) { d.closer(at, line.byte(c))? } else { d.opener(at, line.byte(c))? }, .Upon)
+        }
+        .Below => {
+            let i = from.line
+            for k in 0..n {
+                if k > 0 && i >= b.lines.len() { return .None }
+                while i < b.lines.len() && is_bare(b.lines[i]) { i += 1 }
+                while i < b.lines.len() && !is_bare(b.lines[i]) { i += 1 }
+            }
+            (if i < b.lines.len() { Pos { line: i } } else { b.end() }, .Before)
+        }
+        .Above => {
+            let i = from.line
+            for k in 0..n {
+                if k > 0 && i == 0 { return .None }
+                while i > 0 && is_bare(b.lines[i]) { i -= 1 }
+                while i > 0 && !is_bare(b.lines[i]) { i -= 1 }
+            }
+            (Pos { line: i }, .Before)
+        }
+        .High | .Middle | .Low => {
+            let up = std.f32.ceil(b.down_to(d.top)).to_u64() + d.heads(d.top, area).len()
+            let low = std.num.min<u64>((b.down_to(d.top)).to_u64() + rows_in(area) - 1, last)
+            let to = match w { .High => std.num.min<u64>(up + n - 1, low), .Low => std.num.max<u64>((low + 1).saturating_sub(n), std.num.min<u64>(up, low)), _ => (std.num.min<u64>(up, low) + low) / 2 }
+            (b.first_letter(b.at_row(to)), .Rows)
+        }
+        .LineDown => { if row >= last { return .None }; (b.first_letter(b.at_row(std.num.min<u64>(row + n, last))), .Rows) }
+        .LineUp => { if row == 0 { return .None }; (b.first_letter(b.at_row(row.saturating_sub(n))), .Rows) }
+        .Line => { if n > 1 && row == last { return .None }; (b.first_letter(b.at_row(std.num.min<u64>(row + n - 1, last))), .Rows) }
+        .Letter { c, up, short } => (b.letter(from, c, up, short, n, false)?, if up { .Before } else { .Upon })
+        .Again { .. } => return .None
+    })
+}
+
+/// The letter `c` of a line, the one that is so many further on, or the place next to it. Going on with the same one, the one
+/// that it is already next to does not count.
+fn Buffer.letter(b: Buffer, from: Pos, c: u32, up: bool, short: bool, n: u64, going_on: bool) -> Option<Pos> {
+    let line = b.lines[from.line]
+    let p = if going_on && short { if up { b.short_of(from) } else { b.past(from) } } else { from }
+    let left = n
+    loop {
+        let next = if up { b.short_of(p) } else { b.past(p) }
+        if next == p || next.col >= line.len() { return .None }
+        p = next
+        if std.text.decode_char(line, p.col).c == c { left -= 1 }
+        if left == 0 { return .Some(if !short { p } else if up { b.past(p) } else { b.short_of(p) }) }
+    }
+}
+
+// ---- What is around the cursor ----
+
+/// A piece of the text, or its whole lines.
+@derive(Copy, Eq, Show)
+struct Patch { from: Pos, to: Pos, whole: bool = false }
+
+/// Where what there is at a place of a line ends: a word, a run of signs or some blanks.
+fn class_end(line: str, at: u64, big: bool) -> u64 {
+    let z = at
+    while z < line.len() && class_of(line.byte(z), big) == class_of(line.byte(at), big) { z += 1 }
+    z
+}
+
+/// The same, towards the end or towards the beginning.
+fn class_edge(line: str, at: u64, big: bool, up: bool) -> u64 {
+    if !up { return class_end(line, at, big) }
+    let a = at
+    while a > 0 && class_of(line.byte(a - 1), big) == class_of(line.byte(at - 1), big) { a -= 1 }
+    a
+}
+
+/// Whether a line has nothing, or only blanks.
+fn is_bare(line: str) -> bool { indent_of(line) == line.len() }
+
+/// The word, what is between brackets or the paragraph where the cursor is.
+fn Doc.block_at(d: Doc, at: Pos, c: u8, around: bool, count: u64 = 1) -> Option<Patch> {
+    let b = d.buf
+    let line = b.lines[at.line]
+    if c == 'w' || c == 'W' {
+        if line.is_empty() { return .None }
+        let big = c == 'W'
+        let p = b.on_letter(at)
+        let first = class_of(line.byte(p.col), big)
+        let (a, z) = (p.col, p.col)
+        while a > 0 && class_of(line.byte(a - 1), big) == first { a -= 1 }
+        // Each one is a word or what there is between two; and around them, both.
+        for _ in 0..count {
+            if z >= line.len() { return .None }
+            z = class_end(line, z, big)
+            if around && z < line.len() && (first == 0u8 || class_of(line.byte(z), big) == 0u8) { z = class_end(line, z, big) }
+        }
+        // The last one of the line takes the blanks that are before.
+        if around && first != 0u8 && class_of(line.byte(z - 1), big) != 0u8 { while a > 0 && class_of(line.byte(a - 1), big) == 0u8 { a -= 1 } }
+        return .Some(Patch { from: Pos { line: at.line, col: a }, to: Pos { line: at.line, col: z } })
+    }
+    if c == 'p' {
+        let (a, z) = (at.line, at.line)
+        let blank = is_bare(line)
+        while a > 0 && is_bare(b.lines[a - 1]) == blank { a -= 1 }
+        for k in 0..(if around { count * 2 } else { count }) {
+            if k > 0 { if z + 1 >= b.lines.len() { return .None }; z += 1 }
+            let same = is_bare(b.lines[z])
+            while z + 1 < b.lines.len() && is_bare(b.lines[z + 1]) == same { z += 1 }
+            // The last paragraph has nothing after it, and then it takes what it has before.
+            if around && !same && !blank && z + 1 >= b.lines.len() && k + 2 == count * 2 {
+                while a > 0 && is_bare(b.lines[a - 1]) { a -= 1 }
+                break
+            }
+        }
+        return .Some(Patch { from: Pos { line: a }, to: Pos { line: z }, whole: true })
+    }
+    if c == '"' || c == '\'' || c == '`' {
+        let open: Option<u64> = .None
+        let i: u64 = 0
+        while i < line.len() {
+            if line.byte(i) == '\\' { i += 2; continue }
+            if line.byte(i) == c {
+                if open is .Some(a) {
+                    if i >= at.col {
+                        if !around { return .Some(Patch { from: Pos { line: at.line, col: a + 1 }, to: Pos { line: at.line, col: i } }) }
+                        let z = i + 1
+                        while z < line.len() && line.byte(z) == ' ' { z += 1 }
+                        return .Some(Patch { from: Pos { line: at.line, col: a }, to: Pos { line: at.line, col: z } })
+                    }
+                    open = .None
+                } else { open = .Some(i) }
+            }
+            i += 1
+        }
+        return .None
+    }
+    let (open, close) = pair_of(c)
+    let from = at
+    if at.col >= line.len() || line.byte(at.col) != open {
+        if d.opened_before(at, open, close) is .Some(p) { from = p } else {
+            // In none: the next one of the line.
+            while from.col < line.len() && line.byte(from.col) != open { from.col += 1 }
+            if from.col >= line.len() { return .None }
+        }
+    }
+    for _ in 1..count { from = d.opened_before(from, open, close)? }
+    let to = d.closed_after(from, open, close)?
+    if around { return .Some(Patch { from, to: b.past(to) }) }
+    let inside = b.past(from)
+    // With a line for each of the two, what is inside is the lines between them.
+    if to.line > from.line + 1 && inside.col == b.lines[from.line].len() && indent_of(b.lines[to.line]) >= to.col { return .Some(Patch { from: Pos { line: from.line + 1 }, to: Pos { line: to.line - 1 }, whole: true }) }
+    .Some(Patch { from: inside, to })
+}
+
+/// What is selected with one thing more: the block where the cursor is; and with something selected already, what comes after, or what
+/// has it inside.
+fn Doc.grown(d: Doc, g: Pinch, c: u8, around: bool, count: u64) -> Option<Pinch> {
+    let b = d.buf
+    let up = g.at.before(g.from)
+    let low = if up { g.at } else { g.from }
+    if c == 'p' {
+        let .Some(p) = d.block_at(g.at, c, false) else { return .None }
+        if g.from.line == g.at.line && !(g.whole && p.from.line == p.to.line) { return .Some(d.block_at(g.at, c, around, count)?.held(b, true)) }
+        // One more each time, and around them what there is between two.
+        let i = g.at.line
+        for _ in 0..(if around { count * 2 } else { count }) {
+            if if up { i == 0 } else { i + 1 >= b.lines.len() } { break }
+            i = if up { i - 1 } else { i + 1 }
+            let bare = is_bare(b.lines[i])
+            while if up { i > 0 && is_bare(b.lines[i - 1]) == bare } else { i + 1 < b.lines.len() && is_bare(b.lines[i + 1]) == bare } { i = if up { i - 1 } else { i + 1 } }
+        }
+        return if i == g.at.line { .None } else { .Some(Pinch { at: Pos { line: i }, ..g }) }
+    }
+    if g.from == g.at { let p = d.block_at(g.at, c, around, count)?; return if p.from == p.to && !p.whole { .None } else { .Some(p.held(b, false)) } }
+    if c == 'w' || c == 'W' {
+        let line = b.lines[g.at.line]
+        let big = c == 'W'
+        let z = if up { g.at.col } else { b.past(g.at).col }
+        for _ in 0..count {
+            if if up { z == 0 } else { z >= line.len() } { return .None }
+            let blank = class_of(line.byte(if up { z - 1 } else { z }), big) == 0u8
+            z = class_edge(line, z, big, up)
+            if around && (if up { z > 0 && (blank || class_of(line.byte(z - 1), big) == 0u8) } else { z < line.len() && (blank || class_of(line.byte(z), big) == 0u8) }) { z = class_edge(line, z, big, up) }
+        }
+        let to = Pos { line: g.at.line, col: z }
+        return .Some(Pinch { at: if up { to } else { b.under(to) }, whole: false, ..g })
+    }
+    if c == '"' || c == '\'' || c == '`' { return .Some(d.block_at(g.at, c, around)?.held(b, false)) }
+    let (open, close) = pair_of(c)
+    let (a, z) = if g.whole { (Pos { line: low.line }, b.over(Pos { line: std.num.max<u64>(g.from.line, g.at.line), col: std.u64.MAX })) } else { (low, b.over(if up { g.from } else { g.at })) }
+    let from = a
+    loop {
+        from = d.opened_before(from, open, close)?
+        let p = d.block_at(from, c, around, count)?.held(b, false)
+        if p.from.before(a) || z.before(b.over(p.at)) { return .Some(p) }
+    }
+    .None
+}
+
+/// A piece, selected: from the first letter to the last one or its line break, or the whole lines.
+fn Patch.held(p: Patch, b: Buffer, rows: bool) -> Pinch { Pinch { from: p.from, at: if p.whole { Pos { line: p.to.line, col: b.lines[p.to.line].len() } } else { b.under(p.to) }, whole: rows } }
+
+/// How far away a bracket is looked for, in lines.
+const AWAY: u64 = 4000
+
+/// The bracket that is still open at a place. Those that are in a text or in a comment only count if the cursor is there too.
+fn Doc.opened_before(d: Doc, at: Pos, open: u8, close: u8) -> Option<Pos> {
+    let b = d.buf
+    let (row, c, depth) = (at.line, at.col, 0u64)
+    loop {
+        let line = b.lines[row]
+        while c > 0 {
+            c -= 1
+            if line.byte(c) == close { depth += 1 } else if line.byte(c) == open {
+                if depth == 0 { return .Some(Pos { line: row, col: c }) }
+                depth -= 1
+            }
+        }
+        if row == 0 || at.line - row >= AWAY || open == '<' { return .None }
+        row -= 1
+        c = b.lines[row].len()
+    }
+}
+
+fn Doc.closed_after(d: Doc, from: Pos, open: u8, close: u8) -> Option<Pos> {
+    if open != '<' { if d.closer(from, open) is .Some(to) { return .Some(to) } }
+    let b = d.buf
+    let depth: u64 = 0
+    for row in from.line..std.num.min<u64>(from.line + AWAY, b.lines.len()) {
+        let line = b.lines[row]
+        for c in (if row == from.line { from.col } else { 0 })..line.len() {
+            if line.byte(c) == open { depth += 1 } else if line.byte(c) == close {
+                depth -= 1
+                if depth == 0 { return .Some(Pos { line: row, col: c }) }
+            }
+        }
+        if open == '<' { return .None }
+    }
+    .None
+}
+
+/// The whole lines from one to another, with what is folded in them.
+fn Buffer.rows_from(b: Buffer, from: u64, to: u64) -> Patch { Patch { from: Pos { line: b.fold_head(std.num.min<u64>(from, to)) }, to: Pos { line: b.fold_end(std.num.max<u64>(from, to)) }, whole: true } }
+
+/// Deleting from the beginning of a line to the end of another deletes the lines, and does not leave an empty one.
+fn Doc.tidy_cut(d: Doc, p: Patch, craft: Option<Craft>) -> Option<Patch> {
+    let b = d.buf
+    let line = b.lines[p.to.line]
+    if craft == .Some(.Cut) && !p.whole && p.to.line > p.from.line && p.from.col <= indent_of(b.lines[p.from.line]) && is_bare(line[p.to.col..line.len()]) { .Some(b.rows_from(p.from.line, p.to.line)) } else { .Some(p) }
+}
+
+/// The piece that something is done with.
+fn Doc.patch(d: Doc, o: Chord, area: Area) -> Option<Patch> {
+    let b = d.buf
+    let at = if d.vim.grip is .Some(g) { g.at } else { b.caret }
+    match o.what {
+        .Rows => {
+            let (row, last, n) = (b.row(at.line), b.row(b.lines.len() - 1), o.count ?? 1)
+            if n > 1 && row == last { return .None }
+            .Some(b.rows_from(at.line, b.at_row(std.num.min<u64>(row + n - 1, last))))
+        }
+        .Block { c, around } => d.tidy_cut(d.block_at(at, c, around, o.count ?? 1)?, o.craft)
+        .Grip { whole } => {
+            let g = d.vim.grip?
+            if whole || g.whole || o.craft is .Some(.Right | .Left | .Tidy) { return .Some(b.rows_from(g.from.line, g.at.line)) }
+            .Some(if g.at.before(g.from) { Patch { from: g.at, to: b.over(g.from) } } else { Patch { from: g.from, to: b.over(g.at) } })
+        }
+        .As { lines, cells, whole } => {
+            let to = std.num.min<u64>(at.line + lines, b.lines.len() - 1)
+            if whole { return .Some(b.rows_from(at.line, to)) }
+            // As many letters, which may not be as many bytes.
+            let end = if lines == 0 { at } else { Pos { line: to } }
+            if cells == std.u64.MAX { end.col = b.lines[end.line].len() } else { for _ in 1..cells { end = b.on_letter(b.past(end)) } }
+            // Near the end of the file there may not be so many lines.
+            .Some(if end.before(at) { Patch { from: end, to: b.over(at) } } else { Patch { from: at, to: b.over(end) } })
+        }
+        .Go(w) => {
+            let (to, how) = d.leads(w, o.count, at, o.craft, area)?
+            if how is .Rows { return .Some(b.rows_from(at.line, to.line)) }
+            let (from, to) = if to.before(at) { (to, at) } else { (at, to) }
+            if how is .Upon { return d.tidy_cut(Patch { from, to: b.past(to) }, o.craft) }
+            // Up to the beginning of a line is up to the end of the one before; and from the beginning of one, whole lines.
+            if to.line > from.line && to.col == 0 {
+                if from.col <= indent_of(b.lines[from.line]) { return .Some(b.rows_from(from.line, to.line - 1)) }
+                return d.tidy_cut(Patch { from, to: Pos { line: to.line - 1, col: b.lines[to.line - 1].len() } }, o.craft)
+            }
+            d.tidy_cut(Patch { from, to }, o.craft)
+        }
+        _ => .None
+    }
+}
+
+// ---- What is selected ----
+
+/// How what is selected is for the rest of the window: where it starts and where the cursor is.
+fn Buffer.as_selected(b: Buffer, g: Pinch) -> (Pos, Pos) {
+    let up = g.at.before(g.from)
+    if g.whole { return if up { (Pos { line: g.from.line, col: b.lines[g.from.line].len() }, Pos { line: g.at.line }) } else { (Pos { line: g.from.line }, Pos { line: g.at.line, col: b.lines[g.at.line].len() }) } }
+    if up { (b.over(g.from), g.at) } else { (g.from, b.over(g.at)) }
+}
+
+fn Doc.hold(mut d: Doc, g: Pinch) {
+    let g = Pinch { from: d.buf.clamp(g.from), at: d.buf.clamp(g.at), whole: g.whole }
+    let (anchor, caret) = d.buf.as_selected(g)
+    d.buf.anchor = anchor
+    d.buf.caret = caret
+    d.buf.sealed = true
+    d.vim.grip = .Some(g)
+}
+
+/// Leaves the cursor somewhere, on a letter and with nothing selected.
+fn Doc.stand(mut d: Doc, p: Pos) {
+    d.vim.grip = .None
+    d.buf.place(d.buf.on_letter(d.buf.clamp(p)), false)
+}
+
+/// Agrees with what has been done meanwhile with the mouse, or from somewhere else: what is selected is, and the cursor is on a letter.
+fn Doc.agree(mut d: Doc) {
+    if d.vim.writing { return }
+    if d.vim.grip is .Some(g) {
+        // The text may be another one, and the lines that are whole say nothing of where in them it was.
+        let g = Pinch { from: d.buf.clamp(g.from), at: d.buf.clamp(g.at), whole: g.whole }
+        if d.buf.as_selected(g) == (d.buf.anchor, d.buf.caret) { d.vim.grip = .Some(g); return }
+        d.vim.grip = .None
+    }
+    let (anchor, caret) = (d.buf.anchor, d.buf.caret)
+    if anchor != caret {
+        let g = if anchor.before(caret) { Pinch { from: anchor, at: d.buf.under(caret), whole: false } } else { Pinch { from: d.buf.under(anchor), at: caret, whole: false } }
+        // It stays as it was selected, until a key does something with it.
+        d.vim.grip = .Some(g)
+        return
+    }
+    let p = d.buf.on_letter(caret)
+    if p != caret { d.buf.caret = p; d.buf.anchor = p }
+}
+
+// ---- What is done ----
+
+/// The text of a piece.
+fn Buffer.patch_text(b: Buffer, p: Patch) -> str {
+    if !p.whole { return b.slice(p.from, p.to) }
+    let out = b.slice(Pos { line: p.from.line }, Pos { line: p.to.line, col: b.lines[p.to.line].len() })
+    out.push("\n")
+    out
+}
+
+/// Takes whole lines away.
+fn Buffer.cut_rows(mut b: Buffer, a: u64, z: u64) {
+    let end = Pos { line: z, col: b.lines[z].len() }
+    if z + 1 < b.lines.len() { b.edit(Pos { line: a }, Pos { line: z + 1 }, "", .Single) } else if a > 0 { b.edit(Pos { line: a - 1, col: b.lines[a - 1].len() }, end, "", .Single) } else { b.edit(Pos {}, end, "", .Single) }
+    let at = b.first_letter(std.num.min<u64>(a, b.lines.len() - 1))
+    b.settle(at, at)
+}
+
+/// The same with its capitals as small letters and the other way round.
+fn turned(text: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < text.len() {
+        let next = i + std.text.decode_char(text, i).len
+        let one: str = text[i..next]
+        let low = one.lower()
+        if low == one { out.push(one.upper()) } else { out.push(low) }
+        i = next
+    }
+    out
+}
+
+/// Keeps what has been taken. Everything that is copied goes to the clipboard too, to be used in other programs.
+fn App.store(mut app: App, at: u8, text: str, whole: bool, copied: bool) needs { ui.WindowHost } {
+    // `_` is to lose it.
+    if at == '_' { return }
+    let clip = at == '+' || at == '*'
+    if copied || clip { app.copied(ui.engine.host_clipboard_write(app.host, text)) }
+    let k = if clip { 0u8 } else { at }
+    app.modal.stores.retain { s => s.0 != k && s.0 != 0u8 }
+    app.modal.stores.push((k, Taken { text: text.clone(), whole }))
+    if k != 0u8 { app.modal.stores.push((0u8, Taken { text: text.clone(), whole })) }
+}
+
+/// What was taken. With nothing yet, what the clipboard has.
+fn App.taken(app: App, at: u8) -> Taken needs { ui.WindowHost } {
+    if at != '+' && at != '*' {
+        for (k, t) in app.modal.stores { if k == at { return Taken { text: t.text.clone(), whole: t.whole } } }
+        if at != 0u8 && at != '"' { return Taken {} }
+        if at == '"' { return app.taken(0u8) }
+    }
+    let .Some(text) = ui.engine.host_clipboard_read(app.host) else { return Taken {} }
+    let text = text.replace("\r\n", "\n").replace("\r", "\n")
+    let whole = text.ends_with("\n")
+    Taken { text: move text, whole }
+}
+
+/// What is typed is written from now on.
+fn Doc.begin_writing(mut d: Doc, id: u64, was: Pos, times: u64 = 1, line: Option<bool> = .None) {
+    d.vim.grip = .None
+    d.vim.keys = ""
+    d.vim.writing = true
+    d.buf.anchor = d.buf.caret
+    d.buf.sealed = true
+    d.vim.began = .Some(Pen { id, was, times, line, ..d.start_here() })
+}
+
+/// From where the cursor is now.
+fn Doc.start_here(d: Doc) -> Pen { let p = d.buf.caret; Pen { from: p, lines: d.buf.lines.len() - 1 - p.line, bytes: d.buf.lines[p.line].len() - p.col, id: 0, was: p } }
+
+/// Up to where is what has been written since it began. What closed by itself is part of it. Nothing if the text around it is not as it was.
+fn Doc.written_to(d: Doc, s: Pen) -> Option<Pos> {
+    if s.lines >= d.buf.lines.len() || s.from.line >= d.buf.lines.len() || s.from.col > d.buf.lines[s.from.line].len() { return .None }
+    let line = d.buf.lines.len() - 1 - s.lines
+    if s.bytes > d.buf.lines[line].len() { return .None }
+    let to = Pos { line, col: d.buf.lines[line].len() - s.bytes }
+    if to.before(s.from) || !d.buf.lines[line].is_char_boundary(to.col) || !d.buf.lines[s.from.line].is_char_boundary(s.from.col) { .None } else { .Some(to) }
+}
+
+fn Doc.written_since(d: Doc, s: Pen) -> str { if d.written_to(s) is .Some(to) { d.buf.slice(s.from, to) } else { "" } }
+
+/// Goes back to giving orders.
+fn App.stop_writing(mut app: App) {
+    let now = app.active
+    if !app.docs[now].vim.writing { return }
+    app.docs[now].menu = .None
+    app.docs[now].buf.only_one()
+    if app.docs[now].vim.began is .Some(s) {
+        let text = app.docs[now].written_since(s)
+        for _ in 1..s.times {
+            if s.line is .Some(_) { app.docs[now].buf.open_line(false) }
+            if !text.is_empty() { app.docs[now].buf.insert(text) }
+        }
+        // A line that was opened and has nothing keeps no blanks.
+        let at = app.docs[now].buf.caret.line
+        let found = app.docs[now].buf.lines[at].len()
+        if text.is_empty() && s.line is .Some(_) && found > 0 && is_bare(app.docs[now].buf.lines[at]) { app.docs[now].buf.edit(Pos { line: at }, Pos { line: at, col: found }, "", .Single) }
+        let end = top_id(app.docs[now].buf)
+        if end != s.id {
+            if app.docs[now].vim.strides.len() >= 1000 { let _ = app.docs[now].vim.strides.remove(0) catch { std.NotFound {} => Stride {} } }
+            app.docs[now].vim.strides.push(Stride { before: s.id, last: end, was: s.was, from: s.from })
+        }
+        if std.mem.take(mut app.modal.again) is .Some((o, _)) { app.modal.again = .Some((o, move text)) }
+    }
+    app.docs[now].vim.writing = false
+    app.docs[now].vim.began = .None
+    let p = app.docs[now].buf.caret
+    app.docs[now].stand(app.docs[now].buf.short_of(p))
+}
+
+/// Undoes one change, or does it again: everything that was written at once goes at once.
+fn Doc.turn_back(mut d: Doc, undo: bool) {
+    let id = top_id(d.buf)
+    let found: Option<Stride> = .None
+    for s in d.vim.strides { if if undo { s.last == id } else { s.before == id && d.buf.redo.any({ c => c.id == s.last }) } { found = .Some(s) } }
+    let done = if undo { d.buf.undo() } else { d.buf.redo() }
+    while done && found is .Some(s) && top_id(d.buf) != (if undo { s.before } else { s.last }) { done = if undo { d.buf.undo() } else { d.buf.redo() } }
+    let p = if found is .Some(s) { if undo { s.was } else { s.from } } else { d.buf.selection().0 }
+    d.stand(p)
+}
+
+/// Does something with a piece of the text. `rest` is where the cursor stays, if what is done does not say.
+fn App.work(mut app: App, craft: Craft, p: Patch, store: u8, times: u64, rest: Pos) needs { ui.WindowHost } {
+    let now = app.active
+    let id = top_id(app.docs[now].buf)
+    if craft is .Cut | .Change | .Take {
+        if p.from == p.to && !p.whole && !(craft is .Change) { app.docs[now].stand(app.docs[now].buf.caret); return }
+        let text = app.docs[now].buf.patch_text(p)
+        if p.from != p.to || p.whole { app.store(store, text, p.whole, craft is .Take) }
+    }
+    // Undoing it leaves the cursor there, and not what was selected.
+    app.docs[now].buf.place(p.from, false)
+    let (a, z) = (p.from.line, p.to.line)
+    let end = if p.whole { Pos { line: z, col: app.docs[now].buf.lines[z].len() } } else { p.to }
+    match craft {
+        .Take => app.docs[now].stand(rest)
+        .Cut => {
+            if p.whole { app.docs[now].buf.cut_rows(a, z) } else { app.docs[now].buf.edit(p.from, p.to, "", .Single) }
+            app.docs[now].stand(app.docs[now].buf.caret)
+        }
+        .Change => {
+            if p.whole { let from = app.docs[now].buf.first_letter(a); app.docs[now].buf.edit(from, end, "", .Single) } else { app.docs[now].buf.edit(p.from, p.to, "", .Single) }
+            app.docs[now].begin_writing(id, p.from)
+        }
+        .Right | .Left => {
+            app.docs[now].buf.anchor = Pos { line: a }
+            app.docs[now].buf.caret = end
+            for _ in 0..times { shift_lines(mut app.docs[now].buf, craft is .Right) }
+            app.docs[now].stand(app.docs[now].buf.first_letter(a))
+        }
+        .Tidy => {
+            app.docs[now].buf.anchor = Pos { line: a }
+            app.docs[now].buf.caret = Pos { line: z, col: app.docs[now].buf.lines[z].len() }
+            app.tidy_here()
+            app.docs[now].stand(app.docs[now].buf.first_letter(std.num.min<u64>(a, app.docs[now].buf.lines.len() - 1)))
+        }
+        .Lower | .Upper | .Turn => {
+            let from = if p.whole { Pos { line: a } } else { p.from }
+            let text = app.docs[now].buf.slice(from, end)
+            let other = match craft { .Lower => text.lower(), .Upper => text.upper(), _ => turned(text) }
+            if other != text { app.docs[now].buf.edit(from, end, other, .Single) }
+            app.docs[now].stand(rest)
+        }
+    }
+}
+
+/// Goes somewhere, or takes what is selected up to there.
+fn App.vim_go(mut app: App, w: Trip, count: Option<u64>, area: Area) {
+    let now = app.active
+    let grip = app.docs[now].vim.grip
+    let from = if grip is .Some(g) { g.at } else { app.docs[now].buf.caret }
+    let goal = app.docs[now].buf.goal
+    let to = if w is .Up | .Down {
+        // By what is seen, and remembering the column.
+        let row = app.docs[now].buf.row(from.line)
+        if (w is .Up && row == 0) || (w is .Down && row >= app.docs[now].buf.row(app.docs[now].buf.lines.len() - 1)) { return }
+        app.docs[now].buf.place(from, false)
+        app.docs[now].buf.goal = goal
+        app.docs[now].buf.go(if w is .Up { .PageUp(count ?? 1) } else { .PageDown(count ?? 1) }, false)
+        goal = app.docs[now].buf.goal
+        app.docs[now].buf.caret
+    } else {
+        let .Some((to, _)) = app.docs[now].leads(w, count, from, .None, area) else { return }
+        // Up and down from the end of a line go along the ends.
+        goal = if w is .End { .Some(std.u64.MAX) } else { .None }
+        if w is .Top | .Bottom { let mark = Bookmark { path: app.docs[now].path.clone(), at: from }; app.leave_mark(move mark) }
+        to
+    }
+    // What is selected can take the line break, which is after the last letter.
+    if grip is .Some(g) { app.docs[now].hold(Pinch { at: if w is .Right | .End | .Up | .Down { to } else { app.docs[now].buf.on_letter(app.docs[now].buf.clamp(to)) }, ..g }) } else { app.docs[now].stand(to) }
+    app.docs[now].buf.goal = goal
+}
+
+/// The next place where something is, or the one before, going round at the ends.
+fn Buffer.hunt(b: Buffer, q: Quarry, from: Pos, up: bool) -> Option<Pos> {
+    let best: Option<Pos> = .None
+    let round: Option<Pos> = .None
+    for p in find_all(b, q.what, q.exact, std.u64.MAX) {
+        let line = b.lines[p.line]
+        let end = p.col + q.what.len()
+        if q.whole && ((p.col > 0 && is_word(line.byte(p.col - 1))) || (end < line.len() && is_word(line.byte(end)))) { continue }
+        if up {
+            if p.before(from) { best = .Some(p) }
+            round = .Some(p)
+        } else {
+            if best is .None && from.before(p) { best = .Some(p) }
+            if round is .None { round = .Some(p) }
+        }
+    }
+    if best is .Some(_) { best } else { round }
+}
+
+/// Goes to what is being looked for.
+fn App.vim_hunt(mut app: App, back: bool, times: u64) {
+    let now = app.active
+    let .Some(q) = std.mem.take(mut app.modal.quarry) else { return }
+    let grip = app.docs[now].vim.grip
+    let at = if grip is .Some(g) { g.at } else { app.docs[now].buf.caret }
+    let found = false
+    for _ in 0..std.num.min<u64>(times, 100) { if app.docs[now].buf.hunt(q, at, q.up != back) is .Some(p) { at = p; found = true } }
+    if found {
+        let mark = Bookmark { path: app.docs[now].path.clone(), at: app.docs[now].buf.caret }
+        app.leave_mark(move mark)
+        if grip is .Some(g) { app.docs[now].hold(Pinch { at, ..g }) } else { app.docs[now].stand(at) }
+    } else { app.notice = app.lang.say("“${cut_to(q.what, 40)}” is not in this file.", "«${cut_to(q.what, 40)}» no está en este archivo.") }
+    app.modal.quarry = .Some(move q)
+}
+
+/// The finder that was opened with `/` has what was to be found: it closes, and the cursor is there.
+fn App.found_slash(mut app: App, up: bool, area: Area) {
+    app.modal.slash = .None
+    app.find.open = false
+    let now = app.active
+    let what = app.find.what.value.clone()
+    app.docs[now].stand(app.find.origin)
+    if what.is_empty() { return }
+    app.modal.quarry = .Some(Quarry { what: move what, up, exact: app.find.exact })
+    app.vim_hunt(false, 1)
+    app.docs[now].show(area)
+}
+
+/// Puts what was taken after the cursor or before it, or in place of what is selected.
+fn App.put(mut app: App, before: bool, times: u64, store: u8) needs { ui.WindowHost } {
+    let now = app.active
+    let t = app.taken(store)
+    if t.text.is_empty() { return }
+    let grip = app.docs[now].vim.grip
+    if grip is .Some(_) {
+        let .Some(p) = app.docs[now].patch(Chord { what: .Grip { whole: false } }, Area {}) else { return }
+        // What was there is what there is to put from now on.
+        let old = app.docs[now].buf.patch_text(p)
+        app.store(0u8, old, p.whole, false)
+        app.docs[now].buf.place(p.from, false)
+        let text = std.text.repeat(t.text, times)
+        let from = if p.whole { Pos { line: p.from.line } } else { p.from }
+        let to = if p.whole { Pos { line: p.to.line, col: app.docs[now].buf.lines[p.to.line].len() } } else { p.to }
+        if t.whole { text = text[0..text.len() - 1].clone(); if !p.whole { text = "\n${text}\n" } }
+        app.docs[now].buf.edit(from, to, text, .Single)
+        let at = if t.whole && !p.whole { Pos { line: from.line + 1 } } else if t.text.contains("\n") || p.whole { from } else { app.docs[now].buf.short_of(app.docs[now].buf.caret) }
+        app.docs[now].stand(at)
+        return
+    }
+    let b = app.docs[now].buf.caret
+    let text = std.text.repeat(t.text, times)
+    if t.whole {
+        let row = if before { app.docs[now].buf.fold_head(b.line) } else { app.docs[now].buf.fold_end(b.line) + 1 }
+        if row < app.docs[now].buf.lines.len() { app.docs[now].buf.edit(Pos { line: row }, Pos { line: row }, text, .Single) } else {
+            let end = app.docs[now].buf.end()
+            app.docs[now].buf.edit(end, end, "\n${text[0..text.len() - 1]}", .Single)
+        }
+        app.docs[now].stand(app.docs[now].buf.first_letter(row))
+    } else {
+        let at = if before { b } else { app.docs[now].buf.past(b) }
+        app.docs[now].buf.edit(at, at, text, .Single)
+        app.docs[now].stand(if text.contains("\n") { at } else { app.docs[now].buf.short_of(app.docs[now].buf.caret) })
+    }
+}
+
+/// Joins some lines in one, with a blank between each two.
+fn Doc.join_rows(mut d: Doc, a: u64, z: u64) {
+    let z = std.num.min<u64>(z, d.buf.lines.len() - 1)
+    if z <= a { return }
+    let out = d.buf.lines[a].clone()
+    let at = out.len()
+    for i in a + 1..z + 1 {
+        let line = d.buf.lines[i]
+        let next = line[indent_of(line)..line.len()]
+        at = out.len()
+        if !next.is_empty() && !out.is_empty() && !out.ends_with(" ") && !next.starts_with(")") { out.push(" ") }
+        out.push(next)
+    }
+    d.buf.edit(Pos { line: a }, Pos { line: z, col: d.buf.lines[z].len() }, out, .Single)
+    d.stand(Pos { line: a, col: at })
+}
+
+/// Begins to write where a letter says.
+fn Doc.write_at(mut d: Doc, c: u8, times: u64) {
+    let id = top_id(d.buf)
+    let p = d.buf.caret
+    let line: Option<bool> = if c == 'o' { .Some(false) } else if c == 'O' { .Some(true) } else { .None }
+    match c {
+        'a' => d.buf.place(d.buf.past(p), false)
+        'A' => d.buf.place(Pos { line: p.line, col: d.buf.lines[p.line].len() }, false)
+        'I' => d.buf.place(d.buf.first_letter(p.line), false)
+        'o' => { let end = d.buf.fold_end(p.line); d.buf.place(Pos { line: end, col: d.buf.lines[end].len() }, false); d.buf.open_line(false) }
+        'O' => d.buf.open_line(true)
+        _ => ()
+    }
+    d.begin_writing(id, if line is .Some(_) { p } else { d.buf.caret }, times, line)
+}
+
+/// Does what has been asked for. `again` is that it is being repeated, and then it is not what there is to repeat.
+fn App.vim_do(mut app: App, o: Chord, area: Area, again: bool, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let now = app.active
+    let n = o.count ?? 1
+    let grip = app.docs[now].vim.grip
+    let o = match o.what {
+        // The last letter that was looked for, in the same direction or in the other.
+        .Go(.Again { up: other }) => {
+            let .Some(.Letter { c, up, short }) = app.modal.letter else { return }
+            let from = if grip is .Some(g) { g.at } else { app.docs[now].buf.caret }
+            let .Some(p) = app.docs[now].buf.letter(from, c, up != other, short, n, true) else { return }
+            if o.craft is .None { if grip is .Some(g) { app.docs[now].hold(Pinch { at: p, ..g }) } else { app.docs[now].stand(p) }; return }
+            Chord { what: .Go(.Letter { c, up: up != other, short }), ..o }
+        }
+        .Go(.Letter { c, up, short }) => { app.modal.letter = .Some(.Letter { c, up, short }); o }
+        _ => o
+    }
+    if o.craft is .Some(craft) {
+        let .Some(p) = app.docs[now].patch(o, area) else { app.docs[now].agree(); return }
+        if !again && !(craft is .Take) {
+            let what = o.what
+            if grip is .Some(g) {
+                let (from, at) = if g.at.before(g.from) { (g.at, g.from) } else { (g.from, g.at) }
+                let line = app.docs[now].buf.lines[at.line]
+                let cells = if at.col >= line.len() && !line.is_empty() { std.u64.MAX } else { std.text.char_count(line[(if at.line == from.line { from.col } else { 0 })..at.col]) + 1 }
+                what = .As { lines: at.line - from.line, cells, whole: p.whole }
+            }
+            app.modal.again = .Some((Chord { what, ..o }, ""))
+        }
+        let held = o.what is .Grip { .. } | .As { .. }
+        let was = app.docs[now].buf.caret
+        let b = app.docs[now].buf
+        let rest = if grip is .Some(g) { let up = if g.at.before(g.from) { g.at } else { g.from }; if p.whole && !(craft is .Take) { Pos { line: up.line } } else { up } }
+            else if !p.whole || o.what is .Block { .. } { p.from }
+            // What goes down leaves the cursor where it was; and what goes up, where it has gone.
+            else if was.line == p.from.line && (p.to.line > was.line || (craft is .Take && o.what is .Rows)) { was }
+            else if o.what is .Go(.Up) { Pos { line: p.from.line, col: col_at(b.lines[p.from.line], visual(b.lines[was.line], was.col)) } }
+            else { let first = b.first_letter(p.from.line); if was.before(first) { was } else { first } }
+        app.work(craft, p, o.store, if held { n } else { 1 }, rest)
+        return
+    }
+    let changes = match o.what { .Key(c) => c == 'i' || c == 'I' || c == 'a' || c == 'A' || c == 'o' || c == 'O' || c == 'p' || c == 'P' || c == 'J' || c == '~', _ => false }
+    // With something selected, only what goes by itself is done again with the point: see `J` and what is put in place of letters.
+    let (had, rev) = (app.modal.again.clone(), app.docs[now].buf.rev)
+    if changes && !again && !(grip is .Some(_) && (o.what == .Key(111u8) || o.what == .Key(79u8))) { app.modal.again = if grip is .None { .Some((o, "")) } else { .None } }
+    match o.what {
+        .Go(w) => app.vim_go(w, o.count, area)
+        .Block { c, around } => {
+            let .Some(g) = grip else { return }
+            let .Some(next) = app.docs[now].grown(g, c, around, n) else { return }
+            app.docs[now].hold(next)
+        }
+        .Put(c) => {
+            // As many as there are, all of them the same.
+            let b = app.docs[now].buf
+            let .Some(p) = (if grip is .Some(_) { app.docs[now].patch(Chord { what: .Grip { whole: false } }, area) } else {
+                let to = b.caret
+                let left = n
+                while left > 0 { let next = b.past(to); if next == to { return }; to = next; left -= 1 }
+                Option.Some(Patch { from: b.caret, to })
+            }) else { return }
+            let from = if p.whole { Pos { line: p.from.line } } else { p.from }
+            let to = if p.whole { Pos { line: p.to.line, col: b.lines[p.to.line].len() } } else { p.to }
+            let out = ""
+            let .Some(sign) = std.text.Char.check(c) else { return }
+            for l in b.slice(from, to).chars() { if l == 10u32 { out.push("\n") } else { out.push_char(sign) } }
+            app.docs[now].buf.place(from, false)
+            app.docs[now].buf.edit(from, to, out, .Single)
+            if !again { app.modal.again = if grip is .None { .Some((o, "")) } else if from.line == to.line { .Some((Chord { count: .Some(std.text.char_count(out)), what: .Put(c) }, "")) } else { .None } }
+            app.docs[now].stand(if grip is .Some(_) { from } else { app.docs[now].buf.short_of(app.docs[now].buf.caret) })
+        }
+        .Mark(c) => {
+            if c == 'd' { do_deed(mut app, .Define, area, mut cmds) } else if c == 'r' { do_deed(mut app, .Uses, area, mut cmds) } else {
+                let count = app.docs.len()
+                turn_to(mut app, if c == 'T' { (now + count - 1) % count } else if o.count is .Some(k) { std.num.min<u64>(k, count) - 1 } else { (now + 1) % count })
+            }
+        }
+        .Leave(c) => {
+            if c == 'Z' { do_deed(mut app, .Save, area, mut cmds) }
+            do_deed(mut app, .Close, area, mut cmds)
+        }
+        .Fold(c) => app.vim_view(c, area)
+        .Key(c) => {
+            app.vim_key(c, o, area, mut cmds)
+            // What has not been possible is not done again.
+            if changes && !again && now < app.docs.len() && !app.docs[now].vim.writing && app.docs[now].buf.rev == rev { app.modal.again = had }
+        }
+        _ => ()
+    }
+}
+
+/// What the letters after `z` do: where the line of the cursor is seen, and the blocks that are folded.
+fn App.vim_view(mut app: App, c: u8, area: Area) {
+    let now = app.active
+    let line = app.docs[now].buf.caret.line
+    let row = app.docs[now].buf.row(line).to_f32()
+    let tall = area.h / area.line
+    let up: Option<f32> = match c { 'z' => .Some(row - (tall - 1.0) / 2.0), 't' => .Some(row), 'b' => .Some(row + 1.0 - tall), _ => .None }
+    if up is .Some(at) { let bottom = app.docs[now].bottom(area); app.docs[now].sink(std.f32.clamp(at, 0.0, bottom), false); return }
+    let all = c == 'R' || c == 'M'
+    let shut = if all { !app.docs[now].buf.folds.is_empty() } else { app.docs[now].buf.folded(line) is .Some(_) }
+    if (c == 'R' || c == 'o') && !shut { return }
+    if c == 'c' && shut { return }
+    // With some folded, all of them are once those are opened.
+    if c == 'M' && shut { app.docs[now].fold_here(true) }
+    app.docs[now].fold_here(all)
+}
+
+/// What is asked for with one letter.
+fn App.vim_key(mut app: App, c: u8, o: Chord, area: Area, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    let now = app.active
+    let n = o.count ?? 1
+    let grip = app.docs[now].vim.grip
+    match c {
+        'v' | 'V' => {
+            let whole = c == 'V'
+            if grip is .Some(g) { if g.whole == whole { app.docs[now].stand(g.at) } else { app.docs[now].hold(Pinch { whole, ..g }) } } else { let p = app.docs[now].buf.caret; app.docs[now].hold(Pinch { from: p, at: p, whole }) }
+        }
+        'o' | 'O' => if grip is .Some(g) { app.docs[now].hold(Pinch { from: g.at, at: g.from, whole: g.whole }) } else { app.docs[now].write_at(c, n) }
+        'i' | 'a' | 'A' | 'I' => {
+            if grip is .Some(g) {
+                // At one end of what is selected.
+                let (a, z) = if g.at.before(g.from) { (g.at, g.from) } else { (g.from, g.at) }
+                app.docs[now].stand(if c == 'A' { z } else { a })
+                app.docs[now].write_at(if c == 'A' && !g.whole { 'a' } else if g.whole || c == 'A' { c } else { 'i' }, 1)
+            } else { app.docs[now].write_at(c, n) }
+        }
+        'p' | 'P' => app.put(c == 'P', n, o.store)
+        'J' => {
+            let (a, z) = if grip is .Some(g) { (std.num.min<u64>(g.from.line, g.at.line), std.num.max<u64>(g.from.line, g.at.line)) } else { let i = app.docs[now].buf.caret.line; (i, i + std.num.max<u64>(n, 2) - 1) }
+            if a + 1 >= app.docs[now].buf.lines.len() { if grip is .Some(g) { app.docs[now].stand(if g.at.before(g.from) { g.at } else { g.from }) }; return }
+            if grip is .Some(_) { app.docs[now].stand(Pos { line: a }) }
+            app.docs[now].join_rows(a, std.num.max<u64>(z, a + 1))
+            if grip is .Some(_) { app.modal.again = .Some((Chord { count: .Some(std.num.max<u64>(z + 1 - a, 2)), what: .Key(c) }, "")) }
+        }
+        '~' => {
+            let from = app.docs[now].buf.caret
+            let .Some((to, _)) = app.docs[now].leads(.Right, .Some(n), from, .None, area) else { return }
+            if from == to { return }
+            let text = turned(app.docs[now].buf.slice(from, to))
+            app.docs[now].buf.edit(from, to, text, .Single)
+            app.docs[now].stand(app.docs[now].buf.caret)
+        }
+        'u' => {
+            // What was done in many files at once is undone in all of them.
+            if !sweep_back(mut app, true) { for _ in 0..std.num.min<u64>(n, 1000) { app.docs[now].turn_back(true) } }
+        }
+        '.' => {
+            let .Some((last, text)) = std.mem.take(mut app.modal.again) else { return }
+            app.vim_do(Chord { count: if o.count is .Some(_) { o.count } else { last.count }, ..last }, area, true, mut cmds)
+            if app.docs[now].vim.writing {
+                if !text.is_empty() { app.docs[now].buf.insert(text) }
+                app.stop_writing()
+            }
+            app.modal.again = .Some((last, move text))
+        }
+        'n' | 'N' => app.vim_hunt(c == 'N', n)
+        '*' | '#' => {
+            // The word at the cursor, or the next one of the line.
+            let at = if grip is .Some(g) { g.at } else { app.docs[now].buf.caret }
+            let line = app.docs[now].buf.lines[at.line]
+            let a = at.col
+            while a < line.len() && !is_word(line.byte(a)) { a += 1 }
+            if a >= line.len() { return }
+            let z = a
+            while a > 0 && is_word(line.byte(a - 1)) { a -= 1 }
+            while z < line.len() && is_word(line.byte(z)) { z += 1 }
+            app.modal.quarry = .Some(Quarry { what: line[a..z].clone(), up: c == '#', whole: true, exact: true })
+            if grip is .None { app.docs[now].stand(Pos { line: at.line, col: a }) }
+            app.vim_hunt(false, n)
+        }
+        '/' | '?' => {
+            app.docs[now].stand(app.docs[now].buf.caret)
+            update(mut app, .FindOpen { swap: false }, mut cmds)
+            app.modal.slash = .Some(c == '?')
+        }
+        ':' => update(mut app, .Jump(":"), mut cmds)
+        'K' => do_deed(mut app, .Explain, area, mut cmds)
+        _ => ()
+    }
+}
+
+// ---- What the window sends ----
+
+/// What is typed when it is not to be written.
+fn App.vim_press(mut app: App, text: str, area: Area, mut cmds: ui.Cmds<Msg>) needs { ui.WindowHost, std.sys.Fs } {
+    for c in text.chars() {
+        if app.docs.is_empty() { return }
+        let now = app.active
+        // One after another, they may have begun to write.
+        if app.docs[now].vim.writing { let one = ""; one.push_char(c); app.docs[now].type_text(one); continue }
+        app.docs[now].menu = .None
+        app.docs[now].buf.only_one()
+        // What the finder has selected is a place where to be.
+        if app.docs[now].buf.has_selection() && app.find.current(app.docs[now].buf) is .Some(_) { let p = app.docs[now].buf.selection().0; app.docs[now].stand(p) }
+        app.docs[now].agree()
+        app.docs[now].vim.keys.push_char(c)
+        match wish_of(app.docs[now].vim.keys, app.docs[now].vim.grip is .Some(_)) {
+            .More => ()
+            .None => { app.docs[now].vim.keys = "" }
+            .Whole(o) => {
+                app.docs[now].vim.keys = ""
+                app.vim_do(o, area, false, mut cmds)
+                if app.active < app.docs.len() && !(o.what is .Fold(_)) { let k = app.active; app.docs[k].reveal(area) }
+            }
+        }
+    }
+}
+
+/// The keys that type nothing. False if they do here what they do always.
+fn App.vim_command(mut app: App, cmd: Cmd, area: Area, mut cmds: ui.Cmds<Msg>) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    let now = app.active
+    if app.docs[now].vim.writing {
+        if cmd is .Escape { app.stop_writing(); app.docs[now].reveal(area); return true }
+        return false
+    }
+    let way: Trip = match cmd {
+        .Escape => {
+            if app.docs[now].vim.keys.is_empty() && app.docs[now].vim.grip is .None { return false }
+            app.docs[now].vim.keys = ""
+            app.docs[now].stand(if app.docs[now].vim.grip is .Some(g) { g.at } else { app.docs[now].buf.caret })
+            return true
+        }
+        .Space => { app.vim_press(" ", area, mut cmds); return true }
+        .Delete { word: false } => { app.vim_press("x", area, mut cmds); return true }
+        .Tab | .Untab => return true
+        .Enter => .LineDown
+        .Back { word } => if word { .Back { big: false } } else { .Left }
+        .Redo => { if !sweep_back(mut app, false) { app.docs[now].turn_back(false) }; app.docs[now].reveal(area); return true }
+        .Undo => { app.vim_press("u", area, mut cmds); return true }
+        .Half { down } => if down { .Down } else { .Up }
+        .Go { to, extend: false } => match to {
+            .Left => .Left
+            .Right => .Right
+            .Up | .PageUp(_) => .Up
+            .Down | .PageDown(_) => .Down
+            .WordLeft => .Back { big: false }
+            .WordRight => .Word { big: false }
+            .Home => .Edge
+            .End => .End
+            .DocStart => .Top
+            .DocEnd => .Bottom
+        }
+        _ => return false
+    }
+    let i: u64 = 0
+    let count = times_at(app.docs[now].vim.keys, mut i)
+    app.docs[now].vim.keys = ""
+    app.docs[now].agree()
+    let count: Option<u64> = match cmd { .Half { .. } => .Some(count ?? std.num.max<u64>(rows_in(area) / 2, 1)), .Go { to: .PageUp(n) | .PageDown(n), .. } => .Some(n), _ => count }
+    app.vim_go(way, count, area)
+    app.docs[now].reveal(area)
+    true
+}
+
+/// How the document in view is, for the bar at the bottom: and what has been pressed of something that is not whole.
+fn App.stance(app: App) -> str {
+    let d = app.docs[app.active]
+    let l = app.lang
+    let name = if d.vim.writing { l.say("INSERT", "INSERTAR") } else if d.vim.grip is .Some(g) { if g.whole { l.say("VISUAL LINE", "VISUAL LÍNEA") } else { "VISUAL" } } else { "NORMAL" }
+    if d.vim.keys.is_empty() { name } else { "${name}  ${d.vim.keys}" }
+}
+
+/// Where the cursor is as a block, in a view of the document: on a letter, and not between two.
+fn Doc.letter_under(d: Doc, caret: Pos) -> Pos { if d.vim.grip is .Some(_) && caret == d.buf.caret { d.looks_at(caret) } else { d.buf.on_letter(caret) } }
+
+/// Where the cursor is for whoever looks: with something selected it is on the last letter, and not after it.
+fn Doc.looks_at(d: Doc, caret: Pos) -> Pos { if d.vim.grip is .Some(g) { if caret == d.buf.caret { return d.buf.clamp(g.at) } }; caret }
+
+/// Gives these keys from now on, or takes them away.
+fn App.set_vim(mut app: App, on: bool) {
+    app.modal.on = on
+    app.modal.slash = .None
+    for i in 0..app.docs.len() { app.docs[i].vim = Vim {} }
+}
+
+/// The orders that Vim has after the `:`, and what they are here.
+const ORDERS: [(str, Deed, Option<Deed>); 15] = [
+    ("w", .Save, .None), ("q", .Close, .None), ("wq", .Save, .Some(.Close)), ("x", .Save, .Some(.Close)), ("wa", .SaveAll, .None), ("qa", .Quit, .None), ("wqa", .SaveAll, .Some(.Quit)), ("xa", .SaveAll, .Some(.Quit))
+    ("e", .GoFile, .None), ("sp", .Split, .None), ("vs", .Split, .None), ("%s", .Replace, .None), ("set", .Settings, .None), ("help", .Deeds, .None), ("term", .Terminal, .None)
+]
+
+/// What an order is called, if that is one.
+fn order_goal(text: str, l: Lang) -> Option<Goal> {
+    let what = text.trim()
+    for (name, first, then) in ORDERS {
+        if what != name { continue }
+        return .Some(Goal { name: if then is .Some(d) { "${first.name(l)} · ${d.name(l)}" } else { first.name(l) }, note: ":${name}", path: "", deed: .Some(first), then })
+    }
+    .None
+}
+
+/// The keys with Ctrl that are of Vim when the letters are orders: half of what is in view, and doing again. On a Mac they are
+/// with its own Ctrl, and not with ⌘.
+fn vim_key(key: ui.KeyIn, mods: ui.Mods, mac: bool = std.os.macos()) -> Option<Cmd> {
+    if mods.opt || mods.shift || mods.cmd == mac || mods.ctrl != mac { return .None }
+    let .Char { ch } = key else { return .None }
+    .Some(match ch { 100u32 => .Half { down: true }, 117u32 => .Half { down: false }, 114u32 => .Redo, _ => return .None })
+}
+
+/// After each thing that is done: the cursor is on a letter, and what is being written is where it was begun.
+fn App.settle_vim(mut app: App) {
+    let now = app.active
+    if app.docs[now].vim.writing {
+        let .Some(s) = app.docs[now].vim.began else { return }
+        let p = app.docs[now].buf.caret
+        let out = if app.docs[now].written_to(s) is .Some(to) { p.before(s.from) || to.before(p) } else { true }
+        // It has gone somewhere else: what is written is from there.
+        if out { let start = app.docs[now].start_here(); app.docs[now].vim.began = .Some(Pen { id: s.id, was: s.was, ..start }) }
+        return
+    }
+    // What the finder has selected is not a selection to do something with.
+    if app.find.open && app.find.current(app.docs[now].buf) is .Some(_) { app.docs[now].vim.grip = .None; return }
+    app.docs[now].agree()
+}
+
+/// The finder closes, and the cursor stays where what was found is. Or where it was, if it was opened with `/`.
+fn App.left_finder(mut app: App) {
+    let now = app.active
+    if std.mem.take(mut app.modal.slash) is .Some(_) { let from = app.find.origin; app.docs[now].stand(from); return }
+    if !app.docs[now].vim.writing && app.find.current(app.docs[now].buf) is .Some(_) { let (p, _) = app.docs[now].buf.selection(); app.docs[now].stand(p) }
+}

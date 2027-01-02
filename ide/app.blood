@@ -62,6 +62,10 @@ pub enum Msg {
     Point { frame: Frame, x: f32, y: f32 }
     Rest
     Away
+    /// Shows the code from afar at its right, or stops showing it.
+    Map { area: Area }
+    /// The keys of Vim, or the ones of always.
+    Vim
     /// Turns the errors that show while writing on or off.
     Live
     /// Tells about what is at the cursor.
@@ -88,6 +92,8 @@ pub enum Msg {
     /// To one of the lines that stay at the top of a half.
     Head { which: u64, area: Area }
     Drag { x: f32, y: f32, area: Area }
+    /// A press on the code seen from afar, or what comes after it.
+    Afar { what: Afar, y: f32, area: Area }
     Release
     Scroll { dx: f32, dy: f32, area: Area }
     /// Everything bigger, or smaller, by so many steps. And as it usually is.
@@ -311,6 +317,11 @@ pub struct App {
     tidying: Tidying = .Mine
     /// Whether what is written saves itself, and when to look whether there is something to save.
     saves: bool = true
+    /// Whether the code is seen from afar too, and where that is taken from while it is dragged.
+    maps: bool = true
+    /// The keys of Vim, if they are on.
+    modal: Modal = Modal {}
+    towed: Option<f32> = .None
     stirs: Option<u64> = .None
     /// The menu that is open.
     rolled: Option<Rolled> = .None
@@ -813,6 +824,7 @@ fn look_again(mut app: App) {
     app.docs[app.active].rest()
     app.docs[app.active].prime()
     if app.split is .Some(s) { app.docs[s.other].prime() }
+    if app.modal.on { app.settle_vim() }
     app.docs[app.active].match_up()
     app.find.update(app.docs[app.active])
 }
@@ -1133,6 +1145,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .Away => ()
         .Noted => { app.notice = "" }
+        .Map { area } => { app.show_map(!app.maps, area) }
+        .Vim => app.set_vim(!app.modal.on)
         .Live => {
             app.notice = ""
             // One that could not go on is tried again; one that works is turned off.
@@ -1262,8 +1276,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if app.docs[now].buf.caret_count() > 1 { app.docs[now].buf.stretch(p) } else { app.docs[now].buf.place(p, true) }
             app.docs[now].reveal(area)
         }
+        .Afar { what, y, area } => { if open { on_afar(mut app, what, y, area) } }
         .Release => {
-            app.dragging = false
+            app.let_go()
             if open { app.docs[now].buf.gather() }
         }
         .Scroll { dx, dy, area } => {
@@ -1280,6 +1295,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         }
         .Do { cmd, area } => {
             if !open { return }
+            // With the keys of Vim, some are of theirs.
+            if app.modal.on && app.vim_command(cmd, area, mut cmds) { return look_again(mut app) }
             let listed = app.docs[now].menu is .Some(_)
             let quiet = !app.docs[now].buf.has_selection() && app.docs[now].buf.caret_count() == 1 && app.card is .None
             if !app.docs[now].menu_key(cmd) {
@@ -1301,6 +1318,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Type { text, area } => {
             if !open { return }
             app.notice = ""
+            if app.modal.on && !app.docs[now].vim.writing { app.vim_press(text, area, mut cmds); return look_again(mut app) }
             app.docs[now].type_text(text)
             app.docs[now].reveal(area)
             offer(mut app, false)
@@ -1308,7 +1326,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Typing(on) => {
             app.typing = on
             if on { app.deck.last = false }
-            if !on { app.dragging = false }
+            if !on { app.let_go() }
         }
         .OutScroll { top, follow } => {
             app.out_top = top
@@ -1380,7 +1398,9 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .JumpGo { row, area } => {
             if row is .Some(i) { if std.mem.take(mut app.jump) is .Some(j) { j.pick = i; app.jump = .Some(move j) } }
             let deed: Option<Deed> = if app.jump is .Some(j) && j.pick < j.goals.len() { j.goals[j.pick].deed } else { .None }
+            let then: Option<Deed> = if app.jump is .Some(j) && j.pick < j.goals.len() { j.goals[j.pick].then } else { .None }
             if deed is .Some(d) { do_deed(mut app, d, area, mut cmds) } else { finish_jump(mut app, area, mut cmds) }
+            if then is .Some(d) { do_deed(mut app, d, area, mut cmds) }
         }
         .JumpClose => close_jump(mut app)
         .JumpTick => list_paths(mut app)
@@ -1420,7 +1440,10 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .HitScroll(top) => { app.hits_top = top }
         .Panel { hits } => app.show_below(hits && app.search is .Some(_))
         .TurnSweep => turn_sweep(mut app)
-        .FindClose => { app.find.open = false }
+        .FindClose => {
+            app.find.open = false
+            if open && app.modal.on { app.left_finder() }
+        }
         .FindWhat { change, area } => {
             let before = app.find.what.value.clone()
             let _ = app.find.what.apply_change(change)
@@ -1452,6 +1475,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if !marked && extension(app.docs[now].path) == "blood" { if app.docs[now].line_under(at) is .Some(line) { app.docs[now].buf.toggle_stop(line) } }
         }
         .FindStep { down, area } => {
+            if open && app.find.open && app.modal.slash is .Some(up) { app.found_slash(up == down, area); focus_editor(mut app, mut cmds); return look_again(mut app) }
             app.find.swapped = .None
             if app.find.everywhere || app.of_name() {
                 app.step_found(down, area)
@@ -1582,7 +1606,8 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
 /// What a half that is `w` wide has for its code.
 fn App.area_of(app: App, right: bool, w: f32, h: f32, letter: f32) -> Area {
     let margin = if app.docs.is_empty() { 0.0 } else { gutter_width(app.docs[app.shown(right)].buf.lines.len(), letter) }
-    Area { w: w - margin, h, cell: letter, line: line_of(app.letter), size: app.letter, right }
+    let afar = app.afar_width(w - margin)
+    Area { w: w - margin - afar, h, cell: letter, line: line_of(app.letter), size: app.letter, right, afar }
 }
 
 /// The document of a half, in `w` of width. `typed` is the width of the code where the writing is.
@@ -1600,7 +1625,9 @@ fn draw_half(app: App, mut v: ui.View<Msg>, right: bool, w: f32, area: Area, typ
     draw_doc(mut v, app.shade, app.docs[i], app.eye(right), if i == app.active { app.find } else { nothing }, card, w, area, Mode {
         typing: app.typing && app.focused && !aside
         dragging: app.dragging && !aside
+        afar: app.towed is .Some(_) && !aside
         blocked: app.busy()
+        orders: app.modal.on && !app.docs[i].vim.writing
         over, parted: app.split is .Some(_), theirs: if aside { .Some(typed) } else { .None }
     }, signs, app.lang)
 }
