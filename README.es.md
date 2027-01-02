@@ -218,7 +218,7 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   los textos. Antes de tocar nada, Blood lee el proyecto como quedaría: si el nombre nuevo ya es otra cosa
   ahí, o algo quedaría mal, no se cambia nada y Fleam dice por qué. También se puede cambiar lo que lleva
   dentro una estructura o un caso de un enum, y Mayús+F12 encuentra dónde se usa. Para eso hay que preguntarle
-  más a Blood: en un proyecto tan grande como Fleam tarda hasta un minuto.
+  más a Blood: en un proyecto tan grande como Fleam tarda unos diez segundos.
 - Ctrl+Mayús+R saca lo seleccionado a una función aparte, debajo de la que lo tenía: instrucciones enteras, o
   un valor en mitad de una. Fleam averigua qué hay que darle, qué devuelve, qué necesita y cómo puede fallar,
   y deja la llamada en su sitio. Solo lo hace si Blood no encuentra nada mal en el resultado; si no se puede, o
@@ -279,6 +279,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Todo lo de la ventana puede ser del 80 al 300 % de su tamaño de siempre: los menús, los archivos, los paneles
   y el código. Si lo que pides no cabe, llega hasta donde puede, lo dice abajo, y crece cuando agrandas la
   ventana.
+- A la derecha del código hay un dibujo pequeño del archivo entero, con lo que tienes a la vista marcado. Haz clic en él para
+  ir a un sitio, o arrástralo. La tira de al lado tiene una marca por cada error, cada resultado de lo que buscas, cada cambio
+  desde el último commit y cada sitio donde acaba de escribir el asistente. Donde el código es estrecho, le deja su sitio. Se
+  quita en los ajustes.
 - «Partir», encima del código, lo enseña en dos mitades, cada una con sus pestañas. El mismo archivo puede
   estar en las dos, en dos sitios: lo que escribes en una se ve en la otra. Arrastra la línea que hay entre
   ellas para darle más sitio a una.
@@ -287,6 +291,29 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   los archivos del propio git, sin arrancarlo, así que da igual si está instalado.
 - Cada prueba tiene un triángulo en el margen, y un clic ejecuta esa sola. Se pone verde o rojo según salga
   la prueba, también con F8, hasta que cambies el código.
+
+### Las teclas de Vim
+
+Si las tienes en las manos, actívalas en los ajustes, o con «Teclas de Vim» en la lista de Ctrl+Mayús+P. Hasta entonces están
+apagadas. La barra de abajo dice si estás en `NORMAL`, `INSERTAR` o `VISUAL`, y lo que llevas pulsado de una orden que aún no está
+completa.
+
+- **Para escribir:** `i` `a` `I` `A` `o` `O`, y Esc para dejarlo.
+- **Para moverte:** `h` `j` `k` `l`, `w` `b` `e` `W` `B` `E`, `0` `^` `$`, `gg` `G`, `{` `}`, `%`, `H` `M` `L`, y `f` `t` `F` `T` con
+  `;` y `,`. Con un número delante, tantas veces.
+- **Para cambiar:** `d` `c` `y` `>` `<` `=` `gu` `gU` `g~` con cualquiera de esas, dos veces para la línea, o con lo que hay dentro o
+  alrededor de algo: `iw`, `ap`, `i(`, `a{`, `i"`. También `x` `s` `D` `C` `r` `~` `J` `p` `P`, `.` para repetirlo, `u` para
+  deshacer y Ctrl+R para rehacer.
+- **Para seleccionar:** `v` y `V`. Lo que seleccionas con el ratón también cuenta.
+- **Para guardar lo que se coge:** `"a` y las demás letras. Todo lo que se copia va al portapapeles del sistema, y `"+p` lo trae.
+- **Para buscar:** `/`, `?`, `n`, `N`, `*` y `#`, con el buscador de Fleam.
+- **Tras los dos puntos:** `:w`, `:q`, `:wq`, `:x`, `:wa`, `:qa`, `:120` para ir a una línea, y `:%s`, que abre Buscar y reemplazar.
+- **De Fleam:** `gd` va a donde se define el nombre, `gr` dice dónde se usa, `K` cuenta qué es, `gt` y `gT` recorren las pestañas, y
+  `za` `zo` `zc` `zR` `zM` pliegan y despliegan.
+
+Ctrl+D y Ctrl+U bajan y suben la mitad de lo que hay a la vista, en un Mac también con Ctrl. Las demás teclas con Ctrl son las
+de Fleam. No hay macros, ni marcas, ni selección por columnas, ni reemplazar con `:s`. Se han comparado con las de Vim 9.1 en
+miles de órdenes hechas al azar.
 
 ### El terminal, y git
 

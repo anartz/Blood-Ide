@@ -216,7 +216,7 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   texts. Before touching anything, Blood reads the project as it would be left: if the new name is
   already something else there, or something would be wrong, nothing changes and Fleam says why. What a
   structure or a case of an enum has inside can be changed too, and Shift+F12 finds where it is used. Blood
-  is asked more for that: in a project as big as Fleam it takes up to a minute.
+  is asked more for that: in a project as big as Fleam it takes some ten seconds.
 - Ctrl+Shift+R takes what is selected out to a function of its own, under the one it was in: whole statements,
   or a value in the middle of one. Fleam finds out what it has to be given, what it gives back, what it needs
   and how it can fail, and leaves the call in its place. It is only done if Blood finds nothing wrong with the
@@ -274,6 +274,10 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Everything in the window can be from 80 to 300 % of its usual size: the menus, the files, the panels and the
   code. If what you ask for does not fit, it goes as far as it can, says so below, and grows when you make the
   window bigger.
+- At the right of the code there is a small drawing of the whole file, with what is in view marked on it. Click it to go
+  somewhere, or drag it. The strip beside it has a mark for each error, each match of what you look for, each change since the
+  last commit and each place where the assistant has just written. Where the code is narrow, it leaves its place to it. The
+  settings take it away.
 - “Split”, over the code, shows it in two halves, each with its own tabs. The same file can be in both, at
   two places: what you write in one shows in the other. Drag the line between them to give one more room.
 - In a folder that git keeps, a mark by the number of a line says that it has changed since the last commit.
@@ -281,6 +285,29 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   this from git's own files, without starting git, so it does not matter whether it is installed.
 - Each test has a triangle in the margin, and a click runs that one alone. It turns green or red as the test
   comes out, also with F8, until you change the code.
+
+### The keys of Vim
+
+If you have them in your hands, turn them on in the settings, or with “The keys of Vim” in the list of Ctrl+Shift+P. Until
+then they are off. The bar at the bottom says whether you are in `NORMAL`, `INSERT` or `VISUAL`, and what you have pressed of an
+order that is not whole yet.
+
+- **To write:** `i` `a` `I` `A` `o` `O`, and Esc to stop.
+- **To move:** `h` `j` `k` `l`, `w` `b` `e` `W` `B` `E`, `0` `^` `$`, `gg` `G`, `{` `}`, `%`, `H` `M` `L`, and `f` `t` `F` `T` with
+  `;` and `,`. With a number before, that many times.
+- **To change:** `d` `c` `y` `>` `<` `=` `gu` `gU` `g~` with any of those, twice for the line, or with what is inside or around
+  something: `iw`, `ap`, `i(`, `a{`, `i"`. Also `x` `s` `D` `C` `r` `~` `J` `p` `P`, `.` to do it again, `u` to undo and
+  Ctrl+R to redo.
+- **To select:** `v` and `V`. What you select with the mouse counts too.
+- **To keep what is taken:** `"a` and the other letters. All that is copied goes to the clipboard of the system, and `"+p` brings it.
+- **To look for something:** `/`, `?`, `n`, `N`, `*` and `#`, with Fleam's own find.
+- **After the colon:** `:w`, `:q`, `:wq`, `:x`, `:wa`, `:qa`, `:120` to go to a line, and `:%s`, which opens Find and replace.
+- **Of Fleam:** `gd` goes to where the name is defined, `gr` says where it is used, `K` tells about it, `gt` and `gT` go through the
+  tabs, and `za` `zo` `zc` `zR` `zM` fold and unfold.
+
+Ctrl+D and Ctrl+U go down and up half of what is in view, with Ctrl on a Mac too. The other keys with Ctrl are those of Fleam.
+There are no macros, no marks, no selecting in columns and no replacing with `:s`. They have been compared with those of Vim
+9.1 over thousands of orders made up at random.
 
 ### The terminal, and git
 
