@@ -182,7 +182,7 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | Alt y la letra subrayada de su nombre | Abrir un menú (en Windows y Linux) |
 | Ctrl+Q | Salir |
 
-Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca. No le hace falta ni el compilador ni que el código esté sin errores.
+Las cuatro que van a algún sitio abren la misma lista: `:`, `@` o `#` como primer carácter cambian lo que busca, y `*` es para las ramas de git. No le hace falta ni el compilador ni que el código esté sin errores.
 
 En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Alt+←. En Windows y Mac, Ctrl+O (⌘O) abre otra carpeta.
 
@@ -240,7 +240,11 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   el depurador. Se para en tus puntos de parada, cuando lo pones en pausa y donde iba a fallar. La
   columna de la izquierda enseña entonces las funciones en las que está y sus variables: haz clic en una
   función para ver por dónde iba, y en una variable con flecha para ver lo que lleva dentro. Deja el
-  ratón sobre una para leerla entera. Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
+  ratón sobre una para leerla entera.
+- Haz clic en el valor de una variable con el programa parado y escribe otro: el programa sigue con ese, y tu código se queda
+  como estaba. Se pueden cambiar números, `true` y `false`, los casos de un enum y textos de hasta 23 bytes, también dentro de
+  una estructura o de una lista. Un texto que está tal como se escribió en el código, no, y Fleam lo dice.
+- Dos ventanas pueden depurar a la vez el mismo proyecto, y lo que deja
   en esa carpeta una que se cortó se va al volver a abrir Fleam.
 - Un punto de parada puede pedir algo para parar: `total > 100`, `nombre == "Ana" && lista.len() == 3`, `x is .Some`. Se
   escribe con las variables de la función en la que está, y lo calcula Fleam, igual en todos los sistemas. Su número lleva
@@ -309,7 +313,11 @@ es y pulsa Intro, «Commit» o «Commit y push».
 - Un archivo con un conflicto solo va si lo marcas, y no mientras tenga dentro las dos versiones.
 - La primera vez, una rama se envía a `origin` o, si no lo hay, al primer sitio que conozca git. Si git pide un
   nombre o una contraseña, te lleva a donde se escribe, y la contraseña no se ve. Fleam no la guarda.
-- Para traer lo que han enviado otros, cambiar de rama o cualquier otra cosa, está el terminal.
+- La rama en la que estás sale abajo, en la ventana. Haz clic en ella, o en la que hay encima de la lista, o elige «Ir a otra
+  rama…» en Ver: ahí están todas, las tuyas y las que solo tienen los demás, con lo que se dijo de su último commit. Escribe
+  un nombre que no haya para crear una desde donde estás. Antes se guardan tus archivos, y lo que no está en ningún commit va
+  contigo; si se fuera a perder, git no cambia y dice por qué. Igual que un commit, puede ejecutar lo que la carpeta le pida a git.
+- Para traer lo que han enviado otros, o cualquier otra cosa, está el terminal.
 
 ### Con un asistente
 
@@ -369,7 +377,7 @@ salen donde se escribe, para repasarlas y corregirlas, e Intro otra vez las env�
 
 - Ir a las definiciones de la biblioteca de Blood: el servidor de lenguaje de Blood no lo dice.
 - Conocer el tipo de cada expresión: donde no lo sabe, el autocompletado sugiere por nombre, desde la primera letra.
-- Depurar las pruebas o cambiar una variable.
+- Depurar las pruebas.
 - Enseñar en el depurador la variable de un `for` que recorre textos o estructuras: Blood aún no se la
   describe a los depuradores. Ni lo que hay dentro de un `Option` o un enum que se tiene a sí mismo dentro, o
   de un tipo de la biblioteca de Blood que Fleam no conoce. Ni, a veces, un texto que recibe una función pequeña, si es de
@@ -439,6 +447,7 @@ El código del IDE está en `ide/`:
 | `poised.blood` | Ver si se cumple cuando el programa llega ahí, y hacerlo seguir si no |
 | `weigh.blood` | Calcularlo con los valores del programa |
 | `insides.blood` | Lo que hay dentro de un `Option`, un `Result` o un enum, que Blood no describe a los depuradores |
+| `afresh.blood` | Darle otro valor a algo que tiene un programa parado |
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
 | `size.blood` | Cómo de grande es todo lo de la ventana |
@@ -467,6 +476,7 @@ El código del IDE está en `ide/`:
 | `shell.blood`, `shell_view.blood` | El terminal del panel de abajo |
 | `teletype.blood` | Lo que dice un programa que escribe en un terminal, y qué se ve de ello |
 | `changes.blood` | Lo que ha cambiado desde el último commit, hacer el commit y enviarlo |
+| `branches.blood` | Las ramas de git: en cuál está, ir a otra y crear una |
 | `lang.blood` | Español o inglés |
 | `main.blood` | Bucle principal y proceso en marcha |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | Lo que cada sistema hace a su manera |
