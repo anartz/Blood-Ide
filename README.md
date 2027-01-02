@@ -296,6 +296,8 @@ and press Enter, “Commit” or “Commit and push”.
 
 - It is the `git` that you have installed that does it, with your settings, and Fleam starts it only when you open
   that list. What git says shows in the output.
+- A folder can bring settings of its own that have git run programs. Looking at the list runs none of them. A commit,
+  or sending it, does, as in the terminal: do it only in folders that you trust.
 - What is ticked goes as it is on the disk, and Fleam saves your files first. At first everything is ticked or, if
   you had already told git what goes (`git add`), only that. What you leave out stays as it was.
 - A file with a conflict only goes if you tick it, and not while it has both versions in it.

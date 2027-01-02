@@ -464,3 +464,55 @@ test "changes: the list is asked for again when the disk may be another, and onl
         assert !c.tend(mut app, std.sys.Clock.now()) && app.slate.wake is .None
     }
 }
+
+/// How a program for what the files go through is taken away, from the setting `n` on.
+fn off(name: str, n: u64) -> str { "GIT_CONFIG_KEY_${n}=filter.${name}.clean|GIT_CONFIG_VALUE_${n}=|GIT_CONFIG_KEY_${n + 1}=filter.${name}.process|GIT_CONFIG_VALUE_${n + 1}=|GIT_CONFIG_KEY_${n + 2}=filter.${name}.required|GIT_CONFIG_VALUE_${n + 2}=false|" }
+
+test "changes: what the settings of a folder would have run is taken away, and nothing else" {
+    let none = "GIT_ALLOW_PROTOCOL=none|GIT_CONFIG_COUNT=0"
+    let lfs = "global\0filter.lfs.clean\ngit-lfs clean -- %f\0global\0filter.lfs.process\ngit-lfs filter-process\0"
+    for (said, want) in [
+        ("", none.clone()),
+        (lfs.clone(), none.clone()),
+        (lfs.replace("global", "local"), none.clone()),
+        ("${lfs}local\0filter.lfs.clean\nbad\0", "GIT_ALLOW_PROTOCOL=none|${off("lfs", 0)}GIT_CONFIG_COUNT=3"),
+        ("${lfs}local\0lfs.extension.x.clean\nbad\0", "GIT_ALLOW_PROTOCOL=none|${off("lfs", 0)}GIT_CONFIG_COUNT=3"),
+        ("local\0filter.a=b.c.clean\nbad\nworse\0worktree\0filter.d.process\nbad\0", "GIT_ALLOW_PROTOCOL=none|${off("a=b.c", 0)}${off("d", 3)}GIT_CONFIG_COUNT=6"),
+        // What puts a file on the disk is not used to look at it.
+        ("local\0filter.a.smudge\nbad\0local\0filter.clean\nbad\0local", none.clone()),
+    ] { assert std.text.join(harmless(std.bytes.of_str(said)), "|") == want }
+}
+
+test "changes: looking at what has changed runs nothing that came with the folder" {
+    if std.os.windows() { return }
+    provide { std.sys.Host, std.sys.ProcSys, std.os.Libc, pty.PtySys, ui.WindowHost, Windowless } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let (dir, sub, mark) = (in_it(t.path(), "one"), in_it(t.path(), "one/sub"), in_it(t.path(), "ran"))
+        for d in [dir.clone(), sub.clone()] {
+            std.sys.Fs.make_dir_all(d)?
+            if git(d, ["init", "-q"]) is .None { return }
+            for (key, value) in [("user.name", "somebody"), ("user.email", "somebody@example.org"), ("commit.gpgsign", "false"), ("filter.a=b.clean", "touch '${mark}'; cat")] { assert git(d, ["config", key.clone(), value.clone()]) is .Some(_) }
+        }
+        for d in [sub.clone(), dir.clone()] {
+            std.sys.write_text(join(d, "a.txt"), "a\n")?
+            assert git(d, ["add", "-A"]) is .Some(_) && git(d, ["commit", "-q", "-m", "x"]) is .Some(_)
+            std.sys.write_text(join(d, ".git/info/attributes"), "* filter=a=b\n")?
+            // As long as it was, so that git has to read it to know.
+            std.sys.write_text(join(d, "a.txt"), "b\n")?
+        }
+        assert !(std.sys.Fs.exists(mark)?)
+        let app = App { tree: Tree { root: dir.clone() } }
+        look_at_changes(mut app)
+        assert !(std.sys.Fs.exists(mark)?)
+        assert ticked(app.slate) == "+changed a.txt"
+        // A commit that is missing would be asked for with what the settings say.
+        let tree = (git(dir, ["rev-parse", "HEAD^{tree}"]) ?? "").trim().clone()
+        assert tree.len() == 40
+        std.sys.Fs.remove(join(dir, ".git/objects/${tree[0..2]}/${tree[2..40]}"))?
+        for (key, value) in [("core.repositoryformatversion", "1"), ("extensions.partialClone", "o"), ("remote.o.url", dir.clone()), ("remote.o.promisor", "true"), ("remote.o.uploadpack", "touch '${mark}'; false")] { assert git(dir, ["config", key.clone(), value.clone()]) is .Some(_) }
+        look_at_changes(mut app)
+        assert !(std.sys.Fs.exists(mark)?)
+        assert app.slate.standing is .Failed(_)
+    }
+}
