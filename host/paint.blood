@@ -29,6 +29,8 @@ const BLEND: u32 = 5
 
 /// The `pol` of what is no letter: its coverage is not taken through the letters' curve.
 const AS_IT_IS: u8 = 3
+/// What a tile with nothing in it is, before what it holds is mixed in.
+const NOTHING: u64 = 0x9E3779B97F4A7C15u64
 
 /// A letter placed on the window: where its coverage is in the atlas and where it goes, in pixels.
 @derive(Copy)
@@ -97,6 +99,8 @@ pub struct Canvas {
     priv order: Vec<u64>
     priv lists: Vec<Vec<u64>>
     priv hashes: Vec<u64>
+    /// Whether what a tile holds begins with something that hides what is under it.
+    priv whole: Vec<bool>
     priv shades: Vec<Shade>
     /// What the last frame held that this renderer does not draw: glass, glows, holes.
     skipped: u64
@@ -109,7 +113,7 @@ pub struct Damage { x0: u64, y0: u64, x1: u64, y1: u64, tiles: u64 }
 pub fn Damage.is_empty(d: Damage) -> bool { d.x1 <= d.x0 || d.y1 <= d.y0 }
 
 pub fn Canvas.new(w: u64, h: u64, scale: f32) -> Canvas {
-    let c = Canvas { w: 0, h: 0, scale: 1.0, px: [], tones: Tones.new(), seen: [], cols: 0, rows: 0, shapes: [], order: [], lists: [], hashes: [], shades: [], skipped: 0 }
+    let c = Canvas { w: 0, h: 0, scale: 1.0, px: [], tones: Tones.new(), seen: [], cols: 0, rows: 0, shapes: [], order: [], lists: [], hashes: [], whole: [], shades: [], skipped: 0 }
     c.resize(w, h, scale)
     c
 }
@@ -127,6 +131,7 @@ pub fn Canvas.resize(mut c: Canvas, w: u64, h: u64, scale: f32) {
     c.rows = (h1 + TILE - 1) / TILE
     c.seen = Vec.filled<u64>(c.cols * c.rows, 0u64)
     c.hashes = Vec.filled<u64>(c.cols * c.rows, 0u64)
+    c.whole = Vec.filled<bool>(c.cols * c.rows, false)
     let need = c.cols * c.rows
     if c.lists.len() < need {
         c.lists.reserve(need - c.lists.len())
@@ -175,7 +180,45 @@ fn past_at(pt: f32, scale: f32, lo: i64, hi: i64) -> i64 {
     p
 }
 
-fn shape_of(q: ui.engine.QuadInst, c: Canvas) -> Shape {
+/// Whether what there is between two places, which are the middles of its first pixel and of its last one, is inside of a
+/// rectangle: further than `slim` from its sides, and nowhere near its round corners.
+fn within(c: [f32; 4], rad: f32, slim: f32, from: (f32, f32), to: (f32, f32)) -> bool {
+    let (left, top, right, low) = (from.0 - c[0], from.1 - c[1], c[0] + c[2] - to.0, c[1] + c[3] - to.1)
+    if !(left >= slim && top >= slim && right >= slim && low >= slim) { return false }
+    rad <= 0.01 || (left >= rad && right >= rad) || (top >= rad && low >= rad)
+}
+
+/// Whether a clip with round corners does to the pixels of a rectangle the same as a square one: none of them is near a
+/// corner, and where it ends it ends between two pixels.
+fn squarely(cr: ui.engine.ClipRect, r: [f32; 4], scale: f32, w: i64, h: i64) -> bool {
+    let c = std.simd.f32x4.to_array(cr.rect)
+    let rad = most(std.simd.f32x4.to_array(cr.radii))
+    if !(c[2] > 0.0 && c[3] > 0.0 && c[2] < 1e9 && c[3] < 1e9 && rad < 1e9) { return false }
+    let left = first_at(std.f32.max(r[0], c[0]), scale, 0, w)
+    let top = first_at(std.f32.max(r[1], c[1]), scale, 0, h)
+    let right = past_at(std.f32.min(r[0] + r[2], c[0] + c[2]), scale, left, w)
+    let low = past_at(std.f32.min(r[1] + r[3], c[1] + c[3]), scale, top, h)
+    if right <= left || low <= top { return false }
+    within(c, rad, 0.4995 / std.f32.max(scale, 1.0), ((left.to_f32() + 0.5) / scale, (top.to_f32() + 0.5) / scale), ((right.to_f32() - 0.5) / scale, (low.to_f32() - 0.5) / scale))
+}
+
+/// Whether a shape leaves nothing to be seen of what is under it in the pixels x0..x1, y0..y1.
+fn hides(s: Shape, clips: [ui.engine.ClipRect], scale: f32, x0: u64, y0: u64, x1: u64, y1: u64) -> bool {
+    if s.x0 > x0.to_i64() || s.y0 > y0.to_i64() || s.x1 < x1.to_i64() || s.y1 < y1.to_i64() { return false }
+    let from = ((x0.to_f32() + 0.5) / scale, (y0.to_f32() + 0.5) / scale)
+    let to = ((x1.to_f32() - 0.5) / scale, (y1.to_f32() - 0.5) / scale)
+    let clipped = !(s.clip[0] == 0.0 && s.clip[1] == 0.0 && s.clip[2] == 0.0 && s.clip[3] == 0.0)
+    if s.flat { return within([s.x, s.y, s.w, s.h], 0.0, 0.0, from, to) && (!clipped || within(s.clip, 0.0, 0.0, from, to)) }
+    if !(s.fill[3] >= 1.0) || (s.kind == BLEND && !(s.ink[3] >= 1.0)) { return false }
+    let slim = 1.0 / std.f32.max(scale, 1.0)
+    if !within([s.x, s.y, s.w, s.h], most(s.rad), slim + std.f32.max(s.border[0], 0.0), from, to) { return false }
+    if (s.flags & BY_SLOT) == 0u32 { return !clipped || within(s.clip, 0.0, 0.0, from, to) }
+    let fence = clips[(s.flags >> 16).to_u64()]
+    let pen = std.simd.f32x4.to_array(fence.rect)
+    (pen[0] == 0.0 && pen[1] == 0.0 && pen[2] == 0.0 && pen[3] == 0.0) || within(pen, most(std.simd.f32x4.to_array(fence.radii)), slim, from, to)
+}
+
+fn shape_of(q: ui.engine.QuadInst, c: Canvas, clips: [ui.engine.ClipRect]) -> Shape {
     let r = std.simd.f32x4.to_array(q.rect)
     let clip = std.simd.f32x4.to_array(q.clip)
     let rad = four(q.radii)
@@ -193,7 +236,10 @@ fn shape_of(q: ui.engine.QuadInst, c: Canvas) -> Shape {
     let y1 = past_at(r[1] + r[3] + pad, c.scale, y0, h)
     let square = most(rad) <= 0.01
     let bordered = border[0] > 0.01 && ink[3] > 0.001
-    let flat = q.kind == 0u32 && square && !bordered && !has_shadow && fill[3] >= 1.0 && (q.flags & BY_SLOT) == 0u32
+    let pane = q.kind == 0u32 && square && !bordered && !has_shadow && fill[3] >= 1.0
+    let by_slot = (q.flags & BY_SLOT) != 0u32
+    let flat = pane && (!by_slot || squarely(clips[(q.flags >> 16).to_u64()], r, c.scale, w, h))
+    if flat && by_slot { clip = std.simd.f32x4.to_array(clips[(q.flags >> 16).to_u64()].rect) }
     let s = Shape { x: r[0], y: r[1], w: r[2], h: r[3], kind: q.kind, flags: q.flags, clip, rad, border, fill, ink, shadow, x0, y0, x1, y1, flat, pixel: 0u32 }
     if flat { s.pixel = c.tones.pixel(fill[0], fill[1], fill[2]) }
     s
@@ -518,7 +564,7 @@ fn shade_for(mut shades: Vec<Shade>, r: Run) -> u64 {
 /// Where in `sh.pixels` the 256 pixels over the background `ground` begin, worked out if new.
 fn ground_for(mut sh: Shade, tones: Tones, r: Run, ground: u32) -> u64 {
     for i in 0..sh.grounds.len() { if sh.grounds[i] == ground { return i * 256 } }
-    if sh.grounds.len() >= 8 {
+    if sh.grounds.len() >= 32 {
         sh.grounds.clear()
         sh.pixels.clear()
     }
@@ -665,7 +711,8 @@ pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engin
     let tiles = c.cols * c.rows
     for t in 0..tiles {
         c.lists[t].clear()
-        c.hashes[t] = 0x9E3779B97F4A7C15u64
+        c.hashes[t] = NOTHING
+        c.whole[t] = false
     }
     // The backing the Mac keeps behind a sidebar: here a plain rectangle under everything.
     if std.f32.is_finite(sidebar_w) && sidebar_w > 0.0 {
@@ -686,7 +733,7 @@ pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engin
         let place = std.simd.f32x4.to_array(q.rect)
         if !std.f32.is_finite(place[0]) || !std.f32.is_finite(place[1]) || !std.f32.is_finite(place[2]) || !std.f32.is_finite(place[3]) { c.skipped += 1; continue }
         let at = c.shapes.len()
-        let s = shape_of(q, c)
+        let s = shape_of(q, c, clips)
         c.shapes.push(s)
         let layer: u64 = if (q.flags & OVERLAY) != 0u32 { 1 } else { 0 }
         c.order.push((layer << 48) | (((q.flags >> 8) & 255u32).to_u64() << 40) | at)
@@ -724,6 +771,12 @@ pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engin
         for ty in ty0..ty1 + 1 {
             for tx in tx0..tx1 + 1 {
                 let t = ty * c.cols + tx
+                // What is under something that leaves none of it to be seen is not drawn, nor does it matter that it changes.
+                if !is_run && hides(c.shapes[at], clips, c.scale, tx * TILE, ty * TILE, std.num.min<u64>(tx * TILE + TILE, c.w), std.num.min<u64>(ty * TILE + TILE, c.h)) {
+                    c.lists[t].clear()
+                    c.hashes[t] = NOTHING
+                    c.whole[t] = true
+                }
                 c.lists[t].push(item)
                 c.hashes[t] = mix(c.hashes[t], hash)
             }
@@ -740,7 +793,7 @@ pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engin
             let x1 = std.num.min<u64>(x0 + TILE, c.w)
             let y1 = std.num.min<u64>(y0 + TILE, c.h)
             // The opaque backing a window keeps behind its content: sRGB 22, 22, 24.
-            for y in y0..y1 {
+            for y in y0..if c.whole[t] { y0 } else { y1 } {
                 let row = c.px.items.slice_mut(y * c.w + x0, y * c.w + x1)
                 std.slice.fill<u32>(mut row, 0xff161618u32)
             }
