@@ -175,6 +175,8 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | Ctrl+J | Open the terminal, or go to it; again, back to the code |
 | Ctrl+Shift+G | What has changed since the last commit, to commit and push it (⌃⇧G on a Mac) |
 | Ctrl+Shift+A | Open the assistant, or go to it |
+| Ctrl+Shift+Y | What each function of the file touches, and how it can fail |
+| Shift+F1 | The guide of Blood, with its examples |
 | Shift+Enter | One more line, while you write to the assistant |
 | Ctrl+Shift+M | Speak to the assistant |
 | Ctrl+, | Settings |
@@ -271,9 +273,15 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
 - Under the files are the vital signs of the project, in four boxes: errors, tests, changes since the last commit, and what is
   left to do (TODO and FIXME). Press one to go there. What is not known yet says how to know it, and a 0 is only said once it has
   been checked. They fold with a press on their name, and Fleam remembers it.
+- Go to an error, with F4, from its box or from the output, and a card tells you more than the compiler’s line: why that happens
+  and how it is put right, from Blood’s own table of errors. Its link asks your assistant about it.
+- “View”, “Contracts”, or Ctrl+Shift+Y, says in plain words what each function of the file touches outside the program, how it can
+  fail, what it asks for and what it promises. It is read from the first lines of each, as you write them: nothing is run.
+- “Help”, “Guide and examples”, or Shift+F1, has eight short lessons of the language, all the keys, and Blood’s own guide. And five
+  small programs that open as a project of yours: a greeting, a number to guess, notes, a bill to share and a web page.
 - The window has three styles. Forest, in which it opens, is green, with each part in a card of its own and a column of icons at
-  the left: find in the folder, the changes, the terminal, the assistant, the style and the settings. Legacy is how Fleam
-  looked before, dark, and Light is for when there is a lot of light. The icon of the style goes
+  the left: find in the folder, the changes, the terminal, the assistant, the contracts, the guide, the style and the
+  settings. Legacy is how Fleam looked before, dark, and Light is for when there is a lot of light. The icon of the style goes
   from one to the next: in Forest it is in the column, and in the others “Style”, at the top right.
 - The settings (Ctrl+,) have the style, or that of the system, the size of everything in the
   window, the letter of the code, the language, whether errors and suggestions show by themselves, and what is

@@ -121,7 +121,7 @@ pub enum Msg {
     Seam { share: f32 }
     OutScroll { top: u64, follow: bool }
     /// A press on a line of the output, that many cells after the byte the row begins with.
-    OutPick { line: u64, from: u64 = 0, cell: u64 = 0 }
+    OutPick { line: u64, from: u64 = 0, cell: u64 = 0, area: Option<Area> = .None }
     OutCopy
     Window(bool)
     Quit
@@ -170,6 +170,8 @@ pub enum Msg {
     Panel { hits: bool }
     /// Something about the assistant.
     Aid(Helper)
+    /// What the column on the right shows in place of the assistant.
+    Leaf(Turning)
     /// Something about the menus.
     Roll(Unroll)
     /// The settings: opening them and choosing in them.
@@ -250,6 +252,17 @@ pub struct App {
     host: u64 = 0
     /// The names that can be suggested while writing.
     index: Index = Index {}
+    /// Blood's own table of what its errors mean.
+    cures: str = ""
+    /// What is in the column on the right instead of the assistant, from where on, and what it tells of the open file.
+    leaf: Option<Leaf> = .None
+    leaf_top: f32 = 0.0
+    /// The page of the guide that is open and what it says, and the pages of Blood's own, with where they are.
+    sheet: Sheet = .Contents
+    book: Parley = Parley {}
+    guide_at: Option<str> = .None
+    topics: Vec<(str, str)> = []
+    pledged: Pledged = Pledged {}
     find: Find = Find {}
     naming: Option<Naming> = .None
     doomed: Option<Doomed> = .None
@@ -415,6 +428,8 @@ pub fn open_folder(mut app: App, path: str) needs { std.sys.Fs, std.sys.Env, std
 /// Learns the names to suggest: those of Blood's library and those of the folder.
 pub fn learn(mut app: App) needs { Native, std.sys.Fs, std.sys.Env, std.sys.Clock } {
     if lib_listing() is .Some(text) { app.index.load_lib(text) }
+    if beside_blood("share/skill/references/errors.md") is .Some(text) { app.cures = move text }
+    if place_beside_blood("share/guide/topics.tsv") is .Some(path) { app.guide_at = parent(path) }
     app.index.read_folder(app.tree.root)
 }
 
@@ -583,12 +598,19 @@ fn ask_about(mut app: App, at: Pos, hover: bool, area: Area) -> bool {
     true
 }
 
-/// Shows the card of a place: what its error says, and what the server answers later. Past the end
-/// of the line there is the text of the error, which may have been cut.
+/// Shows the card of a place: what its error says, and what the server answers later.
 fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
+    show_flaws(mut app, line, col, area)
+    if col is .Some(c) { let _ = ask_about(mut app, Pos { line, col: c }, true, area) }
+}
+
+/// Shows the card of a place with what is marked there. Past the end
+/// of the line there is the text of the error, which may have been cut.
+fn show_flaws(mut app: App, line: u64, col: Option<u64>, area: Area) {
     let i = app.shown(area.right)
     let text = app.docs[i].buf.lines[line].clone()
     let card = Card { line, from: text.len(), to: text.len(), right: area.right }
+    let errors: Vec<str> = []
     if col is .Some(c) && word_at(text, c) is .Some((from, to)) { card.from = from; card.to = to }
     for f in app.docs[i].buf.flags {
         if f.line != line { continue }
@@ -598,9 +620,10 @@ fn look_at(mut app: App, line: u64, col: Option<u64>, area: Area) {
             if word_at(text, c) is .None { card.from = from; card.to = to }
         }
         add_wrapped(mut card.lines, f.text, if f.advice { .Advice } else { .Error }, card_cols(area))
+        if !f.advice { errors.push(f.text.clone()) }
     }
+    app.add_remedies(mut card, errors, card_cols(area))
     app.card = if card.lines.is_empty() { .None } else { .Some(move card) }
-    if col is .Some(c) { let _ = ask_about(mut app, Pos { line, col: c }, true, area) }
 }
 
 /// Asks where the name at the cursor is defined.
@@ -836,6 +859,7 @@ pub fn command_over(mut app: App) needs { std.sys.Fs } {
 fn look_again(mut app: App) {
     if app.docs.is_empty() { return }
     app.docs[app.active].buf.open_up()
+    app.read_pledges()
     app.docs[app.active].rest()
     app.docs[app.active].prime()
     if app.split is .Some(s) { app.docs[s.other].prime() }
@@ -1130,17 +1154,21 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
     // After clicking a button you keep typing where you were.
     // Taking away what had it, the terminal or the changes, is one of those.
     let hides = msg is .Panel { .. } && (app.deck.shown || app.slate.shown)
-    let resume = hides || msg is .Save | .SaveAll | .Style | .Vital { .. } | .Vitals | .Roll(.Close) | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Lift(_) | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
+    let resume = hides || msg is .Save | .SaveAll | .Style | .Vital { .. } | .Vitals | .Roll(.Close) | .Split | .Whole | .Half(_) | .Across | .Seam { .. } | .Lift(_) | .Bug(.Debug) | .Bug(.Drive(_)) | .Bug(.CallPick(_)) | .Start(_) | .Stop | .Close { .. } | .CloseActive | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose | .Leaf(.Toggle(_) | .Close)
     // Or in the terminal, if that is where it was, unless it is something that is done in the code.
-    let back = msg is .Save | .SaveAll | .Style | .Vitals | .Roll(.Close) | .Stop | .Seam { .. } | .Lift(_) | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose
+    let back = msg is .Save | .SaveAll | .Style | .Vitals | .Roll(.Close) | .Stop | .Seam { .. } | .Lift(_) | .OutCopy | .Reply(_) | .NameCancel | .JumpClose | .Tune(.Close) | .Erase(_) | .FindClose | .Leaf(.Toggle(_) | .Close)
     // Looking at what the program has is not doing something else.
-    let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_)) | .Aid(.Scroll { .. })
+    let looking = msg is .Bug(.VarOver { .. }) | .Bug(.TipRest) | .Bug(.VarScroll(_)) | .Bug(.CallScroll(_)) | .Aid(.Scroll { .. }) | .Leaf(.Scroll(_)) | .Leaf(.Read(.Scroll { .. }))
     // The suggestions only stay while the writing goes on. The mouse going by does not end it.
     if open && !looking && !(msg is .Do { .. } | .Type { .. } | .Point { .. } | .Rest | .Away | .Scroll { .. } | .Seam { .. } | .OutScroll { .. } | .HitScroll(_) | .SearchTick | .Window(_)) { app.docs[now].menu = .None }
     // On a card that does something, the click is for it, and not for the text that it covers.
     let asks = msg is .When { .. }
-    let used = msg is .Press { x, y, area, .. } && click_card(mut app, x, y, area)
-    if !looking && !used && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
+    let pressed: Option<str> = if msg is .Press { x, y, area, .. } { click_card(mut app, x, y, area) } else { .None }
+    let used = pressed is .Some(_)
+    if pressed is .Some(q) && !q.is_empty() { ask_about_error(mut app, q, mut cmds); return }
+    // The keyboard goes to the code after going to an error, and that is not doing something else.
+    let settles = msg is .Typing(_) && app.card is .Some(c) && c.stays
+    if !looking && !used && !settles && !(msg is .Point { .. } | .Rest | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { forget_card(mut app) }
     // The answer may take a while: nobody is taken elsewhere after going on to something else.
     if !looking && !(msg is .Point { .. } | .Rest | .Away | .Release | .Seam { .. } | .Scroll { .. } | .Window(_) | .SearchTick | .OutScroll { .. } | .HitScroll(_)) { app.seeking = .None; app.find.eager = .None }
     match move msg {
@@ -1165,7 +1193,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         .Map { area } => { app.show_map(!app.maps, area) }
         .Creed => open_creed(mut app, mut cmds)
         .Style => app.restyle()
-        .Vital { which, area } => { let _ = go_to_vital(mut app, which, area) }
+        .Vital { which, area } => { if go_to_vital(mut app, which, area) && which is .Errors | .Tests { tell_flaw(mut app, area) } }
         .Vitals => app.vitals = !app.vitals
         .Vim => app.set_vim(!app.modal.on)
         .Live => {
@@ -1182,6 +1210,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             let col = if word_at(line, at.col) is .None && at.col > 0 && word_at(line, at.col - 1) is .Some(_) { at.col - 1 } else { at.col }
             app.over = .Some(Over { told: true })
             look_at(mut app, at.line, if col < line.len() { .Some(col) } else { .None }, Area { right: app.right(), ..area })
+            // It can be pressed, and the pointer has to get there.
+            if app.card is .Some(c) && !c.query.is_empty() { app.card = .Some(Card { stays: true, ..c.clone() }) }
         }
         .Define { area } => { if open { define(mut app, area) } }
         .Uses => { look_for_uses(mut app) }
@@ -1271,6 +1301,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if asks { ask_when(mut app, line, mut cmds) } else { app.docs[now].buf.toggle_stop(line) }
         }
         .Press { x, y, clicks, extend, more, area } => {
+            app.book.loosen()
             if used { return look_again(mut app) }
             if open && !more && !extend && app.docs[now].click_fold(x, y, area) {
                 app.typing = true
@@ -1315,6 +1346,8 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.want(WHOLE)
         }
         .Do { cmd, area } => {
+            // What is selected of the guide is copied as what is selected of the code: it is the last thing that was chosen.
+            if cmd is .Copy { if app.copy_book() { return } }
             if !open { return }
             // With the keys of Vim, some are of theirs.
             if app.modal.on && app.vim_command(cmd, area, mut cmds) { return look_again(mut app) }
@@ -1353,7 +1386,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.out_top = top
             app.out_follow = follow
         }
-        .OutPick { line, from, cell } => {
+        .OutPick { line, from, cell, area } => {
             if line >= app.console.lines.len() { return }
             let text = app.console.lines[line]
             // The line may be another by now, and a shorter one.
@@ -1365,6 +1398,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             if open_file(mut app, normalize(path)) {
                 app.picked = app.docs[app.active].path.clone()
                 app.docs[app.active].jump(at.line - 1, at.col - 1)
+                if area is .Some(a) { tell_flaw(mut app, a) }
                 focus_editor(mut app, mut cmds)
             }
         }
@@ -1480,7 +1514,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
             app.find.swapped = .None
             if app.find.everywhere { search_folder(mut app, true) } else if open { app.find.seek(mut app.docs[now], app.find.origin, area) }
         }
-        .Flaw { down, area } => { if go_to_flaw(mut app, down, area) { focus_editor(mut app, mut cmds) } }
+        .Flaw { down, area } => { if go_to_flaw(mut app, down, area) { focus_editor(mut app, mut cmds); tell_flaw(mut app, area) } }
         .PastStep { down, area } => { if go_to_past(mut app, down, area) { focus_editor(mut app, mut cmds) } }
         .PastBack => { if put_past_here(mut app) { focus_editor(mut app, mut cmds) } }
         .PastAt { y, area } => {
@@ -1511,6 +1545,7 @@ pub fn update(mut app: App, move msg: Msg, mut cmds: ui.Cmds<Msg>) needs { ui.Wi
         // A click on a value that can be changed asks for the new one.
         .Bug(what) => if !(what is .VarPick(row) && ask_value(mut app, row, mut cmds)) { on_bug(mut app, move what) }
         .Aid(what) => on_helper(mut app, move what, mut cmds)
+        .Leaf(what) => on_leaf(mut app, move what, mut cmds)
         .Shell(tap) => app.tapped(move tap, mut cmds)
         .Git(deal) => app.dealt(move deal, mut cmds)
         .Lift(h) => { app.below = std.f32.max(h, LEAST_BELOW) }
@@ -1610,7 +1645,7 @@ pub fn draw(app: App, mut v: ui.View<Msg>) {
                 }
                 if talk_w > 0.0 {
                     part_v(mut v, "d6", app.shade, w)
-                    draw_talk(app, mut v, talk_w, cell, area)
+                    if app.leaf is .Some(_) { draw_leaf(app, mut v, talk_w, cell, area) } else { draw_talk(app, mut v, talk_w, cell, area) }
                 }
             }
             part_h(mut v, "d5", app.shade)
@@ -1784,7 +1819,7 @@ fn draw_bar(app: App, mut v: ui.View<Msg>) {
         v.space()
         // Closed, what it is waiting for would not be seen. In the green style the three are in the column of icons, and this one is
         // here only when it waits.
-        let asks = !app.parley.open && app.parley.pleas.len() > 0
+        let asks = !app.talks() && app.parley.pleas.len() > 0
         if asks || !tall { push(mut v, "talk", if asks { l.say("The assistant asks", "El asistente pregunta") } else { l.say("Assistant", "Asistente") }, ui.kit.ButtonStyle { kind: if asks { .Primary } else { .Secondary }, size: .Sm }, app.shade, .Aid(.Toggle), tall) }
         if ample && !tall {
             push(mut v, "style", l.say("Style", "Estilo"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm, disabled: app.busy() }, app.shade, .Style, tall)
@@ -1892,7 +1927,8 @@ fn draw_name(mut v: ui.View<Msg>, hue: Shade, n: Naming, root: str, l: Lang) {
     }
     if n.act is .Project {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
-        v.text("where", l.say("A folder with that name, with a small program that works, in ${n.at}", "Una carpeta con ese nombre, con un programa pequeño que ya funciona, en ${n.at}"), st)
+        let what = if n.name.is_empty() { l.say("a small program that works", "un programa pequeño que ya funciona") } else { l.say("the example", "el ejemplo") }
+        v.text("where", l.say("A folder with that name, with ${what}, in ${n.at}", "Una carpeta con ese nombre, con ${what}, en ${n.at}"), st)
     }
     if n.act is .Copy {
         let st = label_style(mut v, hue, 0x8b8b95u32, 12.0)
@@ -2098,8 +2134,9 @@ fn draw_empty(app: App, mut v: ui.View<Msg>, h: f32) {
         v.row("ways", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
             let kind = ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }
             push(mut v, "new", l.say("New project", "Proyecto nuevo"), kind, hue, .Name(.Project))
+            if app.leaf != .Some(.Guide) { push(mut v, "guide", l.say("Guide and examples", "Guía y ejemplos"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, hue, .Leaf(.Toggle(.Guide))) }
             if PICKER { push(mut v, "folder", l.say("Open a folder", "Abrir una carpeta"), kind, hue, .PickFolder) }
-            if !app.parley.open { push(mut v, "assistant", l.say("Ask the assistant", "Pedírselo al asistente"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, hue, .Aid(.Toggle)) }
+            if !app.talks() { push(mut v, "assistant", l.say("Ask the assistant", "Pedírselo al asistente"), ui.kit.ButtonStyle { kind: .Secondary, size: .Sm }, hue, .Aid(.Toggle)) }
         }
     }
 }
@@ -2239,7 +2276,7 @@ fn draw_console(app: App, mut v: ui.View<Msg>, w: f32, h: f32, cell: f32, area: 
             .Down { button: .Left, .. } => {
                 let i = top + (std.f32.max(e.y - 4.0, 0.0) / OUT_LINE).to_u64()
                 if i >= count { return .Pass }
-                .Send(.OutPick { line: rows[i].line, from: rows[i].from, cell: (std.f32.max(e.x - PAD, 0.0) / cell).to_u64() })
+                .Send(.OutPick { line: rows[i].line, from: rows[i].from, cell: (std.f32.max(e.x - PAD, 0.0) / cell).to_u64(), area: .Some(area) })
             }
             _ => .Pass
         }
