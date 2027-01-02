@@ -14,7 +14,7 @@ take shape, read it, and change what you want.
 
 Created by [anartz](https://github.com/anartz). A *fleam* is the blade once used for bloodletting.
 
-![Fleam with the code in two halves, what has changed since the last commit marked in the margin, the tests in green, and what a made-up assistant has just written lit in violet, while it asks whether it may run something](docs/screenshot.png)
+![Fleam in its green style, with the code in two halves, what has changed since the last commit marked in the margin, the tests in green, and what a made-up assistant has just written lit in violet, while it asks whether it may run something](docs/screenshot.png)
 
 ## Where it works
 
@@ -268,7 +268,10 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   in the code in view. When the beginning of a function goes out of sight, its line stays at the top: a click goes there.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
-- The settings (Ctrl+,) have the colours, light, dark or those of the system, the size of everything in the
+- The window has three styles. Forest, in which it opens, is green, with each part in a card of its own and a column of icons at
+  the left: find in the folder, the changes, the terminal, the assistant, the style and the settings. Legacy is how Fleam
+  looked before, dark, and Light is for when there is a lot of light. “Style”, at the top right, goes from one to the next.
+- The settings (Ctrl+,) have the style, or that of the system, the size of everything in the
   window, the letter of the code, the language, whether errors and suggestions show by themselves, and what is
   put in order on saving. Fleam remembers them.
 - Everything in the window can be from 80 to 300 % of its usual size: the menus, the files, the panels and the
@@ -362,6 +365,10 @@ Each one has its own account and its own terms, and that is between you and it.
 - It is told, with the first thing you say, that this is an editor for Blood, which version of it you have and where it
   is, so you need not say it: ask for “a calculator”, and it is written in Blood. In a folder of something else, it
   goes on with what is there.
+- It is also told, with each thing that you say, a permanent prompt: how you want any assistant to work. Fleam brings one,
+  which asks it to calculate instead of estimating and to care for safety, lightness and ease of use. “Prompt”, over the
+  conversation, opens it to be changed like any other file, and what you save in it counts from the next thing you say. The
+  settings turn it off.
 - What it writes is opened in the middle by itself, on the line that has changed, also what it makes with commands. If you
   are typing, or the file you are in is not saved, it only gets its tab, and you stay where you are.
 - What it has just written is lit in the code, until you say something else to it or press Esc. Under the code it says how many
@@ -471,13 +478,15 @@ The IDE's code is in `ide/`:
 | `halves.blood` | The code in two halves |
 | `settings.blood` | The settings, and what each one changes |
 | `size.blood` | How big everything in the window is |
-| `shades.blood` | The dark and the light colours |
+| `shades.blood` | The colours of each style |
+| `looks.blood` | What each style does besides its colours: the cards, the column of icons, the buttons |
 | `daylight.blood` | Whether the system is light or dark |
 | `trials.blood` | The mark of each test, and running one alone |
 | `commits.blood` | What a file was at the last commit, read from git's own files |
 | `compare.blood` | Which lines change from one text to another |
 | `past.blood` | The marks of what has changed since the last commit |
 | `agent.blood` | The conversation with an assistant, in ACP |
+| `creed.blood` | The permanent prompt: what every assistant is told |
 | `codex.blood` | The bridge to Codex, which has a language of its own |
 | `assistant.blood` | The program of an assistant: finding it, starting it, ending it |
 | `errands.blood` | What an assistant asks to be done with the files, and putting it back |
