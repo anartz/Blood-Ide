@@ -268,9 +268,13 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   in the code in view. When the beginning of a function goes out of sight, its line stays at the top: a click goes there.
 - If another program changes a file, the IDE reloads it when you have not touched it, and asks before
   overwriting it otherwise.
+- Under the files are the vital signs of the project, in four boxes: errors, tests, changes since the last commit, and what is
+  left to do (TODO and FIXME). Press one to go there. What is not known yet says how to know it, and a 0 is only said once it has
+  been checked. They fold with a press on their name, and Fleam remembers it.
 - The window has three styles. Forest, in which it opens, is green, with each part in a card of its own and a column of icons at
   the left: find in the folder, the changes, the terminal, the assistant, the style and the settings. Legacy is how Fleam
-  looked before, dark, and Light is for when there is a lot of light. “Style”, at the top right, goes from one to the next.
+  looked before, dark, and Light is for when there is a lot of light. The icon of the style goes
+  from one to the next: in Forest it is in the column, and in the others “Style”, at the top right.
 - The settings (Ctrl+,) have the style, or that of the system, the size of everything in the
   window, the letter of the code, the language, whether errors and suggestions show by themselves, and what is
   put in order on saving. Fleam remembers them.

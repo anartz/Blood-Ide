@@ -273,9 +273,13 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
+- Debajo de los archivos están las constantes vitales del proyecto, en cuatro recuadros: errores, pruebas, cambios desde el
+  último commit y lo pendiente (TODO y FIXME). Pulsa uno para ir allí. Lo que aún no se sabe dice cómo saberlo, y un 0 solo se
+  dice cuando se ha comprobado. Se pliegan al pulsar en su nombre, y Fleam lo recuerda.
 - La ventana tiene tres estilos. Forest, con el que se abre, es verde, con cada parte en su propia tarjeta y una columna de
   iconos a la izquierda: buscar en la carpeta, los cambios, el terminal, el asistente, el estilo y los ajustes. Legacy es como
-  se veía Fleam antes, oscuro, y Claro es para cuando hay mucha luz. «Estilo», arriba a la derecha, va de uno al siguiente.
+  se veía Fleam antes, oscuro, y Claro es para cuando hay mucha luz. De uno al siguiente se va
+  con el icono del estilo, que en Forest está en la columna, y en los otros con «Estilo», arriba a la derecha.
 - Los ajustes (Ctrl+,) tienen el estilo, o el del sistema, el tamaño de todo lo de la
   ventana, la letra del código, el idioma, si los errores y las sugerencias salen solos, y qué se ordena al
   guardar. Fleam los recuerda.
