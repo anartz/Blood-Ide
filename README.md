@@ -14,7 +14,7 @@ tu programa, lo lees y cambias lo que quieras.
 Creado por [anartz](https://github.com/anartz). Un *fleam* es la cuchilla con la que antiguamente se
 hacían las sangrías.
 
-![Fleam con el código en dos mitades, lo que ha cambiado desde el último commit marcado en el margen, las pruebas en verde, y en violeta lo que acaba de escribir un asistente de mentira, que pregunta si puede ejecutar algo](docs/captura.png)
+![Fleam en su estilo verde, con el código en dos mitades, lo que ha cambiado desde el último commit marcado en el margen, las pruebas en verde, y en violeta lo que acaba de escribir un asistente de mentira, que pregunta si puede ejecutar algo](docs/captura.png)
 
 ## En qué equipos funciona
 
@@ -273,7 +273,10 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
   Pregunta antes de pisar el otro.
 - «Corregir lo que pueda el lint», en la lista de órdenes, es `blood lint --fix`. Lo que cambia sale en una
   lista, y se puede deshacer en todos los archivos a la vez.
-- Los ajustes (Ctrl+,) tienen los colores, claros, oscuros o los del sistema, el tamaño de todo lo de la
+- La ventana tiene tres estilos. Forest, con el que se abre, es verde, con cada parte en su propia tarjeta y una columna de
+  iconos a la izquierda: buscar en la carpeta, los cambios, el terminal, el asistente, el estilo y los ajustes. Legacy es como
+  se veía Fleam antes, oscuro, y Claro es para cuando hay mucha luz. «Estilo», arriba a la derecha, va de uno al siguiente.
+- Los ajustes (Ctrl+,) tienen el estilo, o el del sistema, el tamaño de todo lo de la
   ventana, la letra del código, el idioma, si los errores y las sugerencias salen solos, y qué se ordena al
   guardar. Fleam los recuerda.
 - Todo lo de la ventana puede ser del 80 al 300 % de su tamaño de siempre: los menús, los archivos, los paneles
@@ -369,6 +372,10 @@ Blood como todo lo demás. Cada uno tiene su cuenta y sus condiciones, y eso que
 - Se le dice, con lo primero que le dices, que esto es un editor de Blood, qué versión tienes y dónde está, así que no
   hace falta que se lo digas tú: pídele «una calculadora», y la escribe en Blood. En una carpeta de otra cosa, sigue
   con lo que hay.
+- También se le dice, con cada cosa que le dices, un prompt permanente: cómo quieres que trabaje cualquier asistente. Fleam trae
+  uno, que le pide calcular en vez de estimar y cuidar la seguridad, la ligereza y la usabilidad. «Prompt», encima de la
+  conversación, lo abre para cambiarlo como cualquier otro archivo, y lo que guardas en él vale desde lo siguiente que le
+  digas. Los ajustes lo apagan.
 - Lo que escribe se abre solo en el centro, en la línea que ha cambiado, también lo que hace con órdenes. Si estás
   escribiendo, o el archivo en el que estás no está guardado, solo se le pone su pestaña, y tú sigues donde estás.
 - Lo que acaba de escribir se ilumina en el código, hasta que le dices otra cosa o pulsas Esc. Debajo del código pone cuántas
@@ -478,13 +485,15 @@ El código del IDE está en `ide/`:
 | `halves.blood` | El código en dos mitades |
 | `settings.blood` | Los ajustes, y lo que cambia cada uno |
 | `size.blood` | Cómo de grande es todo lo de la ventana |
-| `shades.blood` | Los colores oscuros y los claros |
+| `shades.blood` | Los colores de cada estilo |
+| `looks.blood` | Lo que hace cada estilo además de sus colores: las tarjetas, la columna de iconos, los botones |
 | `daylight.blood` | Si el sistema está en claro o en oscuro |
 | `trials.blood` | La marca de cada prueba, y ejecutar una sola |
 | `commits.blood` | Lo que era un archivo en el último commit, leído de los archivos del propio git |
 | `compare.blood` | Qué líneas cambian de un texto a otro |
 | `past.blood` | Las marcas de lo que ha cambiado desde el último commit |
 | `agent.blood` | La conversación con un asistente, en ACP |
+| `creed.blood` | El prompt permanente: lo que se le dice a todo asistente |
 | `codex.blood` | El puente con Codex, que tiene su propio idioma |
 | `assistant.blood` | El programa de un asistente: encontrarlo, arrancarlo, terminarlo |
 | `errands.blood` | Lo que un asistente pide que se haga con los archivos, y devolverlo |

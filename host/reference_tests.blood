@@ -77,9 +77,16 @@ fn Dice.quad(mut d: Dice, slots: u64) -> ui.engine.QuadInst {
     if slots > 0 && d.one_in(3) {
         flags = flags | BY_SLOT | (d.under(slots + 1).to_u32() << 16)
     } else if d.one_in(3) { clip = std.simd.f32x4.to_array(d.clip().rect) }
+    let kind: u32 = 0
+    if d.one_in(3) {
+        // De un color a otro, a lo ancho o hacia abajo, con un borde blanco o sin él.
+        kind = BLEND
+        edge = d.ink(false)
+        shadow = [if d.one_in(2) { 1.0 } else { 0.0 }, d.under(3).to_f32() / 4.0, 0.0, 0.0]
+    }
     ui.engine.QuadInst {
         rect: v4([d.place(-30.0, 170.0), d.place(-30.0, 120.0), d.place(0.0, 160.0), d.place(0.0, 120.0)]), clip: v4(clip)
-        kind: 0u32, flags, radii: h4(radii), border: h4(border), fill: h4(d.ink(false)), second_ink: h4(edge), shadow: h4(shadow)
+        kind, flags, radii: h4(radii), border: h4(border), fill: h4(d.ink(false)), second_ink: h4(edge), shadow: h4(shadow)
     }
 }
 
@@ -156,7 +163,7 @@ fn through(clip: ui.engine.ClipRect, x: f32, y: f32, aa: f32) -> f32 {
     if round { unit(0.5 - d / (2.0 * aa)) } else { 1.0 }
 }
 
-/// `quad_fs` para un rectángulo sencillo, en un punto.
+/// `quad_fs` para un rectángulo normal, o uno que va de un color a otro, en un punto.
 fn over_quad(under: [f32; 3], q: ui.engine.QuadInst, clips: [ui.engine.ClipRect], x: f32, y: f32, scale: f32) -> [f32; 3] {
     let aa = 0.5 / std.f32.max(scale, 1.0)
     let cover: f32 = 1.0
@@ -174,6 +181,17 @@ fn over_quad(under: [f32; 3], q: ui.engine.QuadInst, clips: [ui.engine.ClipRect]
     let sharp = rad[0] <= 0.01 && rad[1] <= 0.01 && rad[2] <= 0.01 && rad[3] <= 0.01
     let d = outline(px, py, hw, hh, corner, (q.flags & SQUIRCLE) != 0u32)
     let inside: f32 = if sharp { if px >= -hw && px <= hw && py >= -hh && py <= hh { 1.0 } else { 0.0 } } else { unit(0.5 - d / (2.0 * aa)) }
+    if q.kind == BLEND {
+        let how = four(q.shadow)
+        let t = if how[0] > 0.5 { unit((y - at[1]) / std.f32.max(at[3], 1.0)) } else { unit((x - at[0]) / std.f32.max(at[2], 1.0)) }
+        let (one, other) = (four(q.fill), four(q.second_ink))
+        let wide = four(q.border)[0]
+        let rim: f32 = if wide > 0.01 && how[1] > 0.001 { unit(how[1] * unit(inside - unit(0.5 - (d + wide) / (2.0 * aa)))) } else { 0.0 }
+        let c: [f32; 4] = [0.0; 4]
+        for i in 0..4u64 { c[i] = (rim + (one[i] * (1.0 - t) + other[i] * t) * std.f32.max(inside - rim, 0.0)) * cover }
+        if c[3] <= 0.0005 { return under }
+        return stored(mix4(under, c[0], c[1], c[2], c[3]))
+    }
     let sh = four(q.shadow)
     let dark: f32 = 0.0
     if sh[0] > 0.01 && sh[3] > 0.001 {
@@ -274,6 +292,51 @@ test "referencia: las escenas inventadas al azar salen como dicen las fórmulas 
     assert wrong == ""
     // La mayor parte de lo que se comparó tenía algo encima, y rara vez le afecta el redondeo.
     assert painted * 3 > seen && off * 1000 < seen
+}
+
+/// Un sitio un poco más grande que una tesela, o un poco más pequeño, por cada uno de sus lados.
+fn Dice.about(mut d: Dice, tile: f32) -> [f32; 4] {
+    let (x, y) = (d.place(-16.0, 1.0), d.place(-16.0, 1.0))
+    [x, y, tile + d.place(-1.0, 16.0) - x, tile + d.place(-1.0, 16.0) - y]
+}
+
+test "referencia: lo que hay debajo de algo que tapa una tesela, o casi, solo se ve donde debe" {
+    let d = Dice { s: 0x5C0FFEEu64 }
+    let atlas = coverage(mut d)
+    let (wrong, covered) = ("", 0u64)
+    for round in 0..60u64 {
+        let scale = SCALES[round % 5]
+        let tile = TILE.to_f32() / scale
+        let s = d.scene()
+        let card = d.quad(0)
+        let (fill, edge) = (d.ink(true), d.ink(true))
+        let round_by = if d.one_in(3) { 0.0 } else { d.under(50).to_f32() }
+        card.rect = v4(d.about(tile))
+        card.radii = h4(if d.one_in(2) { [round_by; 4] } else { [0.0, 0.0, round_by, round_by] })
+        card.fill = h4(fill)
+        if card.kind == BLEND { card.second_ink = h4(edge) }
+        card.flags = (1u32 << 8) | (card.flags & SQUIRCLE)
+        card.clip = v4([0.0; 4])
+        let how = d.under(3)
+        if how == 1 { card.clip = v4(d.about(tile)) } else if how == 2 {
+            let corner = if d.one_in(3) { 0.0 } else { d.under(50).to_f32() }
+            card.flags = card.flags | BY_SLOT | (s.clips.len().to_u32() << 16)
+            s.clips.push(ui.engine.ClipRect { rect: v4(d.about(tile)), radii: v4([corner; 4]) })
+        }
+        s.quads.push(card)
+        let c = Canvas.new(TILE + 9, TILE + 9, scale)
+        let _ = c.paint(s.quads.view_of(), s.clips.view_of(), s.runs.view_of(), s.glyphs.view_of(), atlas.view_of(), s.side)
+        if c.whole[0] { covered += 1 }
+        for row in 0..c.h {
+            for col in 0..c.w {
+                let far = apart(c.px[row * c.w + col], slow_pixel(s, atlas.view_of(), col.to_i64(), row.to_i64(), scale))
+                if far > 1 && wrong.len() < 400 { wrong = "${wrong}scene ${round} at ${scale}, pixel ${col},${row}: ${far} off\n" }
+            }
+        }
+    }
+    assert wrong == ""
+    // Unas veces la tapa y otras no.
+    assert covered > 9 && covered < 51
 }
 
 /// Cambia algo pequeño en una escena, como de un fotograma de una ventana al siguiente.
