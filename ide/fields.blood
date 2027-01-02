@@ -4,6 +4,9 @@
 /// que está mal. En unos textos que solo se le dan al servidor, el campo se llama como no se llama nada más: donde Blood
 /// echa de menos el nombre de antes, es el campo, y donde no conoce el nuevo, es el de otro. Dice una sola cosa de cada
 /// función cada vez, así que se vuelve a mirar hasta que no le queda nada que decir.
+///
+/// Cada vez lee el proyecto entero, que es lo que tarda. Así que antes de preguntar nada, cada sitio se toma por lo que dice
+/// por sí solo el código que tiene alrededor, y entonces casi siempre basta con mirar una vez.
 namespace ide
 
 /// Cuántas veces se miran los textos antes de dejarlo.
@@ -29,6 +32,8 @@ struct Seat {
     /// Es el campo, hasta donde se sabe, y si se le ha oído a Blood.
     yes: bool = false
     told: bool = false
+    /// Se sabe de qué tipo es lo que lo tiene.
+    known: bool = false
     /// Dónde está en el texto que tiene el servidor.
     now: Pos = Pos {}
 }
@@ -87,6 +92,9 @@ struct Trail {
     /// Lo que Blood ha dicho de lo que va antes del punto, esté donde esté: que tiene el campo o que no lo tiene, o nada
     /// si ha dicho las dos cosas.
     kinds: Vec<(str, Option<bool>)> = []
+    /// Lo que tiene el proyecto, por su nombre. Solo mientras se reúnen los sitios.
+    index: Index = Index {}
+
     /// Lo que lo tiene se escribe como JSON.
     json: bool = false
 }
@@ -239,6 +247,70 @@ fn type_missing(text: str, name: str) -> Option<(str, str)> {
     let last = tail_of(full)
     if last.len() + 1 >= full.len() || !std.text.is_ascii_upper(last.byte(0)) { return .None }
     .Some((full[0..full.len() - last.len() - 1].clone(), last))
+}
+
+// ---- Lo que va antes del punto ----
+
+/// Una función que se está mirando, para saber de qué tipo es lo que va antes de cada punto en ella: sus líneas, y dónde
+/// empieza cada una en el texto del que se leyó.
+struct Lens { first: u64 = 0, last: u64 = 0, starts: Vec<u64> = [], mind: Sleuth = Sleuth { text: "" } }
+
+/// El código desde un sitio de un texto hasta otro, con lo que va entre comillas abierto donde tiene código dentro: ese se
+/// deja donde estaba, y el resto queda en blanco.
+fn lay_open(text: str, from: u64, to: u64, mut out: std.bytes.Bytes) {
+    let i = from
+    while i < to {
+        let c = text.byte(i)
+        if c == '/' && i + 1 < to && text.byte(i + 1) == '/' {
+            while i < to && text.byte(i) != '\n' { out.push_byte(' '); i += 1 }
+            continue
+        }
+        if !starts_text(text, i) || (is_word(c) && i > from && is_word(text.byte(i - 1))) { out.push_byte(c); i += 1; continue }
+        let end = std.num.min<u64>(text_end(text, i) ?? to, to)
+        let done = i
+        let k = i
+        while c != 'r' && k + 1 < end {
+            let hole = text.byte(k) == '$' && text.byte(k + 1) == '{'
+            if text.byte(k) == '\\' || (text.byte(k) == '$' && text.byte(k + 1) == '$') { k += 2; continue }
+            if !hole { k += 1; continue }
+            let past = std.num.min<u64>(hole_end(text, k + 2) ?? end, end)
+            for _ in done..k + 2 { out.push_byte(' ') }
+            done = std.num.max<u64>(past - 1, k + 2)
+            lay_open(text, k + 2, done, mut out)
+            k = std.num.max<u64>(past, done)
+        }
+        for n in done..end { out.push_byte(if done == i { text.byte(n) } else { ' ' }) }
+        i = end
+    }
+}
+
+/// Lee lo que hay alrededor de una línea, desde donde empieza hasta donde empieza lo siguiente.
+fn lens_on(page: Page, line: u64, space: str) -> Lens {
+    let first = line
+    while first > 0 && !is_top(page.code[first]) { first -= 1 }
+    let last = line + 1
+    while last < page.code.len() && !is_top(page.code[last]) { last += 1 }
+    let starts: Vec<u64> = []
+    let whole: u64 = 0
+    for i in first..last { starts.push(whole); whole += page.lines[i].len() + 1 }
+    let text = std.text.join(page.lines[first..last].to_vec(), "\n")
+    let code = std.bytes.Bytes.with_capacity(text.len())
+    lay_open(text, 0, text.len(), mut code)
+    let text = code.into_str_lossy()
+    let all = (try chips(text)).ok() ?? []
+    let mind = Sleuth { text: move text, space: space.clone(), all: move all }
+    mind.read()
+    Lens { first, last, starts: move starts, mind: move mind }
+}
+
+/// Lo que va antes del punto de un nombre, si el código lo dice por sí solo.
+fn Lens.before_dot(mut l: Lens, ix: Index, at: Pos) -> Sense {
+    let from = l.starts[at.line - l.first] + at.col
+    let k = (l.mind.all.find_index { c => c.from == from }) ?? 0
+    if k < 2 || !l.mind.is(k - 1, ".") || !l.mind.ends(k - 2) { return .Unknown }
+    l.mind.left = STEPS
+    let (sense, _) = l.mind.chain(ix, l.mind.start(k - 1), k - 1)
+    sense
 }
 
 // ---- El principio ----
@@ -421,7 +493,7 @@ fn Trail.learn(mut q: Trail, k: u64, has: bool) {
 fn Trail.follow(mut q: Trail, hurt: Vec<(u64, u64)>) {
     for n in 0..q.spots.len() {
         let s = q.spots[n]
-        if s.told || !(s.way is .Dotted) || !hurt.contains((s.page, around(q.pages[s.page].lines, s.at.line).line)) { continue }
+        if s.told || s.known || !(s.way is .Dotted) || !hurt.contains((s.page, around(q.pages[s.page].lines, s.at.line).line)) { continue }
         let its = last_link(q.before_it(n))
         for (what, has) in q.kinds { if what == its && has is .Some(yes) { q.spots[n].yes = yes } }
     }
@@ -471,20 +543,39 @@ fn Trail.hides(q: Trail, i: u64, f: Flaw) -> bool {
 }
 
 /// Los sitios, cuando ya se sabe cuál es el campo: cuáles pueden serlo, y qué aspecto tienen.
-fn Trail.gather(mut q: Trail) {
+fn Trail.gather(mut q: Trail, ix: Index) {
+    if q.next == 0 { q.index = ix.in_order() }
     let i = q.next
     q.next += 1
+    let space = namespace_of(q.pages[i].lines)
+    let lens = Lens {}
     for w in q.pages[i].words {
         let .Some(way) = way_of(q.pages[i], w, q.what.len()) else { continue }
         let here = if q.home is .Some((path, at)) { same_path(q.pages[i].path, path) && w.at == at } else { false }
         if way is .Declared && !here { continue }
+        let known: Option<bool> = .None
+        if way is .Dotted {
+            if !(w.at.line >= lens.first && w.at.line < lens.last) { lens = lens_on(q.pages[i], w.at.line, space) }
+            known = q.is_of(lens.before_dot(q.index, w.at))
+        }
         let yes = match way {
             .Declared => true
             .Given | .Short => if braces_of(q.pages[i].code, w.at) is .Some((name, _)) { name == q.owner } else { false }
-            .Dotted => !names_one(q.pages[i].code, w.at, q.what.len()) && (if type_before(q.pages[i], w.at) is .Some(name) { name == q.owner } else { q.few })
+            .Dotted => !names_one(q.pages[i].code, w.at, q.what.len()) && (known ?? if type_before(q.pages[i], w.at) is .Some(name) { name == q.owner } else { q.few })
         }
-        q.spots.push(Seat { page: i, at: w.at, way, yes, told: here })
+        q.spots.push(Seat { page: i, at: w.at, way, yes, told: here, known: known is .Some(_) })
     }
+}
+
+/// Si algo tiene el campo que se busca, o nada si con eso no basta para saberlo.
+fn Trail.is_of(q: Trail, what: Sense) -> Option<bool> {
+    if what is .Kind(_) | .Space(_) { return .Some(false) }
+    let kind = peel(what.kind())
+    if kind.is_empty() { return .None }
+    let (head, _) = shape(kind)
+    if head == qualify(q.space, q.owner) { return .Some(true) }
+    // Uno que es otra manera de llamarlo, o del que no se sabe que tenga nada que se llame así.
+    if q.index.field(kind, q.what) is .Some(_) { .Some(false) } else { .None }
 }
 
 /// Un nombre que no tiene nada en el proyecto.
@@ -512,7 +603,7 @@ fn is_json(page: Page, at: Pos) -> bool {
 // ---- Paso a paso ----
 
 /// Hace lo siguiente que haya que hacer para saber dónde se usa un campo.
-fn Uses.step_field(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) -> Pace needs { std.sys.Fs, std.sys.Process } {
+fn Uses.step_field(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server, ix: Index) -> Pace needs { std.sys.Fs, std.sys.Process } {
     if q.lap is .Files {
         if u.todo.len() > 0 { u.walk(WALK); return .On(false) }
         let done: u64 = 0
@@ -526,7 +617,7 @@ fn Uses.step_field(mut u: Uses, mut q: Trail, mut s: Search, mut scout: Server) 
         return u.whose(mut q, mut s, mut scout)
     }
     if q.lap is .Gather {
-        if q.next < q.pages.len() { q.gather() } else { q.gathered() }
+        if q.next < q.pages.len() { q.gather(ix) } else { q.gathered() }
         return .On(false)
     }
     if !q.ready {
@@ -639,6 +730,7 @@ fn Trail.gathered(mut q: Trail) {
         for s in spots { if s.page == n { q.spots.push(Seat { page: pages.len(), ..s }) } }
         pages.push(q.pages[n].clone())
     }
+    q.index = Index {}
     q.pages = move pages
     q.next = 0
     q.lap = .Places
