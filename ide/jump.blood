@@ -11,12 +11,12 @@ const MOST_GOALS: u64 = 200
 const MOST_PATHS: u64 = 20000
 
 /// What is looked for. The first character of what is written says so: nothing for a file, `:` for a
-/// line, `@` for something of this file, `#` for something of the folder and `>` for something to do.
+/// line, `@` for something of this file, `#` for something of the folder, `*` for a branch and `>` for something to do.
 @derive(Copy, Eq)
-pub enum Quest { File, Line, Here, Folder, Deed }
+pub enum Quest { File, Line, Here, Folder, Deed, Branch }
 
-/// A place to go. `owner` is what it belongs to, when it is something declared. Or something to do.
-pub struct Goal { name: str, note: str = "", path: str, owner: str = "", at: Option<Pos> = .None, deed: Option<Deed> = .None }
+/// A place to go. `owner` is what it belongs to, when it is something declared. Or something to do, or the way to a branch.
+pub struct Goal { name: str, note: str = "", path: str, owner: str = "", at: Option<Pos> = .None, deed: Option<Deed> = .None, way: Option<Route> = .None }
 
 /// How the document in view was before going through the list.
 struct Origin { path: str, caret: Pos, anchor: Pos, top: f32, left: f32 }
@@ -38,6 +38,8 @@ pub struct Jump {
     /// The first row in view.
     top: u64 = 0
     origin: Option<Origin> = .None
+    /// The branches have been asked for.
+    asked: bool = false
     /// Where the list has left the cursor of that document.
     last: Pos = Pos {}
 }
@@ -46,7 +48,7 @@ pub struct Jump {
 fn quest_of(text: str) -> (Quest, str) {
     if text.is_empty() { return (.File, "") }
     let c = text.byte(0)
-    let q: Quest = if c == ':' { .Line } else if c == '@' { .Here } else if c == '#' { .Folder } else if c == '>' { .Deed } else { .File }
+    let q: Quest = if c == ':' { .Line } else if c == '@' { .Here } else if c == '#' { .Folder } else if c == '>' { .Deed } else if c == '*' { .Branch } else { .File }
     let from: u64 = if q is .File { 0 } else { 1 }
     (q, text[from..text.len()].clone())
 }
@@ -345,12 +347,19 @@ fn find_goals(mut app: App) {
         }
         j.opened = .Some(move own)
     }
+    if quest is .Branch && !j.asked {
+        j.asked = true
+        app.grove.due = true
+        app.grove.standing = .Unknown
+        app.grove.all.clear()
+    }
     let goals: Vec<Goal> = match quest {
         .File => file_goals(j, app, what)
         .Line => if d is .Some(i) && line_goal(text, app.docs[i], app.lang) is .Some(g) { [g] } else { [] }
         .Here => if d is .Some(i) && j.here is .Some(names) { here_goals(names, app.docs[i], what) } else { [] }
         .Folder => if j.opened is .Some(own) { folder_goals(app.index.files, own, app.tree.root, what) } else { [] }
         .Deed => deed_goals(app, text)
+        .Branch => branch_goals(app, text)
     }
     j.goals = move goals
     j.pick = 0
@@ -425,6 +434,11 @@ fn finish_jump(mut app: App, area: Area, mut cmds: ui.Cmds<Msg>) needs { std.sys
     if j.pick >= j.goals.len() { app.jump = .Some(move j); return }
     j.put_back(mut app)
     let g = j.goals[j.pick]
+    if g.way is .Some(w) {
+        // What cannot be now, can be tried again: the list stays.
+        if !app.take_route(w) { app.jump = .Some(move j) } else if app.docs.len() > 0 { focus_editor(mut app, mut cmds) }
+        return
+    }
     app.notice = ""
     if g.at is .Some(at) {
         if !go_to(mut app, Bookmark { path: g.path.clone(), at }, area, false) { return }
@@ -477,6 +491,7 @@ fn nothing_there(app: App, j: Jump) -> str {
         .Here => if !(j.here is .Some(names) && !names.is_empty()) { l.say("Nothing is declared in this file.", "En este archivo no se declara nada.") } else { l.say("Nothing here is called like that.", "Aquí nada se llama así.") }
         .Folder => if blank { l.say("Write the name of a function, a type or a constant of the folder.", "Escribe el nombre de una función, un tipo o una constante de la carpeta.") } else { l.say("Nothing in the folder is called like that.", "En la carpeta nada se llama así.") }
         .Deed => l.say("Nothing that can be done now is called like that.", "Nada de lo que se puede hacer ahora se llama así.")
+        .Branch => no_branches(app, text)
     }
 }
 
@@ -498,12 +513,13 @@ fn draw_jump(app: App, mut v: ui.View<Msg>, area: Area) {
                     v.describe_dialog()
                     v.key(.Escape, ui.Mods {}, .JumpClose)
                     let st = input_style(mut v, app.shade, v.scope_id().child("field"), j.field.value.is_empty())
-                    v.text_field("field", l.say("A file. Or  :line   @here   #folder   >command", "Un archivo. O  :línea   @aquí   #carpeta   >orden"), j.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .JumpEdit { change: move change, area } }
+                    v.text_field("field", l.say("A file. Or  :line   @here   #folder   *branch   >command", "Un archivo. O  :línea   @aquí   #carpeta   *rama   >orden"), j.field, ui.FieldSpec { h: .Fixed { pt: 32.0 }, style: st }) { move change => .JumpEdit { change: move change, area } }
                     v.on_key(.Enter, ui.Mods {}, .JumpGo { row: .None, area })
                     let page = JUMP_ROWS.to_i64() - 1
                     for (key, by) in [(ui.KeyIn.Up, -1i64), (ui.KeyIn.Down, 1i64), (ui.KeyIn.PageUp, -page), (ui.KeyIn.PageDown, page)] { v.on_key(key, ui.Mods {}, .JumpStep { by, area }) }
                     if j.goals.is_empty() { v.text_box("none", nothing_there(app, j), .Fill, .Hug, v.style(ui.Style { pad: ui.Insets.xy(8.0, 5.0), color: .Some(app.shade.rgb(0x8b8b95u32)), font: ui.Font.sized(12.5, ui.FACE_REGULAR) })) }
                     else { draw_goals(mut v, app.shade, j, wide - 18.0, area, l) }
+                    if !j.goals.is_empty() && j.goals.len() < MOST_GOALS && j.field.value.trim() == "*" { v.text("new", l.say("Write a name to make a new one.", "Escribe un nombre para crear una nueva."), label_style(mut v, app.shade, 0x77777fu32, 11.0)) }
                 }
                 v.spacer("right", .Fill, .Fixed { pt: 0.0 })
             }

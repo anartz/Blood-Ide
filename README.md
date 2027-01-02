@@ -181,7 +181,7 @@ happens, Fleam says so and offers to bring the project up to date: it changes th
 | Alt and the letter underlined in its name | Open a menu (on Windows and Linux) |
 | Ctrl+Q | Quit |
 
-The four that go somewhere open the same list: `:`, `@` or `#` as the first character change what it looks for. It needs neither the compiler nor code without errors.
+The four that go somewhere open the same list: `:`, `@` or `#` as the first character change what it looks for, and `*` is for the branches of git. It needs neither the compiler nor code without errors.
 
 On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of Alt+←. On Windows and Mac, Ctrl+O (⌘O) opens another folder.
 
@@ -238,7 +238,11 @@ On a Mac, ⌘ instead of Ctrl, except for Ctrl+Space, Ctrl+M and the Ctrl+- of A
   it under the debugger. It stops at your breakpoints, when you pause it, and where it was about to
   fail. The column on the left then shows the functions it is in and their variables: click a function
   to see where it was, and a variable with an arrow to see what it has inside. Rest the mouse on one to
-  read all of it. Two windows can debug the same project at once, and what one that was cut off leaves in
+  read all of it.
+- Click the value of a variable while the program is stopped, and write another: the program goes on with that one, and your code
+  stays as it was. Numbers, `true` and `false`, the cases of an enum and texts of up to 23 bytes can be changed, also inside a
+  structure or a list. A text that is as it was written in the code cannot, and Fleam says so.
+- Two windows can debug the same project at once, and what one that was cut off leaves in
   that folder goes when Fleam is opened again.
 - A breakpoint may ask for something to stop: `total > 100`, `name == "Ana" && list.len() == 3`, `x is .Some`. It is written
   with the variables of the function where it is, and it is Fleam that works it out, the same on every system. Its number has
@@ -303,7 +307,11 @@ and press Enter, “Commit” or “Commit and push”.
 - A file with a conflict only goes if you tick it, and not while it has both versions in it.
 - The first time, a branch is sent to `origin` or, if there is none, to the first place that git knows. If git asks for
   a name or a password, you are taken to where to write it, and a password is not shown. Fleam does not keep it.
-- To bring what others have sent, change branch or anything else, there is the terminal.
+- The branch you are at is at the bottom of the window. Click it, or the one over the list, or choose “Go to another branch…” in View:
+  there are all of them, yours and those that only the others have, with what was said of their last commit. Write a name that
+  there is not to make one from where you are. Your files are saved first, and what is not in any commit goes along with you;
+  if it would be lost, git does not change and says why. Like a commit, it can run what the folder asks git to run.
+- To bring what others have sent, or anything else, there is the terminal.
 
 ### With an assistant
 
@@ -362,7 +370,7 @@ come out where you write, to be read over and corrected, and Enter again sends t
 
 - Go to definitions inside Blood's library: Blood's language server does not tell.
 - Know the type of every expression: where it cannot tell, autocompletion suggests by name, once there is a letter.
-- Debug the tests, or change a variable.
+- Debug the tests.
 - Show in the debugger the variable of a `for` that goes through texts or structures: Blood does not describe
   it to debuggers yet. Nor what is inside an `Option` or an enum that has itself inside, or a type of Blood's
   library that Fleam does not know. Nor, sometimes, a text that a small function is given, if it is one of those written
@@ -432,6 +440,7 @@ The IDE's code is in `ide/`:
 | `poised.blood` | Seeing whether it is true when the program gets there, and having it go on if not |
 | `weigh.blood` | Working it out from the values of the program |
 | `insides.blood` | What is inside an `Option`, a `Result` or an enum, which Blood does not describe to debuggers |
+| `afresh.blood` | Giving another value to what a stopped program has |
 | `halves.blood` | The code in two halves |
 | `settings.blood` | The settings, and what each one changes |
 | `size.blood` | How big everything in the window is |
@@ -460,6 +469,7 @@ The IDE's code is in `ide/`:
 | `shell.blood`, `shell_view.blood` | The terminal in the panel below |
 | `teletype.blood` | What a program that writes on a terminal says, and what is seen of it |
 | `changes.blood` | What has changed since the last commit, committing it and sending it |
+| `branches.blood` | The branches of git: which one it is at, going to another and making one |
 | `lang.blood` | English or Spanish |
 | `main.blood` | Main loop and running process |
 | `native.blood`, `native_windows.blood`, `native_mac.blood` | What each system does its own way |

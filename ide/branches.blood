@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// The branches of the repository that the folder is in: which one it is at, going to another and making one.
+///
+/// Which one it is at is read from what git leaves in the folder, without starting it. The rest is asked of git, and it is
+/// git too that changes the files: whatever it would lose by it, it says so and leaves everything as it was.
+namespace ide
+
+/// How long the name of a branch shown in the bottom line can be.
+const MOST_BRANCH: u64 = 28
+
+/// A branch. `from` is the whole name of where it is when it is only where the others see it, and `said` what was said of
+/// its last commit. `on` is the one that the folder is at.
+struct Branch { name: str, from: str = "", said: str = "", on: bool = false }
+
+/// How to get to a branch: it is here, or it has to be brought from where the others see it, or it is to be made.
+pub enum Route { There { name: str }, Brought { name: str, from: str }, Made { name: str } }
+
+/// The branches, as far as the window knows.
+pub struct Grove {
+    /// What the folder is at, for the bottom line, and when the disk was looked at for the last time it was.
+    here: str = ""
+    /// It is at a commit by itself, and not at a branch.
+    loose: bool = false
+    seen: Option<u64> = .None
+    root: str = ""
+    /// They have to be asked for.
+    due: bool = false
+    standing: Standing = .Unknown
+    work: str = ""
+    all: Vec<Branch> = []
+    wake: Option<u64> = .None
+}
+
+/// All the branches, from the one with the newest commit on: whether it is at it, its name, what it is another name for
+/// and what was said of its last commit.
+const BRANCHES: [str; 8] = ["-c", "core.fsmonitor=false", "for-each-ref", "--sort=-committerdate", "--count=2000", "--format=%(HEAD)%00%(refname)%00%(symref)%00%(contents:subject)", "refs/heads", "refs/remotes"]
+
+/// The places that a repository is sent to, by its settings.
+fn remotes_in(settings: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in settings.split("\n") {
+        let t = line.trim()
+        if t.starts_with("[remote \"") && t.ends_with("\"]") { out.push(t[9..t.len() - 2].clone()) }
+    }
+    out
+}
+
+/// What git says of them, a line for each. One that the others see is not said again if there is one here called the same.
+fn branches_in(bytes: [u8], remotes: Vec<str>) -> Vec<Branch> {
+    let (here, there): (Vec<Branch>, Vec<Branch>) = ([], [])
+    for line in std.text.from_utf8_lossy(bytes).split("\n") {
+        let p = line.split("\0")
+        // What is only another name for one of them, as `origin/HEAD` is, is not one more.
+        if p.len() != 4 || !p[2].is_empty() { continue }
+        let (full, said) = (p[1].clone(), p[3].trim().clone())
+        // One that looks like something else would be taken for it: nobody can have made it with git.
+        if full.starts_with("refs/heads/") {
+            let name = full[11..full.len()].clone()
+            if branch_named(name) == .Some(name.clone()) { here.push(Branch { name, said, on: p[0] == "*" }) }
+            continue
+        }
+        if !full.starts_with("refs/remotes/") { continue }
+        let rest = full[13..full.len()].clone()
+        let cut: u64 = 0
+        for r in remotes { if r.len() > cut && rest.starts_with("${r}/") { cut = r.len() } }
+        // Its settings may be in another file: then it is what comes before the first one.
+        if cut == 0 { cut = rest.find("/") ?? 0 }
+        if cut == 0 || cut + 1 >= rest.len() { continue }
+        let name = rest[cut + 1..rest.len()].clone()
+        if branch_named(name) == .Some(name.clone()) { there.push(Branch { name, from: full, said }) }
+    }
+    let own = here.len()
+    for b in move there { if !here[0..own].any({ a => a.name == b.name }) { here.push(move b) } }
+    here
+}
+
+/// What the name of a branch cannot have: ~ ^ : ? * [ and the bar that leans back.
+const NEVER_NAMED: [u8; 7] = [126, 94, 58, 63, 42, 91, 92]
+
+/// The name that a branch would have from what is written, if git would take it for one.
+fn branch_named(text: str) -> Option<str> {
+    let name = text.trim().replace(" ", "-")
+    if name.is_empty() || name == "@" || name == "HEAD" || name.starts_with("-") || name.ends_with(".") || name.contains("..") || name.contains("@{") { return .None }
+    for i in 0..name.len() { if name.byte(i) < 33u8 || name.byte(i) == 127u8 || NEVER_NAMED.any({ c => c == name.byte(i) }) { return .None } }
+    for part in name.split("/") { if part.is_empty() || part.starts_with(".") || part.ends_with(".lock") { return .None } }
+    .Some(name)
+}
+
+/// The branches that go with what is written. To make one is the first thing when there is none that has what is written
+/// as it is, and the last when there is: what is being written may still be one of them.
+fn branch_goals(app: App, text: str) -> Vec<Goal> {
+    let l = app.lang
+    let what = sought(text.trim().replace(" ", "-"))
+    let order: Vec<u64> = []
+    let whole = false
+    for i in 0..app.grove.all.len() {
+        let b = app.grove.all[i]
+        if b.on { continue }
+        let .Some(n) = fit(b.name, what) else { continue }
+        // From there on, it has all of what is written together.
+        if n >= 700 { whole = true }
+        order.push(rank(n, if what.is_empty() { 0 } else { b.name.len() }, i))
+    }
+    let out: Vec<Goal> = []
+    let made: Option<str> = if app.grove.standing is .Known { branch_named(text) } else { .None }
+    let made: Option<str> = if made is .Some(name) { if app.grove.all.any({ b => b.name == name }) { .None } else { made } } else { .None }
+    let offer: Option<Goal> = if made is .Some(name) { .Some(Goal { name: l.say("Make the branch ${name}", "Crear la rama ${name}"), note: l.say("from here", "desde aquí"), path: "", way: .Some(.Made { name: name.clone() }) }) } else { .None }
+    order.sort()
+    order.truncate(if offer is .Some(_) { MOST_GOALS - 1 } else { MOST_GOALS })
+    if !whole && offer is .Some(g) { out.push(g.clone()) }
+    for r in order {
+        let b = app.grove.all[ranked(r)]
+        // Where it comes from, before what was said there.
+        let note = if b.from.is_empty() { b.said.clone() } else { "${b.from[13..b.from.len()]}  ${b.said}" }
+        out.push(Goal { name: b.name.clone(), note: move note, path: "", way: .Some(if b.from.is_empty() { Route.There { name: b.name.clone() } } else { Route.Brought { name: b.name.clone(), from: b.from.clone() } }) })
+    }
+    if whole && offer is .Some(g) { out.push(g.clone()) }
+    out
+}
+
+/// What to say when there is no branch in the list.
+fn no_branches(app: App, text: str) -> str {
+    let l = app.lang
+    match app.grove.standing {
+        .Unknown => l.say("Looking…", "Mirando…")
+        .Nowhere => l.say("git does not keep this folder yet. To begin, in the terminal: git init", "git todavía no guarda esta carpeta. Para empezar, en el terminal: git init")
+        .NoGit => no_git(l)
+        .Failed(why) => why.clone()
+        .Known => {
+            let name = text.trim()
+            if name.is_empty() { l.say("There is no other branch. Write a name to make one.", "No hay ninguna otra rama. Escribe un nombre para crear una.") }
+            else if app.grove.all.any({ b => b.on && b.name == name }) { l.say("You are already there.", "Ya estás en ella.") }
+            else { l.say("A branch cannot be called like that.", "Una rama no se puede llamar así.") }
+        }
+    }
+}
+
+/// What git has to be told to get there, in words that the old ones know too. The dashes are for it to be a branch, and
+/// not a file called the same.
+fn Route.words(w: Route) -> Vec<str> {
+    match w {
+        .There { name } => ["checkout", name.clone(), "--"]
+        .Brought { name, from } => ["checkout", "-b", name.clone(), "--track", from.clone()]
+        .Made { name } => ["checkout", "-b", name.clone()]
+    }
+}
+
+/// Goes to another branch. False if it cannot be now, which is said.
+fn App.take_route(mut app: App, w: Route) -> bool needs { std.sys.Fs } {
+    if app.running {
+        app.notice = app.lang.say("Something is running: stop it first.", "Hay algo en marcha: detenlo antes.")
+        return false
+    }
+    // What has not been saved would be lost of sight: git has to know of it, to say whether it can go along.
+    if !save_all(mut app, false) { return false }
+    app.slate.work = app.grove.work.clone()
+    app.run_git([w.words()])
+    true
+}
+
+/// A step of git has ended. Says so if it has not gone to the branch: why, is below.
+pub fn App.gone_to(mut app: App, args: Vec<str>, well: bool) {
+    if args.is_empty() || args[0] != "checkout" { return }
+    app.slate.due = true
+    if !well { app.notice = app.lang.say("It is still in the same branch: git says why below.", "Sigue en la misma rama: git dice por qué abajo.") }
+}
+
+/// Where the folder is, by what git leaves in it: the name of a branch or, with none, the beginning of that of a commit.
+/// Nothing if git does not keep it.
+fn branch_at(root: str) -> (str, bool) needs { std.sys.Fs } {
+    let .Some(place) = commits_of(join(root, "-")) else { return ("", false) }
+    let said = note_in(join(place.own, "HEAD"), MOST_NOTE) ?? ""
+    if is_id(said) { return (said[0..7].clone(), true) }
+    if !said.starts_with("ref: refs/heads/") { return ("", false) }
+    let name = said[16..said.len()].trim().clone()
+    // Where git keeps them all in one file, what this one says is no name.
+    (if branch_named(name) == .Some(name.clone()) { name } else { "" }, false)
+}
+
+/// Looks again at which branch it is when the disk may be another, or when a program in the terminal has just `stirred`.
+/// Returns whether it is another.
+pub fn App.mind_branch(mut app: App, stirred: bool = false) -> bool needs { std.sys.Fs } {
+    if !stirred && app.grove.seen == .Some(app.tree.looked) && app.grove.root == app.tree.root { return false }
+    let same = app.grove.root == app.tree.root
+    app.grove.seen = .Some(app.tree.looked)
+    app.grove.root = app.tree.root.clone()
+    let (here, loose) = branch_at(app.tree.root)
+    if here == app.grove.here && loose == app.grove.loose { return false }
+    app.grove.here = move here
+    app.grove.loose = loose
+    // The files have changed along with it, and nobody has said so.
+    if stirred && same && !app.running { resync(mut app) }
+    true
+}
+
+/// Who asks git for the branches.
+pub struct Forester { priv link: Link = Link.new(), priv busy: bool = false, priv root: str = "", priv remotes: Vec<str> = [], priv begun: u64 = 0, priv heard: std.bytes.Bytes = std.bytes.Bytes.new(), priv note: str = "" }
+
+/// Asks for the branches once they are due, and takes what git answers, without waiting for it. Returns whether there is
+/// anything new.
+pub fn Forester.tend(mut f: Forester, mut app: App, now: u64) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
+    if app.grove.due {
+        app.grove.due = false
+        if f.busy { f.link.put(.None) }
+        f.busy = false
+        f.heard.clear()
+        f.note = ""
+        f.root = app.tree.root.clone()
+        app.grove.all.clear()
+        app.grove.wake = .None
+        let .Some(place) = commits_of(join(app.tree.root, "-")) else { app.grove_is(.Nowhere); return true }
+        app.grove.work = place.work.clone()
+        f.remotes = remotes_in(note_in(join(place.common, "config"), MOST_LISTED) ?? "")
+        // Nothing is brought from anywhere to answer, and nothing that the folder says is run.
+        if start_git(mut f.link, place.work, BRANCHES, ["GIT_ALLOW_PROTOCOL=none"]) is .Some(why) { app.grove_is(why.clone()); return true }
+        f.busy = true
+        f.begun = now
+        app.grove.wake = .Some(now)
+        return false
+    }
+    if !f.busy { return false }
+    let left = f.link.take(mut f.heard, mut f.note)
+    let much = f.heard.len() > MOST_LISTED
+    if left.alive && !much && now.saturating_sub(f.begun) < LISTING_NS {
+        app.grove.wake = .Some(now + (if now.saturating_sub(f.begun) < SOON_NS { NEAR_NS } else { FAR_NS }))
+        return false
+    }
+    f.link.put(.None)
+    f.busy = false
+    app.grove.wake = .None
+    if f.root != app.tree.root { return false }
+    if left.exit is .Some(.Code { code: 0 }) && !much {
+        app.grove.all = branches_in(f.heard.view_of(), f.remotes)
+        app.grove_is(.Known)
+    } else { app.grove_is(.Failed(if f.note.is_empty() { app.lang.say("git has failed.", "git ha fallado.") } else { f.note.clone() })) }
+    f.heard = std.bytes.Bytes.new()
+    true
+}
+
+/// What is known of the branches now, for the list that is waiting for it.
+fn App.grove_is(mut app: App, move how: Standing) {
+    app.grove.standing = move how
+    if app.jump is .Some(j) && quest_of(j.field.value).0 is .Branch { find_goals(mut app) }
+}
+
+/// Ends whatever it was asking.
+pub fn Forester.stop(move f: Forester) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let Forester { link, .. } = move f
+    Link.stop(move link, false, 0)
+}
+
+/// Which branch it is, at the end of the bottom line. Clicking on it goes to another.
+fn draw_here(mut v: ui.View<Msg>, hue: Shade, text: str, blocked: bool) {
+    v.row("here", ui.Box { w: .Hug, h: .Fill, align: .Center }) { mut v =>
+        v.text("branch", text, label_style(mut v, hue, 0x8b8b95u32, 11.5))
+        v.on_input { move e => if !blocked && e.kind is .Down { button: .Left, .. } { .Send(.Jump("*")) } else { .Pass } }
+    }
+}
+
+fn here_text(l: Lang, g: Grove) -> str { "${if g.loose { l.say("No branch:", "Sin rama:") } else { l.say("Branch:", "Rama:") }} ${brief_to(g.here, MOST_BRANCH)}" }
