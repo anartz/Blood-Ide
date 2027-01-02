@@ -302,6 +302,8 @@ es y pulsa Intro, «Commit» o «Commit y push».
 
 - Lo hace el `git` que tienes instalado, con tus ajustes, y Fleam solo lo arranca cuando abres esa lista. Lo que
   dice git sale en la salida.
+- Una carpeta puede traer ajustes suyos que hagan que git ejecute programas. Mirar la lista no ejecuta ninguno. Un
+  commit, o enviarlo, sí, como en la terminal: hazlo solo en carpetas de las que te fíes.
 - Lo marcado va como está en el disco, y Fleam guarda antes tus archivos. Al principio está marcado todo o, si ya
   le habías dicho a git qué va (`git add`), solo eso. Lo que dejas fuera se queda como estaba.
 - Un archivo con un conflicto solo va si lo marcas, y no mientras tenga dentro las dos versiones.

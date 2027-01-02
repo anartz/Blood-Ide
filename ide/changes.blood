@@ -377,8 +377,8 @@ pub fn Slate.went(mut s: Slate, args: Vec<str>, well: bool) {
     s.top = 0
 }
 
-/// Quien le pregunta a git qué ha cambiado.
-pub struct Clerk { priv link: Link = Link.new(), priv busy: bool = false, priv root: str = "", priv begun: u64 = 0, priv heard: std.bytes.Bytes = std.bytes.Bytes.new(), priv note: str = "" }
+/// Quien le pregunta a git qué ha cambiado. `wary` es que aún pregunta qué habrían ejecutado los ajustes de la carpeta.
+pub struct Clerk { priv link: Link = Link.new(), priv busy: bool = false, priv wary: bool = false, priv root: str = "", priv begun: u64 = 0, priv heard: std.bytes.Bytes = std.bytes.Bytes.new(), priv note: str = "" }
 
 /// Pregunta qué ha cambiado si se tiene que ver, y recoge lo que contesta git, sin esperarlo. Devuelve si
 /// hay algo nuevo.
@@ -397,7 +397,8 @@ pub fn Clerk.tend(mut c: Clerk, mut app: App, now: u64) -> bool needs { std.sys.
         let .Some(place) = commits_of(join(app.tree.root, "-")) else { app.slate.standing = .Nowhere; return true }
         app.slate.work = place.work.clone()
         app.slate.remote = remote_in(note_in(join(place.common, "config"), MOST_LISTED) ?? "")
-        app.slate.standing = c.ask(place.work) ?? app.slate.standing.clone()
+        c.wary = true
+        app.slate.standing = c.ask(place.work, SETTINGS, []) ?? app.slate.standing.clone()
         c.begun = now
         app.slate.wake = if c.busy { .Some(now) } else { .None }
         return !c.busy
@@ -414,6 +415,17 @@ pub fn Clerk.tend(mut c: Clerk, mut app: App, now: u64) -> bool needs { std.sys.
     app.slate.wake = if again { .Some(now) } else { .None }
     if c.root != app.tree.root { return false }
     let l = app.lang
+    // Termina con un uno si no hay ninguno.
+    if c.wary && !left.alive && !much && left.exit is .Some(.Code { code: 0 | 1 }) {
+        let over = harmless(c.heard.view_of())
+        c.wary = false
+        c.heard.clear()
+        c.note = ""
+        app.slate.standing = c.ask(app.slate.work, LISTING, over) ?? app.slate.standing.clone()
+        c.begun = now
+        app.slate.wake = if c.busy { .Some(now) } else { .None }
+        return !c.busy
+    }
     if left.alive || much { app.slate.standing = .Failed(l.say("There is too much here to be shown.", "Aquí hay demasiado para enseñarlo.")) }
     else if left.exit is .Some(.Code { code: 0 }) { app.slate.read(c.heard.view_of()) }
     else { app.slate.standing = .Failed(if c.note.is_empty() { l.say("git has failed.", "git ha fallado.") } else { c.note.clone() }) }
@@ -421,11 +433,52 @@ pub fn Clerk.tend(mut c: Clerk, mut app: App, now: u64) -> bool needs { std.sys.
     true
 }
 
+/// Los ajustes que pueden nombrar un programa por el que pasan los archivos, cada uno con dónde se puso.
+const SETTINGS: [str; 5] = ["config", "--show-scope", "-z", "--get-regexp", "^(filter|lfs\\.extension)\\."]
+/// Lo que ha cambiado. De otro repositorio dentro de este, solo en qué commit está: para saber más, git haría allí
+/// lo que dicen los ajustes de aquel.
+const LISTING: [str; 9] = ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal", "--ignore-submodules=dirty"]
+
+/// Lo que se le da a git alrededor para que una lista no ejecute nada que viniera con la carpeta, a partir de lo que
+/// dice de `SETTINGS`. Se queda lo que quien lo usa ha puesto para todas sus carpetas, y también Git LFS, salvo que
+/// la carpeta le haya añadido algo suyo. Y tampoco se trae lo que le falta a un repositorio: también dice con qué.
+fn harmless(bytes: [u8]) -> Vec<str> {
+    let parts = std.text.from_utf8_lossy(bytes).split("\0")
+    let (own, every): (Vec<str>, Vec<str>) = ([], [])
+    let added = false
+    let i: u64 = 0
+    while i + 1 < parts.len() {
+        let (scope, said) = (parts[i].clone(), parts[i + 1].clone())
+        i += 2
+        let cut = (try std.text.find(said, "\n")).ok() ?? said.len()
+        let (key, value) = (said[0..cut].clone(), if cut < said.len() { said[cut + 1..said.len()].clone() } else { "" })
+        let trusted = scope == "system" || scope == "global"
+        if !key.starts_with("filter.") { if !trusted { added = true }; continue }
+        for end in [".clean", ".process"] {
+            if !key.ends_with(end) || key.len() <= 7 + end.len() { continue }
+            let name = key[7..key.len() - end.len()].clone()
+            if !every.contains(name) { every.push(name.clone()) }
+            let known = value == "git-lfs clean -- %f" || value == "git-lfs clean %f" || value == "git-lfs filter-process"
+            if !trusted && !known && !own.contains(name) { own.push(name) }
+        }
+    }
+    let out: Vec<str> = ["GIT_ALLOW_PROTOCOL=none"]
+    let n: u64 = 0
+    for name in if added { every } else { own } {
+        for (end, value) in [("clean", ""), ("process", ""), ("required", "false")] {
+            out.push("GIT_CONFIG_KEY_${n}=filter.${name}.${end}")
+            out.push("GIT_CONFIG_VALUE_${n}=${value}")
+            n += 1
+        }
+    }
+    out.push("GIT_CONFIG_COUNT=${n}")
+    out
+}
+
 /// Arranca git en una carpeta. Da lo que se sabe si no se puede.
-fn Clerk.ask(mut c: Clerk, work: str) -> Option<Standing> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
-    let args: Vec<str> = ["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v2", "--branch", "-z", "--untracked-files=normal"]
+fn Clerk.ask(mut c: Clerk, work: str, args: [str], over: Vec<str>) -> Option<Standing> needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     for program in gits() {
-        let cmd = std.sys.Command { program: program.clone(), args: args.clone(), cwd: work.clone(), env: .Some(tool_env([])), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
+        let cmd = std.sys.Command { program: program.clone(), args: args.to_vec(), cwd: work.clone(), env: .Some(tool_env(over)), stdout: .Capture, stderr: .Capture, timeout_ns: 0 }
         let p = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch { std.sys.IoError { kind: .NotFound, .. } => continue, std.sys.IoError { kind, .. } => return .Some(.Failed("git: ${io_text(kind, .En)}")) }
         c.link.put(.Some(move p))
         c.link.shut()

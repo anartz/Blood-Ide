@@ -9,6 +9,7 @@
 - **Fleam has its own icon**: a drop of blood with an F, in the window, the bar of tasks and the menu.
 - **New project can be used while a program is running**: it asks whether to stop it, instead of being dimmed.
 - A click on a dimmed button no longer takes the keyboard away from the code: you go on writing where you were.
+- **Looking at what has changed runs nothing that came with the folder.** The settings of a repository that came from somewhere else, in a zip for instance, could have git run a program as soon as you opened “Changes”. It was so from 1.0.3 to 1.1.6, so it is worth updating. A repository inside another one now shows there only when its commit has moved.
 - On Linux the download is 16 MB smaller, and takes 41 MB less once extracted.
 
 **What 1.1.6 brought**
@@ -68,6 +69,7 @@ Extract it and start with `README.txt`. The programs do not have the paid certif
 - **Fleam tiene su propio icono**: una gota de sangre con una F, en la ventana, la barra de tareas y el menú.
 - **«Nuevo proyecto» se puede usar con un programa en marcha**: pregunta si lo detiene, en vez de estar apagado.
 - Un clic en un botón apagado ya no le quita el teclado al código: sigues escribiendo donde estabas.
+- **Mirar lo que ha cambiado no ejecuta nada que viniera con la carpeta.** Los ajustes de un repositorio que llega de otro sitio, en un zip por ejemplo, podían hacer que git ejecutara un programa en cuanto abrías «Cambios». Pasaba desde la 1.0.3 hasta la 1.1.6, así que conviene actualizar. Un repositorio dentro de otro sale ahora ahí solo cuando ha cambiado de commit.
 - En Linux la descarga ocupa 16 MB menos, y 41 MB menos una vez extraída.
 
 **Lo que trajo la 1.1.6**
