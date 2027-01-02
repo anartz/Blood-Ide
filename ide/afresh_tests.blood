@@ -1,0 +1,360 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Darle otro valor a lo que tiene un programa parado: qué se toma por uno, qué se le dice al depurador, y que el programa
+/// sigue con él.
+namespace ide
+
+fn taken_as(written: str, fitting: Fitting) -> str {
+    let f = fresh_from(written, fitting, ["Calm", "Hungry", "Angry"]) catch { t => return "no: ${t.en}" }
+    let bytes = ""
+    for b in f.bytes { bytes.push(" ${b}") }
+    "${f.said}:${bytes}"
+}
+
+test "valores: un número solo se toma si cabe donde va" {
+    let (byte, short, wide, signed) = (Fitting.Whole { size: 1, minus: false }, Fitting.Whole { size: 1, minus: true }, Fitting.Whole { size: 8, minus: false }, Fitting.Whole { size: 8, minus: true })
+    for (written, want) in [("5", "5: 5"), (" 255 ", "255: 255"), ("0xff", "255: 255"), ("1_0", "10: 10"), ("7u8", "7: 7"), ("'a'", "97: 97"), ("-0", "0: 0")] { assert taken_as(written, byte) == want }
+    for wrong in ["256", "-1", "1.5", "", "five", "5 6", "5+1", "0x", "5;", "'", "99999999999999999999999"] { assert taken_as(wrong, byte) == "no: It has to be a whole number, from 0 to 255." }
+    for (written, want) in [("127", "127: 127"), ("-128", "-128: 128"), ("- 1", "-1: 255")] { assert taken_as(written, short) == want }
+    for wrong in ["128", "-129", "--1"] { assert taken_as(wrong, short) == "no: It has to be a whole number, from -128 to 127." }
+    assert taken_as("18446744073709551615", wide) == "18446744073709551615: 255 255 255 255 255 255 255 255"
+    assert taken_as("18446744073709551616", wide).starts_with("no: ") && taken_as("258", wide) == "258: 2 1 0 0 0 0 0 0"
+    assert taken_as("-9223372036854775808", signed) == "-9223372036854775808: 0 0 0 0 0 0 0 128"
+    assert taken_as("9223372036854775807", signed) == "9223372036854775807: 255 255 255 255 255 255 255 127"
+    assert taken_as("9223372036854775808", signed) == "no: It has to be a whole number, from -9223372036854775808 to 9223372036854775807."
+    assert taken_as("-9223372036854775809", signed).starts_with("no: ")
+}
+
+test "valores: con decimales, verdadero o falso, y los casos de un enum" {
+    let (half, real) = (Fitting.Real { size: 4 }, Fitting.Real { size: 8 })
+    assert taken_as("2.5", half) == "2.5: 0 0 32 64" && taken_as("-0.5", half) == "-0.5: 0 0 0 191"
+    assert taken_as("2.5", real) == "2.5: 0 0 0 0 0 0 4 64" && taken_as("3", real).ends_with(": 0 0 0 0 0 0 8 64")
+    assert taken_as("1e300", half) == "no: It is too big a number." && taken_as("1e300", real).ends_with(": 156 117 0 136 60 228 55 126") && taken_as("1e999", real) == "no: It is too big a number."
+    for wrong in ["", "x", "nan", "inf", "1.5.2", "2.5 3", "-", "--1", "\"2.5\""] { assert taken_as(wrong, real) == "no: It has to be a number, such as 2.5." }
+    assert taken_as("true", .Truth) == "1: 1" && taken_as(" false ", .Truth) == "0: 0"
+    for wrong in ["", "1", "True", "yes", "truex"] { assert taken_as(wrong, .Truth) == "no: It has to be `true` or `false`." }
+    for written in [".Angry", "Angry", "Mood.Angry", " .Angry "] { assert taken_as(written, .Case { size: 1 }) == "2: 2" }
+    assert taken_as(".Calm", .Case { size: 2 }) == "0: 0 0"
+    for wrong in ["", ".", "angry", "2", ".Angry(5)"] { assert taken_as(wrong, .Case { size: 1 }) == "no: It has to be one of these: .Calm, .Hungry, .Angry" }
+}
+
+test "valores: un texto corto, con sus comillas o sin ellas, son los bytes de un `str`" {
+    for (written, want) in [("\"Ana\"", "Ana"), ("Ana", "Ana"), ("  Ana y yo ", "Ana y yo"), ("\" Ana \"", " Ana "), ("", ""), ("\"\"", ""), ("\"a\\n\\\"b\\\"\"", "a\n\"b\""), ("añil", "añil"), ("12345678901234567890123", "12345678901234567890123")] {
+        let f = (try fresh_from(written, .Text, [])).ok() ?? Fresh { said: "", bytes: [] }
+        // Como guarda uno el propio Blood en tan poco sitio.
+        assert f.bytes == inline_cell(want)
+        assert cell_of(f.bytes) is .Here { len } && len == want.len() && quoted(f.bytes[0..len], len) is .Some(_)
+    }
+    assert taken_as("123456789012345678901234", .Text) == "no: Up to 23 letters fit when a text is changed from here, and this has 24. An `ñ` or an `é` counts as two."
+    assert taken_as("\"Ana", .Text) == "no: There is a quote that is not closed." && taken_as("\"Ana\" y", .Text).starts_with("no: ")
+}
+
+/// Lo que se puede cambiar en las últimas filas que recibió la ventana, por su nombre.
+fn levers_in(reports: Vec<Report>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for r in reports { if r is .Vars { vars, .. } { out = [(v.name.clone(), v.lever) for v in vars] } }
+    out
+}
+
+fn lever_named(reports: Vec<Report>, name: str) -> u64 {
+    for (n, lever) in levers_in(reports) { if n == name { return lever } }
+    0
+}
+
+/// Abre la llamada, contesta con estas variables y devuelve lo que se le dice a la ventana.
+fn listed_under(mut t: Talk, ref: u64, vars: str) -> Vec<Report> {
+    t.open(ref)
+    let scopes = dap_out(mut t)
+    let _ = dap_ok(mut t, seq_of(scopes, "scopes"), "{\"scopes\":[{\"name\":\"Locals\",\"presentationHint\":\"locals\",\"variablesReference\":50}]}")
+    let level = dap_out(mut t)
+    dap_ok(mut t, seq_of(level, "variables"), "{\"variables\":[${vars}]}")
+}
+
+test "valores: a un depurador se le habla de un valor nuevo con el nombre que puso, y se le vuelve a pedir todo lo que había dicho" {
+    for speaks in [Speaks.Gdb, Speaks.Lldb] {
+        let (t, ref) = halted(speaks)
+        let gdb = speaks is .Gdb
+        let long = if gdb { "i64" } else { "long" }
+        let got = listed_under(mut t, ref, "${a_var("n", "7", long, 0, "")},${a_var("n #2", "8", long, 0, "")},${a_var("lost", "<optimized out>", long, 0, "")},${a_var("at", "0x10", "${long} *", 0, "")},${a_var("other", "5", "Odd", 0, "")}")
+        // Ni lo que no se sabe, ni dónde está algo, ni lo que es de un tipo que nadie conoce.
+        assert lever_named(got, "lost") == 0 && lever_named(got, "at") == 0 && lever_named(got, "other") == 0
+        // Lo que no cabe nunca llega al depurador.
+        t.put(lever_named(got, "n"), "1.5")
+        assert dap_out(mut t).is_empty() && in_words(t.read()) == "refused It has to be a whole number, from -9223372036854775808 to 9223372036854775807.\n"
+        // De dos que se llaman igual, el que se eligió.
+        t.put(lever_named(got, "n #2"), "-3")
+        let sent = dap_out(mut t)
+        assert sent.len() == 1 && sent[0].command == "setVariable" && sent[0].arguments == "{\"variablesReference\":50,\"name\":\"n #2\",\"value\":\"-3\"}"
+        // Dice que no puede: todo está como estaba, y se puede volver a intentar.
+        let no = dap_no(mut t, sent[0].seq, "read-only")
+        assert in_words(no) == "refused The debugger could not change it: read-only\n" && dap_out(mut t).is_empty()
+        t.put(lever_named(got, "n"), "4")
+        let again = dap_out(mut t)
+        assert in_words(dap_ok(mut t, again[0].seq, "{\"value\":\"4\"}")) == "changed\n"
+        // `gdb` guarda lo que ha listado hasta que se le dice que lo olvide.
+        let after = dap_out(mut t)
+        assert if gdb { after.len() == 1 && after[0].command == "evaluate" && after[0].arguments.contains("clear_vars") && !after[0].arguments.contains("frameId") } else { after.is_empty() }
+        // Lo que se listó ya no sirve, y la llamada sí.
+        t.put(lever_named(got, "n"), "5")
+        assert dap_out(mut t).is_empty() && in_words(t.read()) == "refused The program is no longer where it was.\n"
+        assert lever_named(listed_under(mut t, ref, a_var("n", "4", long, 0, "")), "n") == 1
+        // Ni cuando el programa sigue; ni sirve una respuesta que llegue entonces.
+        t.put(1, "6")
+        let late = dap_out(mut t)
+        t.go()
+        assert in_words(dap_ok(mut t, late[0].seq, "{}")) == "running\n" && dap_out(mut t).len() == 1
+        t.put(1, "6")
+        assert in_words(t.read()) == "refused The program is no longer where it was.\n"
+    }
+}
+
+test "valores: lo que se leyó de la memoria se escribe ahí, byte a byte" {
+    // Un texto, como dice `lldb` dónde está.
+    let (l, at) = halted(.Lldb)
+    let asked = open_with(mut l, at, a_var("word", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    let got = dap_ok(mut l, asked[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("hola"), .Standard)}\"}")
+    l.put(lever_named(got, "word"), "Ana")
+    let sent = dap_out(mut l)
+    assert sent[0].command == "evaluate" && sent[0].arguments == "{\"expression\":\"`memory write --size 1 0x7ffc10 0x41 0x6e 0x61${std.text.repeat(" 0x0", 20)} 0x83\",\"frameId\":1000,\"context\":\"repl\"}"
+    // A una orden suya contesta también cuando no funciona.
+    assert in_words(dap_ok(mut l, sent[0].seq, "{\"result\":\"error: Memory write to 0x7ffc10 failed\"}")) == "refused The debugger could not change it: error: Memory write to 0x7ffc10 failed\n"
+    l.put(lever_named(got, "word"), "Ana")
+    assert in_words(dap_ok(mut l, dap_out(mut l)[0].seq, "{\"result\":\"\"}")) == "changed\n"
+    // Un texto que no se pudo leer tampoco se puede cambiar.
+    let unread = open_with(mut l, at, a_var("word", "str @ 0x7ffc10", "str", 4, ",\"memoryReference\":\"0x7ffc10\""))
+    assert lever_named(dap_no(mut l, unread[0].seq, "no"), "word") == 0
+    // Y `gdb`, al que se le preguntó dónde está.
+    let (g, ref) = halted(.Gdb)
+    let where_to = open_with(mut g, ref, a_var("word", "", "struct str", 5, ""))
+    let _ = dap_ok(mut g, where_to[0].seq, "{\"result\":\"8387600\\n\"}")
+    let read = dap_ok(mut g, dap_out(mut g)[0].seq, "{\"data\":\"${std.enc.base64_str(inline_cell("hola"), .Standard)}\"}")
+    g.put(lever_named(read, "word"), "\"\"")
+    assert dap_out(mut g)[0].arguments == "{\"expression\":\"python gdb.selected_inferior().write_memory(8387600, bytes([${std.text.repeat("0x0, ", 23)}0x80]))\",\"frameId\":1000,\"context\":\"repl\"}"
+}
+
+test "valores: algo sencillo a lo que se llega por una referencia se cambia donde ella lleva" {
+    let (l, at) = halted(.Lldb)
+    let asked = open_with(mut l, at, a_var("n", "0x7ffc10", "long &", 9, ""))
+    let got = dap_ok(mut l, asked[0].seq, "{\"variables\":[${a_var("&n", "7", "long", 0, "")}]}")
+    assert in_words(got) == "vars n=7:i64\n"
+    l.put(lever_named(got, "n"), "258")
+    assert dap_out(mut l)[0].arguments.contains("`memory write --size 1 0x7ffc10 0x2 0x1 0x0 0x0 0x0 0x0 0x0 0x0\"")
+}
+
+/// Uno con algo de cada clase que se puede cambiar, en una función que se lo da a otra.
+const CHANGES: str = r#"namespace probe
+
+pub enum Mood { Calm, Hungry, Angry }
+pub struct Point { x: i64, y: f64, on: bool, mood: Mood, name: str }
+
+fn raise(mut n: i64, p: Point, word: str) -> str {
+    n += 1
+    "${n} ${p.x} ${word}"
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let n: i64 = 7
+    let big: u8 = 200
+    let less: i32 = -5
+    let most: u64 = 1
+    let ok = true
+    let mood: Mood = .Calm
+    let ratio: f64 = 1.5
+    let small: f32 = 2.5
+    let word = "ho"
+    word.push("la")
+    let fixed_text = "as it is"
+    let long = std.text.repeat("ab", 20)
+    let list: Vec<i64> = [1, 2, 3]
+    let raw: Vec<u8> = [4, 5]
+    let fixed: [i64; 2] = [10, 20]
+    let spots: Vec<Point> = [Point { x: 8, y: 0.25, on: false, mood: .Calm, name: "spot" }, Point { x: 9, y: 0.75, on: false, mood: .Calm, name: "last" }]
+    let names = ["one", "two"]
+    let p = Point { x: 1, y: 2.5, on: false, mood: .Calm, name: "first" }
+    let maybe: Option<Point> = .Some(Point { x: 5, y: 0.5, on: false, mood: .Calm, name: "inner" })
+    let total: i64 = 0
+    for i in 0..n { total += i }
+    let feels = match mood { .Calm => "calm", .Hungry => "hungry", .Angry => "angry" }
+    let said = raise(mut n, p, word)
+    std.sys.Stdio.write_out("${n} ${big} ${less} ${most} ${ok} ${feels} ${ratio} ${small} ${total}\n")?
+    std.sys.Stdio.write_out("${word}|${word == "Ana"}|${word.len()} ${long}|${long.len()} ${list} ${raw} ${names[0]} ${names[1]}\n")?
+    std.sys.Stdio.write_out("${p.x} ${p.y} ${p.on} ${p.mood is .Angry} ${p.name} ${said}\n")?
+    std.sys.Stdio.write_out("${fixed_text} ${fixed[0]} ${fixed[1]} ${spots[1].x} ${spots[1].y} ${spots[1].on} ${spots[1].mood is .Hungry} ${spots[1].name}\n")?
+    if maybe is .Some(q) { std.sys.Stdio.write_out("${q.x} ${q.y} ${q.on} ${q.mood is .Hungry} ${q.name}\n")? }
+}
+"#
+
+/// Le da un valor a algo y espera a ver qué sale.
+fn gave(mut d: Debugger, v: Var, text: str) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    if v.lever == 0 { return "${show_var(v)} cannot be changed" }
+    let got: Vec<Report> = []
+    d.give(v.lever, text)
+    let _ = pump(mut d, 20000, mut got) { g => g.any { r => r is .Changed | .Refused { .. } } }
+    in_words(got).trim().clone()
+}
+
+/// Cambia todo lo que hay para cambiar, y mira que el programa siga con ello.
+fn everything_changed(mut d: Debugger) -> str needs { std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, UnixSys } {
+    let w = Wrong {}
+    let got: Vec<Report> = []
+    let _ = pump(mut d, 180000, mut got) { g => has_stopped(g) || is_done(g) }
+    if unheard(mut d, got) { return given_up(mut d, w.all) }
+    let call = call_named(got, "probe.main")
+    if inside(mut d, call).is_empty() { return "there is nothing to look at: ${in_words(got)}" }
+    for (name, text, want) in [("n", "3", "3"), ("big", "255", "255"), ("less", "-2147483648", "-2147483648"), ("most", "18446744073709551615", "18446744073709551615"), ("ok", "false", "false"), ("mood", ".Angry", ".Angry"), ("ratio", "-9.25", "-9.25"), ("small", "0.5", "0.5"), ("word", "Ana", "\"Ana\""), ("long", "\"añil\"", "\"añil\"")] {
+        w.same("giving ${name}", gave(mut d, var_named(inside(mut d, call), name), text), "changed")
+        w.same("${name} then", var_named(inside(mut d, call), name).text, want)
+    }
+    // Donde no cabe, lo dice y se queda como estaba.
+    w.same("too much", gave(mut d, var_named(inside(mut d, call), "big"), "256"), "refused It has to be a whole number, from 0 to 255.")
+    w.same("the same", var_named(inside(mut d, call), "big").text, "255")
+    // Dentro de algo: una estructura, una lista, una de bytes, una de textos, y lo que el código dice de un `Option`.
+    for (of, name, text) in [("p", "x", "77"), ("p", "y", "6.5"), ("p", "on", "true"), ("p", "mood", "Angry"), ("p", "name", "other"), ("list", "[1]", "22"), ("raw", "[0]", "44"), ("names", "[1]", "three"), ("maybe", "x", "55"), ("maybe", "y", "-1.5"), ("maybe", "on", "true"), ("maybe", "mood", "Hungry"), ("maybe", "name", "within"), ("fixed", "[1]", "21")] {
+        w.same("giving ${of}.${name}", gave(mut d, var_named(inside(mut d, var_named(inside(mut d, call), of).ref), name), text), "changed")
+    }
+    // Un registro en una lista: lo que tiene el depurador es una copia, y el que tiene que cambiar es el del programa.
+    for (name, text) in [("x", "99"), ("y", "-0.75"), ("on", "true"), ("mood", ".Hungry"), ("name", "changed")] {
+        let spots = inside(mut d, var_named(inside(mut d, call), "spots").ref)
+        w.same("giving spots[1].${name}", gave(mut d, var_named(inside(mut d, var_named(spots, "[1]").ref), name), text), "changed")
+    }
+    let all = inside(mut d, call)
+    // Un texto tal como está escrito puede estar ya donde se usa: no se da por cambiado.
+    let still = var_named(all, "fixed_text")
+    w.same("a text of the code", "${still.text} ${still.lever} ${still.fixed}", "\"as it is\" 0 true")
+    w.same("the structure then", listed_as(by_name(inside(mut d, var_named(all, "p").ref))), "mood=.Angry:Mood name=\"other\":str on=true:bool x=77:i64 y=6.5:f64 ")
+    w.same("the list then", listed_as(inside(mut d, var_named(all, "list").ref)), "[0]=1:i64 [1]=22:i64 [2]=3:i64 ")
+    w.same("the bytes then", listed_as(inside(mut d, var_named(all, "raw").ref)), "[0]=44:u8 [1]=5:u8 ")
+    w.same("the texts then", listed_as(inside(mut d, var_named(all, "names").ref)), "[0]=\"one\":str [1]=\"three\":str ")
+    w.same("the Option then", var_named(all, "maybe").text, ".Some(Point { x: 55, y: -1.5, on: true, mood: .Hungry, name: \"within\" })")
+    // Hasta la función que recibió una parte: lo que tiene es lo mismo.
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => has_stopped(g) || is_done(g) }
+    if unheard(mut d, got) { return given_up(mut d, w.all) }
+    let inner = call_named(got, "probe.raise")
+    w.same("what it was given", listed_as([v.clone() for v in inside(mut d, inner) if v.name != "p"]), "n=3:i64 word=\"Ana\":str ")
+    w.same("what it was given, changed", gave(mut d, var_named(inside(mut d, inner), "n"), "40"), "changed")
+    w.same("seen from whoever gave it", var_named(inside(mut d, call_named(got, "probe.main")), "n").text, "40")
+    w.same("a field of it", gave(mut d, var_named(inside(mut d, var_named(inside(mut d, inner), "p").ref), "x"), "78"), "changed")
+    w.same("the field, from whoever gave it", var_named(inside(mut d, var_named(inside(mut d, call_named(got, "probe.main")), "p").ref), "x").text, "78")
+    got.clear()
+    d.go()
+    let _ = pump(mut d, 20000, mut got) { g => is_done(g) }
+    if unheard(mut d, got) { return given_up(mut d, w.all) }
+    w.same("what it wrote", wrote_text(got), "41 255 -2147483648 18446744073709551615 false angry -9.25 0.5 3\nAna|true|3 añil|5 [1, 22, 3] [44, 5] one three\n78 6.5 true true other 41 78 Ana\nas it is 10 21 99 -0.75 true true changed\n55 -1.5 true true within\n")
+    w.unless("the end: ${in_words(got)}", in_words(got).ends_with("ended 0\n"))
+    w.all
+}
+
+test "depurador: con gdb, el programa sigue con los valores que se le dan" {
+    provide { std.sys.Host, std.os.Libc, UnixSys } {
+        if std.os.windows() { return }
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("changes")?, CHANGES)?
+        let .Some(d) = session(.Gdb, parent(path) ?? "", [Stops { path: path.clone(), lines: [6, 31] }], false)? else { return }
+        defer Debugger.stop(move d)
+        assert everything_changed(mut d) == ""
+    }
+}
+
+test "depurador: con lldb, el programa sigue con los valores que se le dan" {
+    provide { std.sys.Host, std.os.Libc, UnixSys, std.tasks.PoolTasks } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let path = project(t.join("changes")?, CHANGES)?
+        // Si se queda atascado él solo, se sabe, y otra sesión lo vuelve a intentar.
+        let said = STUCK.clone()
+        for _ in 0..3 {
+            if said != STUCK { break }
+            let .Some(d) = session(.Lldb, parent(path) ?? "", [Stops { path: path.clone(), lines: [6, 31] }], false)? else { return }
+            said = if std.os.windows() { with_thread(move d) { mut d => everything_changed(mut d) } } else {
+                defer Debugger.stop(move d)
+                everything_changed(mut d)
+            }
+        }
+        assert said == ""
+    }
+}
+
+/// La ventana con un programa parado en ella, y estas variables a la vista.
+fn stopped_with(move vars: Vec<Var>) -> App needs { std.sys.Fs } {
+    let app = App { tree: Tree { root: "/nowhere" } }
+    halted_at(mut app, [Call { name: "demo.one", path: .None, line: 0, ref: 1 }])
+    found_under(mut app, 1, move vars)
+    app.watch.orders.clear()
+    app
+}
+
+/// Los valores que se le ha pedido al depurador que dé, olvidándolos.
+fn told_to_put(mut app: App) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for o in std.mem.take(mut app.watch.orders) { if o is .Put { lever, text } { out.push((lever, text.clone())) } }
+    out
+}
+
+fn why_not(app: App) -> Option<str> { if app.naming is .Some(n) { .Some(n.trouble.clone()) } else { .None } }
+
+test "valores: un clic en uno pregunta por otro, y sigue preguntando hasta que el depurador lo ha hecho" {
+    provide { std.sys.Host, ui.WindowHost } {
+        for lang in [Lang.En, Lang.Es] {
+            let app = stopped_with([Var { name: "n", text: "3", kind: "i64", lever: 5 }, Var { name: "at", text: "0x10", kind: "*i64" }, Var { name: "s", text: "\"hola\"", kind: "str", fixed: true }, folded("items", 2)])
+            app.lang = lang
+            // El que no se puede cambiar no pregunta nada; del que está como se escribió se dice por qué; el que tiene cosas dentro se abre.
+            let _ = send(mut app, .Bug(.VarPick(1)))
+            assert app.naming is .None && app.notice.is_empty()
+            let _ = send(mut app, .Bug(.VarPick(2)))
+            assert app.naming is .None && app.notice == lang.say(AS_WRITTEN.en, AS_WRITTEN.es)
+            let _ = send(mut app, .Bug(.VarPick(3)))
+            assert app.naming is .None && asked_for(mut app) == [2]
+            // Empieza con lo que hay, para escribir encima.
+            let _ = send(mut app, .Bug(.VarPick(0)))
+            let n = if app.naming is .Some(n) { n.clone() } else { Naming { act: .File, at: "" } }
+            assert n.field.value == "3" && n.name == "n" && n.at == "i64" && n.lever == 5 && drawn(app) > 0
+            write_name(mut app, "42")
+            assert told_to_put(mut app).is_empty()
+            let _ = send(mut app, .NameDone)
+            assert told_to_put(mut app) == [(5, "42")] && why_not(app) == .Some("")
+            // No cabe: lo dice y se puede corregir.
+            app.answered(.Some(both_ways("Too big.", "Demasiado grande.")))
+            assert why_not(app) == .Some(lang.say("Too big.", "Demasiado grande.")) && drawn(app) > 0
+            let _ = send(mut app, .NameDone)
+            assert told_to_put(mut app) == [(5, "42")] && why_not(app) == .Some("")
+            // Hecho: se va, y lo que está a la vista se vuelve a pedir.
+            app.answered(.None)
+            keep_up(mut app, true)
+            assert app.naming is .None && asked_for(mut app) == [1] && app.deck.left
+        }
+    }
+}
+
+test "valores: la pregunta se va cuando se va el programa, y no las demás preguntas" {
+    provide { std.sys.Host, ui.WindowHost } {
+        let one: Vec<Var> = [Var { name: "n", text: "3", kind: "i64", lever: 5 }]
+        // Sigue.
+        let app = stopped_with([Var { name: "n", text: "3", kind: "i64", lever: 5 }])
+        let _ = send(mut app, .Bug(.VarPick(0)))
+        go_on(mut app)
+        assert app.naming is .None && drawn(app) > 0
+        // Una respuesta que llega tarde no es para nadie; una que dice que no se lee abajo.
+        app.answered(.None)
+        app.answered(.Some(both_ways("No.", "No.")))
+        assert app.naming is .None && app.notice == "No."
+        // Termina.
+        let gone = stopped_with([Var { name: "n", text: "3", kind: "i64", lever: 5 }])
+        let _ = send(mut gone, .Bug(.VarPick(0)))
+        all_over(mut gone)
+        assert gone.naming is .None
+        // Quitada a mano, no se pide nada.
+        let left = stopped_with(one.clone())
+        let _ = send(mut left, .Bug(.VarPick(0)))
+        let _ = send(mut left, .NameCancel)
+        assert left.naming is .None && told_to_put(mut left).is_empty()
+        // A un archivo al que se le está poniendo nombre no le afecta nada de esto.
+        let naming = stopped_with(one.clone())
+        naming.naming = .Some(Naming { act: .File, at: "/nowhere" })
+        naming.answered(.None)
+        go_on(mut naming)
+        assert naming.naming is .Some(_)
+    }
+}
