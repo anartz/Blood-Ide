@@ -13,17 +13,27 @@ const GRID: f32 = 16.0
 /// Cuántos lados rectos se toman por una curva.
 const CURVE: u64 = 32
 
-/// Una forma: su color en sRGB, y su contorno como lo escribe SVG, con M, H, V, L, C y Z solo en
-/// mayúsculas. No se cruza a sí mismo. Lo que gira al revés dentro de él es un hueco.
-struct Part { ink: u32, path: str }
+/// Una forma: su color en sRGB, y su contorno como lo escribe SVG, solo con M, H, V, L, C y Z en
+/// mayúsculas. No se cruza consigo mismo. Lo que da la vuelta al revés dentro de él es un hueco.
+/// Con un segundo color, va del primero, arriba del todo, a ese, abajo del todo.
+struct Part { ink: u32, path: str, low: Option<u32> = .None }
 
 /// Un icono. Si tiene menos de tres formas, las últimas están vacías.
 struct Icon { name: str, wide: f32, parts: [Part; 3] }
 
+/// En cuántas tiras se corta la que tiene dos colores, como mucho: más no se distinguirían.
+const STRIPS: u64 = 24
+
 /// La tinta de una forma que tiene el color que se le pide.
 const TINTED: u32 = 0xffffffffu32
 
-const ICONS: [Icon; 15] = [
+const ICONS: [Icon; 16] = [
+    // El de Fleam: la gota, con la letra que tiene por brazo la hoja, en rojos apagados. Es el contorno de `forge/emblem.blood`.
+    Icon { name: "fleam", wide: 11.0, parts: [
+        Part { ink: 0xcc5a60u32, low: .Some(0x74202bu32), path: "M5.5 0.25C7.49 3.17 10.8 6.74 10.8 10.32C10.8 13.5 8.41 15.75 5.5 15.75C2.59 15.75 0.2 13.5 0.2 10.32C0.2 6.74 3.51 3.17 5.5 0.25Z" }
+        Part { ink: 0xf7f0e8u32, low: .Some(0xe9cfc8u32), path: "M3.12 7.14C3.12 6.88 3.33 6.66 3.59 6.66L8.15 6.66C8.47 6.66 8.57 6.93 8.39 7.17L7.78 7.94C7.67 8.09 7.51 8.17 7.3 8.17L4.81 8.17L4.81 13.34C4.81 13.61 4.6 13.82 4.33 13.82L3.59 13.82C3.33 13.82 3.12 13.61 3.12 13.34ZM4.81 9.37C6.03 9.45 7.25 9.79 8.41 10.51C7.25 11.22 6.03 11.49 4.81 11.49Z" }
+        Part { ink: 0u32, path: "" }
+    ] }
     Icon { name: "folder", wide: 28.0, parts: [
         Part { ink: 0x9a9aa5u32, path: "M3.14 5.26L4.06 4.34L7.72 8L4.06 11.66L3.14 10.74L5.88 8Z" }
         Part { ink: 0x6a80a3u32, path: "M13.2 13.5C12.5 13.5 12 13 12 12.3V3.7C12 3 12.5 2.5 13.2 2.5H17.2C17.5 2.5 17.8 2.6 18 2.8L19.5 4.3H25.8C26.5 4.3 27 4.8 27 5.5V12.3C27 13 26.5 13.5 25.8 13.5Z" }
@@ -254,6 +264,16 @@ fn icon_cell(mut a: Atlas, icon: u64, part: u64, k: f32) -> Option<Cell> {
     .Some(cell)
 }
 
+/// La tinta entre dos, a `far` de camino de la primera según lo ve el ojo, en luz lineal.
+fn ink_between(a: u32, b: u32, far: f32) -> [f32; 3] {
+    let out: [f32; 3] = [0.0; 3]
+    for (i, at) in [(0u64, 16u32), (1, 8), (2, 0)] {
+        let (p, q) = (((a >> at) & 255u32).to_f32(), ((b >> at) & 255u32).to_f32())
+        out[i] = srgb_decode((p + (q - p) * far) / 255.0)
+    }
+    out
+}
+
 /// Añade los iconos de un fotograma a sus letras, cada forma como un tramo de una letra. Los iconos van
 /// debajo del texto de su banda, así que se añaden antes que él.
 pub fn put_icons(mut a: Atlas, icons: [ui.engine.IconRun], text: [u8], clips: [ui.engine.ClipRect], scale: f32, mut runs: Vec<Run>, mut glyphs: Vec<Glyph>) {
@@ -273,12 +293,19 @@ pub fn put_icons(mut a: Atlas, icons: [ui.engine.IconRun], text: [u8], clips: [u
             let .Some(cell) = icon_cell(mut a, icon, part, k) else { continue }
             let own = ICONS[icon].parts[part].ink
             let ink = if own == TINTED { (ic.rgba[0].to_u32() << 16) | (ic.rgba[1].to_u32() << 8) | ic.rgba[2].to_u32() } else { own }
-            let (r, g, b) = (srgb_decode(((ink >> 16) & 255u32).to_f32() / 255.0), srgb_decode(((ink >> 8) & 255u32).to_f32() / 255.0), srgb_decode((ink & 255u32).to_f32() / 255.0))
-            runs.push(Run {
-                first: glyphs.len().to_u32(), count: 1u32, r: r * alpha, g: g * alpha, b: b * alpha, a: alpha
-                pol: AS_IT_IS, band, overlay: (ic.kind & ui.engine.ICON_OVERLAY) != 0u8, clip, feather: 0u32
-            })
-            glyphs.push(Glyph { x, y, ax: cell.x, ay: cell.y, w: cell.w, h: cell.h })
+            // La de dos colores es una tanda por cada una de las tiras en las que se corta, que es donde cambia el color.
+            let low = ICONS[icon].parts[part].low
+            let strips = if low is .Some(_) { std.num.clamp<u64>(cell.h.to_u64(), 1, STRIPS) } else { 1 }
+            for n in 0..strips {
+                let (from, to) = (cell.h.to_u64() * n / strips, cell.h.to_u64() * (n + 1) / strips)
+                let far = if strips > 1 { n.to_f32() / (strips - 1).to_f32() } else { 0.0 }
+                let c = ink_between(ink, low ?? ink, far)
+                runs.push(Run {
+                    first: glyphs.len().to_u32(), count: 1u32, r: c[0] * alpha, g: c[1] * alpha, b: c[2] * alpha, a: alpha
+                    pol: AS_IT_IS, band, overlay: (ic.kind & ui.engine.ICON_OVERLAY) != 0u8, clip, feather: 0u32
+                })
+                glyphs.push(Glyph { x, y: y + from.to_f32(), ax: cell.x, ay: cell.y + from.to_u16(), w: cell.w, h: (to - from).to_u16() })
+            }
         }
     }
 }

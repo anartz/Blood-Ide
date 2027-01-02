@@ -1,0 +1,223 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Cómo está el proyecto, de un vistazo: si está roto, si funciona, qué no tiene todavía git y qué queda por
+/// hacer. Viene del editor para Rattle del mismo autor, donde estaba al lado del código. Aquí está debajo de los archivos,
+/// y cada número es un botón que hace lo que toca: va al error, ejecuta las pruebas, abre los cambios o va a
+/// lo pendiente. Lo que no se sabe no se inventa: lo dice, y cómo saberlo.
+namespace ide
+
+@derive(Copy, Eq, std.Variants)
+pub enum Vital { Errors, Tests, Changes, Todo }
+
+@derive(Copy, Eq)
+pub enum Omen { Calm, Good, Bad }
+
+/// Una de ellas: el número, lo que se dice de él, y si eso es bueno o malo.
+@derive(Eq)
+pub struct Pulse { value: str, detail: str, omen: Omen = .Calm }
+
+/// Lo alto que es, con sus números y sin ellos; y lo que hay que dejar encima para los archivos.
+const VITALS: f32 = 176.0
+const VITALS_SHUT: f32 = 34.0
+const LEFT_OVER: f32 = 150.0
+
+pub fn Vital.label(k: Vital, l: Lang) -> str {
+    match k {
+        .Errors => l.say("Errors", "Errores")
+        .Tests => l.say("Tests", "Pruebas")
+        .Changes => l.say("Changes", "Cambios")
+        .Todo => l.say("To do", "Pendiente")
+    }
+}
+
+/// Dónde están los errores del código o, con `tests`, los que han encontrado las pruebas. Un consejo no es ni lo uno ni lo otro.
+pub fn App.broken(app: App, tests: bool) -> Vec<Bookmark> {
+    if tests { app.flaws_that({ advice, checked => !advice && !checked }) } else { app.flaws_that({ advice, checked => !advice && checked }) }
+}
+
+/// Dónde hay un TODO o un FIXME en el código de la carpeta.
+pub fn App.left_to_do(app: App) -> Vec<Bookmark> {
+    let out: Vec<Bookmark> = []
+    for s in app.index.files { if within(s.path, app.tree.root) { for line in s.todos { out.push(Bookmark { path: s.path.clone(), at: Pos { line, col: 0 } }) } } }
+    out.sort_by({ a, b => goes_first(a, b) })
+    out
+}
+
+/// En cuántos archivos están.
+fn files_of(all: Vec<Bookmark>) -> u64 {
+    let n: u64 = 0
+    for i in 0..all.len() { if i == 0 || all[i].path != all[i - 1].path { n += 1 } }
+    n
+}
+
+fn in_files(n: u64, l: Lang) -> str { if n == 1 { l.say("in 1 file", "en 1 archivo") } else { l.say("in ${n} files", "en ${n} archivos") } }
+
+/// La última comprobación del código no encontró nada, y ningún texto ha cambiado desde entonces.
+fn App.still_sound(app: App) -> bool {
+    let .Some((puts, texts)) = app.sound else { return false }
+    if puts != app.index.puts { return false }
+    for d in app.docs {
+        let was: u64 = 0
+        for (path, rev) in texts { if path == d.path { was = rev } }
+        if d.buf.rev != was { return false }
+    }
+    true
+}
+
+/// Una orden ha acabado bien. Solo comprobar el código lo lee entero: una prueba que pasa no dice nada de lo que no usa.
+pub fn App.sounded(mut app: App, args: Vec<str>) {
+    // El primero dice que no se escriba en colores.
+    if args.len() < 2 || args[1] != "check" { return }
+    app.sound = .Some((app.index.puts, [(d.path.clone(), d.buf.rev) for d in app.docs]))
+}
+
+pub fn App.pulse(app: App, k: Vital) -> Pulse {
+    let l = app.lang
+    match k {
+        .Errors => {
+            let all = app.broken(false)
+            if !all.is_empty() { return Pulse { value: "${all.len()}", detail: in_files(files_of(all), l), omen: .Bad } }
+            if app.still_sound() { return Pulse { value: "0", detail: l.say("checked", "comprobado"), omen: .Good } }
+            // El servidor habla de lo que está abierto, y sigue diciéndolo mientras piensa en lo último que se ha escrito.
+            let live = app.insight.wanted && !app.insight.blind && app.insight.state is .Ready | .Busy
+            if live && app.docs.any({ d => d.judged is .Some(_) }) { return Pulse { value: "0", detail: l.say("in what is open", "en lo abierto"), omen: .Good } }
+            Pulse { value: "–", detail: l.say("F7 checks", "F7 comprueba") }
+        }
+        .Tests => {
+            let n: u64 = 0
+            for s in app.index.files { if within(s.path, app.tree.root) { n += s.tests } }
+            if app.trials.under is .Some(_) && !app.trials.stale { return Pulse { value: "${n}", detail: l.say("running…", "ejecutando…") } }
+            if app.trials.last is .Some(o) {
+                let all = std.num.max<u64>(n, o.well + o.bad.len())
+                if !o.bad.is_empty() { return Pulse { value: "${o.bad.len()}", detail: l.say("fail, of ${all}", if o.bad.len() == 1 { "falla, de ${all}" } else { "fallan, de ${all}" }), omen: .Bad } }
+                if o.well > 0 { return Pulse { value: "${o.well}", detail: if o.well == all { l.say("all pass", "pasan todas") } else { l.say("pass, of ${all}", "pasan, de ${all}") }, omen: .Good } }
+            }
+            Pulse { value: "${n}", detail: if n == 0 { l.say("none yet", "aún ninguna") } else { l.say("not run yet", "sin ejecutar") } }
+        }
+        .Changes => {
+            match app.slate.standing {
+                .Known => {
+                    let n = app.slate.all.len()
+                    let ahead = if app.slate.apart is .Some((here, _)) { here } else { 0 }
+                    Pulse { value: "${n}", detail: if ahead > 0 { l.say("${ahead} to push", "${ahead} sin enviar") } else if app.slate.branch.is_empty() { l.say("on no branch", "en ninguna rama") } else { l.say("on ${app.slate.branch}", "en ${app.slate.branch}") } }
+                }
+                .Nowhere => Pulse { value: "–", detail: l.say("git is not here", "aquí no hay git") }
+                .NoGit => Pulse { value: "–", detail: l.say("git is missing", "falta git") }
+                .Failed(_) => Pulse { value: "–", detail: l.say("git has failed", "git ha fallado") }
+                .Unknown => Pulse { value: "–", detail: if app.slate.minded { l.say("looking…", "mirando…") } else { l.say("press to look", "pulsa para ver") } }
+            }
+        }
+        .Todo => {
+            let all = app.left_to_do()
+            Pulse { value: "${all.len()}", detail: if all.is_empty() { l.say("nothing left", "nada") } else { in_files(files_of(all), l) } }
+        }
+    }
+}
+
+/// Va al siguiente de esos después del cursor o, tras el último, al primero.
+fn go_to_vital(mut app: App, k: Vital, area: Area) -> bool needs { std.sys.Fs } {
+    // Lo que se está escribiendo también cuenta.
+    if k is .Todo { for d in app.docs { if d.buf.dirty() && extension(d.path) == "blood" { app.index.put(d.path, d.buf.text()) } } }
+    let all = match k { .Errors => app.broken(false), .Tests => app.broken(true), .Todo => app.left_to_do(), .Changes => return false }
+    let here = if app.docs.is_empty() { Bookmark { path: "", at: Pos {} } } else { Bookmark { path: app.docs[app.active].path.clone(), at: app.docs[app.active].buf.caret } }
+    let .Some(i) = flaw_from(all, here, true) else { return false }
+    app.notice = ""
+    if !app.docs.is_empty() { app.leave_mark(here.clone()) }
+    if !go_to(mut app, all[i], area, false) { return false }
+    // De lo pendiente solo se sabe la línea: a la palabra misma.
+    if k is .Todo {
+        let at = app.docs[app.active].buf.caret
+        if task_in(app.docs[app.active].buf.lines[at.line]) is .Some(col) { app.docs[app.active].buf.place(Pos { line: at.line, col }, false); app.docs[app.active].show(area) }
+    }
+    true
+}
+
+/// Dónde dice una línea por primera vez TODO o FIXME, como palabra suelta.
+pub fn task_in(line: str) -> Option<u64> {
+    let first: Option<u64> = .None
+    for word in ["TODO", "FIXME"] {
+        let from: u64 = 0
+        loop {
+            let at = std.text.find_from(line, word, from) catch { NotFound {} => break }
+            let end = at + word.len()
+            if (at == 0 || !is_word(line.byte(at - 1))) && (end == line.len() || !is_word(line.byte(end))) { first = .Some(std.num.min<u64>(at, first ?? at)); break }
+            from = end
+        }
+    }
+    first
+}
+
+/// Si se pueden ver: en una carpeta que tenga Blood y, donde la ventana no es bastante alta para ellas y para los archivos,
+/// los archivos van primero.
+fn App.vital_room(app: App, tall: f32) -> f32 {
+    if app.index.files.is_empty() { return 0.0 }
+    let air: f32 = if app.shade.green() { 8.0 } else { 0.0 }
+    if app.vitals && tall >= TOOLS + LEFT_OVER + VITALS + air { VITALS + air } else if tall >= TOOLS + LEFT_OVER + VITALS_SHUT + air { VITALS_SHUT + air } else { 0.0 }
+}
+
+fn draw_vitals(app: App, mut v: ui.View<Msg>, area: Area, tall: f32) {
+    let (hue, l, room) = (app.shade, app.lang, app.vital_room(tall))
+    if room == 0.0 { return }
+    let green = hue.green()
+    let open = room >= VITALS
+    let air: f32 = if green { 8.0 } else { 0.0 }
+    if !green { line_h(mut v, "over", hue) }
+    v.col("vitals", ui.Box { w: .Fill, h: .Fixed { pt: room }, pad: ui.Insets { left: air, top: 0.0, right: air, bottom: air } }) { mut v =>
+        let card = if green { ui.Style { border_w: 1.0, border: .Some(solid(KEY_LINE)), radius: 12.0, clip_children: true, gradient: downhill(0x3b5b47u32, 0x24392cu32) } } else { ui.Style { clip_children: true } }
+        v.col("card", ui.Box { w: .Fill, h: .Fill, style: v.style(card) }) { mut v =>
+            if green && open { for (r, ink) in [(104.0f32, 0x3f614cu32), (62.0, 0x456953u32)] { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(SIDE - 62.0 - r, 26.0 - r, r * 2.0, r * 2.0), fill: solid(ink), radius: r }) } }
+            v.stack("head", ui.Box { w: .Fill, h: .Fixed { pt: VITALS_SHUT - 2.0 } }) { mut v =>
+                let over = ui.Color.from_rgb(if hue is .Light { 0x000000u32 } else { 0xffffffu32 }, 0.03)
+                let label = if app.vitals { l.say("Put the vital signs away", "Guardar las constantes vitales") } else { l.say("Show the vital signs", "Enseñar las constantes vitales") }
+                v.button_box("press", label, .Fill, .Fill, v.style(ui.Style { font: ui.Font.sized(0.0, 0u8), bg: .Some(ui.Color.clear()), radius: if green { 12.0 } else { 0.0 }, focus_for: v.scope_id().child("press"), hover_bg: .Some(over) }), .Vitals)
+                v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                    v.decorative()
+                    v.text_box("fold", if app.vitals { "▾" } else { "▸" }, .Fixed { pt: 10.0 }, .Hug, v.style(ui.Style { color: .Some(hue.rgb(0xa1a1aau32)), font: ui.Font.sized(11.0, ui.FACE_REGULAR) }))
+                    v.text_box("name", l.say("Vital signs", "Constantes vitales"), .Fill, .Hug, v.style(ui.Style { color: .Some(hue.rgb(0xd4d4d8u32)), font: title_font(hue, if green { 13.5 } else { 12.0 }) }))
+                }
+            }
+            if !open { return }
+            v.col("rest", ui.Box { w: .Fill, h: .Fill, gap: 6.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+                for (key, pair) in [("first", [Vital.Errors, .Tests]), ("second", [.Changes, .Todo])] {
+                    v.row(key, ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => for k in pair { draw_pulse(app, mut v, k, area) } }
+                }
+            }
+        }
+    }
+}
+
+/// Lo que toca después, según cómo esté eso.
+fn App.next_for(app: App, k: Vital, area: Area) -> Msg {
+    match k {
+        .Errors => if app.broken(false).is_empty() { .Start(.Check) } else { .Vital { which: k, area } }
+        .Tests => if app.trials.last is .Some(o) && !o.bad.is_empty() && !app.broken(true).is_empty() { .Vital { which: k, area } } else { .Start(.Test) }
+        .Changes => .Git(.Open { back: false })
+        .Todo => .Vital { which: k, area }
+    }
+}
+
+/// Una de las cuatro. Lo que hace al pulsarla se le dice a quien no puede verla.
+fn draw_pulse(app: App, mut v: ui.View<Msg>, k: Vital, area: Area) {
+    let (hue, l, s) = (app.shade, app.lang, app.pulse(k))
+    let green = hue.green()
+    let key = match k { .Errors => "errors", .Tests => "tests", .Changes => "changes", .Todo => "todo" }
+    let next = app.next_for(k, area)
+    let does = match next {
+        .Start(.Check) => l.say("Check", "Comprobar")
+        .Start(_) => l.say("Run them", "Ejecutarlas")
+        .Git(_) => l.say("See them", "Verlos")
+        _ => l.say("To the next one", "Ir al siguiente")
+    }
+    v.stack(key, ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        let plain = ui.Style { font: ui.Font.sized(0.0, 0u8), focus_for: v.scope_id().child("press"), bg: .Some(if green { solid(0x1f3027u32) } else { hue.rgb(0x26262cu32) }), hover_bg: .Some(hue.rgb(0x2b2b31u32)), radius: if green { 9.0 } else { 6.0 } }
+        let look = if green { ui.Style { border_w: 1.0, border: .Some(solid(KEY_LINE)), hover_border: .Some(solid(0x527060u32)), ..plain } } else { plain }
+        v.button_box("press", "${k.label(l)}: ${s.value}, ${s.detail}. ${does}", .Fill, .Fill, v.style(look), move next)
+        v.col("over", ui.Box { w: .Fill, h: .Fill, gap: 0.0, pad: ui.Insets { left: 10.0, top: 5.0, right: 6.0, bottom: 4.0 } }) { mut v =>
+            v.decorative()
+            v.text_box("what", k.label(l), .Fill, .Hug, v.style(ui.Style { color: .Some(hue.rgb(0xb4b4bcu32)), font: ui.Font.sized(11.0, ui.FACE_MEDIUM) }))
+            let ink = match s.omen { .Calm => 0xf4f4f5u32, .Good => 0x9ecb8cu32, .Bad => 0xf47067u32 }
+            v.text_box("value", s.value, .Fill, .Hug, v.style(ui.Style { color: .Some(hue.rgb(ink)), font: ui.Font.sized(18.0, ui.FACE_BOLD) }))
+            v.text_box("detail", s.detail, .Fill, .Hug, v.style(ui.Style { color: .Some(hue.rgb(0xa1a1aau32)), font: ui.Font.sized(10.5, ui.FACE_REGULAR) }))
+        }
+    }
+}

@@ -25,13 +25,16 @@ const ALL: u64 = 5000
 /// donde empieza su definición, y `part`, que es un campo o una variante del anterior.
 pub struct Entry { name: str, owner: str = "", note: str = "", member: bool = false, line: u64 = 0, part: bool = false, vars: str = "" }
 
-struct Source { path: str, entries: Vec<Entry> }
+/// Un archivo de la carpeta: sus nombres, las líneas donde queda algo por hacer, y cuántas pruebas tiene.
+struct Source { path: str, entries: Vec<Entry>, todos: Vec<u64> = [], tests: u64 = 0 }
 
 pub struct Index {
     /// Del listado que viene con Blood, ordenados por nombre.
     lib: Vec<Entry> = []
     /// De los archivos de Blood de la carpeta abierta.
     files: Vec<Source> = []
+    /// Cuántas veces ha cambiado alguno de ellos.
+    puts: u64 = 0
 }
 
 /// `rank` es con qué grupo sale: los campos de un valor van antes que sus funciones.
@@ -277,6 +280,12 @@ fn add_from(whole: str, from: u64, to: u64, space: str, line: u64, mut out: Vec<
 
 /// Lee las definiciones de un archivo de Blood.
 pub fn scan(text: str, mut out: Vec<Entry>) {
+    let s = Source { path: "", entries: std.mem.take(mut out) }
+    s.learn(text)
+    out = move s.entries
+}
+
+fn Source.learn(mut of: Source, text: str) {
     let lexer = syntax.start("blood")
     let spans: Vec<syntax.Span> = []
     let space = ""
@@ -308,6 +317,7 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
         let lead: syntax.Tone = .Space
         for s in spans {
             if s.tone is .Space { continue }
+            if s.tone is .Comment && task_in(line[s.start..s.end]) is .Some(_) && (of.todos.is_empty() || of.todos[of.todos.len() - 1] != row - 1) { of.todos.push(row - 1) }
             if lead is .Space { lead = s.tone }
             if s.tone is .Punctuation {
                 for k in s.start..s.end {
@@ -327,7 +337,7 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
             if !(lead is .Comment) { open.push(" "); open.push(code.trim()) }
             round = (round + parens).saturating_sub(shuts)
             if round == 0 {
-                add_from(open, 0, open.len(), open_space, open_line, mut out)
+                add_from(open, 0, open.len(), open_space, open_line, mut of.entries)
                 open = ""
             }
             continue
@@ -338,7 +348,7 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
                 open.push(code)
             }
             if depth <= open_depth {
-                add_from(open, 0, open.len(), open_space, open_line, mut out)
+                add_from(open, 0, open.len(), open_space, open_line, mut of.entries)
                 open = ""
             }
             continue
@@ -347,6 +357,7 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
         let h = head(line)
         let end = word_end(line, h)
         let kind = line[h..end]
+        if kind == "test" && was == 0 { of.tests += 1 }
         let inside = if was == 1 { qualify(space, holder) } else { space.clone() }
         if kind == "namespace" && was == 0 {
             space = space_name(code[end..code.len()])
@@ -356,24 +367,24 @@ pub fn scan(text: str, mut out: Vec<Entry>) {
                 open_space = move inside
                 open_depth = was
                 open_line = row - 1
-            } else { add_from(text, start, start + line.len(), inside, row - 1, mut out) }
+            } else { add_from(text, start, start + line.len(), inside, row - 1, mut of.entries) }
         } else if kind == "fn" && parens > shuts {
             open = code.clone()
             open_space = move inside
             open_line = row - 1
             round = parens - shuts
         } else if kind == "fn" || kind == "const" || kind == "type" {
-            add_from(text, start, start + code.trim().len() + skip_spaces(code, 0), inside, row - 1, mut out)
+            add_from(text, start, start + code.trim().len() + skip_spaces(code, 0), inside, row - 1, mut of.entries)
         } else if kind == "service" || kind == "trait" {
             let from = skip_spaces(line, end)
             if was == 0 && opens > closes { holder = line[from..path_end(line, from)].clone() }
-            add_from(text, start, start + line.len(), inside, row - 1, mut out)
+            add_from(text, start, start + line.len(), inside, row - 1, mut of.entries)
         } else if kind == "impl" && was == 0 && opens > closes {
             let from = if end < line.len() && line.byte(end) == '<' { line_gt(line, end) } else { end }
             holder = impl_of(line, from)
         }
     }
-    if !open.is_empty() { add_from(open, 0, open.len(), open_space, open_line, mut out) }
+    if !open.is_empty() { add_from(open, 0, open.len(), open_space, open_line, mut of.entries) }
 }
 
 /// Justo después del `>` que cierra el `<` de `from`.
@@ -398,20 +409,22 @@ pub fn Index.load_lib(mut ix: Index, text: str) {
 
 /// Lee de nuevo un archivo del proyecto, o por primera vez.
 pub fn Index.put(mut ix: Index, path: str, text: str) {
-    let entries: Vec<Entry> = []
-    scan(text, mut entries)
+    let fresh = Source { path: path.clone(), entries: [] }
+    fresh.learn(text)
+    ix.puts += 1
     for i in 0..ix.files.len() {
         if ix.files[i].path == path {
-            ix.files[i].entries = move entries
+            ix.files[i] = move fresh
             return
         }
     }
-    ix.files.push(Source { path: path.clone(), entries: move entries })
+    ix.files.push(move fresh)
 }
 
 /// Sigue a un archivo o una carpeta hasta su nombre nuevo, o lo olvida si no lo hay.
 pub fn Index.renamed(mut ix: Index, from: str, to: Option<str>) {
     let kept: Vec<Source> = []
+    ix.puts += 1
     let old = std.mem.take(mut ix.files)
     for s in move old {
         if s.path == from || within(s.path, from) {
@@ -443,9 +456,9 @@ fn read_level(mut ix: Index, dir: str, mut left: Budget, mut inner: Vec<str>) ->
                 if text.len() > left.bytes { return false }
                 left.bytes -= text.len()
                 left.files -= 1
-                let entries: Vec<Entry> = []
-                scan(text, mut entries)
-                ix.files.push(Source { path: move path, entries: move entries })
+                let fresh = Source { path: move path, entries: [] }
+                fresh.learn(text)
+                ix.files.push(move fresh)
             }
             _ => continue
         }
