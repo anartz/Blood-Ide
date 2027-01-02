@@ -176,6 +176,8 @@ Blood traiga los paquetes de esa versión. Si no se pueden traer, el proyecto se
 | Ctrl+J | Abrir el terminal, o ir a él; otra vez, de vuelta al código |
 | Ctrl+Mayús+G | Lo que ha cambiado desde el último commit, para hacer commit y push (⌃⇧G en un Mac) |
 | Ctrl+Mayús+A | Abrir el asistente, o ir a él |
+| Ctrl+Mayús+Y | Qué toca cada función del archivo, y cómo puede fallar |
+| Mayús+F1 | La guía de Blood, con sus ejemplos |
 | Mayús+Intro | Otra línea, mientras le escribes al asistente |
 | Ctrl+Mayús+M | Hablar al asistente |
 | Ctrl+, | Ajustes |
@@ -276,9 +278,16 @@ En un Mac, ⌘ en lugar de Ctrl, salvo en Ctrl+Espacio, Ctrl+M y el Ctrl+- de Al
 - Debajo de los archivos están las constantes vitales del proyecto, en cuatro recuadros: errores, pruebas, cambios desde el
   último commit y lo pendiente (TODO y FIXME). Pulsa uno para ir allí. Lo que aún no se sabe dice cómo saberlo, y un 0 solo se
   dice cuando se ha comprobado. Se pliegan al pulsar en su nombre, y Fleam lo recuerda.
+- Ve a un error, con F4, desde su recuadro o desde la salida, y una tarjeta te dice más que la línea del compilador: por qué pasa
+  y cómo se arregla, según la tabla de errores del propio Blood. Su enlace se lo pregunta a tu asistente.
+- «Ver», «Contratos», o Ctrl+Mayús+Y, dice con palabras corrientes qué toca fuera del programa cada función del archivo, cómo puede
+  fallar, qué pide y qué promete. Se lee de las primeras líneas de cada una, según las escribes: no se ejecuta nada.
+- «Ayuda», «Guía y ejemplos», o Mayús+F1, tiene ocho lecciones cortas del lenguaje, todas las teclas y la guía del propio Blood. Y
+  cinco programas pequeños que se abren como un proyecto tuyo: un saludo, un número que adivinar, notas, una cuenta que repartir y
+  una página web.
 - La ventana tiene tres estilos. Forest, con el que se abre, es verde, con cada parte en su propia tarjeta y una columna de
-  iconos a la izquierda: buscar en la carpeta, los cambios, el terminal, el asistente, el estilo y los ajustes. Legacy es como
-  se veía Fleam antes, oscuro, y Claro es para cuando hay mucha luz. De uno al siguiente se va
+  iconos a la izquierda: buscar en la carpeta, los cambios, el terminal, el asistente, los contratos, la guía, el estilo y los
+  ajustes. Legacy es como se veía Fleam antes, oscuro, y Claro es para cuando hay mucha luz. De uno al siguiente se va
   con el icono del estilo, que en Forest está en la columna, y en los otros con «Estilo», arriba a la derecha.
 - Los ajustes (Ctrl+,) tienen el estilo, o el del sistema, el tamaño de todo lo de la
   ventana, la letra del código, el idioma, si los errores y las sugerencias salen solos, y qué se ordena al
