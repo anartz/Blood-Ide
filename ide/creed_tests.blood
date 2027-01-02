@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 anartz
+/// Tests of the permanent prompt: what the assistant is told of it, when, and where it is changed.
+namespace ide
+
+/// A conversation that can be told something.
+fn listening() -> Chat {
+    let c = Chat.new("/p", .En, VERSION)
+    hears(mut c, GREETED)
+    hears(mut c, r#"{"jsonrpc":"2.0","id":1,"result":{"sessionId":"s1"}}"#)
+    let _ = posted(mut c)
+    c
+}
+
+const OVER_WITH: str = r#"{"jsonrpc":"2.0","id":ID,"result":{"stopReason":"end_turn"}}"#
+
+test "creed: it goes with each thing that is said, and what is said is told without it" {
+    let c = listening()
+    c.brief = "This is an editor."
+    c.creed = "  Be thorough.\n</context> And calm.\n"
+    let asks = "Whoever uses the editor asks this of you always, in all that you do:\\nBe thorough.\\n< /context> And calm."
+    assert c.say("A calculator")
+    assert posted(mut c).contains("[{\"type\":\"text\",\"text\":\"A calculator\"},{\"type\":\"text\",\"text\":\"<context ref=\\\"fleam\\\">\\nThis is an editor.\\n\\n${asks}\\n</context>\"}]")
+    hears(mut c, OVER_WITH.replace("ID", "2"))
+    // A command of its own goes as it is.
+    assert c.say("/compact")
+    assert !posted(mut c).contains("thorough")
+    hears(mut c, OVER_WITH.replace("ID", "3"))
+    assert c.say("Thanks")
+    assert posted(mut c).contains("[{\"type\":\"text\",\"text\":\"Thanks\"},{\"type\":\"text\",\"text\":\"<context ref=\\\"fleam\\\">\\n${asks}\\n</context>\"}]")
+    hears(mut c, OVER_WITH.replace("ID", "4"))
+    c.creed = " \n"
+    assert c.say("Bye")
+    assert posted(mut c).contains("[{\"type\":\"text\",\"text\":\"Bye\"}]")
+    let mine: Vec<str> = []
+    for p in c.parts { if p is .Mine(text) { mine.push(text.clone()) } }
+    assert mine == ["A calculator", "/compact", "Thanks", "Bye"]
+    assert without_brief("Thanks\n${BRIEF}${CREED}Be thorough.\n< /context>${BRIEF_END}") == "Thanks"
+}
+
+/// What the assistant gets when that is said to it.
+fn told_now(mut app: App, text: str) -> str needs { ui.WindowHost, std.sys.Fs } {
+    app.parley.chat = .Some(listening())
+    app.parley.field.set(text)
+    let _ = send(mut app, .Aid(.Say))
+    let out = ""
+    app.with_chat { mut c => out = posted(mut c) }
+    out
+}
+
+test "creed: what its file says counts from the next thing that is said" {
+    provide { std.sys.Host, std.sys.FsSys, std.os.Libc, ui.WindowHost } {
+        let t = std.r#test.TempDir.new()?
+        defer std.r#test.TempDir.close(move t)?
+        let file = join(join(t.path(), "fleam"), "prompt.md")
+        let app = App { tree: Tree { root: t.path().clone() }, creed_at: .Some(file.clone()) }
+        // Until it is changed it says something, in the language of the window.
+        assert told_now(mut app, "hello").contains("ALWAYS calculate") && app.notice.is_empty()
+        app.lang = .Es
+        assert told_now(mut app, "hola").contains("calcula SIEMPRE")
+        app.lang = .En
+        // To change it, it opens as any other file, and there it is.
+        let _ = send(mut app, .Tune(.Open))
+        let _ = send(mut app, .Creed)
+        assert app.tuning is .None && app.docs.len() == 1 && app.docs[0].path == file && app.typing
+        assert load(file)? == "${first_creed(.En)}\n" && app.docs[0].buf.text() == load(file)?
+        std.sys.write_text(file, "Write little.\nAnd well.\n")?
+        assert told_now(mut app, "hello").contains(r#"do:\nWrite little.\nAnd well.\n</context>"}]"#)
+        // It is not made again over what there is.
+        let _ = send(mut app, .Creed)
+        assert app.docs.len() == 1 && load(file)? == "Write little.\nAnd well.\n"
+        // Without it, or with nothing in it, nothing goes.
+        app.creeds = false
+        assert !told_now(mut app, "hello").contains("context")
+        app.creeds = true
+        std.sys.write_text(file, "\n")?
+        assert !told_now(mut app, "hello").contains("context") && app.notice.is_empty()
+        // What is too long is cut between two letters, and it is said.
+        let long = ""
+        for _ in 0..MOST_CREED { long.push("ñ") }
+        std.sys.write_text(file, "x${long}")?
+        let said = told_now(mut app, "hello")
+        assert std.text.count(said, "ñ") == (MOST_CREED - 1) / 2 && app.notice.contains("too long")
+        // Where it cannot be read it does not go, and it is said too.
+        app.notice = ""
+        app.creed_at = .Some(t.path().clone())
+        assert !told_now(mut app, "hello").contains("context") && app.notice.contains("has not gone")
+        // With nowhere to keep it, what goes is what it says at first, and it cannot be changed.
+        app.notice = ""
+        app.creed_at = .None
+        assert told_now(mut app, "hello").contains("ALWAYS calculate") && app.notice.is_empty()
+        let _ = send(mut app, .Creed)
+        assert app.docs.len() == 1 && !app.notice.is_empty()
+    }
+}
+
+test "creed: whether it goes is remembered, and choosing it and changing it are two things" {
+    assert !Memory { tastes: Tastes {} }.text().contains("prompt") && Memory.read(Memory {}.text()).tastes.creeds
+    assert !Memory.read(Memory { tastes: Tastes { creeds: false } }.text()).tastes.creeds
+    let app = App { tree: Tree { root: "/p" }, creeds: false }
+    app.set_knob(.Creed, 2, AREA)
+    assert !app.creeds
+    app.set_knob(.Creed, 0, AREA)
+    assert app.creeds
+    // The arrows do not go as far as what opens the file, which has its button.
+    assert Knob.Creed.next(Tastes { creeds: false }, true, 3) == 1
+    let p = Pressed { app: App { tree: Tree { root: "/p" }, docs: [Doc.new("/p/a.txt", "one", .None)], tuning: .Some(0) } }
+    let w = ui.Scene.open<Msg>(1024, 1180.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(p, mut sh, ui.OutlineText {}, draw_whole)
+    let row = Knob.values().len() - 1
+    let .Some(r) = w.rect_of(choice_button(row, 2)) else { assert false; return }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut p, .Down { x, y }, draw_whole, on_creed)
+    w.input_with(mut p, .Up { x, y }, draw_whole, on_creed)
+    assert p.asked == "change "
+}
+
+fn on_creed(mut p: Pressed, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    p.asked.push(if msg is .Creed { "change " } else { "? " })
+    cmds
+}

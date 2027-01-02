@@ -24,6 +24,9 @@ const SQUIRCLE: u32 = 1
 const OVERLAY: u32 = 4
 const BY_SLOT: u32 = 32
 
+/// The `kind` of a rectangle whose colour goes little by little from one to another.
+const BLEND: u32 = 5
+
 /// The `pol` of what is no letter: its coverage is not taken through the letters' curve.
 const AS_IT_IS: u8 = 3
 
@@ -95,7 +98,7 @@ pub struct Canvas {
     priv lists: Vec<Vec<u64>>
     priv hashes: Vec<u64>
     priv shades: Vec<Shade>
-    /// What the last frame held that this renderer does not draw: glass, gradients, glows, holes.
+    /// What the last frame held that this renderer does not draw: glass, glows, holes.
     skipped: u64
 }
 
@@ -188,7 +191,7 @@ fn shape_of(q: ui.engine.QuadInst, c: Canvas) -> Shape {
     let y0 = first_at(r[1] - pad, c.scale, 0, h)
     let x1 = past_at(r[0] + r[2] + pad, c.scale, x0, w)
     let y1 = past_at(r[1] + r[3] + pad, c.scale, y0, h)
-    let square = std.f32.max(std.f32.max(rad[0], rad[1]), std.f32.max(rad[2], rad[3])) <= 0.01
+    let square = most(rad) <= 0.01
     let bordered = border[0] > 0.01 && ink[3] > 0.001
     let flat = q.kind == 0u32 && square && !bordered && !has_shadow && fill[3] >= 1.0 && (q.flags & BY_SLOT) == 0u32
     let s = Shape { x: r[0], y: r[1], w: r[2], h: r[3], kind: q.kind, flags: q.flags, clip, rad, border, fill, ink, shadow, x0, y0, x1, y1, flat, pixel: 0u32 }
@@ -316,6 +319,39 @@ fn shadow_at(px: f32, py: f32, hx: f32, hy: f32, r: f32, sigma: f32, sharp: bool
     unit(std.f32.lerp(base, arc, corner))
 }
 
+/// The pixels of a row, among `lo` to `hi`, that are inside a box with round corners and further than `edge` from its
+/// outline: nothing of them has to be worked out one by one.
+fn calm(c: [f32; 4], rad: f32, edge: f32, pty: f32, scale: f32, lo: i64, hi: i64) -> (i64, i64) {
+    let inside = std.f32.min(pty - c[1], c[1] + c[3] - pty)
+    if !(inside >= edge) { return (lo, lo) }
+    let side = if inside < rad { std.f32.max(rad, edge) } else { edge }
+    let a = first_at(c[0] + side, scale, lo, hi)
+    (a, past_at(c[0] + c[2] - side, scale, a, hi))
+}
+
+fn most(a: [f32; 4]) -> f32 { std.f32.max(std.f32.max(a[0], a[1]), std.f32.max(a[2], a[3])) }
+
+/// The colour of one that blends, that much of the way from the first to the second.
+@inline
+fn blended(s: Shape, t: f32) -> [f32; 4] {
+    let k = unit(t)
+    [std.f32.lerp(s.fill[0], s.ink[0], k), std.f32.lerp(s.fill[1], s.ink[1], k), std.f32.lerp(s.fill[2], s.ink[2], k), std.f32.lerp(s.fill[3], s.ink[3], k)]
+}
+
+/// Gives the pixels `a` to `z` of a row all the same colour.
+fn fill_row(mut row: [u32], a: u64, z: u64, pixel: u32) {
+    let v = std.simd.u32x8.splat(pixel)
+    let i = a
+    while i + 8 <= z {
+        std.simd.u32x8.store_slice(v, mut row, i)
+        i += 8
+    }
+    while i < z {
+        row[i] = pixel
+        i += 1
+    }
+}
+
 /// Draws the part of a rectangle that falls in the pixels x0..x1, y0..y1: `quad_fs` for a plain one.
 fn draw_shape(mut px: Vec<u32>, stride: u64, tones: Tones, clips: [ui.engine.ClipRect], s: Shape, scale: f32, x0: i64, y0: i64, x1: i64, y1: i64) {
     let ax0 = std.num.max<i64>(x0, s.x0)
@@ -342,19 +378,9 @@ fn draw_shape(mut px: Vec<u32>, stride: u64, tones: Tones, clips: [ui.engine.Cli
         let fy0 = first_at(ly, scale, ay0, ay1)
         let fy1 = past_at(hy, scale, fy0, ay1)
         if fx1 <= fx0 { return }
-        let v = std.simd.u32x8.splat(s.pixel)
         for y in fy0..fy1 {
             let row = px.items.slice_mut(y.to_u64() * stride + fx0.to_u64(), y.to_u64() * stride + fx1.to_u64())
-            let n = row.len
-            let i: u64 = 0
-            while i + 8 <= n {
-                std.simd.u32x8.store_slice(v, mut row, i)
-                i += 8
-            }
-            while i < n {
-                row[i] = s.pixel
-                i += 1
-            }
+            fill_row(mut row, 0, row.len, s.pixel)
         }
         return
     }
@@ -363,18 +389,51 @@ fn draw_shape(mut px: Vec<u32>, stride: u64, tones: Tones, clips: [ui.engine.Cli
     let hy = s.h * 0.5
     let cx = s.x + hx
     let cy = s.y + hy
-    let max_rad = std.f32.max(std.f32.max(s.rad[0], s.rad[1]), std.f32.max(s.rad[2], s.rad[3]))
-    let has_shadow = s.shadow[0] > 0.01 && s.shadow[3] > 0.001
-    let bordered = s.border[0] > 0.01 && s.ink[3] > 0.001
+    let max_rad = most(s.rad)
+    let blend = s.kind == BLEND
+    let down = blend && s.shadow[0] > 0.5
+    let has_shadow = !blend && s.shadow[0] > 0.01 && s.shadow[3] > 0.001
+    // The edge of one that blends is white, and its second colour is in the place of the edge's.
+    let edge: [f32; 4] = if blend { let w = unit(s.shadow[1]); [w, w, w, w] } else { s.ink }
+    let bordered = s.border[0] > 0.01 && edge[3] > 0.001
     let by_slot = (s.flags & BY_SLOT) != 0u32
     let slot = (s.flags >> 16).to_u64()
     if by_slot && slot >= clips.len { return }
+    let fence = if by_slot { clips[slot] } else { ui.engine.ClipRect { rect: std.simd.f32x4.from_array(s.clip), radii: std.simd.f32x4.splat(0.0) } }
+    let pen = std.simd.f32x4.to_array(fence.rect)
+    let pen_rad = most(std.simd.f32x4.to_array(fence.radii))
+    let fenced = !(pen[0] == 0.0 && pen[1] == 0.0 && pen[2] == 0.0 && pen[3] == 0.0)
+    let clear = s.fill[3] >= 1.0 && (!blend || s.ink[3] >= 1.0)
+    let thick = 2.0 * aa + if bordered { s.border[0] } else { 0.0 }
     for y in ay0..ay1 {
         let row = px.items.slice_mut(y.to_u64() * stride + ax0.to_u64(), y.to_u64() * stride + ax1.to_u64())
         let pty = (y.to_f32() + 0.5) / scale
         let py = pty - cy
-        for i in 0..row.len {
+        let paint = if down { blended(s, (pty - s.y) / std.f32.max(s.h, 1.0)) } else { s.fill }
+        // What is inside, away from the edges, has in each row nothing to work out for each pixel, unless there is a
+        // shadow to be seen through it.
+        let (near, far) = if has_shadow && !clear { (ax0, ax0) } else { calm([s.x, s.y, s.w, s.h], max_rad, thick, pty, scale, ax0, ax1) }
+        let (from, to) = if fenced && far > near { calm(pen, pen_rad, 2.0 * aa, pty, scale, near, far) } else { (near, far) }
+        let (a, z) = ((from - ax0).to_u64(), (to - ax0).to_u64())
+        let i: u64 = 0
+        while i < row.len {
+            if i == a && z > a {
+                if blend && !down {
+                    for k in a..z {
+                        let c = blended(s, ((ax0 + k.to_i64()).to_f32() + 0.5) / scale / std.f32.max(s.w, 1.0) - s.x / std.f32.max(s.w, 1.0))
+                        if c[3] > 0.0005 { row[k] = tones.over(row[k], c[0], c[1], c[2], std.f32.min(c[3], 1.0)) }
+                    }
+                } else if paint[3] >= 1.0 {
+                    fill_row(mut row, a, z, tones.pixel(paint[0], paint[1], paint[2]))
+                } else if paint[3] > 0.0005 {
+                    for k in a..z { row[k] = tones.over(row[k], paint[0], paint[1], paint[2], paint[3]) }
+                }
+                i = z
+                continue
+            }
             let ptx = ((ax0 + i.to_i64()).to_f32() + 0.5) / scale
+            let at = i
+            i += 1
             let cover: f32 = 1.0
             if by_slot {
                 cover = clip_cover(clips[slot], ptx, pty, aa)
@@ -398,16 +457,17 @@ fn draw_shape(mut px: Vec<u32>, stride: u64, tones: Tones, clips: [ui.engine.Cli
             }
             let ring: f32 = 0.0
             if bordered { ring = unit(fill_cov - unit(0.5 - (d + s.border[0]) / (2.0 * aa))) }
-            let ba = s.ink[3] * ring
+            let ba = edge[3] * ring
             let inside = std.f32.max(fill_cov - ba, 0.0)
-            let qr = s.ink[0] * ring + s.fill[0] * inside
-            let qg = s.ink[1] * ring + s.fill[1] * inside
-            let qb = s.ink[2] * ring + s.fill[2] * inside
-            let qa = ba + s.fill[3] * inside
+            let c = if blend && !down { blended(s, (ptx - s.x) / std.f32.max(s.w, 1.0)) } else { paint }
+            let qr = edge[0] * ring + c[0] * inside
+            let qg = edge[1] * ring + c[1] * inside
+            let qb = edge[2] * ring + c[2] * inside
+            let qa = ba + c[3] * inside
             // Over the shadow, which is black: it adds only to the alpha.
             let oa = (qa + sa * (1.0 - unit(qa))) * cover
             if oa <= 0.0005 { continue }
-            row[i] = tones.over(row[i], qr * cover, qg * cover, qb * cover, std.f32.min(oa, 1.0))
+            row[at] = tones.over(row[at], qr * cover, qg * cover, qb * cover, std.f32.min(oa, 1.0))
         }
     }
 }
@@ -475,7 +535,7 @@ fn ground_for(mut sh: Shade, tones: Tones, r: Run, ground: u32) -> u64 {
 fn draw_run(mut px: Vec<u32>, stride: u64, tones: Tones, mut sh: Shade, atlas: [u8], glyphs: [Glyph], r: Run, scale: f32, x0: i64, y0: i64, x1: i64, y1: i64) {
     let cr = std.simd.f32x4.to_array(r.clip.rect)
     let rr = std.simd.f32x4.to_array(r.clip.radii)
-    let round = std.f32.max(std.f32.max(rr[0], rr[1]), std.f32.max(rr[2], rr[3])) > 0.01
+    let round = most(rr) > 0.01
     let aa = 0.5 / std.f32.max(scale, 1.0)
     // Inside a square clip a pixel is whole or not at all, so the clip is a range of pixels.
     let cx0 = first_at(cr[0], scale, x0, x1)
@@ -483,7 +543,10 @@ fn draw_run(mut px: Vec<u32>, stride: u64, tones: Tones, mut sh: Shade, atlas: [
     let cy0 = first_at(cr[1], scale, y0, y1)
     let cy1 = past_at(cr[1] + cr[3], scale, cy0, y1)
     if cx1 <= cx0 || cy1 <= cy0 { return }
-    let plain = !round && r.feather == 0u32
+    // With round corners, the letters that are near none of them nor of the sides are as whole as in a square one.
+    let (slim, deep) = (2.0 * aa, std.f32.max(most(rr), 2.0 * aa))
+    let across = [first_at(cr[0] + slim, scale, x0, x1), past_at(cr[0] + cr[2] - slim, scale, x0, x1), first_at(cr[0] + deep, scale, x0, x1), past_at(cr[0] + cr[2] - deep, scale, x0, x1)]
+    let along = [first_at(cr[1] + slim, scale, y0, y1), past_at(cr[1] + cr[3] - slim, scale, y0, y1), first_at(cr[1] + deep, scale, y0, y1), past_at(cr[1] + cr[3] - deep, scale, y0, y1)]
     let ground: u32 = 0
     let table: u64 = std.u64.MAX
     for gi in r.first.to_u64()..(r.first + r.count).to_u64() {
@@ -502,6 +565,9 @@ fn draw_run(mut px: Vec<u32>, stride: u64, tones: Tones, mut sh: Shade, atlas: [
         let bx1 = std.num.min<i64>(gx0 + gw, cx1)
         let by1 = std.num.min<i64>(gy0 + gh, cy1)
         if bx1 <= bx0 || by1 <= by0 { continue }
+        let whole_x = bx0 >= across[0] && bx1 <= across[1]
+        let whole_y = by0 >= along[0] && by1 <= along[1]
+        let plain = r.feather == 0u32 && (!round || (whole_x && by0 >= along[2] && by1 <= along[3]) || (whole_y && bx0 >= across[2] && bx1 <= across[3]))
         let ax = g.ax.to_u64()
         let ay = g.ay.to_u64()
         for y in by0..by1 {
@@ -614,7 +680,7 @@ pub fn Canvas.paint(mut c: Canvas, quads: [ui.engine.QuadInst], clips: [ui.engin
         c.order.push(0u64)
     }
     for q in quads {
-        if q.kind != 0u32 { c.skipped += 1; continue }
+        if q.kind != 0u32 && q.kind != BLEND { c.skipped += 1; continue }
         if (q.flags & BY_SLOT) != 0u32 && (q.flags >> 16).to_u64() >= clips.len { continue }
         // A rectangle that is nowhere, or without end, is no rectangle.
         let place = std.simd.f32x4.to_array(q.rect)
