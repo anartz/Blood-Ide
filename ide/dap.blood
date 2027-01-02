@@ -37,8 +37,9 @@ pub struct Call { name: str, path: Option<str>, line: u64, ref: u64 }
 
 /// Something a function has, or a part of something. `text` is what it is worth, ready to show,
 /// and `kind` its type as Blood writes it. If `known` is false the text is not its value: it says
-/// why it cannot be shown. Asking for `ref` gives its parts; zero, it has none.
-pub struct Var { name: str, text: str, kind: str = "", ref: u64 = 0, known: bool = true }
+/// why it cannot be shown. Asking for `ref` gives its parts; zero, it has none. Its value can be changed by asking for it
+/// with `lever`, unless it is zero. One that is `fixed` is a text as it is written in the code: see `is_written`.
+pub struct Var { name: str, text: str, kind: str = "", ref: u64 = 0, known: bool = true, lever: u64 = 0, fixed: bool = false }
 
 /// Why a program has stopped.
 @derive(Eq, Show)
@@ -72,6 +73,9 @@ pub enum Report {
     Stopped { why: Halt, calls: Vec<Call>, at: Option<u64> }
     /// What was asked for with `open`: the variables under `of`, and whether there are more than these.
     Vars { of: u64, vars: Vec<Var>, more: bool }
+    /// What was asked of a value with `put` has been done, and all that was listed has to be asked for again; or it has not, and why.
+    Changed
+    Refused { why: Trouble }
     /// The program has ended, with this code if it is known.
     Ended { code: Option<i64> }
     /// Debugging could not go on, and why.
@@ -241,7 +245,7 @@ enum Node {
     /// What the debugger keeps under a number of its own: `count` things if it said how many,
     /// `path` is how `gdb` is asked for it by name, if it can be, and `kind` the name of its type
     /// if it is a record.
-    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool, kind: str }
+    Theirs { r: u64, frame: u64, count: u64, path: str, row: bool, pointer: bool, kind: str, at: u64 = 0, copied: bool = false }
     /// So many values in a row in the program's memory. `of` is how the debugger is asked for
     /// them: to `lldb`, the name of their type; to `gdb`, what points at them.
     Items { at: u64, len: u64, of: str, frame: u64 }
@@ -271,7 +275,8 @@ enum Errand {
     Kin { stop: u64 }
     Other { stop: u64 }
     Scopes { list: u64 }
-    Level { list: u64, part: u64 }
+    /// What the debugger has `under` a number of its own.
+    Level { list: u64, part: u64, under: u64 }
     Elems { list: u64 }
     /// `gdb` has been told what the things of a list are, to be asked for them by that name.
     Bound { list: u64 }
@@ -290,6 +295,8 @@ enum Errand {
     Part { list: u64, row: u64, bit: u64, at: u64, len: u64, whole: u64 }
     /// The bytes of all that is inside something.
     Parts { list: u64 }
+    /// A new value, given while the program was at this stop.
+    Put { stop: u64 }
     Go
     Bye
     Nothing
@@ -323,6 +330,9 @@ struct Draft {
     place: Option<u64> = .None
     /// How the debugger is asked for it by name.
     path: str = ""
+    /// What the debugger lists it under, and with which name.
+    under: u64 = 0
+    named: str = ""
     /// The pieces of its value, if it is put together here.
     bits: Vec<Bit> = []
 }
@@ -351,9 +361,16 @@ struct Listing {
     bytes: Option<(u64, u64, bool)> = .None
     /// Or what is inside a value: where it is, its type, how many there are of it, and whether they are in a row.
     inside: Option<(u64, str, u64, bool)> = .None
+    /// Where the thing it is of is in memory, or zero, and whether what the debugger lists is a copy of it: what is set in
+    /// one is not set in the program.
+    at: u64 = 0
+    copied: bool = false
     /// The name of the type of what the list is of, if it is a record.
     kind: str = ""
 }
+
+/// Whether what the debugger says is in it is of a copy. What is in a list it works out as the value of an expression.
+fn Listing.is_copy(l: Listing) -> bool { l.copied || l.items is .Some(_) }
 
 /// The conversation with the debugger, without its process.
 pub struct Talk {
@@ -446,6 +463,8 @@ pub struct Talk {
     priv nodes: Vec<Node> = []
     priv lists: Vec<Listing> = []
     priv next_list: u64 = 1
+    /// What can be changed of all that has been listed since the program stopped.
+    priv levers: Vec<Lever> = []
     priv code: Option<i64> = .None
     /// It has been told to end, and has answered that it has ended the program.
     priv leaving: bool = false
@@ -799,6 +818,7 @@ fn Talk.resumed(mut t: Talk) {
     t.status = .Running
     t.stop += 1
     t.nodes.clear()
+    t.levers.clear()
     t.lists.clear()
     if was is .Stopped && !t.hush { t.reports.push(.Running) }
 }
@@ -830,7 +850,9 @@ fn Talk.look(mut t: Talk, ref: u64) {
             t.body.push_str("{\"frameId\":${frame}}")
             t.ask("scopes", .Scopes { list: id })
         }
-        .Theirs { r, frame, count, path, row, pointer, kind } => {
+        .Theirs { r, frame, count, path, row, pointer, kind, at, copied } => {
+            list.at = at
+            list.copied = copied
             list.frame = frame
             list.path = path.clone()
             list.kind = kind.clone()
@@ -841,7 +863,7 @@ fn Talk.look(mut t: Talk, ref: u64) {
             // does not always say how many that will be.
             let most = if t.speaks is .Lldb && row { MOST_VARS + 1 } else if count > MOST_VARS { MOST_VARS } else { 0 }
             if most > 0 { t.body.push_str("{\"variablesReference\":${r},\"start\":0,\"count\":${most}}") } else { t.body.push_str("{\"variablesReference\":${r}}") }
-            t.ask("variables", .Level { list: id, part: 0 })
+            t.ask("variables", .Level { list: id, part: 0, under: r })
         }
         .Items { at, len, of, frame } => {
             list.frame = frame
@@ -1026,7 +1048,7 @@ fn led_to(theirs: str) -> bool { theirs.trim().ends_with("&") }
 
 /// The first rows of what a level holds, as the debugger gave them. `scope` says they are what a
 /// call has, where the compiler's own names are left out.
-fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
+fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing, under: u64) -> Vec<Draft> {
     let out: Vec<Draft> = []
     for i in 0..vars.len() {
         let v = vars[i]
@@ -1054,7 +1076,7 @@ fn Talk.drafts(t: Talk, vars: Vec<TheirVar>, list: Listing) -> Vec<Draft> {
         let word = v.value.split(" ")
         let place: Option<u64> = if !(t.speaks is .Lldb) { .None } else if led_to(v.kind) { if word.len() > 0 { address(word[0]) } else { .None } } else { first_of(address(v.place), located(v.value, v.kind)) }
         let count = std.num.max<u64>(v.named, v.indexed)
-        out.push(Draft { var: Var { name: move name, text: unmarked_types(v.value), kind: move kind }, theirs: v.kind.clone(), r: v.r, count, row: v.indexed > 0, place, path: move path })
+        out.push(Draft { var: Var { name: move name, text: unmarked_types(v.value), kind: move kind }, theirs: v.kind.clone(), r: v.r, count, row: v.indexed > 0, place, path: move path, under, named: v.name.clone() })
     }
     out
 }
@@ -1070,6 +1092,7 @@ fn Talk.study(mut t: Talk, at: u64) {
         let text = d.var.text.clone()
         // What `lldb` says of a type holds only as far as the program's own words bear it out.
         let checked = t.speaks is .Lldb && t.launch.types.ready
+        let copied = t.lists[at].is_copy()
         if t.launch.lore.opens(kind) is .Some(size) {
             // An enum with something in it, of which Blood only says how big it is.
             t.lists[at].rows[i].var.text = t.unknown("Blood does not describe this type to debuggers yet", "Blood aún no describe este tipo a los depuradores")
@@ -1129,7 +1152,7 @@ fn Talk.study(mut t: Talk, at: u64) {
         }
         if row || kind.ends_with("]") {
             t.lists[at].rows[i].var.text = ""
-            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false, kind: "" })
+            t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: true, pointer: false, kind: "", at: place ?? 0, copied })
             continue
         }
         if theirs.trim().ends_with("*") {
@@ -1138,7 +1161,7 @@ fn Talk.study(mut t: Talk, at: u64) {
             if checked && !within.is_empty() && !t.launch.types.exact(within) {
                 t.lists[at].rows[i].var.kind = ""
             } else {
-                t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true, kind: "" })
+                t.lists[at].rows[i].var.ref = t.node(.Theirs { r, frame, count: 0, path: move path, row: false, pointer: true, kind: "", copied })
             }
             continue
         }
@@ -1235,7 +1258,11 @@ fn Talk.settled(mut t: Talk, at: u64) {
     if t.lists[at].waiting > 0 { return }
     let list = t.lists.remove(at) catch { NotFound {} => return }
     let vars: Vec<Var> = []
-    for d in list.rows { vars.push(Var { name: d.var.name.clone(), text: d.var.text.clone(), kind: d.var.kind.clone(), ref: d.var.ref, known: d.var.known }) }
+    for d in list.rows {
+        // A condition is being looked at: nobody is going to change anything.
+        let lever = if t.weighing() { 0 } else { t.lever_for(d, list) }
+        vars.push(Var { name: d.var.name.clone(), text: d.var.text.clone(), kind: d.var.kind.clone(), ref: d.var.ref, known: d.var.known, lever, fixed: d.var.fixed })
+    }
     if t.weighing() { t.weighed(Level { of: list.of, vars: move vars, more: list.more }) } else { t.reports.push(.Vars { of: list.of, vars: move vars, more: list.more }) }
 }
 
@@ -1260,18 +1287,18 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 let wanted = s.hint == "arguments" || s.hint == "locals" || s.name == "Arguments" || s.name == "Locals"
                 if !wanted || s.r == 0 || part >= 4 { continue }
                 t.body.push_str("{\"variablesReference\":${s.r}}")
-                t.ask("variables", .Level { list: id, part })
+                t.ask("variables", .Level { list: id, part, under: s.r })
                 t.lists[at].parts.push([])
                 t.lists[at].own.push(s.hint == "locals" || s.name == "Locals")
                 t.lists[at].waiting += 1
                 part += 1
             }
         }
-        .Level { part, .. } => {
+        .Level { part, under, .. } => {
             let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
             let got = (vars ?? TheirVars {}).variables
             if got.len() > MOST_VARS { t.lists[at].more = true }
-            let drafts = t.drafts(got, t.lists[at])
+            let drafts = t.drafts(got, t.lists[at], under)
             if t.lists[at].scope {
                 // `gdb` gives what a call has from the last that was declared to the first.
                 if t.speaks is .Gdb && part < t.lists[at].own.len() && t.lists[at].own[part] { drafts.reverse() }
@@ -1304,7 +1331,7 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
             if bytes is .Some(b) {
                 for k in 0..b.len() {
                     let text = if signed && b[k] >= 128u8 { "-${256 - b[k].to_u64()}" } else { "${b[k]}" }
-                    t.lists[at].rows.push(Draft { var: Var { name: "[${k}]", text: move text, kind: if signed { "i8" } else { "u8" } }, theirs: "", r: 0, count: 0, row: false })
+                    t.lists[at].rows.push(Draft { var: Var { name: "[${k}]", text: move text, kind: if signed { "i8" } else { "u8" } }, theirs: "", r: 0, count: 0, row: false, place: .Some(from + k) })
                 }
             } else {
                 t.lists[at].rows.push(Draft { var: Var { name: "", text: t.unknown("the debugger cannot read them", "el depurador no puede leerlos"), known: false }, theirs: "", r: 0, count: 0, row: false })
@@ -1325,7 +1352,7 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
             let r = if value is .Some(v) { v.r } else { 0 }
             if r != 0 {
                 t.body.push_str("{\"variablesReference\":${r}}")
-                t.ask("variables", .Level { list: id, part: 0 })
+                t.ask("variables", .Level { list: id, part: 0, under: r })
                 t.lists[at].waiting += 1
             } else {
                 // The debugger would not read them: it says why, and that is all there is to show.
@@ -1338,7 +1365,8 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
             let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
             let got = (vars ?? TheirVars {}).variables
             let d = t.lists[at].rows[row]
-            let (r, count, path) = (d.r, d.count, d.path.clone())
+            let (r, count, path, place) = (d.r, d.count, d.path.clone(), d.place ?? 0)
+            let copied = t.lists[at].is_copy()
             if !ok {
                 t.lists[at].rows[row].var.text = t.unknown("the debugger cannot read it", "el depurador no puede leerlo")
                 t.lists[at].rows[row].var.known = false
@@ -1365,15 +1393,16 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 t.lists[at].rows[row].var.text = move text
             } else {
                 let kind = t.lists[at].rows[row].var.kind.clone()
-                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind })
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind, at: place, copied })
             }
         }
         .Inner { .. } => {
             let vars: Option<TheirVars> = if ok { (try std.json.decode<TheirVars>(body)).ok() } else { .None }
             if row_of((vars ?? TheirVars {}).variables, t.speaks) is .Some(found) { t.as_items(at, row, found, true) } else {
                 let d = t.lists[at].rows[row]
-                let (r, count, path, kind) = (d.r, d.count, d.path.clone(), d.var.kind.clone())
-                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind })
+                let (r, count, path, kind, place) = (d.r, d.count, d.path.clone(), d.var.kind.clone(), d.place ?? 0)
+                let copied = t.lists[at].is_copy()
+                t.lists[at].rows[row].var.ref = t.node(.Theirs { r, frame, count, path: move path, row: false, pointer: false, kind: move kind, at: place, copied })
             }
         }
         .Where { .. } => {
@@ -1388,6 +1417,7 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
         .Cell { .. } => {
             let place = t.lists[at].rows[row].place ?? 0
             let bytes = if ok { t.peeked(body, place, 24) ?? [] } else { [] }
+            t.lists[at].rows[row].var.fixed = t.lists[at].scope && is_written(bytes)
             match cell_of(bytes) {
                 .Here { len } => {
                     if quoted(bytes[0..len], len) is .Some(text) {
@@ -1452,7 +1482,7 @@ fn Talk.listed(mut t: Talk, errand: Errand, ok: bool, body: str, said: str) {
                 if things { for k in 0..n { slots.push(Inlay { name: "[${k}]", label: label.clone(), at: k * size }) } }
                 for s in slots {
                     if t.lists[at].rows.len() >= MOST_VARS { t.lists[at].more = true; break }
-                    t.lists[at].rows.push(Draft { var: Var { name: s.name.clone(), text: "", kind: if s.label == "Str" { "str" } else { s.label.clone() } }, theirs: "", r: 0, count: 0, row: false })
+                    t.lists[at].rows.push(Draft { var: Var { name: s.name.clone(), text: "", kind: if s.label == "Str" { "str" } else { s.label.clone() } }, theirs: "", r: 0, count: 0, row: false, place: .Some(from + s.at) })
                     let i = t.lists[at].rows.len() - 1
                     t.put_in(at, i, s.label, b[s.at..s.at + t.launch.lore.size_of(s.label)], from + s.at)
                 }
@@ -1900,6 +1930,7 @@ fn Talk.answer(mut t: Talk, m: Packet) {
             }
         }
         .Scopes { .. } | .Level { .. } | .Elems { .. } | .Bound { .. } | .Row { .. } | .Spot { .. } | .Probe { .. } | .Inner { .. } | .Where { .. } | .Cell { .. } | .Text { .. } | .Span { .. } | .Whole { .. } | .Part { .. } | .Parts { .. } => t.listed(errand, m.success, m.body, m.message)
+        .Put { stop } => if stop == t.stop { t.changed(m.success, m.body, m.message) }
         .Bye => if m.success { t.parted = true }
         .Ready | .Traps | .Nothing => ()
     }
